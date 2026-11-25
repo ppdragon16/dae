@@ -672,24 +672,20 @@ static __always_inline __u32 ipv6_exthdr_len(__u8 nexthdr, __u8 len_field)
 // 2-byte halves, and pkt_load16 reads 2-byte fields as volatile so clang cannot
 // fuse neighbouring halves into one such 4-byte load.
 // Port of daeuniverse/dae PR #1160 (issue #1159: LoongArch ARCH_STRICT_ALIGN).
-static __always_inline __u16 pkt_load16(const void *p, __u32 link_h_len)
+static __always_inline __u16 pkt_load16(const void *p)
 {
-	if (link_h_len == ETH_HLEN)
-		return *(const __u16 *)p;
 	return *(const volatile __u16 *)p;
 }
 
-static __always_inline __u32 pkt_load32(const void *p, __u32 link_h_len)
+static __always_inline __u32 pkt_load32(const void *p)
 {
 	union {
 		__u16 half[2];
 		__u32 word;
 	} v;
 
-	if (link_h_len == ETH_HLEN)
-		return *(const __u32 *)p;
-	v.half[0] = pkt_load16(p, link_h_len);
-	v.half[1] = pkt_load16((const __u16 *)p + 1, link_h_len);
+	v.half[0] = pkt_load16(p);
+	v.half[1] = pkt_load16((const __u16 *)p + 1);
 	return v.word;
 }
 
@@ -771,8 +767,8 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		iph->ihl = iph_ptr->ihl;
 		iph->tos = iph_ptr->tos;
 		iph->protocol = iph_ptr->protocol;
-		iph->saddr = pkt_load32(&iph_ptr->saddr, link_h_len);
-		iph->daddr = pkt_load32(&iph_ptr->daddr, link_h_len);
+		iph->saddr = pkt_load32(&iph_ptr->saddr);
+		iph->daddr = pkt_load32(&iph_ptr->daddr);
 		*ihl = iph_ptr->ihl;
 		*l4proto = iph_ptr->protocol;
 
@@ -791,15 +787,15 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			if ((void *)(tcph_ptr + 1) > data_end)
 				return -1;
-			tcph->source = pkt_load16(&tcph_ptr->source, link_h_len);
-			tcph->dest = pkt_load16(&tcph_ptr->dest, link_h_len);
-			tcph->seq = pkt_load32(&tcph_ptr->seq, link_h_len);
-			tcph->ack_seq = pkt_load32(&tcph_ptr->ack_seq, link_h_len);
+			tcph->source = pkt_load16(&tcph_ptr->source);
+			tcph->dest = pkt_load16(&tcph_ptr->dest);
+			tcph->seq = pkt_load32(&tcph_ptr->seq);
+			tcph->ack_seq = pkt_load32(&tcph_ptr->ack_seq);
 			tcph->doff = tcph_ptr->doff;
 			tcph->rst = tcph_ptr->rst;
 			tcph->syn = tcph_ptr->syn;
 			tcph->fin = tcph_ptr->fin;
-			tcph->window = pkt_load16(&tcph_ptr->window, link_h_len);
+			tcph->window = pkt_load16(&tcph_ptr->window);
 			*listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
 		}
@@ -808,10 +804,10 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			if ((void *)(udph_ptr + 1) > data_end)
 				return -1;
-			udph->source = pkt_load16(&udph_ptr->source, link_h_len);
-			udph->dest = pkt_load16(&udph_ptr->dest, link_h_len);
-			udph->len = pkt_load16(&udph_ptr->len, link_h_len);
-			udph->check = pkt_load16(&udph_ptr->check, link_h_len);
+			udph->source = pkt_load16(&udph_ptr->source);
+			udph->dest = pkt_load16(&udph_ptr->dest);
+			udph->len = pkt_load16(&udph_ptr->len);
+			udph->check = pkt_load16(&udph_ptr->check);
 			*listener_l4proto = IPPROTO_UDP;
 			return 0;
 		}
@@ -827,7 +823,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			return -1;
 
 		/* Preserve version, traffic class, and flow label for DSCP extraction. */
-		__u32 ipv6h_word0 = pkt_load32(ipv6h_ptr, link_h_len);
+		__u32 ipv6h_word0 = pkt_load32(ipv6h_ptr);
 
 		__builtin_memcpy(ipv6h, &ipv6h_word0, 4);
 		ipv6h->nexthdr = ipv6h_ptr->nexthdr;
@@ -835,17 +831,17 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		__u32 *saddr_dst = (__u32 *)ipv6h->saddr.in6_u.u6_addr32;
 		const __u32 *saddr_src = (const __u32 *)ipv6h_ptr->saddr.in6_u.u6_addr32;
 
-		saddr_dst[0] = pkt_load32(&saddr_src[0], link_h_len);
-		saddr_dst[1] = pkt_load32(&saddr_src[1], link_h_len);
-		saddr_dst[2] = pkt_load32(&saddr_src[2], link_h_len);
-		saddr_dst[3] = pkt_load32(&saddr_src[3], link_h_len);
+		saddr_dst[0] = pkt_load32(&saddr_src[0]);
+		saddr_dst[1] = pkt_load32(&saddr_src[1]);
+		saddr_dst[2] = pkt_load32(&saddr_src[2]);
+		saddr_dst[3] = pkt_load32(&saddr_src[3]);
 		__u32 *daddr_dst = (__u32 *)ipv6h->daddr.in6_u.u6_addr32;
 		const __u32 *daddr_src = (const __u32 *)ipv6h_ptr->daddr.in6_u.u6_addr32;
 
-		daddr_dst[0] = pkt_load32(&daddr_src[0], link_h_len);
-		daddr_dst[1] = pkt_load32(&daddr_src[1], link_h_len);
-		daddr_dst[2] = pkt_load32(&daddr_src[2], link_h_len);
-		daddr_dst[3] = pkt_load32(&daddr_src[3], link_h_len);
+		daddr_dst[0] = pkt_load32(&daddr_src[0]);
+		daddr_dst[1] = pkt_load32(&daddr_src[1]);
+		daddr_dst[2] = pkt_load32(&daddr_src[2]);
+		daddr_dst[3] = pkt_load32(&daddr_src[3]);
 
 		*l4proto = ipv6h_ptr->nexthdr;
 		*ihl = sizeof(struct ipv6hdr) / 4;
@@ -896,15 +892,15 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			if ((void *)(tcph_ptr + 1) > data_end)
 				return -1;
-			tcph->source = pkt_load16(&tcph_ptr->source, link_h_len);
-			tcph->dest = pkt_load16(&tcph_ptr->dest, link_h_len);
-			tcph->seq = pkt_load32(&tcph_ptr->seq, link_h_len);
-			tcph->ack_seq = pkt_load32(&tcph_ptr->ack_seq, link_h_len);
+			tcph->source = pkt_load16(&tcph_ptr->source);
+			tcph->dest = pkt_load16(&tcph_ptr->dest);
+			tcph->seq = pkt_load32(&tcph_ptr->seq);
+			tcph->ack_seq = pkt_load32(&tcph_ptr->ack_seq);
 			tcph->doff = tcph_ptr->doff;
 			tcph->rst = tcph_ptr->rst;
 			tcph->syn = tcph_ptr->syn;
 			tcph->fin = tcph_ptr->fin;
-			tcph->window = pkt_load16(&tcph_ptr->window, link_h_len);
+			tcph->window = pkt_load16(&tcph_ptr->window);
 			*listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
 		}
@@ -913,10 +909,10 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			if ((void *)(udph_ptr + 1) > data_end)
 				return -1;
-			udph->source = pkt_load16(&udph_ptr->source, link_h_len);
-			udph->dest = pkt_load16(&udph_ptr->dest, link_h_len);
-			udph->len = pkt_load16(&udph_ptr->len, link_h_len);
-			udph->check = pkt_load16(&udph_ptr->check, link_h_len);
+			udph->source = pkt_load16(&udph_ptr->source);
+			udph->dest = pkt_load16(&udph_ptr->dest);
+			udph->len = pkt_load16(&udph_ptr->len);
+			udph->check = pkt_load16(&udph_ptr->check);
 			*listener_l4proto = IPPROTO_UDP;
 			return 0;
 		}
