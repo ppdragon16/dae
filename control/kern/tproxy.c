@@ -2424,8 +2424,18 @@ static __always_inline int get_pid_pname(struct pid_pname *pid_pname)
 	u8 offset = ctx.l;
 
 	for (u8 i = 0; i < TASK_COMM_LEN; i++) {
-		if (offset + i < MAX_ARG_LEN && arg_buf[offset + i] != '\0') {
-			pid_pname->pname[i] = arg_buf[offset + i];
+		__u32 idx = offset + i;
+
+		// Keep clang from splitting idx back into offset + i: a bottom-tested
+		// loop leaves the counter unbounded inside the body, and a clang 23
+		// build forms arg_buf + offset before the loop, so the checked value
+		// and the load address become different values and the verifier
+		// rejects the cgroup socket programs with "invalid variable-offset
+		// read from stack". barrier_var (from the vendored bpf_helpers.h) is
+		// an empty asm with a "+r" constraint and costs nothing at runtime.
+		barrier_var(idx);
+		if (idx < MAX_ARG_LEN && arg_buf[idx] != '\0') {
+			pid_pname->pname[i] = arg_buf[idx];
 		} else {
 			pid_pname->pname[i] = '\0';
 			break;
