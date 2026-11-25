@@ -8,9 +8,11 @@ package config
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	log "github.com/sirupsen/logrus"
 )
 
 type patch func(params *Config) error
@@ -23,19 +25,39 @@ var patches = []patch{
 }
 
 // patchCheckInterval rejects intervals that can panic the connectivity check
-// scheduler when passed to the ticker/phase spread.
+// scheduler when passed to the ticker/phase spread, and clamps sub-two-second
+// intervals: the check legs (DNS exchange, TLS handshake through the node) do
+// not reliably fit shorter windows, so a tight interval turns one slow probe
+// into a storm of failures and flapping. Port of kdae 129cd9a9.
+const minCheckInterval = 2 * time.Second
+
 func patchCheckInterval(params *Config) error {
 	if params.Global.CheckInterval <= 0 {
 		return fmt.Errorf(
 			"global check_interval must be a positive duration (got \"%v\")",
 			params.Global.CheckInterval)
 	}
-	for _, group := range params.Group {
+	if params.Global.CheckInterval < minCheckInterval {
+		log.WithFields(log.Fields{
+			"configured": params.Global.CheckInterval,
+			"minimum":    minCheckInterval,
+		}).Warnln("check_interval is below the 2s floor; clamping to it")
+		params.Global.CheckInterval = minCheckInterval
+	}
+	for i := range params.Group {
 		// Zero means inherit the validated global interval.
-		if group.CheckInterval < 0 {
+		if params.Group[i].CheckInterval < 0 {
 			return fmt.Errorf(
 				"group %q check_interval must not be negative (got \"%v\")",
-				group.Name, group.CheckInterval)
+				params.Group[i].Name, params.Group[i].CheckInterval)
+		}
+		if params.Group[i].CheckInterval != 0 && params.Group[i].CheckInterval < minCheckInterval {
+			log.WithFields(log.Fields{
+				"group":      params.Group[i].Name,
+				"configured": params.Group[i].CheckInterval,
+				"minimum":    minCheckInterval,
+			}).Warnln("group check_interval is below the 2s floor; clamping to it")
+			params.Group[i].CheckInterval = minCheckInterval
 		}
 	}
 	return nil
