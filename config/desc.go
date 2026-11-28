@@ -38,6 +38,10 @@ var SectionDescription = map[string]Desc{
 var GlobalDesc = Desc{
 	"tproxy_port":           "tproxy port to listen on. It is NOT a HTTP/SOCKS port, and is just used by eBPF program.\nIn normal case, you do not need to use it.",
 	"tproxy_port_protect":   "Set it true to protect tproxy port from unsolicited traffic. Set it false to allow users to use self-managed iptables tproxy rules.",
+	"api_listen":            "Listen address of the JSON control API, e.g. 127.0.0.1:18080. Empty (default) keeps it off. Binds loopback by recommendation; the api_token is required when enabled.",
+	"api_token":             "Bearer token for the JSON control API. Required when api_listen is set.",
+	"api_ui_dir":            "Directory of static dashboard files served unauthenticated under /ui/ (clash external-ui style). Empty (default) keeps /ui off. Paths may not escape the directory; the daemon refuses to start when api_ui_dir is set but missing.",
+	"metrics_port":          "Port for the Prometheus metrics listener (/metrics). 0 (default) keeps it off unless api_listen is set, in which case metrics start on 2112 automatically -- the control API's /api/metrics proxy (the dashboard's data source) points at this listener.",
 	"so_mark_from_dae":      "If not zero, traffic sent from dae will be set SO_MARK. It is useful to avoid traffic loop with iptables tproxy rules.",
 	"log_level":             "Log level: error, warn, info, debug, trace.",
 	"tcp_check_url":         "Node connectivity check.\nHost of URL should have both IPv4 and IPv6 if you have double stack in local.\nConsidering traffic consumption, it is recommended to choose a site with anycast IP and less response.",

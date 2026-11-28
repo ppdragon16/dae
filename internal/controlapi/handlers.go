@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package controlapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/netip"
+
+	"github.com/daeuniverse/dae/common"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// register wires every route onto the mux. Grouped by dashboard page they
+// serve.
+func (s *Server) register(mux *http.ServeMux) {
+	// Discovery / status
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+
+	// Config & lifecycle (dae_conf.html)
+	mux.HandleFunc("GET /api/config/raw", s.guardFiles(s.handleConfigGet))
+	mux.HandleFunc("PUT /api/config/raw", s.guardFiles(s.handleConfigPut))
+	mux.HandleFunc("POST /api/config/reload", s.guardOps(s.handleReload))
+	// One endpoint per dae update target: `dae update sub|dns|routing`.
+	mux.HandleFunc("POST /api/config/update/{target}", s.guardOps(s.handleConfigUpdate))
+	mux.HandleFunc("POST /api/system/restart", s.guardOps(s.handleRestart))
+
+	// Redirects (dae_redir.html)
+	mux.HandleFunc("GET /api/redirects", s.guardPlane(s.handleRedirectsGet))
+	mux.HandleFunc("PUT /api/redirects/{outbound}", s.guardPlane(s.handleRedirectPut))
+
+	// Priorities (dae_pri.html)
+	mux.HandleFunc("GET /api/priorities", s.guardPlane(s.handlePrioritiesGet))
+	mux.HandleFunc("PUT /api/priorities/{outbound}", s.guardPlane(s.handlePriorityPut))
+
+	// Logs (dae.log / dae_log.html)
+	mux.HandleFunc("GET /api/log/raw", s.guardFiles(s.handleLogRaw))
+	mux.HandleFunc("GET /api/log/events", s.guardFiles(s.handleLogEvents))
+
+	// Diagnostics
+	mux.HandleFunc("GET /api/lookup/{ip}", s.guardPlane(s.handleLookup))
+	mux.HandleFunc("GET /api/static", s.guardPlane(s.handleStaticList))
+	mux.HandleFunc("GET /api/static/{name}", s.guardPlane(s.handleStaticGet))
+	mux.HandleFunc("PUT /api/static/{name}", s.guardPlane(s.handleStaticPut))
+	mux.HandleFunc("DELETE /api/static/{name}", s.guardPlane(s.handleStaticDelete))
+	mux.HandleFunc("GET /api/buffer", s.guardPlane(s.handleBuffer))
+	mux.HandleFunc("GET /api/traffic", s.guardPlane(s.handleTraffic))
+	// Native same-origin Prometheus output. MetricsURL, when set, turns the
+	// route into a proxy of that upstream (back-compat with the separate
+	// metrics listener during its deprecation window).
+	mux.HandleFunc("GET /api/metrics", s.handleMetrics)
+	mux.HandleFunc("GET /api/connections", s.guardPlane(s.handleConnections))
+	mux.HandleFunc("DELETE /api/connections", s.guardPlane(s.handleConnectionsDelete))
+	mux.HandleFunc("DELETE /api/connections/{id}", s.guardPlane(s.handleConnectionClose))
+}
+
+// guardPlane answers 503 when no plane is wired.
+func (s *Server) guardPlane(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.plane == nil {
+			writeErr(w, http.StatusServiceUnavailable, "plane_unavailable", "control plane is not wired into the API")
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *Server) guardOps(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.ops == nil {
+			writeErr(w, http.StatusServiceUnavailable, "ops_unavailable", "lifecycle operations are not wired into the API")
+			return
+		}
+		h(w, r)
+	}
+}
+
+func (s *Server) guardFiles(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.files == nil {
+			writeErr(w, http.StatusServiceUnavailable, "files_unavailable", "file access is not wired into the API")
+			return
+		}
+		h(w, r)
+	}
+}
+
+// ---- status ----
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service": "dae-control-api",
+		"endpoints": []string{
+			"/api/status", "/api/config/raw", "/api/config/reload",
+			"/api/config/update/{target}", "/api/system/restart", "/api/redirects",
+			"/api/priorities", "/api/log/raw", "/api/log/events", "/api/lookup/{ip}",
+			"/api/static", "/api/buffer", "/api/traffic", "/api/connections",
+			"/api/connections/{id}",
+		},
+	})
+}
+
+// ---- config & lifecycle ----
+
+func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
+	raw, err := s.files.ReadConfig()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": s.files.ConfigPath(), "content": string(raw)})
+}
+
+func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := readJSONBody(r, &body, 4<<20); err != nil {
+		errAdapter(http.StatusBadRequest)(w, err)
+		return
+	}
+	err := s.files.WriteConfig([]byte(body.Content))
+	if err != nil {
+		// Validation errors carry why; the files layer marks them.
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
+}
+
+func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
+	if err := s.ops.Reload(r.Context()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "reload_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "reloaded"})
+}
+
+// updateTargets maps the URL segment to the dae command it performs. The names
+// follow `dae update sub|dns|routing` rather than clash's `/dns/flush`: dae's
+// update-dns rebuilds the DNS controller and re-applies the dns section, which
+// is more than flushing a resolver cache.
+var updateTargets = map[string]func(Ops) func(context.Context) error{
+	"sub":     func(o Ops) func(context.Context) error { return o.UpdateSubs },
+	"dns":     func(o Ops) func(context.Context) error { return o.UpdateDns },
+	"routing": func(o Ops) func(context.Context) error { return o.UpdateRouting },
+}
+
+func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
+	target := r.PathValue("target")
+	pick, ok := updateTargets[target]
+	if !ok {
+		writeErr(w, http.StatusNotFound, "unknown_target",
+			fmt.Sprintf("unknown update target %q; want sub, dns or routing", target))
+		return
+	}
+	if err := pick(s.ops)(r.Context()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "update_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated", "target": target})
+}
+
+func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
+	// Restart kills this process; answer before it happens and let the
+	// dashboard poll /api/status after a few seconds.
+	if err := s.ops.Restart(r.Context()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "restart_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{
+		"status":  "restarting",
+		"message": "the daemon is restarting; poll /api/status until it answers again",
+	})
+}
+
+// ---- redirects ----
+
+func (s *Server) handleRedirectsGet(w http.ResponseWriter, r *http.Request) {
+	snap := s.plane.RedirectsSnapshot()
+	type entry struct {
+		Outbound string `json:"outbound"`
+		Redirect string `json:"redirect,omitempty"`
+	}
+	out := make([]entry, 0, len(snap))
+	for from, to := range snap {
+		out = append(out, entry{Outbound: from, Redirect: to})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
+	outbound := r.PathValue("outbound")
+	if outbound == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "outbound path segment is empty")
+		return
+	}
+	var body struct {
+		Target string `json:"target"` // "" clears the redirect
+	}
+	if err := readJSONBody(r, &body, 4096); err != nil {
+		errAdapter(http.StatusBadRequest)(w, err)
+		return
+	}
+	if err := s.plane.SetRedirect(outbound, body.Target); err != nil {
+		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// ---- priorities ----
+
+func (s *Server) handlePrioritiesGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.plane.PrioritiesSnapshot())
+}
+
+func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
+	outbound := r.PathValue("outbound")
+	var body struct {
+		Dialer   string `json:"dialer"`   // substring match, as the text API
+		Subtag   string `json:"subtag"`   // exact match, as the text API
+		Priority string `json:"priority"` // "5" or "5;domain(geosite:cn)"
+	}
+	if err := readJSONBody(r, &body, 4096); err != nil {
+		errAdapter(http.StatusBadRequest)(w, err)
+		return
+	}
+	if body.Dialer == "" && body.Subtag == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "dialer and subtag cannot be both empty")
+		return
+	}
+	n, err := s.plane.SetPriority(outbound, body.Dialer, body.Subtag, body.Priority)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "set_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "matched": n})
+}
+
+// ---- logs ----
+
+func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
+	lines := clampInt(queryInt(r, "lines"), 20, 10000, 200)
+	// Streamed as text/plain with constant memory (no JSON escaping of the
+	// whole tail); dae.py's api_log_lines reads the body as text.
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = s.files.TailLogStream(w, lines)
+}
+
+func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
+	q := strings.ToLower(r.URL.Query().Get("q"))
+	if len(q) > 256 { // keep the folded needle small; real queries are words
+		q = q[:256]
+	}
+	level := r.URL.Query().Get("level")
+	page := clampInt(queryInt(r, "page"), 1, 100000, 1)
+	perPage := clampInt(queryInt(r, "per_page"), 10, 500, 50)
+	filter := LogFilter{Query: q, Level: level, Page: page, PerPage: perPage}
+
+	// Default: stream the matching lines as raw text with the pagination
+	// metadata in headers (constant memory, no per-line allocations).
+	// ?format=json keeps the structured envelope (bounded by the page size).
+	if r.URL.Query().Get("format") != "json" {
+		// Count first (allocation-free) so the pagination headers are sent
+		// before any body byte, then stream just the requested page.
+		total, err := s.files.LogEventsCount(filter)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Total-Matched", strconv.Itoa(total))
+		w.Header().Set("X-Page", strconv.Itoa(page))
+		w.Header().Set("X-Per-Page", strconv.Itoa(perPage))
+		w.WriteHeader(http.StatusOK)
+		_ = s.files.LogEventsPage(w, filter, total) // headers already sent
+		return
+	}
+
+	events, total, err := s.files.LogEvents(filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"page": page, "per_page": perPage, "total_matched": total, "events": events,
+	})
+}
+
+// ---- diagnostics ----
+
+func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
+	ip := r.PathValue("ip")
+	res, err := s.plane.LookupDomainsByIP(ip)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "lookup_failed", err.Error())
+		return
+	}
+	if len(res) == 0 {
+		writeErr(w, http.StatusNotFound, "not_found", fmt.Sprintf("no domain found for IP %s", ip))
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleStaticList(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.plane.StaticEntries())
+}
+
+func (s *Server) handleStaticGet(w http.ResponseWriter, r *http.Request) {
+	entry, ok := s.plane.StaticEntry(r.PathValue("name"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", "no such static entry")
+		return
+	}
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var entry StaticEntry
+	if err := readJSONBody(r, &entry, 64<<10); err != nil {
+		errAdapter(http.StatusBadRequest)(w, err)
+		return
+	}
+	if err := s.plane.PutStaticEntry(name, entry); err != nil {
+		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
+	// A delete is a put of an empty entry: the underlying UpdateStaticEntry
+	// removes entries whose lists are all empty (same as the text API's
+	// DELETE, which writes "a:" style empties).
+	if err := s.plane.PutStaticEntry(r.PathValue("name"), StaticEntry{}); err != nil {
+		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// handleMetrics serves the Prometheus exposition natively on the API: no
+// separate listener, no port config, token-checked like every /api route.
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	common.MetricsHandler(w, r)
+}
+
+// handleTraffic serves clash-shaped traffic numbers. Without ?stream it
+// returns one sample; with ?stream=1 it holds the connection open and writes
+// one JSON object per second (NDJSON), which is what clash's /traffic does with
+// chunked HTTP.
+func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("stream") == "" {
+		writeJSON(w, http.StatusOK, s.plane.TrafficSnapshot())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+
+	// Reused stack buffer: the line is built with strconv.AppendInt, so a
+	// sample costs no allocation besides whatever net/http does on Write.
+	var line [192]byte
+	writeSample := func() error {
+		sample := s.plane.TrafficSnapshot()
+		b := line[:0]
+		b = append(b, `{"up":`...)
+		b = strconv.AppendInt(b, sample.Up, 10)
+		b = append(b, `,"down":`...)
+		b = strconv.AppendInt(b, sample.Down, 10)
+		b = append(b, `,"upTotal":`...)
+		b = strconv.AppendInt(b, sample.UpTotal, 10)
+		b = append(b, `,"downTotal":`...)
+		b = strconv.AppendInt(b, sample.DownTotal, 10)
+		b = append(b, '}', '\n')
+		_, err := w.Write(b)
+		return err
+	}
+
+	// First sample immediately, then once per second; the client sees data
+	// without waiting a full tick (clash waits for its first ticker).
+	if err := writeSample(); err != nil {
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if err := writeSample(); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("stream") == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"connections": s.plane.Connections()})
+		return
+	}
+	s.streamConnections(w, r)
+}
+
+// streamConnections writes the connection table as NDJSON: one snapshot line
+// for the initial render, then one delta line per second carrying only the rows
+// whose counters moved. clash's /connections over WebSocket re-sends the whole
+// table every interval (724 bytes per connection, measured); a dashboard only
+// needs the rows that changed, so the steady state here is a few dozen bytes.
+func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+
+	differ := s.plane.NewConnectionDiffer()
+	// The snapshot is one allocation of the whole table (same cost as the
+	// non-stream endpoint), encoded by the standard encoder for correctness.
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"type":        "snapshot",
+		"connections": differ.Snapshot(),
+	}); err != nil {
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	// Reused slices and buffer: a steady tick builds its line with
+	// strconv.AppendInt and allocates nothing.
+	var (
+		changes []ConnectionUpdate
+		removed []uint64
+		line    = make([]byte, 0, 256)
+	)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+		}
+		changes, removed = changes[:0], removed[:0]
+		changes, removed = differ.Next(changes, removed)
+		line = append(line[:0], `{"type":"delta"`...)
+		if len(changes) > 0 {
+			line = append(line, `,"changes":[`...)
+			for i, c := range changes {
+				if i > 0 {
+					line = append(line, ',')
+				}
+				line = append(line, `{"id":`...)
+				line = strconv.AppendUint(line, c.ID, 10)
+				line = append(line, `,"up":`...)
+				line = strconv.AppendInt(line, c.Up, 10)
+				line = append(line, `,"down":`...)
+				line = strconv.AppendInt(line, c.Down, 10)
+				line = append(line, '}')
+			}
+			line = append(line, ']')
+		}
+		if len(removed) > 0 {
+			line = append(line, `,"removed":[`...)
+			for i, id := range removed {
+				if i > 0 {
+					line = append(line, ',')
+				}
+				line = strconv.AppendUint(line, id, 10)
+			}
+			line = append(line, ']')
+		}
+		// Sent even when empty: it is the stream's heartbeat, and it tells the
+		// client the table is unchanged rather than stalled.
+		line = append(line, '}', '\n')
+		if _, err := w.Write(line); err != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+}
+
+// handleConnectionsDelete closes a filtered set of connections. A bare
+// DELETE is rejected: wiping every live connection must be asked for with
+// all=true, so a mistyped URL cannot drop the whole table.
+func (s *Server) handleConnectionsDelete(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := ConnectionCloseFilter{
+		All:      q.Get("all") == "true",
+		Network:  strings.ToLower(strings.TrimSpace(q.Get("network"))),
+		Outbound: q.Get("outbound"),
+		Src:      strings.TrimSpace(q.Get("src")),
+	}
+	if filter.Empty() {
+		writeErr(w, http.StatusBadRequest, "bad_request",
+			"refusing to close every connection: pass all=true, or at least one of network=, outbound=, src=")
+		return
+	}
+	if filter.Network != "" && filter.Network != "tcp" && filter.Network != "udp" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "network must be tcp or udp")
+		return
+	}
+	if filter.Src != "" {
+		if _, err := netip.ParseAddr(filter.Src); err != nil {
+			writeErr(w, http.StatusBadRequest, "bad_request", "src must be an IP literal (no port)")
+			return
+		}
+	}
+	closed, failed := s.plane.CloseConnections(filter)
+	writeJSON(w, http.StatusOK, map[string]int{"closed": closed, "failed": failed})
+}
+
+func (s *Server) handleConnectionClose(w http.ResponseWriter, r *http.Request) {
+	var id uint64
+	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &id); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "id must be a number")
+		return
+	}
+	status, err := s.plane.CloseConnection(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "close_failed", err.Error())
+		return
+	}
+	switch status {
+	case CloseOK:
+		writeJSON(w, http.StatusOK, map[string]string{"status": "closed"})
+	case CloseNotEstablished:
+		// The connection is real but still sniffing/dialling: telling the
+		// caller it does not exist sent them looking for the wrong problem.
+		writeErr(w, http.StatusConflict, "not_established",
+			"connection is not established yet; nothing to close")
+	default:
+		writeErr(w, http.StatusNotFound, "not_found", "no such connection")
+	}
+}
+
+func (s *Server) handleBuffer(w http.ResponseWriter, r *http.Request) {
+	raw := s.plane.BufferStats()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+// ---- query helpers ----
+
+func queryInt(r *http.Request, key string) int {
+	v := r.URL.Query().Get(key)
+	if v == "" {
+		return 0
+	}
+	var n int
+	_, _ = fmt.Sscanf(v, "%d", &n)
+	return n
+}
+
+func clampInt(v, min, max, def int) int {
+	if v == 0 {
+		v = def
+	}
+	if v < min {
+		return min
+	}
+	if v > max {
+		return max
+	}
+	return v
+}
+
+var _ = json.Marshal // keep json import for RawMessage types

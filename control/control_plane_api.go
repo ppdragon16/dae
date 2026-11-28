@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package control
+
+import (
+	"fmt"
+	"net/netip"
+	"strings"
+
+	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/internal/controlapi"
+)
+
+// The ControlPlane JSON API adapter: the same operations the legacy text
+// command server exposes, behind controlapi.Plane for the new bearer-token
+// JSON server. Both servers stay available; the implementations below are
+// thin locks-and-copy versions of the text server's switch cases.
+
+// RedirectsSnapshot returns from-name -> to-name ("" value = no redirect).
+func (c *ControlPlane) RedirectsSnapshot() map[string]string {
+	c.muOutboundRedirects.RLock()
+	defer c.muOutboundRedirects.RUnlock()
+	out := make(map[string]string, len(c.outbounds))
+	for i, dg := range c.outbounds {
+		if to, exists := c.outboundRedirects[consts.OutboundIndex(i)]; exists {
+			out[dg.Name] = c.outbounds[to].Name
+		} else {
+			out[dg.Name] = ""
+		}
+	}
+	return out
+}
+
+// SetRedirect points outbound -> target ("" clears), mirroring the text
+// PUT /redirect semantics including the eBPF sync.
+func (c *ControlPlane) SetRedirect(from, to string) error {
+	fromIdx, err := OutboundIndexByName(c.outbounds, from)
+	if err != nil {
+		return err
+	}
+	var toIdx consts.OutboundIndex
+	if to != "" {
+		toIdx, err = OutboundIndexByName(c.outbounds, to)
+		if err != nil {
+			return err
+		}
+	}
+	c.muOutboundRedirects.Lock()
+	if to == "" {
+		delete(c.outboundRedirects, fromIdx)
+	} else {
+		c.outboundRedirects[fromIdx] = toIdx
+	}
+	c.muOutboundRedirects.Unlock()
+	return c.syncRedirectToEbpf(fromIdx, toIdx)
+}
+
+// PrioritiesSnapshot returns every group's dialer priorities.
+func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
+	out := make([]controlapi.OutboundPriorities, 0, len(c.outbounds))
+	for _, dg := range c.outbounds {
+		g := controlapi.OutboundPriorities{Outbound: dg.Name, Dialers: nil}
+		for _, d := range dg.Dialers {
+			anno := dg.GetAnnotation(d)
+			cond := ""
+			if len(anno.ConditionalPriority) > 0 {
+				var sb strings.Builder
+				for i, cp := range anno.ConditionalPriority {
+					if i > 0 {
+						sb.WriteByte('|')
+					}
+					sb.WriteString(cp.String())
+				}
+				cond = sb.String()
+			}
+			g.Dialers = append(g.Dialers, controlapi.DialerPriority{
+				Subtag:       d.SubscriptionTag,
+				Name:         d.Name,
+				Priority:     anno.Priority,
+				CondPriority: cond,
+			})
+		}
+		out = append(out, g)
+	}
+	return out
+}
+
+// SetPriority mirrors the text PUT /priority semantics: dialerName is a
+// substring match, subtag exact; it returns how many dialers matched.
+func (c *ControlPlane) SetPriority(outboundName, dialerName, subtag, priority string) (int, error) {
+	var group *outbound.DialerGroup
+	for _, dg := range c.outbounds {
+		if dg.Name == outboundName {
+			group = dg
+			break
+		}
+	}
+	if group == nil {
+		return 0, fmt.Errorf("outbound '%s' not found", outboundName)
+	}
+	pri, condPris, err := dialer.ParsePriority(priority)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse priority %q: %w", priority, err)
+	}
+	matched := 0
+	for _, d := range group.Dialers {
+		if (dialerName == "" || strings.Contains(d.Name, dialerName)) &&
+			(subtag == "" || d.SubscriptionTag == subtag) {
+			anno := group.GetAnnotation(d)
+			anno.Priority = pri
+			anno.ConditionalPriority = condPris
+			matched++
+		}
+	}
+	return matched, nil
+}
+
+// LookupDomainsByIP answers which domains the DNS cache maps to an IP.
+func (c *ControlPlane) LookupDomainsByIP(ipStr string) ([]controlapi.LookupResult, error) {
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid IP %q: %w", ipStr, err)
+	}
+	infos := c.dnsController.LookupDomainsByIP(addr)
+	out := make([]controlapi.LookupResult, 0, len(infos))
+	for _, info := range infos {
+		out = append(out, controlapi.LookupResult{
+			QName: info.QName,
+			TTL:   fmt.Sprintf("%d", info.TTL),
+		})
+	}
+	return out, nil
+}
+
+// StaticEntries returns the DNS static entries.
+func (c *ControlPlane) StaticEntries() map[string]controlapi.StaticEntry {
+	entries := c.dnsController.GetStaticEntries()
+	out := make(map[string]controlapi.StaticEntry, len(entries))
+	for name, e := range entries {
+		out[name] = staticEntryToAPI(e)
+	}
+	return out
+}
+
+// StaticEntry returns one DNS static entry.
+func (c *ControlPlane) StaticEntry(name string) (controlapi.StaticEntry, bool) {
+	e, ok := c.dnsController.GetStaticEntry(name)
+	if !ok {
+		return controlapi.StaticEntry{}, false
+	}
+	return staticEntryToAPI(e), true
+}
+
+// PutStaticEntry upserts (or deletes, when all lists are empty) a static
+// entry, mirroring the text server's PUT and DELETE.
+func (c *ControlPlane) PutStaticEntry(name string, entry controlapi.StaticEntry) error {
+	e := &config.DnsStaticEntry{
+		A:    entry.A,
+		AAAA: entry.AAAA,
+		TXT:  entry.TXT,
+		TTL:  entry.TTL,
+	}
+	return c.dnsController.UpdateStaticEntry(name, e)
+}
+
+// Connections lists live proxied connections (TCP through the control plane;
+// UDP flows are not tracked per-connection).
+func (c *ControlPlane) Connections() []controlapi.ConnectionEntry {
+	entries := connectionsSnapshot()
+	out := make([]controlapi.ConnectionEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, controlapi.ConnectionEntry{
+			ID:       e.ID,
+			Network:  e.Network,
+			Src:      e.Src,
+			Dst:      e.Dst,
+			Outbound: e.Outbound,
+			Dialer:   e.Dialer,
+			Domain:   e.Domain,
+			Up:       e.Up.Load(),
+			Down:     e.Down.Load(),
+			Start:    e.Start,
+		})
+	}
+	return out
+}
+
+// TrafficSnapshot reports the last second's bytes per direction and the
+// running totals for GET /api/traffic.
+func (c *ControlPlane) TrafficSnapshot() controlapi.TrafficSample {
+	return TrafficSnapshot()
+}
+
+// NewConnectionDiffer starts a streaming view of the connection table.
+func (c *ControlPlane) NewConnectionDiffer() controlapi.ConnectionDiffer {
+	return NewConnectionDiffer()
+}
+
+// CloseConnections closes every connection matching the filter.
+func (c *ControlPlane) CloseConnections(filter controlapi.ConnectionCloseFilter) (closed, failed int) {
+	return closeConnections(filter)
+}
+
+// CloseConnection closes one live proxied connection by API id.
+func (c *ControlPlane) CloseConnection(id uint64) (controlapi.CloseStatus, error) {
+	return closeConnection(id)
+}
+
+func staticEntryToAPI(e *config.DnsStaticEntry) controlapi.StaticEntry {
+	if e == nil {
+		return controlapi.StaticEntry{}
+	}
+	return controlapi.StaticEntry{A: e.A, AAAA: e.AAAA, TXT: e.TXT, TTL: e.TTL}
+}

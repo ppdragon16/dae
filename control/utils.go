@@ -220,6 +220,7 @@ func (tc *TrafficLogConn) CloseWrite() error {
 func (tc *TrafficLogConn) Read(p []byte) (int, error) {
 	n, err := tc.Conn.Read(p)
 	tc.counter.Add(int64(n))
+	recordTraffic(false, int64(n))
 	if tc.onTraffic != nil {
 		tc.onTraffic("down", int64(n))
 	}
@@ -229,6 +230,7 @@ func (tc *TrafficLogConn) Read(p []byte) (int, error) {
 func (tc *TrafficLogConn) Write(p []byte) (int, error) {
 	n, err := tc.Conn.Write(p)
 	tc.counter.Add(int64(n))
+	recordTraffic(true, int64(n))
 	if tc.onTraffic != nil {
 		tc.onTraffic("up", int64(n))
 	}

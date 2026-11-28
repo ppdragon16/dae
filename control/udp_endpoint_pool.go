@@ -108,6 +108,7 @@ func (ue *UdpEndpoint) run() {
 			break
 		}
 		ue.counterTraffic.Add(int64(n))
+		recordTraffic(false, int64(n))
 		atomic.AddInt64(&ue.trafficSinceLastCheck, int64(n))
 		// Only print routing for new connection to avoid the log exploded (Quic and BT).
 		if !ue.receivedReply {
@@ -163,6 +164,7 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 		n, err = ue.conn.WriteTo(b, net.UDPAddrFromAddrPort(addr))
 	}
 	ue.counterTraffic.Add(int64(n))
+	recordTraffic(true, int64(n))
 	return n, err
 }
 

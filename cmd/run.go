@@ -149,8 +149,14 @@ func Run(conf *config.Config, externGeoDataDirs []string) {
 	}
 	c.SetConfigState(cfgFile, subscriptionDir, conf)
 
+	// /api/metrics renders natively in the control API now; this standalone
+	// listener stays only for the deprecation window of metrics_port.
 	startMetricsServer(conf.Global.MetricsPort)
 	startCommandServer(conf.Global.CommandPort, c)
+	if err := startControlAPIServer(cfgFile, subscriptionDir, c,
+		conf.Global.ApiListen, conf.Global.ApiToken, logFile, conf.Global.ApiUIDir); err != nil {
+		std.Errorf("Failed to start the control API: %v", err)
+	}
 
 	// Serve tproxy TCP/UDP server util signals.
 	var listener *control.Listener
@@ -306,6 +312,10 @@ loop:
 				startPprofServer(conf.Global.PprofPort)
 				startMetricsServer(conf.Global.MetricsPort)
 				startCommandServer(conf.Global.CommandPort, c)
+				if err := startControlAPIServer(cfgFile, subscriptionDir, c,
+					conf.Global.ApiListen, conf.Global.ApiToken, logFile, conf.Global.ApiUIDir); err != nil {
+					std.Errorf("Failed to start the control API: %v", err)
+				}
 
 				go runtime.GC()
 			case syscall.SIGHUP:
@@ -381,6 +391,7 @@ loop:
 			break loop
 		}
 	}
+	stopControlAPIServer()
 }
 
 func exit(c *control.ControlPlane) {
@@ -413,6 +424,10 @@ func startPprofServer(port uint16) {
 	runtime.SetMutexProfileFraction(1)
 }
 
+// startMetricsServer starts the standalone Prometheus listener
+// (metrics_port). The control API no longer depends on it: /api/metrics
+// renders natively. This listener exists only for the deprecation window of
+// metrics_port; removing the config key later removes this function too.
 func startMetricsServer(port uint16) {
 	// 1. 如果已有服务在运行，先平滑关闭
 	if metricsServer != nil {
@@ -421,7 +436,7 @@ func startMetricsServer(port uint16) {
 		metricsServer = nil
 	}
 
-	// 2. 如果端口为 0，则不启动
+	// 2. 端口为 0 则不启动（/api/metrics 不依赖此监听）
 	if port == 0 {
 		return
 	}

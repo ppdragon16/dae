@@ -1,0 +1,869 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package controlapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/consts"
+)
+
+// stubPlane implements Plane for handler tests.
+type stubPlane struct {
+	redirects   map[string]string
+	prios       []OutboundPriorities
+	lookup      map[string][]LookupResult
+	static      map[string]StaticEntry
+	staticPut   map[string]StaticEntry
+	bufferJSON  json.RawMessage
+	closeFilter ConnectionCloseFilter
+}
+
+func (p *stubPlane) RedirectsSnapshot() map[string]string { return p.redirects }
+func (p *stubPlane) SetRedirect(from, to string) error {
+	if from == "nope" {
+		return fmt.Errorf("outbound not found: nope")
+	}
+	if to == "" {
+		delete(p.redirects, from)
+	} else {
+		p.redirects[from] = to
+	}
+	return nil
+}
+func (p *stubPlane) PrioritiesSnapshot() []OutboundPriorities { return p.prios }
+func (p *stubPlane) SetPriority(outbound, dialer, subtag, pri string) (int, error) {
+	if outbound == "nope" {
+		return 0, fmt.Errorf("outbound not found: nope")
+	}
+	return 2, nil
+}
+func (p *stubPlane) LookupDomainsByIP(ip string) ([]LookupResult, error) {
+	res, ok := p.lookup[ip]
+	if !ok {
+		return nil, nil
+	}
+	return res, nil
+}
+func (p *stubPlane) StaticEntries() map[string]StaticEntry { return p.static }
+func (p *stubPlane) StaticEntry(name string) (StaticEntry, bool) {
+	e, ok := p.static[name]
+	return e, ok
+}
+func (p *stubPlane) PutStaticEntry(name string, entry StaticEntry) error {
+	if name == "!bad" {
+		return fmt.Errorf("invalid entry")
+	}
+	if p.staticPut == nil {
+		p.staticPut = map[string]StaticEntry{}
+	}
+	p.staticPut[name] = entry
+	return nil
+}
+func (p *stubPlane) BufferStats() json.RawMessage { return p.bufferJSON }
+
+// stubDiffer emits one changed row and one removal on the first tick, then
+// nothing, so the stream test can assert both shapes without a live registry.
+type stubDiffer struct {
+	tick int
+}
+
+func (d *stubDiffer) Snapshot() []ConnectionEntry {
+	return []ConnectionEntry{{
+		ID: 1, Network: "tcp", Src: "192.168.1.10:1234",
+		Dst: "example.com:443", Outbound: "proxy", Domain: "example.com",
+		Up: 100, Down: 900, Start: 1700000000000,
+	}}
+}
+
+func (d *stubDiffer) Next(changes []ConnectionUpdate, removed []uint64) ([]ConnectionUpdate, []uint64) {
+	d.tick++
+	if d.tick == 1 {
+		changes = append(changes, ConnectionUpdate{ID: 1, Up: 200, Down: 1800})
+		removed = append(removed, 7)
+	}
+	return changes, removed
+}
+
+func (p *stubPlane) NewConnectionDiffer() ConnectionDiffer { return &stubDiffer{} }
+
+func (p *stubPlane) CloseConnections(filter ConnectionCloseFilter) (int, int) {
+	p.closeFilter = filter
+	return 2, 1
+}
+
+func (p *stubPlane) TrafficSnapshot() TrafficSample {
+	return TrafficSample{Up: 1024, Down: 2048, UpTotal: 1 << 20, DownTotal: 2 << 20}
+}
+
+func (p *stubPlane) Connections() []ConnectionEntry {
+	return []ConnectionEntry{{
+		ID: 1, Network: "tcp", Src: "192.168.1.10:1234",
+		Dst: "example.com:443", Outbound: "proxy", Domain: "example.com",
+		Up: 100, Down: 900, Start: 1700000000000,
+	}}
+}
+
+func (p *stubPlane) CloseConnection(id uint64) (CloseStatus, error) {
+	switch id {
+	case 42:
+		return CloseOK, nil
+	case 7:
+		return CloseNotEstablished, nil
+	}
+	return CloseNotFound, nil
+}
+
+// stubOps implements Ops.
+type stubOps struct {
+	reloadErr error
+	updateErr error
+	restarted bool
+	updated   map[string]bool
+}
+
+func (o *stubOps) Reload(ctx context.Context) error { return o.reloadErr }
+func (o *stubOps) UpdateSubs(ctx context.Context) error {
+	return o.record("sub")
+}
+func (o *stubOps) UpdateDns(ctx context.Context) error     { return o.record("dns") }
+func (o *stubOps) UpdateRouting(ctx context.Context) error { return o.record("routing") }
+func (o *stubOps) Restart(ctx context.Context) error       { o.restarted = true; return nil }
+
+func (o *stubOps) record(target string) error {
+	if o.updated == nil {
+		o.updated = map[string]bool{}
+	}
+	o.updated[target] = true
+	return o.updateErr
+}
+
+func newTestServer(t *testing.T, token string) (*Server, *stubPlane, *stubOps) {
+	t.Helper()
+	plane := &stubPlane{
+		redirects: map[string]string{"proxy": "sg"},
+		prios: []OutboundPriorities{{
+			Outbound: "proxy",
+			Dialers:  []DialerPriority{{Name: "n1", Priority: 5, Subtag: "lxy"}},
+		}},
+		lookup:     map[string][]LookupResult{"1.2.3.4": {{QName: "example.com", TTL: "10s"}}},
+		static:     map[string]StaticEntry{"test.com": {A: []string{"1.2.3.4"}, TTL: 300}},
+		bufferJSON: json.RawMessage(`{"classes":[]}`),
+	}
+	ops := &stubOps{}
+	s := New(Config{Listen: "127.0.0.1:0", Token: token}, plane, ops, nil)
+	return s, plane, ops
+}
+
+// do runs a request against the server's router directly.
+func do(t *testing.T, s *Server, method, path, token, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var rd *bytes.Reader
+	if body != "" {
+		rd = bytes.NewReader([]byte(body))
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req := httptest.NewRequest(method, path, rd)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAuth(t *testing.T) {
+	s, _, _ := newTestServer(t, "sekrit")
+	if rec := do(t, s, "GET", "/api/status", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("no token = %d, want 401", rec.Code)
+	}
+	if rec := do(t, s, "GET", "/api/status", "wrong", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token = %d, want 401", rec.Code)
+	}
+	if rec := do(t, s, "GET", "/api/status", "sekrit", ""); rec.Code != http.StatusOK {
+		t.Fatalf("good token = %d, want 200", rec.Code)
+	}
+}
+
+func TestTokenlessServerRefuses(t *testing.T) {
+	s, _, _ := newTestServer(t, "")
+	rec := do(t, s, "GET", "/api/status", "", "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("tokenless = %d, want 403", rec.Code)
+	}
+}
+
+func TestRedirects(t *testing.T) {
+	s, plane, _ := newTestServer(t, "k")
+	rec := do(t, s, "GET", "/api/redirects", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("get: %d", rec.Code)
+	}
+	var entries []map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &entries)
+	if len(entries) != 1 || entries[0]["outbound"] != "proxy" {
+		t.Fatalf("entries: %v", entries)
+	}
+	rec = do(t, s, "PUT", "/api/redirects/proxy", "k", `{"target":"us"}`)
+	if rec.Code != 200 || plane.redirects["proxy"] != "us" {
+		t.Fatalf("put: %d %v", rec.Code, plane.redirects)
+	}
+	rec = do(t, s, "PUT", "/api/redirects/nope", "k", `{"target":"us"}`)
+	if rec.Code != 400 {
+		t.Fatalf("unknown outbound: %d, want 400", rec.Code)
+	}
+}
+
+func TestPriorities(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+	rec := do(t, s, "GET", "/api/priorities", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("get: %d", rec.Code)
+	}
+	rec = do(t, s, "PUT", "/api/priorities/proxy", "k",
+		`{"dialer":"n1","priority":"7;domain(geosite:cn)"}`)
+	if rec.Code != 200 {
+		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
+	}
+	var res map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	if res["matched"] != float64(2) {
+		t.Fatalf("matched: %v", res)
+	}
+	rec = do(t, s, "PUT", "/api/priorities/proxy", "k", `{"dialer":"","subtag":"","priority":"1"}`)
+	if rec.Code != 400 {
+		t.Fatalf("empty dialer+subtag: %d, want 400", rec.Code)
+	}
+}
+
+func TestLookupAndStatic(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+	rec := do(t, s, "GET", "/api/lookup/1.2.3.4", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("lookup: %d", rec.Code)
+	}
+	rec = do(t, s, "GET", "/api/lookup/9.9.9.9", "k", "")
+	if rec.Code != 404 {
+		t.Fatalf("unknown ip: %d, want 404", rec.Code)
+	}
+	rec = do(t, s, "GET", "/api/static", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("static list: %d", rec.Code)
+	}
+	rec = do(t, s, "GET", "/api/static/test.com", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("static get: %d", rec.Code)
+	}
+	rec = do(t, s, "PUT", "/api/static/new.com", "k", `{"a":["5.6.7.8"],"ttl":60}`)
+	if rec.Code != 200 {
+		t.Fatalf("static put: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, s, "DELETE", "/api/static/old.com", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("static delete: %d", rec.Code)
+	}
+}
+
+func TestLifecycle(t *testing.T) {
+	s, _, ops := newTestServer(t, "k")
+	rec := do(t, s, "POST", "/api/config/reload", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("reload: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, s, "POST", "/api/system/restart", "k", "")
+	if rec.Code != 202 || !ops.restarted {
+		t.Fatalf("restart: %d restarted=%v", rec.Code, ops.restarted)
+	}
+}
+
+// TestConfigUpdateTargets covers the `dae update sub|dns|routing` endpoints.
+func TestConfigUpdateTargets(t *testing.T) {
+	s, _, ops := newTestServer(t, "k")
+	for _, target := range []string{"sub", "dns", "routing"} {
+		rec := do(t, s, "POST", "/api/config/update/"+target, "k", "")
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", target, rec.Code, rec.Body.String())
+		}
+		var res map[string]string
+		_ = json.Unmarshal(rec.Body.Bytes(), &res)
+		if res["target"] != target || res["status"] != "updated" {
+			t.Fatalf("%s body: %v", target, res)
+		}
+	}
+	if !ops.updated["sub"] || !ops.updated["dns"] || !ops.updated["routing"] {
+		t.Fatalf("ops not called: %v", ops.updated)
+	}
+	// An unknown target is a 404 with a code, not a silent no-op.
+	rec := do(t, s, "POST", "/api/config/update/nope", "k", "")
+	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "unknown_target") {
+		t.Fatalf("unknown target: %d %s", rec.Code, rec.Body.String())
+	}
+	// The clash-style path is gone: update-dns is not a cache-only flush.
+	if rec := do(t, s, "POST", "/api/dns/flush", "k", ""); rec.Code != 404 {
+		t.Fatalf("/api/dns/flush = %d, want 404", rec.Code)
+	}
+}
+
+func TestGuardWhenUnwired(t *testing.T) {
+	// No files wired: config endpoints 503; status still works.
+	s := New(Config{Listen: "127.0.0.1:0", Token: "k"}, nil, nil, nil)
+	if rec := do(t, s, "GET", "/api/status", "k", ""); rec.Code != 200 {
+		t.Fatalf("status: %d", rec.Code)
+	}
+	if rec := do(t, s, "GET", "/api/config/raw", "k", ""); rec.Code != 503 {
+		t.Fatalf("config without files: %d, want 503", rec.Code)
+	}
+	if rec := do(t, s, "GET", "/api/redirects", "k", ""); rec.Code != 503 {
+		t.Fatalf("redirects without plane: %d, want 503", rec.Code)
+	}
+}
+
+// ---- FilesImpl over a temp dir ----
+
+func newFiles(t *testing.T, validate func([]byte) error) *FilesImpl {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("global {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(log, []byte(
+		`time="x" level=info msg="a"
+time="x" level=warning msg="b"
+time="x" level=error msg="c fail"
+time="x" level=info msg="d fail"
+`), 0640)
+	return NewFilesImpl(cfg, log, validate)
+}
+
+func TestConfigWriteValidatesAndBacksUp(t *testing.T) {
+	var rejected bool
+	f := newFiles(t, func(b []byte) error {
+		if strings.Contains(string(b), "BAD") {
+			rejected = true
+			return fmt.Errorf("line 3: unknown field")
+		}
+		return nil
+	})
+	rec := do(t, filesServer(t, f), "PUT", "/api/config/raw", "k",
+		`{"content":"BAD"}`)
+	if rec.Code != 400 || !rejected {
+		t.Fatalf("bad config: %d rejected=%v", rec.Code, rejected)
+	}
+	// File unchanged, no bak of the bad content.
+	if strings.Contains(mustRead(t, f), "BAD") {
+		t.Fatal("bad content must not be written")
+	}
+	rec = do(t, filesServer(t, f), "PUT", "/api/config/raw", "k",
+		`{"content":"global {}"}`)
+	if rec.Code != 200 {
+		t.Fatalf("good config: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(mustRead(t, f), "global {}") {
+		t.Fatal("new content not written")
+	}
+	if _, err := os.Stat(f.ConfigPath() + ".bak"); err != nil {
+		t.Fatalf("no .bak: %v", err)
+	}
+}
+
+// TestValidateConfigContentUsesDaeSuffix pins the temp-file naming: dae's
+// config merger rejects any entry that does not end in .dae, so validating via
+// "config.dae.api-validate" rejected every input and config saves always failed.
+func TestValidateConfigContentUsesDaeSuffix(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	load := func(path string) error {
+		if !strings.HasSuffix(path, ".dae") {
+			return fmt.Errorf("invalid config filename %v: must has suffix .dae", path)
+		}
+		if _, err := os.ReadFile(path); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err := ValidateConfigContent(cfg, []byte("global {}\n"), load); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if err := ValidateConfigContent(cfg, nil, load); err != nil {
+		t.Fatalf("empty config rejected: %v", err)
+	}
+	// The temp file must not be left behind in the config directory.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		t.Fatalf("temp file left behind: %v", e.Name())
+	}
+}
+
+// TestWaitForDoneRejectsAnotherOperation pins the rule that a wait only ends on
+// its own terminal code. Sending the wrong signal made the daemon reload, and
+// the previous "any Done means success" loop reported that as a subscription
+// update.
+func TestWaitForDoneRejectsAnotherOperation(t *testing.T) {
+	dir := t.TempDir()
+	progress := filepath.Join(dir, "dae.progress")
+	run := func(content string) error {
+		ops := &OpsImpl{
+			ProgressPath: progress,
+			SignalUpdateSubs: func(context.Context) error {
+				return os.WriteFile(progress, []byte(content), 0644)
+			},
+		}
+		return ops.UpdateSubs(context.Background())
+	}
+
+	if err := run(string(consts.UpdateSubDone) + "\nOK"); err != nil {
+		t.Fatalf("update-sub done: %v", err)
+	}
+	err := run(string(consts.UpdateSubError) + "\nboom")
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("update-sub error = %v, want the daemon's message", err)
+	}
+	err = run(string(consts.ReloadDone) + "\nOK")
+	if err == nil || !strings.Contains(err.Error(), "instead of") {
+		t.Fatalf("reload result after update-sub = %v, want an error naming the mismatch", err)
+	}
+}
+
+func TestLogEndpoints(t *testing.T) {
+	f := newFiles(t, nil)
+	s := filesServer(t, f)
+	rec := do(t, s, "GET", "/api/log/raw?lines=2", "k", "")
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" ||
+		!strings.Contains(rec.Body.String(), "d fail") {
+		t.Fatalf("raw: %d ct=%q body=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+	var res map[string]any
+	rec = do(t, s, "GET", "/api/log/events?q=fail&level=error&format=json", "k", "")
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	if res["total_matched"] != float64(1) {
+		t.Fatalf("events: %v", res)
+	}
+	rec = do(t, s, "GET", "/api/log/events?q=fail&format=json", "k", "")
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	if res["total_matched"] != float64(2) {
+		t.Fatalf("events all: %v", res)
+	}
+	// Default (no format) streams plain text with pagination headers.
+	rec = do(t, s, "GET", "/api/log/events?q=fail", "k", "")
+	if got := rec.Header().Get("X-Total-Matched"); got != "2" {
+		t.Fatalf("events text total = %q, want 2", got)
+	}
+}
+
+func filesServer(t *testing.T, f *FilesImpl) *Server {
+	t.Helper()
+	return New(Config{Listen: "127.0.0.1:0", Token: "k"}, nil, nil, f)
+}
+
+func mustRead(t *testing.T, f *FilesImpl) string {
+	t.Helper()
+	b, err := f.ReadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestConnectionsBulkDelete(t *testing.T) {
+	s, plane, _ := newTestServer(t, "k")
+
+	// A bare DELETE must not wipe the table.
+	rec := do(t, s, "DELETE", "/api/connections", "k", "")
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "all=true") {
+		t.Fatalf("bare delete: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = do(t, s, "DELETE", "/api/connections?all=true", "k", "")
+	if rec.Code != 200 || !plane.closeFilter.All {
+		t.Fatalf("all=true: %d filter=%+v", rec.Code, plane.closeFilter)
+	}
+	var res map[string]int
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	if res["closed"] != 2 || res["failed"] != 1 {
+		t.Fatalf("counts: %v", res)
+	}
+
+	// Filtered forms reach the plane as given.
+	rec = do(t, s, "DELETE", "/api/connections?network=UDP&outbound=mix&src=192.168.16.5", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("filtered: %d %s", rec.Code, rec.Body.String())
+	}
+	if f := plane.closeFilter; f.Network != "udp" || f.Outbound != "mix" || f.Src != "192.168.16.5" || f.All {
+		t.Fatalf("filter = %+v", f)
+	}
+
+	// Bad selectors are rejected instead of matching nothing silently.
+	for _, q := range []string{"?network=sctp", "?src=192.168.16.999", "?src=host:1234"} {
+		if rec := do(t, s, "DELETE", "/api/connections"+q, "k", ""); rec.Code != 400 {
+			t.Fatalf("%s = %d, want 400", q, rec.Code)
+		}
+	}
+	// The single-connection route still works next to it.
+	if rec := do(t, s, "DELETE", "/api/connections/42", "k", ""); rec.Code != 200 {
+		t.Fatalf("single delete: %d", rec.Code)
+	}
+}
+
+func TestConnectionsStream(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest("GET", "/api/connections?stream=1", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer k")
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+
+	if ct := rec.Header().Get("Content-Type"); ct != "application/x-ndjson" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	lines := strings.Split(strings.TrimRight(rec.Body.String(), "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("want snapshot + at least one delta, got %q", rec.Body.String())
+	}
+
+	var snapshot struct {
+		Type        string            `json:"type"`
+		Connections []ConnectionEntry `json:"connections"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &snapshot); err != nil {
+		t.Fatalf("snapshot line: %v (%q)", err, lines[0])
+	}
+	if snapshot.Type != "snapshot" || len(snapshot.Connections) != 1 ||
+		snapshot.Connections[0].Dst != "example.com:443" {
+		t.Fatalf("snapshot: %+v", snapshot)
+	}
+
+	var delta struct {
+		Type    string             `json:"type"`
+		Changes []ConnectionUpdate `json:"changes"`
+		Removed []uint64           `json:"removed"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &delta); err != nil {
+		t.Fatalf("delta line: %v (%q)", err, lines[1])
+	}
+	if delta.Type != "delta" || len(delta.Changes) != 1 ||
+		delta.Changes[0].ID != 1 || delta.Changes[0].Up != 200 || delta.Changes[0].Down != 1800 {
+		t.Fatalf("delta changes: %+v", delta)
+	}
+	if len(delta.Removed) != 1 || delta.Removed[0] != 7 {
+		t.Fatalf("delta removed: %+v", delta.Removed)
+	}
+}
+
+func TestTrafficSnapshotAndStream(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+
+	rec := do(t, s, "GET", "/api/traffic", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("snapshot: %d", rec.Code)
+	}
+	var res map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	// clash's field names, on purpose.
+	if res["up"] != float64(1024) || res["down"] != float64(2048) ||
+		res["upTotal"] != float64(1<<20) || res["downTotal"] != float64(2<<20) {
+		t.Fatalf("snapshot body: %v", res)
+	}
+
+	// ?stream=1 holds the connection open and writes one JSON object per line.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest("GET", "/api/traffic?stream=1", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer k")
+	rec = httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+
+	if ct := rec.Header().Get("Content-Type"); ct != "application/x-ndjson" {
+		t.Fatalf("stream content-type = %q", ct)
+	}
+	lines := strings.Split(strings.TrimRight(rec.Body.String(), "\n"), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		t.Fatalf("stream wrote no sample: %q", rec.Body.String())
+	}
+	var sample map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &sample); err != nil {
+		t.Fatalf("stream line is not JSON: %q (%v)", lines[0], err)
+	}
+	if sample["up"] != float64(1024) || sample["down"] != float64(2048) {
+		t.Fatalf("stream sample: %v", sample)
+	}
+}
+
+func TestUpdateDnsAndConnections(t *testing.T) {
+	s, _, ops := newTestServer(t, "k")
+	rec := do(t, s, "POST", "/api/config/update/dns", "k", "")
+	if rec.Code != 200 || !ops.updated["dns"] {
+		t.Fatalf("update dns: %d updated=%v", rec.Code, ops.updated)
+	}
+	rec = do(t, s, "GET", "/api/connections", "k", "")
+	var res map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	conns := res["connections"].([]any)
+	if len(conns) != 1 || conns[0].(map[string]any)["outbound"] != "proxy" {
+		t.Fatalf("connections: %v", res)
+	}
+	rec = do(t, s, "DELETE", "/api/connections/42", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("close 42: %d", rec.Code)
+	}
+	rec = do(t, s, "DELETE", "/api/connections/999", "k", "")
+	if rec.Code != 404 {
+		t.Fatalf("close 999: %d, want 404", rec.Code)
+	}
+	// Accepted but not dialled yet: the connection exists, so 404 ("no such
+	// connection") would send the caller looking for the wrong problem.
+	rec = do(t, s, "DELETE", "/api/connections/7", "k", "")
+	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "not_established") {
+		t.Fatalf("close not-established: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestUIServedWithoutAuth pins the auth split: /ui/ files load with no token
+// (the page must load before its scripts can attach one to /api), while the
+// API keeps requiring one.
+// TestMetricsNative pins /api/metrics serving the Prometheus exposition
+// natively: content-type is the exposition format and the body carries the
+// registered series. The old metrics_port listener is not involved.
+func TestMetricsNative(t *testing.T) {
+	// InitMetrics may not have run in this test binary; register one series.
+	common.InitMetrics()
+	common.Metrics.HeapInuse = common.NewGauge("test_heap_inuse_kb")
+	common.Metrics.HeapInuse.With0().Set(1234)
+
+	s, _, _ := newTestServer(t, "k")
+	rec := do(t, s, "GET", "/api/metrics", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("metrics: %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/plain") {
+		t.Fatalf("content-type = %q", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "test_heap_inuse_kb") {
+		t.Fatalf("body missing registered series: %q", rec.Body.String()[:200])
+	}
+	// Token still required like every /api route.
+	if rec := do(t, s, "GET", "/api/metrics", "", ""); rec.Code != 401 {
+		t.Fatalf("no token: %d, want 401", rec.Code)
+	}
+}
+
+// TestAuthCookieSession covers the cookie channel end to end: login sets an
+// HttpOnly /api-scoped cookie, the cookie authenticates /api routes, logout
+// clears it, and a bad token is refused without setting anything.
+func TestAuthCookieSession(t *testing.T) {
+	s, _, _ := newTestServer(t, "sekrit")
+	doRaw := func(method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		s.routes().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Bad token: 401 and no cookie.
+	rec := doRaw("POST", "/api/auth/login", `{"token":"wrong"}`, nil)
+	if rec.Code != 401 || len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("bad login: %d cookies=%v", rec.Code, rec.Result().Cookies())
+	}
+
+	// Good token: 200 + cookie with the right attributes.
+	rec = doRaw("POST", "/api/auth/login", `{"token":"sekrit"}`, nil)
+	if rec.Code != 200 {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body.String())
+	}
+	var session *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == AuthCookieName {
+			session = c
+		}
+	}
+	if session == nil || session.Value != "sekrit" || session.Path != "/api" ||
+		!session.HttpOnly || session.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("session cookie: %+v", session)
+	}
+
+	// The cookie authenticates a protected route (no header, no query).
+	rec = doRaw("GET", "/api/status", "", session)
+	if rec.Code != 200 {
+		t.Fatalf("cookie-authenticated status: %d", rec.Code)
+	}
+	// And a wrong cookie value does not.
+	rec = doRaw("GET", "/api/status", "", &http.Cookie{Name: AuthCookieName, Value: "nope"})
+	if rec.Code != 401 {
+		t.Fatalf("wrong cookie: %d, want 401", rec.Code)
+	}
+
+	// Logout clears the cookie (Max-Age < 0).
+	rec = doRaw("POST", "/api/auth/logout", "", session)
+	if rec.Code != 200 {
+		t.Fatalf("logout: %d", rec.Code)
+	}
+	var cleared bool
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == AuthCookieName && c.MaxAge < 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("logout did not clear the cookie: %v", rec.Result().Cookies())
+	}
+}
+
+func TestUIServedWithoutAuth(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>panel</h1>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "app.js"), []byte("console.log(1)"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink pointing outside the UI root must not be served.
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("token=abc"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "leak.html")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	s := New(Config{Listen: "127.0.0.1:0", Token: "k", UIDir: dir}, nil, nil, nil)
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		rec := httptest.NewRecorder()
+		s.routes().ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := get("/ui"); rec.Code != http.StatusTemporaryRedirect || rec.Header().Get("Location") != "/ui/" {
+		t.Fatalf("/ui = %d -> %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec := get("/ui/"); rec.Code != 200 || rec.Body.String() != "<h1>panel</h1>" {
+		t.Fatalf("/ui/: %d %q", rec.Code, rec.Body.String())
+	}
+	// A subdirectory without index.html gets FileServer's listing (the deskcal
+	// layout has no index.html, so hard-coding one would 404 the root).
+	if rec := get("/ui/assets/"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "app.js") {
+		t.Fatalf("/ui/assets/ listing: %d %q", rec.Code, rec.Body.String())
+	}
+	// The un-slashed subdirectory redirects (FileServer's 301, relative) so
+	// relative links keep working.
+	if rec := get("/ui/assets"); rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "assets/" {
+		t.Fatalf("/ui/assets = %d -> %q", rec.Code, rec.Header().Get("Location"))
+	}
+	if rec := get("/ui/assets/app.js"); rec.Code != 200 {
+		t.Fatalf("asset: %d", rec.Code)
+	}
+	if rec := get("/ui/missing.html"); rec.Code != 404 {
+		t.Fatalf("missing file: %d", rec.Code)
+	}
+	if rec := get("/ui/leak.html"); rec.Code != 400 {
+		t.Fatalf("symlink outside root: %d %q", rec.Code, rec.Body.String())
+	}
+	// And the API on the same mux still requires the token.
+	if rec := get("/api/status"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("/api/status without token = %d, want 401", rec.Code)
+	}
+	if rec := do(t, s, "GET", "/api/status", "k", ""); rec.Code != http.StatusOK {
+		t.Fatalf("/api/status with token = %d", rec.Code)
+	}
+
+	if err := ValidateUIDir(dir); err != nil {
+		t.Fatalf("valid dir rejected: %v", err)
+	}
+	if err := ValidateUIDir(filepath.Join(dir, "index.html")); err == nil {
+		t.Fatal("file accepted as UI dir")
+	}
+	if err := ValidateUIDir(filepath.Join(dir, "nope")); err == nil {
+		t.Fatal("missing dir accepted")
+	}
+	if err := ValidateUIDir(""); err != nil {
+		t.Fatalf("empty dir must be a no-op: %v", err)
+	}
+}
+
+func TestQueryTokenAccepted(t *testing.T) {
+	s, _, _ := newTestServer(t, "sekrit")
+	req := httptest.NewRequest("GET", "/api/status?token=sekrit", nil)
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("query token = %d, want 200", rec.Code)
+	}
+	req = httptest.NewRequest("GET", "/api/status?token=wrong", nil)
+	rec = httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("wrong query token = %d, want 401", rec.Code)
+	}
+}
+
+func TestLogEventsStreaming(t *testing.T) {
+	f := newFiles(t, nil)
+	// 25 matching lines so the per_page floor (10) leaves real pages.
+	var b strings.Builder
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&b, "time=\"x\" level=info msg=\"line %02d ok\"\n", i)
+	}
+	if err := os.WriteFile(f.LogPath(), []byte(b.String()), 0640); err != nil {
+		t.Fatal(err)
+	}
+	s := filesServer(t, f)
+
+	rec := do(t, s, "GET", "/api/log/events?per_page=10", "k", "")
+	if rec.Code != 200 || rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Fatalf("stream: %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if got := rec.Header().Get("X-Total-Matched"); got != "25" {
+		t.Fatalf("X-Total-Matched = %q, want 25", got)
+	}
+	lines := strings.Split(strings.TrimRight(rec.Body.String(), "\n"), "\n")
+	if len(lines) != 10 || !strings.Contains(lines[0], "line 01") || !strings.Contains(lines[9], "line 10") {
+		t.Fatalf("page 1 lines = %q", lines)
+	}
+
+	// Page 2 is streamed from the page window, so the body holds only the
+	// requested page -- not every match in the scanned window.
+	rec = do(t, s, "GET", "/api/log/events?per_page=10&page=2", "k", "")
+	if got := rec.Header().Get("X-Total-Matched"); got != "25" {
+		t.Fatalf("page 2 total = %q", got)
+	}
+	lines = strings.Split(strings.TrimRight(rec.Body.String(), "\n"), "\n")
+	if len(lines) != 10 || !strings.Contains(lines[0], "line 11") || !strings.Contains(lines[9], "line 20") {
+		t.Fatalf("page 2 lines = %q", lines)
+	}
+
+	// Past the end: empty body, total still reported.
+	rec = do(t, s, "GET", "/api/log/events?per_page=10&page=9", "k", "")
+	if rec.Body.Len() != 0 || rec.Header().Get("X-Total-Matched") != "25" {
+		t.Fatalf("empty page: body=%q total=%q", rec.Body.String(), rec.Header().Get("X-Total-Matched"))
+	}
+
+	// ?format=json keeps the structured envelope for older clients.
+	rec = do(t, s, "GET", "/api/log/events?per_page=10&page=3&format=json", "k", "")
+	var res map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	if res["total_matched"] != float64(25) || len(res["events"].([]any)) != 5 {
+		t.Fatalf("json page 3: %v", res)
+	}
+}

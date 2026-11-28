@@ -144,6 +144,22 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	dstTcpAddr := lConn.LocalAddr().(*net.TCPAddr)
 	dst := dstTcpAddr.AddrPort()
 	istcpdns := dstTcpAddr.Port == 53
+
+	// Control API connection table: register with an id and fill in the
+	// details once the dial target/outbound are known below. DNS-over-TCP
+	// handled by the control plane itself is not registered (it is not
+	// proxied traffic).
+	var connEntry *connectionEntry
+	if !istcpdns {
+		connEntry = &connectionEntry{
+			Network: "tcp",
+			Src:     src.String(),
+			Dst:     dst.String(),
+			Start:   time.Now().UnixMilli(),
+		}
+		connEntry.ID = registerConnection(connEntry)
+		defer unregisterConnection(connEntry.ID)
+	}
 	routingResult := ObtainBpfRoutingResult()
 	defer func() {
 		if routingResult != nil {
@@ -258,6 +274,12 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		dialOption.Dialer.Name,
 		networkType.String(),
 	}
+	if connEntry != nil {
+		connEntry.Outbound = dialOption.Outbound.Name
+		connEntry.Dialer = dialOption.Dialer.Name
+		connEntry.Dst = dialOption.DialTarget
+		connEntry.Domain = sniffedDomain
+	}
 
 	// Dial
 	if !watchOnly {
@@ -342,6 +364,25 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		dstStr := dialOption.DialTarget
 		onTraffic = func(dir string, n int64) {
 			c.trafficLogger.Log(srcStr, dstStr, dir, n)
+		}
+	} else if connEntry != nil {
+		onTraffic = func(dir string, n int64) {
+			if dir == "up" {
+				connEntry.Up.Add(n)
+			} else {
+				connEntry.Down.Add(n)
+			}
+		}
+	}
+	if connEntry != nil && c.trafficLogger != nil {
+		base := onTraffic
+		onTraffic = func(dir string, n int64) {
+			base(dir, n)
+			if dir == "up" {
+				connEntry.Up.Add(n)
+			} else {
+				connEntry.Down.Add(n)
+			}
 		}
 	}
 	rLogConn := NewTrafficLogConn(rConn, common.Metrics.TrafficBytes.With4(labels), onTraffic)
