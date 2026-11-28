@@ -1222,3 +1222,28 @@ func TestRedirectPersistWritesGroupLine(t *testing.T) {
 		t.Fatalf("layout changed: %q", got)
 	}
 }
+
+// TestUINoCaching pins that dashboard files are revalidated. The pages and the
+// scripts they load are edited and re-uploaded independently, so a cached page
+// paired with a fresh script is a real failure mode (it rendered the theme
+// switch twice: once from the stale page, once from the new nav).
+func TestUINoCaching(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>panel</h1>"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// A script the page loads: the two must never come from different deploys.
+	if err := os.WriteFile(filepath.Join(dir, "nav.js"), []byte("// nav"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{Listen: "127.0.0.1:0", Token: "k", UIDir: dir}, nil, nil, nil)
+	for _, path := range []string{"/ui/", "/ui/nav.js"} {
+		rec := do(t, s, "GET", path, "", "")
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d", path, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("%s: Cache-Control = %q, want no-cache", path, got)
+		}
+	}
+}

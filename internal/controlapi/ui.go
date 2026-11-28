@@ -34,6 +34,13 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 		http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
 	})
 	mux.HandleFunc("/ui/", func(w http.ResponseWriter, r *http.Request) {
+		// The dashboard is a set of plain files that are edited and re-uploaded
+		// in place, and the pages and the scripts they load must come from the
+		// same deploy: without this header a browser happily pairs a cached
+		// index.html with a fresh nav.js (observed: the theme switch rendered
+		// twice, in the header and in the nav). no-cache still allows a 304
+		// revalidation via Last-Modified, so the cost is one round trip.
+		w.Header().Set("Cache-Control", "no-cache")
 		// ServeMux already cleans the path before matching, but stay explicit:
 		// nothing under /ui/ may name a parent directory.
 		if strings.Contains(r.URL.Path, "..") {
