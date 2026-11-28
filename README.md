@@ -30,7 +30,7 @@ dae (daeuniverse/dae)          — Original project
 
 | Category | Additions |
 |---|---|
-| HTTP APIs | RESTful command server via `command_port` (redirect control, priority management, dynamic DNS static entries) |
+| Control API + dashboard | `api_listen` / `api_token` front a token-checked HTTP API (connections, traffic, metrics, logs, config, redirects, priorities, static DNS) and ship a single-page dashboard at `/ui/` |
 | `udp_sniff_ports` | Configurable UDP port list for traffic sniffing (default: `443`) |
 | DNS `dns_cache_tag` | Dialer-level DNS cache domain annotation (`-l`), allowing dialers on the same VPS/region to share DNS cache |
 | DNS `ecs` | EDNS0 Client Subnet control: global `dns.ecs` default (`strip`) plus per-dialer `[ecs: ...]` annotation (`strip`/`<cidr>`/`pass`) — stops client-subnet leaks and CDN region mismatch through proxies |
@@ -182,63 +182,75 @@ Hot-swaps the entire DNS subsystem (upstreams, routing, cache settings). The com
 
 Hot-swaps the routing rule table. The command will fail if a routing rule references a group (outbound) that does not exist.
 
-## HTTP APIs
+## Control API
 
-When `command_port` is set in the global config, dae-ppdn exposes RESTful HTTP endpoints:
+The dashboard (`/ui/`) and every management action go through one token-checked
+HTTP API. Set `api_listen` and `api_token` in the global section:
+
+```jsonc
+global {
+    api_listen: '192.168.1.1:1112'
+    api_token: 'change-me'
+    api_ui_dir: '/etc/dae/ui'   # static dashboard assets (public, no auth)
+}
+```
+
+Authenticate with `Authorization: Bearer <api_token>`.
 
 ### Redirect Management
 
 ```bash
-# List all outbounds with redirect targets
-curl http://localhost:1111/redirect
+# List all outbounds with their redirect targets, in config declaration order
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/redirects
 
 # Redirect an outbound to a different group
-curl -X PUT http://localhost:1111/redirect/fb \
-  -H "Content-Type: text/plain" -d 'tw'
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"target":"tw"}' http://192.168.1.1:1112/api/redirects/fb
 
-# Remove a redirect (point back to itself)
-curl -X PUT http://localhost:1111/redirect/fb \
-  -H "Content-Type: text/plain" -d 'fb'
+# Remove a redirect (empty target)
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"target":""}' http://192.168.1.1:1112/api/redirects/fb
 ```
 
 ### Priority Management
 
 ```bash
-# List all priorities
-curl http://localhost:1111/priority
+# List priorities (effective priority, add-latency offset, latency, networks,
+# and the dialer selected per network)
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/priorities
 
-# Change a specific dialer's priority (via query params)
-curl -X PUT "http://localhost:1111/priority?outbound=hk&subtag=sub3&dialer=香港" \
-  -H "Content-Type: text/plain" -d '0,3(,300ms)'
+# Change one dialer's priority
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"dialer":"hk-01","subtag":"sub3","priority":"0,3(,300ms)"}' \
+  http://192.168.1.1:1112/api/priorities/hk
 ```
 
-> Combining redirect and priority APIs enables **manual node switching**: redirect a group to a single-node group, or boost a specific node's priority to maximum to force traffic through it.
+> Redirects plus priorities give manual node switching: redirect a group to a
+> single-node group, or raise one node's priority so traffic is forced through it.
 
 ### Reverse IP Lookup
 
 ```bash
-# Find which domains resolved to a given IP
-curl http://localhost:1111/lookup/1.2.3.4
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/lookup/1.2.3.4
 ```
 
-### Static DNS Management
+### Static DNS Entries
 
-Static DNS entries defined in `dns.static` can be updated at runtime without restart:
+Entries declared under `dns.static` can be changed at runtime, no restart:
 
 ```bash
-# List all static entries
-curl http://localhost:1111/static
+# List every entry
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/static
 
-# Get a specific entry
-curl http://localhost:1111/static/local_nas
-
-# Update an entry (multi-field)
-curl -X PUT http://localhost:1111/static/local_nas \
-  -H "Content-Type: text/plain" \
-  -d $'a: 192.168.16.42\naaaa: fdfe::be24:11ff:fe64:1234\nttl: 3600'
+# Get / replace / delete one entry
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/static/local_nas
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"a":["192.168.16.42"],"aaaa":["fdfe::be24:11ff::1234"],"ttl":3600}' \
+  http://192.168.1.1:1112/api/static/local_nas
+curl -X DELETE -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/static/local_nas
 ```
 
-> Static DNS responses are **not cached**, so updates take effect immediately.
+> Static DNS responses are **not** cached, so updates take effect immediately.
 
 ## DNS Enhancements
 

@@ -61,7 +61,6 @@ var (
 	std           = log.New()
 	pprofServer   *http.Server
 	metricsServer *http.Server
-	commandServer *http.Server
 )
 
 func init() {
@@ -152,7 +151,6 @@ func Run(conf *config.Config, externGeoDataDirs []string) {
 	// /api/metrics renders natively in the control API now; this standalone
 	// listener stays only for the deprecation window of metrics_port.
 	startMetricsServer(conf.Global.MetricsPort)
-	startCommandServer(conf.Global.CommandPort, c)
 	if err := startControlAPIServer(cfgFile, subscriptionDir, c,
 		conf.Global.ApiListen, conf.Global.ApiToken, logFile, conf.Global.ApiUIDir); err != nil {
 		std.Errorf("Failed to start the control API: %v", err)
@@ -311,7 +309,6 @@ loop:
 
 				startPprofServer(conf.Global.PprofPort)
 				startMetricsServer(conf.Global.MetricsPort)
-				startCommandServer(conf.Global.CommandPort, c)
 				if err := startControlAPIServer(cfgFile, subscriptionDir, c,
 					conf.Global.ApiListen, conf.Global.ApiToken, logFile, conf.Global.ApiUIDir); err != nil {
 					std.Errorf("Failed to start the control API: %v", err)
@@ -461,20 +458,6 @@ func startMetricsServer(port uint16) {
 			log.Warnf("metrics server on :%d stopped: %v", port, err)
 		}
 	}()
-}
-
-func startCommandServer(port uint16, handler http.Handler) {
-	if commandServer != nil {
-		commandServer.Shutdown(context.Background())
-		commandServer = nil
-	}
-
-	if port == 0 {
-		return
-	}
-
-	commandServer = &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: handler}
-	go commandServer.ListenAndServe()
 }
 
 func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string) (c *control.ControlPlane, err error) {

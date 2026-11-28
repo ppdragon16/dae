@@ -5,7 +5,6 @@ global {
     auto_config_kernel_parameter: true
     tproxy_port: 12345
     metrics_port: 2112
-    command_port: 1111 # Handles RESTful HTTP commands.
     so_mark_from_dae: 1234
     #pprof_port: 8888
     #dial_target_override: false # default: true

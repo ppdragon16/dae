@@ -30,7 +30,7 @@ dae (daeuniverse/dae)          — 原始项目
 
 | 类别 | 新增内容 |
 |---|---|
-| HTTP APIs | 通过 `command_port` 提供 RESTful 命令接口（redirect 控制、priority 管理、动态 DNS 静态条目） |
+| 控制 API + 面板 | `api_listen` / `api_token` 提供带鉴权的 HTTP API（连接、流量、指标、日志、配置、redirect、priority、静态 DNS），并自带 `/ui/` 单页面板 |
 | `udp_sniff_ports` | 可配置的 UDP 流量嗅探端口列表（默认 `443`） |
 | DNS `dns_cache_tag` | 节点级 DNS 缓存域标注（`-l`），同 VPS/地区的节点可共享 DNS 缓存 |
 | DNS `ecs` | EDNS0 Client Subnet 控制：全局 `dns.ecs` 默认值（`strip`）+ 节点级 `[ecs: ...]` 标注（`strip`/`<cidr>`/`pass`）——防止客户端网段经代理泄漏与 CDN 区域错配 |
@@ -179,34 +179,44 @@ global {
 
 热替换路由规则表。如果路由规则引用了不存在的 group（outbound），命令会失败。
 
-## HTTP APIs
+## 控制 API
 
-在全局配置中设置 `command_port` 后，dae-ppdn 会暴露 RESTful HTTP 接口：
+面板（`/ui/`）与所有管理操作都走同一个 HTTP API：在 global 段设置
+`api_listen` 与 `api_token` 即可，鉴权用 `Authorization: Bearer <api_token>`。
+
+```jsonc
+global {
+    api_listen: '192.168.1.1:1112'
+    api_token: 'change-me'
+    api_ui_dir: '/etc/dae/ui'   # 面板静态资源目录（公开，无需鉴权）
+}
+```
 
 ### Redirect 管理
 
 ```bash
-# 列出所有 outbound 及其 redirect 目标
-curl http://localhost:1111/redirect
+# 列出所有 outbound 及其 redirect 目标（按配置声明顺序）
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/redirects
 
 # 将某个 outbound 重定向到其他 group
-curl -X PUT http://localhost:1111/redirect/fb \
-  -H "Content-Type: text/plain" -d 'tw'
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"target":"tw"}' http://192.168.1.1:1112/api/redirects/fb
 
-# 移除 redirect（指向自身）
-curl -X PUT http://localhost:1111/redirect/fb \
-  -H "Content-Type: text/plain" -d 'fb'
+# 移除 redirect（target 传空串）
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"target":""}' http://192.168.1.1:1112/api/redirects/fb
 ```
 
 ### Priority 管理
 
 ```bash
-# 列出所有优先级
-curl http://localhost:1111/priority
+# 列出所有优先级（含 effective priority、add-latency 偏移、时延、网络与选中项）
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/priorities
 
-# 修改特定节点的优先级（通过 query params）
-curl -X PUT "http://localhost:1111/priority?outbound=hk&subtag=sub3&dialer=香港" \
-  -H "Content-Type: text/plain" -d '0,3(,300ms)'
+# 修改特定节点的优先级
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"dialer":"香港","subtag":"sub3","priority":"0,3(,300ms)"}' \
+  http://192.168.1.1:1112/api/priorities/hk
 ```
 
 > 结合 redirect 和 priority API 可以实现**手动切换节点**：将某个 group redirect 到单节点 group，或将特定节点的 priority 提升到最大值以强制流量走该节点。
@@ -214,8 +224,7 @@ curl -X PUT "http://localhost:1111/priority?outbound=hk&subtag=sub3&dialer=香�
 ### 反向 IP 查询
 
 ```bash
-# 查询某个 IP 曾被哪些域名解析
-curl http://localhost:1111/lookup/1.2.3.4
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/lookup/1.2.3.4
 ```
 
 ### 静态 DNS 管理
@@ -224,15 +233,14 @@ curl http://localhost:1111/lookup/1.2.3.4
 
 ```bash
 # 列出所有静态条目
-curl http://localhost:1111/static
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/static
 
-# 获取特定条目
-curl http://localhost:1111/static/local_nas
-
-# 更新条目（多字段）
-curl -X PUT http://localhost:1111/static/local_nas \
-  -H "Content-Type: text/plain" \
-  -d $'a: 192.168.16.42\naaaa: fdfe::be24:11ff:fe64:1234\nttl: 3600'
+# 获取 / 更新 / 删除单个条目
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/static/local_nas
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"a":["192.168.16.42"],"aaaa":["fdfe::be24:11ff::1234"],"ttl":3600}' \
+  http://192.168.1.1:1112/api/static/local_nas
+curl -X DELETE -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/static/local_nas
 ```
 
 > 静态 DNS 响应**不被缓存**，因此更新即时生效。
