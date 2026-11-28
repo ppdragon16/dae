@@ -317,10 +317,12 @@ curl -H "Authorization: Bearer $TOKEN" \
 ### 配置
 
 ```bash
-# 读取/写入入口配置
-curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/raw
+# 读取/写入入口配置（入口也是列表里的一个文件）
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/config/file?name=config.dae'
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"content":"..."}' http://192.168.1.1:1112/api/config/raw
+  -d '{"content":"..."}' \
+  'http://192.168.1.1:1112/api/config/file?name=config.dae'
 
 # 拆分配置: 列出可编辑的文件（入口 + include 进来的分片）
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/files

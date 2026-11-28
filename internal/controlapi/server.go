@@ -158,7 +158,6 @@ type Ops interface {
 type Files interface {
 	ConfigPath() string
 	LogPath() string
-	ReadConfig() ([]byte, error)
 	WriteConfig(content []byte) error
 	// ConfigFiles lists the entry config plus the split-config fragments the
 	// panel may edit (entry, included files, other .dae in include dirs).

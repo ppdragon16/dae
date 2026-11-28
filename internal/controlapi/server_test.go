@@ -408,7 +408,7 @@ func TestGuardWhenUnwired(t *testing.T) {
 	if rec := do(t, s, "GET", "/api/status", "k", ""); rec.Code != 200 {
 		t.Fatalf("status: %d", rec.Code)
 	}
-	if rec := do(t, s, "GET", "/api/config/raw", "k", ""); rec.Code != 503 {
+	if rec := do(t, s, "GET", "/api/config/files", "k", ""); rec.Code != 503 {
 		t.Fatalf("config without files: %d, want 503", rec.Code)
 	}
 	if rec := do(t, s, "GET", "/api/redirects", "k", ""); rec.Code != 503 {
@@ -442,7 +442,7 @@ func TestConfigWriteValidatesAndBacksUp(t *testing.T) {
 		}
 		return nil
 	})
-	rec := do(t, filesServer(t, f), "PUT", "/api/config/raw", "k",
+	rec := do(t, filesServer(t, f), "PUT", "/api/config/file?name=config.dae", "k",
 		`{"content":"BAD"}`)
 	if rec.Code != 400 || !rejected {
 		t.Fatalf("bad config: %d rejected=%v", rec.Code, rejected)
@@ -451,7 +451,7 @@ func TestConfigWriteValidatesAndBacksUp(t *testing.T) {
 	if strings.Contains(mustRead(t, f), "BAD") {
 		t.Fatal("bad content must not be written")
 	}
-	rec = do(t, filesServer(t, f), "PUT", "/api/config/raw", "k",
+	rec = do(t, filesServer(t, f), "PUT", "/api/config/file?name=config.dae", "k",
 		`{"content":"global {}"}`)
 	if rec.Code != 200 {
 		t.Fatalf("good config: %d %s", rec.Code, rec.Body.String())
@@ -558,7 +558,7 @@ func filesServer(t *testing.T, f *FilesImpl) *Server {
 
 func mustRead(t *testing.T, f *FilesImpl) string {
 	t.Helper()
-	b, err := f.ReadConfig()
+	b, err := os.ReadFile(f.ConfigPath())
 	if err != nil {
 		t.Fatal(err)
 	}

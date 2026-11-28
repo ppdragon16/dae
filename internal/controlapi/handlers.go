@@ -22,8 +22,9 @@ func (s *Server) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 
 	// Config & lifecycle (dae_conf.html)
-	mux.HandleFunc("GET /api/config/raw", s.guardFiles(s.handleConfigGet))
-	mux.HandleFunc("PUT /api/config/raw", s.guardFiles(s.handleConfigPut))
+	// The entry file is edited like any other: /api/config/file?name=<entry>.
+	// There used to be a dedicated /api/config/raw pair for it; with the file
+	// listing in place it was a second path to the same bytes.
 	// Split-config: one editable file at a time (entry + include fragments).
 	mux.HandleFunc("GET /api/config/files", s.guardFiles(s.handleConfigFiles))
 	mux.HandleFunc("GET /api/config/file", s.guardFiles(s.handleConfigFileGet))
@@ -98,8 +99,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service": "dae-control-api",
 		"endpoints": []string{
-			"/api/status", "/api/config/raw", "/api/config/reload",
-			"/api/config/update/{target}", "/api/system/restart", "/api/redirects",
+			"/api/status", "/api/config/files", "/api/config/file",
+			"/api/config/reload", "/api/config/update/{target}", "/api/system/restart",
+			"/api/redirects",
 			"/api/priorities", "/api/log/raw", "/api/log/events", "/api/lookup/{ip}",
 			"/api/static", "/api/buffer", "/api/traffic", "/api/connections",
 			"/api/connections/{id}",
@@ -108,15 +110,6 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- config & lifecycle ----
-
-func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
-	raw, err := s.files.ReadConfig()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"path": s.files.ConfigPath(), "content": string(raw)})
-}
 
 // persistStaticEntry writes one entry into dns.static of the config file.
 func (s *Server) persistStaticEntry(name string, entry StaticEntry) (*PersistResult, error) {
@@ -243,23 +236,6 @@ func (s *Server) handleConfigFilePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"name": name, "status": "saved"})
-}
-
-func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Content string `json:"content"`
-	}
-	if err := readJSONBody(r, &body, 4<<20); err != nil {
-		errAdapter(http.StatusBadRequest)(w, err)
-		return
-	}
-	err := s.files.WriteConfig([]byte(body.Content))
-	if err != nil {
-		// Validation errors carry why; the files layer marks them.
-		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "saved"})
 }
 
 func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {

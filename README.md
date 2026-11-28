@@ -326,10 +326,12 @@ curl -H "Authorization: Bearer $TOKEN" \
 ### Configuration
 
 ```bash
-# read / write the entry config
-curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/raw
+# read / write the entry config (it is just one of the listed files)
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/config/file?name=config.dae'
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"content":"..."}' http://192.168.1.1:1112/api/config/raw
+  -d '{"content":"..."}' \
+  'http://192.168.1.1:1112/api/config/file?name=config.dae'
 
 # split configs: list the editable files (entry + included fragments)
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/files

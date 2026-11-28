@@ -82,11 +82,6 @@ func ValidateConfigContent(cfgFile string, content []byte, load func(path string
 	return load(f.Name())
 }
 
-// ReadConfig returns the raw config file.
-func (f *FilesImpl) ReadConfig() ([]byte, error) {
-	return os.ReadFile(f.cfgPath)
-}
-
 // WriteConfig validates, backs up and writes the new config. The config file
 // is only replaced after validation passes, so a bad edit can never leave the
 // daemon unable to start on next restart.
