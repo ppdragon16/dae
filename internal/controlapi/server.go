@@ -170,6 +170,9 @@ type Files interface {
 	WriteConfigFile(name string, content []byte) error
 	// FindGroupFile returns the one editable file that defines a group.
 	FindGroupFile(group string) (name string, content []byte, err error)
+	// FindSectionFile returns the one editable file that defines a top-level
+	// section such as dns.
+	FindSectionFile(section string) (name string, content []byte, err error)
 	// PatchConfigFile re-reads a file, applies edit to its text and saves the
 	// result through the validated write path.
 	PatchConfigFile(name string, edit func(content string) (string, error)) error

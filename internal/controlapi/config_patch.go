@@ -4,21 +4,30 @@ package controlapi
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
-// Byte-level config patching for redirects and priorities.
+// Byte-level config patching for the three editable pieces of the config text.
 //
-// The panel edits two things that live in the config text: a group's
-// `redirect:` value and the `[priority: ...]` annotation of a group's `filter:`
-// line. Both must be rewritten *in place*: re-emitting a parsed config would
-// reformat the whole file (multi-line groups become single-line blocks, quotes
-// and comments are lost), which is unacceptable for a file the operator also
-// edits by hand.
+// The panel changes values that live inside the config file, and each of them
+// has its own shape:
 //
-// The scanner below only understands what those two edits need: comments,
-// quoted strings, brace/bracket nesting and "one param per line". It never
-// rewrites anything it did not have to touch.
+//   - a group's `redirect:` value              (group { fb { redirect: mix } })
+//   - the `[priority: ...]` annotation of the  (group { hk { filter: ... } })
+//     `filter:` line that owns a dialer's
+//     priority
+//   - one `dns.static` entry                   (dns { static { nas { ... } } })
+//
+// All three must be rewritten *in place*: re-emitting a parsed config would
+// reformat the whole file (multi-line blocks become one-liners, quotes and
+// comments are lost), which is unacceptable for a file the operator also edits
+// by hand. Only the bytes that carry the edited value change; everything else,
+// including sibling blocks and the block's own braces, stays as it was.
+//
+// The scanner below understands exactly what those edits need: comments, quoted
+// strings, brace/bracket nesting and "one param per line". It never rewrites
+// anything it did not have to touch.
 
 // syntaxError marks a config text the patcher cannot edit safely.
 type syntaxError struct{ msg string }
@@ -104,58 +113,76 @@ func matchBrace(s string, i int) (int, error) {
 	return 0, syntaxErrorf("unbalanced braces")
 }
 
-// groupBody locates the body of the block named name inside a `group { ... }`
-// section. It returns the byte range [start, end) of the body content.
-func groupBody(s, name string) (start, end int, err error) {
+// findTopBlock returns the body range [start, end) of the first top-level
+// `name { ... }` block.
+func findTopBlock(s, name string) (start, end int, err error) {
 	for pos := 0; pos < len(s); {
 		pos = skipSpaceAndComments(s, pos)
 		if pos >= len(s) {
 			break
 		}
-		// Expect the literal `group`.
-		if !strings.HasPrefix(s[pos:], "group") ||
-			(pos+5 < len(s) && isWordChar(s[pos+5])) {
+		if !strings.HasPrefix(s[pos:], name) ||
+			(pos+len(name) < len(s) && isWordChar(s[pos+len(name)])) {
 			pos++
 			continue
 		}
-		p := skipSpaceAndComments(s, pos+5)
+		p := skipSpaceAndComments(s, pos+len(name))
 		if p >= len(s) || s[p] != '{' {
 			pos = p
 			continue
 		}
-		sectionEnd, err := matchBrace(s, p)
+		blockEnd, err := matchBrace(s, p)
 		if err != nil {
 			return 0, 0, err
 		}
-		// Walk the section body for `name { ... }` blocks.
-		q := p + 1
-		for q < sectionEnd {
-			q = skipSpaceAndComments(s, q)
-			if q >= sectionEnd {
-				break
-			}
-			wordStart := q
-			for q < sectionEnd && isWordChar(s[q]) {
-				q++
-			}
-			word := s[wordStart:q]
-			q2 := skipSpaceAndComments(s, q)
-			if q2 >= sectionEnd || s[q2] != '{' || word == "" {
-				q = q + 1
-				continue
-			}
-			blockEnd, err := matchBrace(s, q2)
-			if err != nil {
-				return 0, 0, err
-			}
-			if word == name {
-				return q2 + 1, blockEnd, nil
-			}
-			q = blockEnd + 1
-		}
-		pos = sectionEnd + 1
+		return p + 1, blockEnd, nil
 	}
-	return 0, 0, syntaxErrorf("group %q not found", name)
+	return 0, 0, syntaxErrorf("%q section not found", name)
+}
+
+// findChildBlock returns the body range of a `name { ... }` block inside a
+// section body.
+func findChildBlock(body, name string) (start, end int, err error) {
+	for pos := 0; pos < len(body); {
+		pos = skipSpaceAndComments(body, pos)
+		if pos >= len(body) {
+			break
+		}
+		wordStart := pos
+		for pos < len(body) && isWordChar(body[pos]) {
+			pos++
+		}
+		word := body[wordStart:pos]
+		p := skipSpaceAndComments(body, pos)
+		if p >= len(body) || body[p] != '{' || word == "" {
+			pos = pos + 1
+			continue
+		}
+		blockEnd, err := matchBrace(body, p)
+		if err != nil {
+			return 0, 0, err
+		}
+		if word == name {
+			return p + 1, blockEnd, nil
+		}
+		pos = blockEnd + 1
+	}
+	return 0, 0, syntaxErrorf("block %q not found", name)
+}
+
+// groupBody locates the body of the block named name inside a `group { ... }`
+// section. It returns the byte range [start, end) of the body content. It is the
+// group-specific shorthand for findTopBlock("group") + findChildBlock(name).
+func groupBody(s, name string) (start, end int, err error) {
+	sectionStart, sectionEnd, err := findTopBlock(s, "group")
+	if err != nil {
+		return 0, 0, syntaxErrorf("group %q not found", name)
+	}
+	bodyStart, bodyEnd, err := findChildBlock(s[sectionStart:sectionEnd], name)
+	if err != nil {
+		return 0, 0, syntaxErrorf("group %q not found", name)
+	}
+	return sectionStart + bodyStart, sectionStart + bodyEnd, nil
 }
 
 // param is one `key: value` entry of a block body.
@@ -270,7 +297,8 @@ func quoteLike(old, newVal string) string {
 	return newVal
 }
 
-// RedirectTarget returns the raw `redirect:` value of a group ("" when absent).
+// RedirectTarget reads (without editing) the raw `redirect:` value of a group,
+// or "" when the group has none.
 func RedirectTarget(text, group string) (string, error) {
 	start, end, err := groupBody(text, group)
 	if err != nil {
@@ -472,4 +500,101 @@ func FilterLineCount(text, group string) (int, error) {
 func HasGroup(text, group string) bool {
 	_, _, err := groupBody(text, group)
 	return err == nil
+}
+
+// staticEntryLines renders the fields of the `dns.static` entry body (a, aaaa,
+// txt, ttl) with the given indent. Empty lists are skipped, so an entry with no records renders as a
+// ttl-only block: that is how a "clear" is persisted (the block must stay, since
+// dns.routing may reference it as an upstream).
+func staticEntryLines(entry StaticEntry, indent string) string {
+	var b strings.Builder
+	write := func(key string, values []string) {
+		var clean []string
+		for _, v := range values {
+			v = strings.TrimSpace(v)
+			if v == "" || strings.ContainsAny(v, "\n\r") {
+				continue
+			}
+			clean = append(clean, strings.ReplaceAll(v, "'", ""))
+		}
+		if len(clean) == 0 {
+			return
+		}
+		// A []string field is parsed from ONE comma-separated value, and the
+		// parser splits without trimming, so the separator must not carry a space:
+		// "a, b" would yield the second address with a leading space.
+		b.WriteString(indent + key + ": '" + strings.Join(clean, ",") + "'\n")
+	}
+	write("a", entry.A)
+	write("aaaa", entry.AAAA)
+	write("txt", entry.TXT)
+	if entry.TTL > 0 {
+		b.WriteString(indent + "ttl: " + strconv.FormatUint(uint64(entry.TTL), 10) + "\n")
+	}
+	return b.String()
+}
+
+// indentOf returns the leading whitespace of the first line in body that has
+// content, defaulting to fallback.
+func indentOf(body, fallback string) string {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || trimmed == "\r" {
+			continue
+		}
+		return line[:len(line)-len(trimmed)]
+	}
+	return fallback
+}
+
+// PatchStaticEntry writes one `static { <name> { ... } }` entry of the dns
+// section: it replaces the entry's fields when it exists and inserts a whole
+// block when it does not, leaving every other byte of the file alone. Creating
+// the `static { }` block itself is supported when the dns section has none.
+func PatchStaticEntry(text, name string, entry StaticEntry) (string, error) {
+	if name == "" || strings.ContainsAny(name, " \t\n\r{}#\"'") {
+		return "", syntaxErrorf("invalid static entry name %q", name)
+	}
+	dnsStart, dnsEnd, err := findTopBlock(text, "dns")
+	if err != nil {
+		return "", syntaxErrorf("config has no dns section; declare one before adding static entries")
+	}
+	dnsBody := text[dnsStart:dnsEnd]
+
+	staticStart, staticEnd, err := findChildBlock(dnsBody, "static")
+	if err != nil {
+		// No static block yet: append one at the end of the dns body.
+		dnsIndent := indentOf(dnsBody, "  ")
+		entryIndent := dnsIndent + "  "
+		fieldIndent := entryIndent + "  "
+		block := dnsIndent + "static {\n" +
+			entryIndent + name + " {\n" +
+			staticEntryLines(entry, fieldIndent) +
+			entryIndent + "}\n" +
+			dnsIndent + "}"
+		insertAt := len(strings.TrimRight(dnsBody, " \t\r\n"))
+		patched := dnsBody[:insertAt] + "\n" + block + dnsBody[insertAt:]
+		return text[:dnsStart] + patched + text[dnsEnd:], nil
+	}
+	staticBody := dnsBody[staticStart:staticEnd]
+	entryIndent := indentOf(staticBody, "    ")
+
+	entryStart, entryEnd, err := findChildBlock(staticBody, name)
+	if err == nil {
+		// Replace the entry's fields in place, keeping its braces and position.
+		fieldIndent := indentOf(staticBody[entryStart:entryEnd], entryIndent+"  ")
+		body := "\n" + staticEntryLines(entry, fieldIndent) + entryIndent
+		patched := staticBody[:entryStart] + body + staticBody[entryEnd:]
+		return text[:dnsStart] + dnsBody[:staticStart] + patched + dnsBody[staticEnd:] + text[dnsEnd:], nil
+	}
+
+	// Append a new entry block at the end of the static body: keep the trailing
+	// whitespace (it is the closing brace's indentation) and add exactly one line.
+	fieldIndent := entryIndent + "  "
+	block := entryIndent + name + " {\n" +
+		staticEntryLines(entry, fieldIndent) +
+		entryIndent + "}"
+	insertAt := len(strings.TrimRight(staticBody, " \t\r\n"))
+	patched := staticBody[:insertAt] + "\n" + block + staticBody[insertAt:]
+	return text[:dnsStart] + dnsBody[:staticStart] + patched + dnsBody[staticEnd:] + text[dnsEnd:], nil
 }

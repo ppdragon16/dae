@@ -216,3 +216,99 @@ func TestPersistPriorityPatchesOwningLine(t *testing.T) {
 		t.Fatalf("other filter line was touched: %q", got)
 	}
 }
+
+// TestPatchStaticEntry covers the three shapes: replace an existing entry,
+// insert a new entry next to the others, and create the static block itself.
+func TestPatchStaticEntry(t *testing.T) {
+	const base = `dns {
+  static {
+    nas {
+      a: '192.168.16.42'
+      ttl: 600
+    }
+  }
+  upstream {
+    local: 'udp://127.0.0.1:53'
+  }
+}
+`
+	// Replace: only the entry's fields change.
+	got, err := PatchStaticEntry(base, "nas", StaticEntry{
+		A: []string{"192.168.16.43"}, TTL: 300,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `dns {
+  static {
+    nas {
+      a: '192.168.16.43'
+      ttl: 300
+    }
+  }
+  upstream {
+    local: 'udp://127.0.0.1:53'
+  }
+}
+`
+	if got != want {
+		t.Fatalf("replace:\n got %q\nwant %q", got, want)
+	}
+
+	// Insert a new entry: siblings and the upstream section stay byte-identical.
+	got, err = PatchStaticEntry(base, "op", StaticEntry{A: []string{"192.168.16.254"}, TTL: 600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "    op {\n") || !strings.Contains(got, "a: '192.168.16.254'") {
+		t.Fatalf("insert: %q", got)
+	}
+	if !strings.Contains(got, "    nas {\n      a: '192.168.16.42'\n") {
+		t.Fatalf("insert touched the sibling: %q", got)
+	}
+	if !strings.Contains(got, "  upstream {\n    local: 'udp://127.0.0.1:53'\n  }\n") {
+		t.Fatalf("insert touched another section: %q", got)
+	}
+
+	// A dns section without a static block gains one.
+	noStatic := "dns {\n  upstream {\n    local: 'udp://127.0.0.1:53'\n  }\n}\n"
+	got, err = PatchStaticEntry(noStatic, "nas", StaticEntry{A: []string{"1.2.3.4"}, TTL: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "static {\n    nas {\n      a: '1.2.3.4'\n      ttl: 60\n    }\n  }") {
+		t.Fatalf("create static block: %q", got)
+	}
+
+	// Clearing records keeps the block (dns.routing may reference it).
+	got, err = PatchStaticEntry(base, "nas", StaticEntry{TTL: 600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "nas {\n      ttl: 600\n    }") {
+		t.Fatalf("clear: %q", got)
+	}
+
+	// A config without dns at all is refused.
+	if _, err := PatchStaticEntry("global {\n}\n", "nas", StaticEntry{A: []string{"1.1.1.1"}}); err == nil {
+		t.Fatal("missing dns section must fail")
+	}
+}
+
+// TestPatchStaticEntryMultiValue pins the comma-separated rendering the config
+// parser expects for []string fields.
+func TestPatchStaticEntryMultiValue(t *testing.T) {
+	const base = "dns {\n  static {\n  }\n}\n"
+	got, err := PatchStaticEntry(base, "multi", StaticEntry{
+		A: []string{"1.1.1.1", "2.2.2.2"}, AAAA: []string{"::1"}, TXT: []string{"hello"}, TTL: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No space after the comma: the config parser splits on "," without trimming.
+	for _, want := range []string{"a: '1.1.1.1,2.2.2.2'", "aaaa: '::1'", "txt: 'hello'", "ttl: 30"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %q", want, got)
+		}
+	}
+}

@@ -346,9 +346,15 @@ func TestLookupAndStatic(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("static get: %d", rec.Code)
 	}
-	rec = do(t, s, "PUT", "/api/static/new.com", "k", `{"a":["5.6.7.8"],"ttl":60}`)
+	// Updating an existing entry works; creating one needs persist (the runtime
+	// table is built at parse time).
+	rec = do(t, s, "PUT", "/api/static/test.com", "k", `{"a":["5.6.7.8"],"ttl":60}`)
 	if rec.Code != 200 {
 		t.Fatalf("static put: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, s, "PUT", "/api/static/new.com", "k", `{"a":["5.6.7.8"],"ttl":60}`)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "does not exist") {
+		t.Fatalf("creating without persist: %d %s", rec.Code, rec.Body.String())
 	}
 	rec = do(t, s, "DELETE", "/api/static/old.com", "k", "")
 	if rec.Code != 200 {
@@ -1245,5 +1251,82 @@ func TestUINoCaching(t *testing.T) {
 		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
 			t.Fatalf("%s: Cache-Control = %q, want no-cache", path, got)
 		}
+	}
+}
+
+// TestStaticEntryPersist covers both persistence shapes: updating an existing
+// entry, and creating one (which is only possible through the config, so it also
+// re-applies the dns section).
+func TestStaticEntryPersist(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("dns {\n  static {\n    nas {\n      a: '192.168.16.42'\n      ttl: 600\n    }\n  }\n  upstream {\n    local: 'udp://127.0.0.1:53'\n  }\n}\nglobal {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+
+	s, plane, ops := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, func([]byte) error { return nil }))
+	plane.static = map[string]StaticEntry{
+		"nas": {A: []string{"192.168.16.42"}, TTL: 600},
+	}
+
+	// Update an existing entry: runtime + config.
+	rec := do(t, s, "PUT", "/api/static/nas", "k", `{"a":["192.168.16.43"],"ttl":300,"persist":true}`)
+	if rec.Code != 200 {
+		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
+	}
+	got, _ := os.ReadFile(cfg)
+	if !strings.Contains(string(got), "a: '192.168.16.43'") || !strings.Contains(string(got), "ttl: 300") {
+		t.Fatalf("existing entry not persisted: %q", got)
+	}
+	if !strings.Contains(string(got), "  upstream {\n") {
+		t.Fatalf("other sections changed: %q", got)
+	}
+
+	// A new name is refused without persist...
+	rec = do(t, s, "PUT", "/api/static/lab", "k", `{"a":["10.0.0.1"]}`)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "does not exist") {
+		t.Fatalf("create without persist: %d %s", rec.Code, rec.Body.String())
+	}
+	// ...and created with it, which also re-applies the dns section.
+	rec = do(t, s, "PUT", "/api/static/lab", "k", `{"a":["10.0.0.1"],"ttl":60,"persist":true}`)
+	if rec.Code != 200 {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body["created"] != true || body["dns_updated"] != true {
+		t.Fatalf("create response: %v", body)
+	}
+	if !ops.updated["dns"] {
+		t.Fatalf("creating an entry must re-apply the dns section, updated=%v", ops.updated)
+	}
+	got, _ = os.ReadFile(cfg)
+	if !strings.Contains(string(got), "    lab {\n      a: '10.0.0.1'\n      ttl: 60\n    }") {
+		t.Fatalf("new entry not written: %q", got)
+	}
+}
+
+// TestStaticClearPersistsEmptyEntry pins that clearing keeps the block: it is an
+// upstream dns.routing may reference.
+func TestStaticClearPersistsEmptyEntry(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("dns {\n  static {\n    nas {\n      a: '192.168.16.42'\n      ttl: 600\n    }\n  }\n}\n"), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+
+	s, plane, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, func([]byte) error { return nil }))
+	plane.static = map[string]StaticEntry{"nas": {A: []string{"192.168.16.42"}, TTL: 600}}
+
+	rec := do(t, s, "DELETE", "/api/static/nas?persist=true", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+	}
+	got, _ := os.ReadFile(cfg)
+	if strings.Contains(string(got), "192.168.16.42") {
+		t.Fatalf("records still in the config: %q", got)
+	}
+	if !strings.Contains(string(got), "    nas {\n      ttl: 600\n    }") {
+		t.Fatalf("entry block was dropped instead of emptied: %q", got)
 	}
 }

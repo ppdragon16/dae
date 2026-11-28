@@ -118,6 +118,23 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": s.files.ConfigPath(), "content": string(raw)})
 }
 
+// persistStaticEntry writes one entry into dns.static of the config file.
+func (s *Server) persistStaticEntry(name string, entry StaticEntry) (*PersistResult, error) {
+	if s.files == nil {
+		return nil, fmt.Errorf("config files are not available")
+	}
+	fileName, _, err := s.files.FindSectionFile("dns")
+	if err != nil {
+		return nil, err
+	}
+	if err := s.files.PatchConfigFile(fileName, func(text string) (string, error) {
+		return PatchStaticEntry(text, name, entry)
+	}); err != nil {
+		return nil, err
+	}
+	return &PersistResult{File: fileName}, nil
+}
+
 // PersistResult describes where a persisted change landed.
 type PersistResult struct {
 	File            string `json:"file"`
@@ -464,27 +481,83 @@ func (s *Server) handleStaticGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	var entry StaticEntry
-	if err := readJSONBody(r, &entry, 64<<10); err != nil {
+	var body struct {
+		StaticEntry
+		// Persist writes the entry into dns.static of the config file. It is the
+		// only way to create a new entry: the runtime table is built at parse
+		// time, so a name the config does not know cannot be registered without
+		// re-applying the dns section.
+		Persist bool `json:"persist"`
+	}
+	if err := readJSONBody(r, &body, 64<<10); err != nil {
 		errAdapter(http.StatusBadRequest)(w, err)
 		return
 	}
-	if err := s.plane.PutStaticEntry(name, entry); err != nil {
-		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
+	entry := body.StaticEntry
+
+	exists := true
+	current, ok := s.plane.StaticEntry(name)
+	if !ok {
+		exists = false
+	} else if entry.TTL == 0 {
+		// Same rule as the runtime: a zero TTL keeps the entry's current one.
+		entry.TTL = current.TTL
+	}
+	if !exists && !body.Persist {
+		writeErr(w, http.StatusBadRequest, "set_failed",
+			fmt.Sprintf("static entry %q does not exist; declare it in the config (persist=true writes it and reloads dns)", name))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if exists {
+		if err := s.plane.PutStaticEntry(name, entry); err != nil {
+			writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
+			return
+		}
+	}
+
+	resp := map[string]any{"status": "ok", "created": !exists}
+	if body.Persist {
+		persisted, err := s.persistStaticEntry(name, entry)
+		if err != nil {
+			resp["persist_error"] = err.Error()
+		} else {
+			resp["persisted"] = persisted
+			// A new entry only becomes usable after the dns section is re-applied.
+			if !exists && s.ops != nil {
+				if err := s.ops.UpdateDns(r.Context()); err != nil {
+					resp["dns_update_error"] = err.Error()
+				} else {
+					resp["dns_updated"] = true
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
-	// A delete is a put of an empty entry: the underlying UpdateStaticEntry
-	// removes entries whose lists are all empty (same as the text API's
-	// DELETE, which writes "a:" style empties).
-	if err := s.plane.PutStaticEntry(r.PathValue("name"), StaticEntry{}); err != nil {
+	// Clearing records keeps the entry: it is an upstream dns.routing may
+	// reference, so removing it outright would break the config.
+	name := r.PathValue("name")
+	// Keep the TTL: clearing records must not silently reset it to zero.
+	var ttl uint32
+	if cur, ok := s.plane.StaticEntry(name); ok {
+		ttl = cur.TTL
+	}
+	if err := s.plane.PutStaticEntry(name, StaticEntry{}); err != nil {
 		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	resp := map[string]any{"status": "cleared"}
+	if r.URL.Query().Get("persist") == "true" {
+		persisted, err := s.persistStaticEntry(name, StaticEntry{TTL: ttl})
+		if err != nil {
+			resp["persist_error"] = err.Error()
+		} else {
+			resp["persisted"] = persisted
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleMetrics serves the Prometheus exposition natively on the API: no

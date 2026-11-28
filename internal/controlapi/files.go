@@ -696,6 +696,35 @@ func (f *FilesImpl) WriteConfigFile(name string, content []byte) error {
 	return nil
 }
 
+// FindSectionFile locates the one editable config file that defines a top-level
+// section (dns, group, ...). Same "exactly one" rule as FindGroupFile.
+func (f *FilesImpl) FindSectionFile(section string) (name string, content []byte, err error) {
+	files, err := f.ConfigFiles()
+	if err != nil {
+		return "", nil, err
+	}
+	var found []string
+	var foundContent []byte
+	for _, cf := range files {
+		b, err := f.ReadConfigFile(cf.Name)
+		if err != nil {
+			continue
+		}
+		if _, _, err := findTopBlock(string(b), section); err == nil {
+			found = append(found, cf.Name)
+			foundContent = b
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", nil, fmt.Errorf("config section %q is not defined in any file", section)
+	case 1:
+		return found[0], foundContent, nil
+	default:
+		return "", nil, fmt.Errorf("config section %q is defined in several files: %v", section, found)
+	}
+}
+
 // FindGroupFile locates the one editable config file that defines a group.
 // "Exactly one" matters: two definitions would make a rewrite ambiguous, so the
 // caller must refuse instead of picking one.
