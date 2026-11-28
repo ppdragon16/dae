@@ -41,7 +41,6 @@ var GlobalDesc = Desc{
 	"api_listen":            "Listen address of the JSON control API, e.g. 127.0.0.1:18080. Empty (default) keeps it off. Binds loopback by recommendation; the api_token is required when enabled.",
 	"api_token":             "Bearer token for the JSON control API. Required when api_listen is set.",
 	"api_ui_dir":            "Directory of static dashboard files served unauthenticated under /ui/ (clash external-ui style). Empty (default) keeps /ui off. Paths may not escape the directory; the daemon refuses to start when api_ui_dir is set but missing.",
-	"metrics_port":          "[Deprecating] Port for the standalone Prometheus listener (/metrics). The control API serves the same data natively at /api/metrics (token-checked, no separate listener required), so this listener and config key are no longer needed and will be removed; set it only for legacy scrapers that cannot use the API endpoint. 0 (default) keeps the listener off.",
 	"so_mark_from_dae":      "If not zero, traffic sent from dae will be set SO_MARK. It is useful to avoid traffic loop with iptables tproxy rules.",
 	"log_level":             "Log level: error, warn, info, debug, trace.",
 	"tcp_check_url":         "Node connectivity check.\nHost of URL should have both IPv4 and IPv6 if you have double stack in local.\nConsidering traffic consumption, it is recommended to choose a site with anycast IP and less response.",

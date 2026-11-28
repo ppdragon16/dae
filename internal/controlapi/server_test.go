@@ -738,7 +738,7 @@ func TestUpdateDnsAndConnections(t *testing.T) {
 // API keeps requiring one.
 // TestMetricsNative pins /api/metrics serving the Prometheus exposition
 // natively: content-type is the exposition format and the body carries the
-// registered series. The old metrics_port listener is not involved.
+// registered series. This is the only metrics listener dae has now.
 func TestMetricsNative(t *testing.T) {
 	// InitMetrics may not have run in this test binary; register one series.
 	common.InitMetrics()

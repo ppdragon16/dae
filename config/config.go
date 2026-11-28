@@ -55,7 +55,6 @@ type Global struct {
 	TlsFragmentLength      string        `mapstructure:"tls_fragment_length" default:"50-100"`
 	TlsFragmentInterval    string        `mapstructure:"tls_fragment_interval" default:"10-20"`
 	PprofPort              uint16        `mapstructure:"pprof_port" default:"0"`
-	MetricsPort            uint16        `mapstructure:"metrics_port" default:"0"`
 	ApiListen              string        `mapstructure:"api_listen" default:""`
 	ApiToken               string        `mapstructure:"api_token" default:""`
 	ApiUIDir               string        `mapstructure:"api_ui_dir" default:""`

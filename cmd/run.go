@@ -58,9 +58,8 @@ var (
 		"http://www.gstatic.com/generate_204",
 		"http://www.qualcomm.cn/generate_204",
 	}
-	std           = log.New()
-	pprofServer   *http.Server
-	metricsServer *http.Server
+	std         = log.New()
+	pprofServer *http.Server
 )
 
 func init() {
@@ -148,9 +147,6 @@ func Run(conf *config.Config, externGeoDataDirs []string) {
 	}
 	c.SetConfigState(cfgFile, subscriptionDir, conf)
 
-	// /api/metrics renders natively in the control API now; this standalone
-	// listener stays only for the deprecation window of metrics_port.
-	startMetricsServer(conf.Global.MetricsPort)
 	if err := startControlAPIServer(cfgFile, subscriptionDir, c,
 		conf.Global.ApiListen, conf.Global.ApiToken, logFile, conf.Global.ApiUIDir); err != nil {
 		std.Errorf("Failed to start the control API: %v", err)
@@ -308,7 +304,6 @@ loop:
 				oldC = nil
 
 				startPprofServer(conf.Global.PprofPort)
-				startMetricsServer(conf.Global.MetricsPort)
 				if err := startControlAPIServer(cfgFile, subscriptionDir, c,
 					conf.Global.ApiListen, conf.Global.ApiToken, logFile, conf.Global.ApiUIDir); err != nil {
 					std.Errorf("Failed to start the control API: %v", err)
@@ -419,45 +414,6 @@ func startPprofServer(port uint16) {
 	go pprofServer.ListenAndServe()
 	runtime.SetBlockProfileRate(1)
 	runtime.SetMutexProfileFraction(1)
-}
-
-// startMetricsServer starts the standalone Prometheus listener
-// (metrics_port). The control API no longer depends on it: /api/metrics
-// renders natively. This listener exists only for the deprecation window of
-// metrics_port; removing the config key later removes this function too.
-func startMetricsServer(port uint16) {
-	// 1. 如果已有服务在运行，先平滑关闭
-	if metricsServer != nil {
-		// 实际生产中建议给 Shutdown 传一个带 Timeout 的 context
-		_ = metricsServer.Shutdown(context.Background())
-		metricsServer = nil
-	}
-
-	// 2. 端口为 0 则不启动（/api/metrics 不依赖此监听）
-	if port == 0 {
-		return
-	}
-
-	// 3. 创建极简的 HTTP Server
-	// 直接挂载我们自定义的零分配 Handler
-	mux := http.NewServeMux()
-	mux.HandleFunc("/metrics", common.MetricsHandler)
-
-	metricsServer = &http.Server{
-		Addr:    fmt.Sprintf(":%d", port),
-		Handler: mux,
-		// 在高性能网络工具中，建议显式设置超时防止连接堆积
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 10 * time.Second,
-	}
-
-	// 4. 异步启动
-	go func() {
-		if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			// 端口被占用等启动失败此前被静默吞掉，指标从此缺失且无从排查。
-			log.Warnf("metrics server on :%d stopped: %v", port, err)
-		}
-	}()
 }
 
 func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string) (c *control.ControlPlane, err error) {

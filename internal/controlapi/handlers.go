@@ -53,9 +53,8 @@ func (s *Server) register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/static/{name}", s.guardPlane(s.handleStaticDelete))
 	mux.HandleFunc("GET /api/buffer", s.guardPlane(s.handleBuffer))
 	mux.HandleFunc("GET /api/traffic", s.guardPlane(s.handleTraffic))
-	// Native same-origin Prometheus output. MetricsURL, when set, turns the
-	// route into a proxy of that upstream (back-compat with the separate
-	// metrics listener during its deprecation window).
+	// Native same-origin Prometheus output: no separate listener and no port
+	// config, token-checked like every other /api route.
 	mux.HandleFunc("GET /api/metrics", s.handleMetrics)
 	mux.HandleFunc("GET /api/connections", s.guardPlane(s.handleConnections))
 	mux.HandleFunc("DELETE /api/connections", s.guardPlane(s.handleConnectionsDelete))
