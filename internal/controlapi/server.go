@@ -32,6 +32,9 @@ type Plane interface {
 	// Priorities
 	PrioritiesSnapshot() []OutboundPriorities
 	SetPriority(outbound, dialerName, subtag, priority string) (int, error)
+	// ResolvePriorityOwner reports which config filter line owns a dialer's
+	// priority, how many dialers that line covers, and the spec to write back.
+	ResolvePriorityOwner(outbound, dialerName, subtag string) (lineIndex, dialersOnLine int, spec string, err error)
 	// Lookup
 	LookupDomainsByIP(ipStr string) ([]LookupResult, error)
 	// Static entries
@@ -87,8 +90,16 @@ type OutboundPriorities struct {
 
 // DialerPriority is one dialer's priority state inside a group.
 type DialerPriority struct {
-	Subtag string `json:"subtag,omitempty"`
-	Name   string `json:"name"`
+	// Owner identifies the config `filter:` line that defined this dialer's
+	// annotation, as "<outbound>#<lineIndex>". Dialers sharing an owner share
+	// one priority definition: the panel renders them as one editable row group
+	// and persistence rewrites that single line.
+	Owner string `json:"owner,omitempty"`
+	// PrioritySpec is the same value in config syntax, e.g. "0,2(,300ms)" --
+	// what the panel shows/edits and what gets written back to the file.
+	PrioritySpec string `json:"priority_spec"`
+	Subtag       string `json:"subtag,omitempty"`
+	Name         string `json:"name"`
 	// Priority is the annotation's fixed value -- what SetPriority writes back,
 	// so an editor must use this one.
 	Priority     int    `json:"priority"`
@@ -157,6 +168,11 @@ type Files interface {
 	// WriteConfigFile validates and saves one listed file, rolling back an
 	// include fragment whose combination with the entry no longer loads.
 	WriteConfigFile(name string, content []byte) error
+	// FindGroupFile returns the one editable file that defines a group.
+	FindGroupFile(group string) (name string, content []byte, err error)
+	// PatchConfigFile re-reads a file, applies edit to its text and saves the
+	// result through the validated write path.
+	PatchConfigFile(name string, edit func(content string) (string, error)) error
 	// TailLogStream writes the last lines lines as plain text with constant
 	// memory (two-pass, no intermediate joins).
 	TailLogStream(w io.Writer, lines int) error

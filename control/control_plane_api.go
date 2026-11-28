@@ -4,7 +4,9 @@ package control
 
 import (
 	"fmt"
+	"math"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/daeuniverse/dae/common"
@@ -80,7 +82,13 @@ func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
 				}
 				cond = sb.String()
 			}
+			owner := ""
+			if line, ok := dg.AnnotationLine(d); ok && line >= 0 {
+				owner = fmt.Sprintf("%s#%d", dg.Name, line)
+			}
 			g.Dialers = append(g.Dialers, controlapi.DialerPriority{
+				Owner:           owner,
+				PrioritySpec:    FormatPrioritySpec(anno.Priority, anno.ConditionalPriority),
 				Subtag:          d.SubscriptionTag,
 				Name:            d.Name,
 				Priority:        anno.Priority,
@@ -127,6 +135,71 @@ func (c *ControlPlane) SetPriority(outboundName, dialerName, subtag, priority st
 		}
 	}
 	return matched, nil
+}
+
+// FormatPrioritySpec renders a priority and its conditional rules in the syntax
+// the config file uses: "0", "0,2(,300ms)", "1,2(0s,200ms),3(201ms,)".
+// An empty bound means "no bound" (0 for low, MaxInt64 for high).
+func FormatPrioritySpec(pri int, conds []*dialer.Priority) string {
+	var sb strings.Builder
+	sb.WriteString(strconv.Itoa(pri))
+	for _, c := range conds {
+		low := ""
+		if c.Low > 0 {
+			low = c.Low.String()
+		}
+		high := ""
+		if c.High != math.MaxInt64 {
+			high = c.High.String()
+		}
+		fmt.Fprintf(&sb, ",%d(%s,%s)", c.Pri, low, high)
+	}
+	return sb.String()
+}
+
+// ResolvePriorityOwner reports which config filter line owns a dialer's
+// priority annotation, how many dialers of that group share it, and the current
+// spec of that line.
+func (c *ControlPlane) ResolvePriorityOwner(outboundName, dialerName, subtag string) (lineIndex, dialersOnLine int, spec string, err error) {
+	var group *outbound.DialerGroup
+	for _, dg := range c.outbounds {
+		if dg.Name == outboundName {
+			group = dg
+			break
+		}
+	}
+	if group == nil {
+		return 0, 0, "", fmt.Errorf("outbound '%s' not found", outboundName)
+	}
+	lineIndex = -1
+	for _, d := range group.Dialers {
+		// Same matching rules as SetPriority: substring on the name, exact on
+		// the subscription tag.
+		if dialerName != "" && !strings.Contains(d.Name, dialerName) {
+			continue
+		}
+		if subtag != "" && d.SubscriptionTag != subtag {
+			continue
+		}
+		line, ok := group.AnnotationLine(d)
+		if !ok || line < 0 {
+			continue
+		}
+		if lineIndex < 0 {
+			lineIndex = line
+			anno := group.GetAnnotation(d)
+			spec = FormatPrioritySpec(anno.Priority, anno.ConditionalPriority)
+		}
+	}
+	if lineIndex < 0 {
+		return 0, 0, "", fmt.Errorf("no config filter line owns dialer %q in outbound %q", dialerName, outboundName)
+	}
+	for _, d := range group.Dialers {
+		if line, ok := group.AnnotationLine(d); ok && line == lineIndex {
+			dialersOnLine++
+		}
+	}
+	return lineIndex, dialersOnLine, spec, nil
 }
 
 // LookupDomainsByIP answers which domains the DNS cache maps to an IP.

@@ -219,14 +219,25 @@ func (s *DialerSet) filterHit(nodeInfo *NodeInfo, filters []*config_parser.Funct
 }
 
 func (s *DialerSet) FilterAndAnnotate(filters [][]*config_parser.Function, annotations [][]*config_parser.Param, nextHop string) (dialers []*dialer.Dialer, filterAnnotations []*dialer.Annotation, err error) {
+	dialers, filterAnnotations, _, err = s.FilterAndAnnotateOwners(filters, annotations, nextHop)
+	return dialers, filterAnnotations, err
+}
+
+// FilterAndAnnotateOwners is FilterAndAnnotate plus, for each dialer, the index
+// of the filter line whose annotation it received. A dialer takes the
+// annotation of the *first* filter line it matches, and one line can cover many
+// dialers -- so this index is what "the priority defined in the config" means:
+// the control API groups dialers by it and rewrites that line when a priority is
+// persisted.
+func (s *DialerSet) FilterAndAnnotateOwners(filters [][]*config_parser.Function, annotations [][]*config_parser.Param, nextHop string) (dialers []*dialer.Dialer, filterAnnotations []*dialer.Annotation, owners []int, err error) {
 	if len(filters) != len(annotations) {
-		return nil, nil, fmt.Errorf("[CODE BUG]: unmatched annotations length: %v filters and %v annotations", len(filters), len(annotations))
+		return nil, nil, nil, fmt.Errorf("[CODE BUG]: unmatched annotations length: %v filters and %v annotations", len(filters), len(annotations))
 	}
 
 	// Find NextHop dialer if specified
 	nextHopInfo, err := s.findNextHop(nextHop)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to find next_hop '%s': %w", nextHop, err)
+		return nil, nil, nil, fmt.Errorf("failed to find next_hop '%s': %w", nextHop, err)
 	}
 
 nextDialerLoop:
@@ -261,13 +272,14 @@ nextDialerLoop:
 			}
 			dialers = append(dialers, d)
 			filterAnnotations = append(filterAnnotations, &dialer.Annotation{})
+			owners = append(owners, -1) // no filter line: no annotation to persist
 			continue
 		}
 		// Hit any.
 		for j, filter := range filters {
 			hit, err := s.filterHit(nodeInfo, filter)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if hit {
 				// Create dialer if it hasn't been created yet
@@ -300,15 +312,16 @@ nextDialerLoop:
 
 				anno, err := dialer.NewAnnotation(annotations[j])
 				if err != nil {
-					return nil, nil, fmt.Errorf("apply filter annotation: %w", err)
+					return nil, nil, nil, fmt.Errorf("apply filter annotation: %w", err)
 				}
 				dialers = append(dialers, d)
 				filterAnnotations = append(filterAnnotations, anno)
+				owners = append(owners, j)
 				continue nextDialerLoop
 			}
 		}
 	}
-	return dialers, filterAnnotations, nil
+	return dialers, filterAnnotations, owners, nil
 }
 
 func (s *DialerSet) findNextHop(nextHop string) (*NodeInfo, error) {

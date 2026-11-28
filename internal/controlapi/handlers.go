@@ -118,6 +118,60 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": s.files.ConfigPath(), "content": string(raw)})
 }
 
+// PersistResult describes where a persisted change landed.
+type PersistResult struct {
+	File            string `json:"file"`
+	Line            int    `json:"line,omitempty"`
+	DialersOnLine   int    `json:"dialers_on_line,omitempty"`
+	FilterLineCount int    `json:"filter_line_count,omitempty"`
+}
+
+// persistRedirect rewrites the group's `redirect:` value in its config file.
+// The file is located among the editable ones (entry + include fragments) and
+// validated as a whole before it is replaced.
+func (s *Server) persistRedirect(outbound, target string) (*PersistResult, error) {
+	if s.files == nil {
+		return nil, fmt.Errorf("config files are not available")
+	}
+	name, _, err := s.files.FindGroupFile(outbound)
+	if err != nil {
+		return nil, err
+	}
+	err = s.files.PatchConfigFile(name, func(text string) (string, error) {
+		return PatchRedirect(text, outbound, target)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &PersistResult{File: name}, nil
+}
+
+// persistPriority rewrites the [priority: ...] annotation of the filter line
+// that owns the dialer. One line can cover several dialers; the result reports
+// how many, so the panel can say so.
+func (s *Server) persistPriority(outbound, dialerName, subtag, spec string) (*PersistResult, error) {
+	if s.files == nil {
+		return nil, fmt.Errorf("config files are not available")
+	}
+	lineIndex, onLine, _, err := s.plane.ResolvePriorityOwner(outbound, dialerName, subtag)
+	if err != nil {
+		return nil, err
+	}
+	name, content, err := s.files.FindGroupFile(outbound)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := FilterLineCount(string(content), outbound); err == nil && lineIndex >= n {
+		return nil, fmt.Errorf("config now has %d filter lines for %q; refusing to patch line %d (reload and retry)", n, outbound, lineIndex)
+	}
+	if err := s.files.PatchConfigFile(name, func(text string) (string, error) {
+		return PatchPriority(text, outbound, lineIndex, spec)
+	}); err != nil {
+		return nil, err
+	}
+	return &PersistResult{File: name, Line: lineIndex, DialersOnLine: onLine}, nil
+}
+
 // handleConfigFiles lists the entry config and the split-config fragments the
 // panel can edit (dae's separate-config layout).
 func (s *Server) handleConfigFiles(w http.ResponseWriter, r *http.Request) {
@@ -257,6 +311,9 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Target string `json:"target"` // "" clears the redirect
+		// Persist also rewrites the group's `redirect:` line in its config file,
+		// so `dae update sub` cannot resurrect the old target.
+		Persist bool `json:"persist"`
 	}
 	if err := readJSONBody(r, &body, 4096); err != nil {
 		errAdapter(http.StatusBadRequest)(w, err)
@@ -266,7 +323,18 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	resp := map[string]any{"status": "ok", "target": body.Target}
+	if body.Persist {
+		persisted, err := s.persistRedirect(outbound, body.Target)
+		if err != nil {
+			// The runtime change already happened; report the persistence failure
+			// instead of pretending nothing changed.
+			resp["persist_error"] = err.Error()
+		} else {
+			resp["persisted"] = persisted
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---- priorities ----
@@ -280,7 +348,10 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Dialer   string `json:"dialer"`   // substring match, as the text API
 		Subtag   string `json:"subtag"`   // exact match, as the text API
-		Priority string `json:"priority"` // "5" or "5;domain(geosite:cn)"
+		Priority string `json:"priority"` // config syntax: "5" or "0,2(,300ms)"
+		// Persist also rewrites the [priority: ...] annotation of the config
+		// filter line that owns this dialer, so `dae update sub` keeps the edit.
+		Persist bool `json:"persist"`
 	}
 	if err := readJSONBody(r, &body, 4096); err != nil {
 		errAdapter(http.StatusBadRequest)(w, err)
@@ -295,7 +366,16 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "set_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "matched": n})
+	resp := map[string]any{"status": "ok", "matched": n}
+	if body.Persist {
+		persisted, err := s.persistPriority(outbound, body.Dialer, body.Subtag, body.Priority)
+		if err != nil {
+			resp["persist_error"] = err.Error()
+		} else {
+			resp["persisted"] = persisted
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---- logs ----

@@ -27,6 +27,10 @@ type DialerGroup struct {
 	selector        Selector
 
 	dialerToAnnotation map[*dialer.Dialer]*dialer.Annotation
+	// dialerToAnnoLine records which `filter:` line of the group's config
+	// produced each dialer's annotation. Dialers sharing a line share one
+	// priority definition, so the control panel groups them by this index.
+	dialerToAnnoLine map[*dialer.Dialer]int
 
 	mu sync.RWMutex
 }
@@ -161,6 +165,23 @@ func (g *DialerGroup) ReplaceDialers(
 	}
 
 	return discarded
+}
+
+// SetAnnotationLines records the config filter line that owns each dialer's
+// annotation. Called by the control plane right after the group is built.
+func (g *DialerGroup) SetAnnotationLines(lines map[*dialer.Dialer]int) {
+	g.mu.Lock()
+	g.dialerToAnnoLine = lines
+	g.mu.Unlock()
+}
+
+// AnnotationLine reports which config filter line owns this dialer's
+// annotation, and whether that information is available.
+func (g *DialerGroup) AnnotationLine(d *dialer.Dialer) (int, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	line, ok := g.dialerToAnnoLine[d]
+	return line, ok
 }
 
 func (g *DialerGroup) GetAnnotation(d *dialer.Dialer) *dialer.Annotation {

@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package controlapi
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Byte-level config patching for redirects and priorities.
+//
+// The panel edits two things that live in the config text: a group's
+// `redirect:` value and the `[priority: ...]` annotation of a group's `filter:`
+// line. Both must be rewritten *in place*: re-emitting a parsed config would
+// reformat the whole file (multi-line groups become single-line blocks, quotes
+// and comments are lost), which is unacceptable for a file the operator also
+// edits by hand.
+//
+// The scanner below only understands what those two edits need: comments,
+// quoted strings, brace/bracket nesting and "one param per line". It never
+// rewrites anything it did not have to touch.
+
+// syntaxError marks a config text the patcher cannot edit safely.
+type syntaxError struct{ msg string }
+
+func (e *syntaxError) Error() string { return e.msg }
+
+func syntaxErrorf(format string, args ...any) error {
+	return &syntaxError{msg: fmt.Sprintf(format, args...)}
+}
+
+// isWordChar reports whether c can be part of a bare word (a section or group
+// name).
+func isWordChar(c byte) bool {
+	return c == '_' || c == '-' || c == '.' || c == ':' || c == '/' ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// isKeyChar is the narrower set for a param key: unlike a value, the key stops
+// at the colon.
+func isKeyChar(c byte) bool {
+	return c == '_' || c == '-' || c == '.' ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// skipSpaceAndComments advances past whitespace and #-comments.
+func skipSpaceAndComments(s string, i int) int {
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		case '#':
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// skipQuoted returns the index just past the quoted string starting at i.
+func skipQuoted(s string, i int) int {
+	q := s[i]
+	i++
+	for i < len(s) {
+		if s[i] == '\\' {
+			i += 2
+			continue
+		}
+		if s[i] == q {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+// matchBrace returns the index of the closing brace matching the one at i,
+// skipping quoted strings and comments.
+func matchBrace(s string, i int) (int, error) {
+	depth := 0
+	for i < len(s) {
+		switch s[i] {
+		case '#':
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		case '\'', '"':
+			i = skipQuoted(s, i)
+			continue
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i, nil
+			}
+		}
+		i++
+	}
+	return 0, syntaxErrorf("unbalanced braces")
+}
+
+// groupBody locates the body of the block named name inside a `group { ... }`
+// section. It returns the byte range [start, end) of the body content.
+func groupBody(s, name string) (start, end int, err error) {
+	for pos := 0; pos < len(s); {
+		pos = skipSpaceAndComments(s, pos)
+		if pos >= len(s) {
+			break
+		}
+		// Expect the literal `group`.
+		if !strings.HasPrefix(s[pos:], "group") ||
+			(pos+5 < len(s) && isWordChar(s[pos+5])) {
+			pos++
+			continue
+		}
+		p := skipSpaceAndComments(s, pos+5)
+		if p >= len(s) || s[p] != '{' {
+			pos = p
+			continue
+		}
+		sectionEnd, err := matchBrace(s, p)
+		if err != nil {
+			return 0, 0, err
+		}
+		// Walk the section body for `name { ... }` blocks.
+		q := p + 1
+		for q < sectionEnd {
+			q = skipSpaceAndComments(s, q)
+			if q >= sectionEnd {
+				break
+			}
+			wordStart := q
+			for q < sectionEnd && isWordChar(s[q]) {
+				q++
+			}
+			word := s[wordStart:q]
+			q2 := skipSpaceAndComments(s, q)
+			if q2 >= sectionEnd || s[q2] != '{' || word == "" {
+				q = q + 1
+				continue
+			}
+			blockEnd, err := matchBrace(s, q2)
+			if err != nil {
+				return 0, 0, err
+			}
+			if word == name {
+				return q2 + 1, blockEnd, nil
+			}
+			q = blockEnd + 1
+		}
+		pos = sectionEnd + 1
+	}
+	return 0, 0, syntaxErrorf("group %q not found", name)
+}
+
+// param is one `key: value` entry of a block body.
+type param struct {
+	key              string
+	keyStart         int // offset of the key
+	valStart, valEnd int // value range, trimmed of surrounding spaces
+	lineStart        int // offset of the line's indentation
+}
+
+// bodyParams splits a block body into params, one per line. Values that continue
+// over several lines (a multi-line annotation) stay in the same param.
+func bodyParams(body string) []param {
+	var out []param
+	i := 0
+	for i < len(body) {
+		// Start of a line.
+		lineStart := i
+		j := i
+		for j < len(body) && (body[j] == ' ' || body[j] == '\t') {
+			j++
+		}
+		if j >= len(body) || body[j] == '\n' || body[j] == '#' || body[j] == '}' {
+			for j < len(body) && body[j] != '\n' {
+				j++
+			}
+			i = j + 1
+			continue
+		}
+		// key :
+		keyStart := j
+		for j < len(body) && isKeyChar(body[j]) {
+			j++
+		}
+		key := body[keyStart:j]
+		k := j
+		for k < len(body) && (body[k] == ' ' || body[k] == '\t') {
+			k++
+		}
+		if key == "" || k >= len(body) || body[k] != ':' {
+			// Not a param line; skip it.
+			for j < len(body) && body[j] != '\n' {
+				j++
+			}
+			i = j + 1
+			continue
+		}
+		valStart := k + 1
+		for valStart < len(body) && (body[valStart] == ' ' || body[valStart] == '\t') {
+			valStart++
+		}
+		// Value runs until the newline that is not inside quotes/brackets and
+		// not part of a continuation.
+		p := valStart
+		depth := 0
+		for p < len(body) {
+			c := body[p]
+			switch c {
+			case '#':
+				if depth == 0 {
+					goto valueDone
+				}
+				p++
+				continue
+			case '\'', '"':
+				p = skipQuoted(body, p)
+				continue
+			case '[':
+				depth++
+			case ']':
+				if depth > 0 {
+					depth--
+				}
+			case '\n':
+				if depth == 0 {
+					goto valueDone
+				}
+			}
+			p++
+		}
+	valueDone:
+		valEnd := p
+		for valEnd > valStart && (body[valEnd-1] == ' ' || body[valEnd-1] == '\t' || body[valEnd-1] == '\r') {
+			valEnd--
+		}
+		out = append(out, param{key: key, keyStart: keyStart, valStart: valStart, valEnd: valEnd, lineStart: lineStart})
+		// Advance to the next line.
+		for p < len(body) && body[p] != '\n' {
+			p++
+		}
+		i = p + 1
+	}
+	return out
+}
+
+// bareValue strips matching quotes from a value token.
+func bareValue(v string) string {
+	if len(v) >= 2 {
+		if (v[0] == '\'' && v[len(v)-1] == '\'') || (v[0] == '"' && v[len(v)-1] == '"') {
+			return v[1 : len(v)-1]
+		}
+	}
+	return v
+}
+
+// quoteLike renders newVal with the quoting the old token used.
+func quoteLike(old, newVal string) string {
+	if len(old) >= 2 && (old[0] == '\'' || old[0] == '"') {
+		q := string(old[0])
+		return q + newVal + q
+	}
+	return newVal
+}
+
+// RedirectTarget returns the raw `redirect:` value of a group ("" when absent).
+func RedirectTarget(text, group string) (string, error) {
+	start, end, err := groupBody(text, group)
+	if err != nil {
+		return "", err
+	}
+	body := text[start:end]
+	for _, p := range bodyParams(body) {
+		if p.key == "redirect" {
+			return bareValue(body[p.valStart:p.valEnd]), nil
+		}
+	}
+	return "", nil
+}
+
+// PatchRedirect rewrites (or inserts) the `redirect:` value of a group,
+// preserving everything else in the file byte for byte.
+func PatchRedirect(text, group, target string) (string, error) {
+	if strings.ContainsAny(target, "\n\r'\"#{}") {
+		return "", syntaxErrorf("invalid redirect target %q", target)
+	}
+	start, end, err := groupBody(text, group)
+	if err != nil {
+		return "", err
+	}
+	body := text[start:end]
+	params := bodyParams(body)
+	for _, p := range params {
+		if p.key != "redirect" {
+			continue
+		}
+		old := body[p.valStart:p.valEnd]
+		patched := body[:p.valStart] + quoteLike(old, target) + body[p.valEnd:]
+		return text[:start] + patched + text[end:], nil
+	}
+	// No redirect param yet: insert one as the first line of the block, using
+	// the indentation of the block's existing content.
+	indent := "    "
+	for _, p := range params {
+		line := body[p.lineStart:]
+		if k := strings.IndexByte(line, '\n'); k >= 0 {
+			line = line[:k]
+		}
+		if trimmed := strings.TrimLeft(line, " \t"); trimmed != "" {
+			indent = line[:len(line)-len(trimmed)]
+			break
+		}
+	}
+	// Insert as the first line of the block. A body that already starts with a
+	// newline keeps its layout; an inline or empty body gains one line.
+	line := indent + "redirect: " + target + "\n"
+	if strings.HasPrefix(body, "\n") {
+		return text[:start] + "\n" + line + body[1:] + text[end:], nil
+	}
+	closeIndent := indent
+	if len(closeIndent) >= 2 {
+		closeIndent = closeIndent[:len(closeIndent)-2]
+	}
+	return text[:start] + "\n" + line + closeIndent + body + text[end:], nil
+}
+
+// annotationSpans returns the [start,end) byte ranges of the (...) bracket
+// groups in a filter value, outermost only.
+func annotationSpans(val string) [][2]int {
+	var out [][2]int
+	i := 0
+	for i < len(val) {
+		switch val[i] {
+		case '\'', '"':
+			i = skipQuoted(val, i)
+			continue
+		case '#':
+			return out
+		case '[':
+			j := i + 1
+			depth := 1
+			for j < len(val) && depth > 0 {
+				switch val[j] {
+				case '\'', '"':
+					j = skipQuoted(val, j)
+					continue
+				case '[':
+					depth++
+				case ']':
+					depth--
+				}
+				j++
+			}
+			if depth == 0 {
+				out = append(out, [2]int{i, j})
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+// PatchPriority rewrites the `[priority: ...]` annotation of the lineIndex-th
+// `filter:` line of a group, appending the annotation when the line has none.
+func PatchPriority(text, group string, lineIndex int, spec string) (string, error) {
+	if strings.ContainsAny(spec, "\n\r'\"#{}[]") {
+		return "", syntaxErrorf("invalid priority spec %q", spec)
+	}
+	if lineIndex < 0 {
+		return "", syntaxErrorf("negative filter index %d", lineIndex)
+	}
+	start, end, err := groupBody(text, group)
+	if err != nil {
+		return "", err
+	}
+	body := text[start:end]
+
+	var filters []param
+	for _, p := range bodyParams(body) {
+		if p.key == "filter" {
+			filters = append(filters, p)
+		}
+	}
+	if lineIndex >= len(filters) {
+		return "", syntaxErrorf("group %q has %d filter lines, index %d requested", group, len(filters), lineIndex)
+	}
+	f := filters[lineIndex]
+	val := body[f.valStart:f.valEnd]
+
+	// Find the priority annotation inside any bracket group.
+	for _, span := range annotationSpans(val) {
+		inner := val[span[0]:span[1]]
+		// Find `priority:` inside the annotation.
+		off := 0
+		for {
+			k := strings.Index(inner[off:], "priority")
+			if k < 0 {
+				break
+			}
+			abs := off + k
+			// Must be a standalone key followed by ':'.
+			if abs > 0 && isWordChar(inner[abs-1]) {
+				off = abs + len("priority")
+				continue
+			}
+			after := abs + len("priority")
+			for after < len(inner) && (inner[after] == ' ' || inner[after] == '\t') {
+				after++
+			}
+			if after >= len(inner) || inner[after] != ':' {
+				off = abs + len("priority")
+				continue
+			}
+			vStart := after + 1
+			for vStart < len(inner) && (inner[vStart] == ' ' || inner[vStart] == '\t') {
+				vStart++
+			}
+			vEnd := vStart
+			if vEnd < len(inner) && (inner[vEnd] == '\'' || inner[vEnd] == '"') {
+				vEnd = skipQuoted(inner, vEnd)
+			} else {
+				for vEnd < len(inner) && !strings.ContainsRune(" \t\n,]", rune(inner[vEnd])) {
+					vEnd++
+				}
+			}
+			old := inner[vStart:vEnd]
+			newInner := inner[:vStart] + quoteLike(old, spec) + inner[vEnd:]
+			newVal := val[:span[0]] + newInner + val[span[1]:]
+			patched := body[:f.valStart] + newVal + body[f.valEnd:]
+			return text[:start] + patched + text[end:], nil
+		}
+	}
+
+	// No priority annotation: append one at the end of the filter value.
+	spans := annotationSpans(val)
+	insertAt := len(val)
+	if n := len(spans); n > 0 {
+		insertAt = spans[n-1][1]
+	}
+	addition := " [priority: '" + spec + "']"
+	newVal := val[:insertAt] + addition + val[insertAt:]
+	patched := body[:f.valStart] + newVal + body[f.valEnd:]
+	return text[:start] + patched + text[end:], nil
+}
+
+// FilterLineCount reports how many `filter:` lines a group has (0 when the group
+// is unknown or has no filters).
+func FilterLineCount(text, group string) (int, error) {
+	start, end, err := groupBody(text, group)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, p := range bodyParams(text[start:end]) {
+		if p.key == "filter" {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// HasGroup reports whether text defines a group with this name.
+func HasGroup(text, group string) bool {
+	_, _, err := groupBody(text, group)
+	return err == nil
+}

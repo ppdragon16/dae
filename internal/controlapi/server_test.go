@@ -30,6 +30,11 @@ type stubPlane struct {
 	staticPut   map[string]StaticEntry
 	bufferJSON  json.RawMessage
 	closeFilter ConnectionCloseFilter
+	// priority persistence: what the stub reports for the owner line.
+	prioOwnerLine    int
+	prioOwnerDialers int
+	prioOwnerSpec    string
+	prioOwnerErr     error
 }
 
 func (p *stubPlane) Redirects() []RedirectEntry {
@@ -58,6 +63,13 @@ func (p *stubPlane) SetRedirect(from, to string) error {
 	return nil
 }
 func (p *stubPlane) PrioritiesSnapshot() []OutboundPriorities { return p.prios }
+func (p *stubPlane) ResolvePriorityOwner(outbound, dialer, subtag string) (int, int, string, error) {
+	if p.prioOwnerErr != nil {
+		return 0, 0, "", p.prioOwnerErr
+	}
+	return p.prioOwnerLine, p.prioOwnerDialers, p.prioOwnerSpec, nil
+}
+
 func (p *stubPlane) SetPriority(outbound, dialer, subtag, pri string) (int, error) {
 	if outbound == "nope" {
 		return 0, fmt.Errorf("outbound not found: nope")
@@ -1142,5 +1154,71 @@ func TestConfigFileWriteRollsBackUnloadableFragment(t *testing.T) {
 		if perm := fi.Mode().Perm(); perm&0037 != 0 {
 			t.Fatalf("fragment mode = %04o, dae refuses to load it", perm)
 		}
+	}
+}
+
+// TestPriorityPersistWritesOwningAnnotationLine covers the API contract the panel
+// relies on: persist=true rewrites the owning filter line, and the response says
+// where it landed and how many dialers share that line.
+func TestPriorityPersistWritesOwningAnnotationLine(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("include {\n  config.d/*.dae\n}\nglobal {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+	if err := os.MkdirAll(filepath.Join(dir, "config.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	groupPath := filepath.Join(dir, "config.d", "group.dae")
+	_ = os.WriteFile(groupPath, []byte("group {\n  hk {\n    filter: subtag(sub1) [priority: '0']\n  }\n}\n"), 0640)
+
+	s, plane, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, func([]byte) error { return nil }))
+	plane.prioOwnerLine = 0
+	plane.prioOwnerDialers = 3
+	plane.prioOwnerSpec = "0"
+
+	rec := do(t, s, "PUT", "/api/priorities/hk", "k",
+		`{"dialer":"n1","subtag":"lxy","priority":"5,2(,300ms)","persist":true}`)
+	if rec.Code != 200 {
+		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body["persist_error"] != nil {
+		t.Fatalf("persist failed: %v", body["persist_error"])
+	}
+	persisted, ok := body["persisted"].(map[string]any)
+	if !ok {
+		t.Fatalf("no persisted block: %v", body)
+	}
+	if persisted["file"] != "config.d/group.dae" || persisted["dialers_on_line"] != float64(3) {
+		t.Fatalf("persisted = %v", persisted)
+	}
+	got, _ := os.ReadFile(groupPath)
+	if !strings.Contains(string(got), "[priority: '5,2(,300ms)']") {
+		t.Fatalf("annotation not written: %q", got)
+	}
+}
+
+// TestRedirectPersistWritesGroupLine is the redirect counterpart.
+func TestRedirectPersistWritesGroupLine(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("group {\n  fb {\n    redirect: mix\n  }\n}\nglobal {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, func([]byte) error { return nil }))
+	rec := do(t, s, "PUT", "/api/redirects/fb", "k", `{"target":"us","persist":true}`)
+	if rec.Code != 200 {
+		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
+	}
+	got, _ := os.ReadFile(cfg)
+	if !strings.Contains(string(got), "redirect: us") {
+		t.Fatalf("redirect not written: %q", got)
+	}
+	// The group block keeps its layout.
+	if !strings.Contains(string(got), "  fb {\n") {
+		t.Fatalf("layout changed: %q", got)
 	}
 }

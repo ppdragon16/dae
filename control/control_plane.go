@@ -334,7 +334,7 @@ func NewControlPlane(
 			return nil, common.Errf("failed to create group %v: %w", group.Name, err)
 		}
 		// Filter nodes with user given filters.
-		dialers, annos, err := dialerSet.FilterAndAnnotate(group.Filter, group.FilterAnnotation, group.NextHop)
+		dialers, annos, annoLines, err := dialerSet.FilterAndAnnotateOwners(group.Filter, group.FilterAnnotation, group.NextHop)
 		if err != nil {
 			return nil, common.Errf(`failed to create group "%v": %w`, group.Name, err)
 		}
@@ -359,10 +359,20 @@ func NewControlPlane(
 			dialers = newDialers
 			finalOption = groupOption
 		}
+		// Map the (possibly cloned) dialers onto the filter line each one took
+		// its annotation from; the panel groups rows by it and persistence
+		// rewrites that line.
+		ownerLine := make(map[*dialer.Dialer]int, len(dialers))
+		for i, d := range dialers {
+			if i < len(annoLines) {
+				ownerLine[d] = annoLines[i]
+			}
+		}
 		id := uint8(len(outbounds))
 		// Create dialer group and append it to outbounds.
 		dialerGroup := outbound.NewDialerGroup(finalOption, group.Name, dialers, annos, *policy,
 			core.outboundAliveChangeCallback(id, group.Name, global.NoConnectivityTrySniff, noConnectivityOutbound))
+		dialerGroup.SetAnnotationLines(ownerLine)
 		outbounds = append(outbounds, dialerGroup)
 	}
 	for fromName, toName := range groupNameRedirects {
@@ -1795,7 +1805,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		}
 
 		// Re-filter nodes using the stored group config against fresh nodes.
-		newDialers, newAnnos, err := newDialerSet.FilterAndAnnotate(
+		newDialers, newAnnos, newAnnoLines, err := newDialerSet.FilterAndAnnotateOwners(
 			groupCfg.Filter, groupCfg.FilterAnnotation, groupCfg.NextHop)
 		if err != nil {
 			return fmt.Errorf("group %q: %w", group.Name, err)
@@ -1816,6 +1826,12 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 				newDialers[j] = cloned
 			}
 		}
+		ownerLine := make(map[*dialer.Dialer]int, len(newDialers))
+		for i, d := range newDialers {
+			if i < len(newAnnoLines) {
+				ownerLine[d] = newAnnoLines[i]
+			}
+		}
 
 		// Log updated node list.
 		log.Infof("[update-sub] Group %q updated node list:", group.Name)
@@ -1829,6 +1845,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		// Hot-swap dialers in the group. ReplaceDialers returns the new dialers
 		// it recycled away (superseded by the old instance, which is kept to
 		// preserve established connections); collect them for cleanup.
+		group.SetAnnotationLines(ownerLine)
 		discardedDialers = append(discardedDialers, group.ReplaceDialers(newDialers, newAnnos)...)
 	}
 

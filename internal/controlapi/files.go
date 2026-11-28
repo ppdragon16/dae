@@ -696,6 +696,55 @@ func (f *FilesImpl) WriteConfigFile(name string, content []byte) error {
 	return nil
 }
 
+// FindGroupFile locates the one editable config file that defines a group.
+// "Exactly one" matters: two definitions would make a rewrite ambiguous, so the
+// caller must refuse instead of picking one.
+func (f *FilesImpl) FindGroupFile(group string) (name string, content []byte, err error) {
+	files, err := f.ConfigFiles()
+	if err != nil {
+		return "", nil, err
+	}
+	var found []string
+	var foundContent []byte
+	for _, cf := range files {
+		b, err := f.ReadConfigFile(cf.Name)
+		if err != nil {
+			continue
+		}
+		if HasGroup(string(b), group) {
+			found = append(found, cf.Name)
+			foundContent = b
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", nil, fmt.Errorf("group %q is not defined in any config file", group)
+	case 1:
+		return found[0], foundContent, nil
+	default:
+		return "", nil, fmt.Errorf("group %q is defined in several config files: %v", group, found)
+	}
+}
+
+// PatchConfigFile applies edit to the content of one editable file and saves it
+// through the normal validated path (backup, atomic replace, rollback on a
+// config that no longer parses). The file is re-read first so a concurrent
+// change is never clobbered by a stale buffer.
+func (f *FilesImpl) PatchConfigFile(name string, edit func(content string) (string, error)) error {
+	old, err := f.ReadConfigFile(name)
+	if err != nil {
+		return err
+	}
+	patched, err := edit(string(old))
+	if err != nil {
+		return err
+	}
+	if patched == string(old) {
+		return nil
+	}
+	return f.WriteConfigFile(name, []byte(patched))
+}
+
 // installConfigFile atomically replaces path, keeping the permission bits the
 // daemon's loader requires (not group-writable, not readable by others).
 func (f *FilesImpl) installConfigFile(path string, content []byte) error {
