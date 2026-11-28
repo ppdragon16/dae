@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"io"
 	"math"
 	"net"
 	"net/http"
@@ -26,7 +25,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -50,7 +48,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/daeuniverse/outbound/transport/grpc"
-	"github.com/daeuniverse/quic-go"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -692,181 +689,6 @@ func (c *ControlPlane) publishProcessGauges() {
 	// Traffic totals are deliberately NOT published here: /api/metrics refreshes
 	// them at scrape time, because a 1s dashboard poll diffs consecutive samples
 	// and a value frozen for this 10s interval would read zero most of the time.
-}
-
-// formatClassSize renders a power-of-two class size compactly (e.g. "4K", "64K").
-func formatClassSize(size int) string {
-	if size < 1<<10 {
-		return fmt.Sprintf("%dB", size)
-	}
-	return fmt.Sprintf("%dK", size>>10)
-}
-
-// formatBytes renders a byte count with a binary unit suffix.
-func formatBytes(n int) string {
-	switch {
-	case n >= 1<<20:
-		return fmt.Sprintf("%.1fMiB", float64(n)/(1<<20))
-	case n >= 1<<10:
-		return fmt.Sprintf("%.1fKiB", float64(n)/(1<<10))
-	default:
-		return fmt.Sprintf("%dB", n)
-	}
-}
-
-// showQuicBufferStats writes the quic-go GC-surviving buffer pool counters:
-// normal packet buffers, large (GSO) packet buffers, and pooled addresses.
-func showQuicBufferStats(w io.Writer) {
-	buffer, large, addr := quic.PacketBufferPoolStats()
-	pools := []struct {
-		name string
-		s    quic.PoolStats
-	}{
-		{"buffer", buffer},
-		{"large", large},
-		{"addr", addr},
-	}
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tGETS\tPUTS\tINFLIGHT\tRING\tPOOL\tALLOC\tDEMOTE\tHIT%\tRING%\tOCC/MAX")
-	var (
-		totalGets, totalPuts, totalInFlight, totalRing, totalPool, totalAlloc, totalDemoted uint64
-		totalOcc, totalBytes                                                                int
-	)
-	for _, p := range pools {
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.1f\t%.1f\t%d/%d\n",
-			p.name, p.s.Gets, p.s.Puts, p.s.InFlight(), p.s.RingHit, p.s.PoolHit, p.s.Alloc, p.s.Demoted,
-			p.s.HitRate()*100, p.s.RingHitRate()*100, p.s.Occupancy, p.s.Max)
-		totalGets += p.s.Gets
-		totalPuts += p.s.Puts
-		totalInFlight += p.s.InFlight()
-		totalRing += p.s.RingHit
-		totalPool += p.s.PoolHit
-		totalAlloc += p.s.Alloc
-		totalDemoted += p.s.Demoted
-		totalOcc += p.s.Occupancy
-		totalBytes += p.s.Occupancy * p.s.ByteSize
-	}
-	var totalHit, totalRingRate float64
-	if totalGets > 0 {
-		totalHit = float64(totalGets-totalAlloc) / float64(totalGets) * 100
-		totalRingRate = float64(totalRing) / float64(totalGets) * 100
-	}
-	fmt.Fprintf(tw, "TOTAL\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.1f\t%.1f\t%d\n",
-		totalGets, totalPuts, totalInFlight, totalRing, totalPool, totalAlloc, totalDemoted, totalHit, totalRingRate, totalOcc)
-	tw.Flush()
-	fmt.Fprintf(w, "retained: %d buffers, %s\n", totalOcc, formatBytes(totalBytes))
-}
-
-// parseClassSize parses a compact class size like "1K", "4K", "512B" or "256"
-// into a byte count.
-func parseClassSize(s string) (int, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, false
-	}
-	mult := 1
-	upper := strings.ToUpper(s)
-	switch {
-	case strings.HasSuffix(upper, "K"):
-		mult = 1 << 10
-		s = s[:len(s)-1]
-	case strings.HasSuffix(upper, "B"):
-		s = s[:len(s)-1]
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n <= 0 {
-		return 0, false
-	}
-	return n * mult, true
-}
-
-// showBufferTraces writes the leaked-buffer caller stacks for one size class,
-// as reported by pool.PoolStackTrace. Requires pool.EnableTrackingStack to have
-// been set while the buffers were acquired.
-func showBufferTraces(w io.Writer, class string) {
-	size, ok := parseClassSize(class)
-	if !ok {
-		fmt.Fprintf(w, "invalid class: %q\n", class)
-		return
-	}
-	gets, puts := pool.PoolStackTrace(size)
-	if len(gets) == 0 && len(puts) == 0 {
-		fmt.Fprintf(w, "no tracked buffers for class %s (tracking off or none recorded)\n", formatClassSize(size))
-		return
-	}
-	left := traceColumn("GET", gets)
-	right := traceColumn("PUT", puts)
-	width := 0
-	for _, l := range left {
-		if len(l) > width {
-			width = len(l)
-		}
-	}
-	for i := 0; i < max(len(left), len(right)); i++ {
-		var l, r string
-		if i < len(left) {
-			l = left[i]
-		}
-		if i < len(right) {
-			r = right[i]
-		}
-		if r == "" {
-			fmt.Fprintf(w, "%s\n", l)
-		} else {
-			fmt.Fprintf(w, "%-*s  %s\n", width, l, r)
-		}
-	}
-}
-
-// traceColumn renders one list of caller stacks as lines: a header, then each
-// entry's count followed by its indented stack frames.
-func traceColumn(header string, entries []pool.StackTraceEntry) []string {
-	lines := []string{header}
-	if len(entries) == 0 {
-		return append(lines, "(none)")
-	}
-	for _, e := range entries {
-		lines = append(lines, fmt.Sprintf("%d x", e.Count))
-		for frame := range strings.SplitSeq(e.Stack, "\n") {
-			lines = append(lines, "  "+frame)
-		}
-	}
-	return lines
-}
-
-// parseStaticEntry parses body content into config.DnsStaticEntry.
-// Format: a: 1.2.3.4
-//
-//	aaaa: ::1
-//	txt: hello
-//	ttl: 60
-func parseStaticEntry(body string) (*config.DnsStaticEntry, error) {
-	entry := &config.DnsStaticEntry{}
-	lines := strings.SplitSeq(body, "\n")
-	for line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		key, value, _ := strings.Cut(line, ":")
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		switch key {
-		case "a":
-			entry.A = append(entry.A, value)
-		case "aaaa":
-			entry.AAAA = append(entry.AAAA, value)
-		case "txt":
-			entry.TXT = append(entry.TXT, value)
-		case "ttl":
-			ttl, err := strconv.ParseUint(value, 10, 32)
-			if err != nil {
-				return nil, fmt.Errorf("invalid ttl: %v", err)
-			}
-			entry.TTL = uint32(ttl)
-		}
-	}
-	return entry, nil
 }
 
 func ParseFixedDomainTtl(ks []config.KeyableString) (map[string]int, error) {

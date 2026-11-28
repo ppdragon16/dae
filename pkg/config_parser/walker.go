@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/antlr/antlr4/runtime/Go/antlr/v4"
+	"github.com/antlr4-go/antlr/v4"
 	"github.com/daeuniverse/dae/config_dist"
 	log "github.com/sirupsen/logrus"
 )

@@ -29,8 +29,6 @@ type connectionEntry struct {
 	Up        atomic.Int64 `json:"up"`
 	Down      atomic.Int64 `json:"down"`
 	Start     int64        `json:"start_unix_ms"`
-
-	once sync.Once
 }
 
 // connectionDetail carries the descriptive fields of one connection. It is
