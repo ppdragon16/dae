@@ -11,7 +11,7 @@
 ```
 dae (daeuniverse/dae)          — 原始项目
  └─ dae-next (LostAttractor/dae) — 重构 outbound 接口，新增配置项
-      └─ dae-ppdn (本项目)       — HTTP APIs、DNS 增强、扩展协议支持
+      └─ dae-ppdn (本项目)       — 控制 API、DNS 增强、扩展协议支持
 ```
 
 ### dae-next vs dae
@@ -30,7 +30,7 @@ dae (daeuniverse/dae)          — 原始项目
 
 | 类别 | 新增内容 |
 |---|---|
-| 控制 API + 面板 | `api_listen` / `api_token` 提供带鉴权的 HTTP API（连接、流量、指标、日志、配置、redirect、priority、静态 DNS），并自带 `/ui/` 单页面板 |
+| 控制 API | `api_listen` / `api_token` 提供带鉴权的 HTTP API（连接、流量、指标、日志、配置、redirect、priority、静态 DNS） |
 | `udp_sniff_ports` | 可配置的 UDP 流量嗅探端口列表（默认 `443`） |
 | DNS `dns_cache_tag` | 节点级 DNS 缓存域标注（`-l`），同 VPS/地区的节点可共享 DNS 缓存 |
 | DNS `ecs` | EDNS0 Client Subnet 控制：全局 `dns.ecs` 默认值（`strip`）+ 节点级 `[ecs: ...]` 标注（`strip`/`<cidr>`/`pass`）——防止客户端网段经代理泄漏与 CDN 区域错配 |
@@ -181,16 +181,175 @@ global {
 
 ## 控制 API
 
-面板（`/ui/`）与所有管理操作都走同一个 HTTP API：在 global 段设置
-`api_listen` 与 `api_token` 即可，鉴权用 `Authorization: Bearer <api_token>`。
+所有管理操作都走同一个 HTTP API。在 global 段设置 `api_listen` 与
+`api_token` 即可：
 
 ```jsonc
 global {
-    api_listen: '192.168.1.1:1112'
-    api_token: 'change-me'
-    api_ui_dir: '/etc/dae/ui'   # 面板静态资源目录（公开，无需鉴权）
+    api_listen: '192.168.1.1:1112'   # 监听地址
+    api_token: 'change-me'           # 访问令牌, 留空则 API 不启动
+    api_ui_dir: '/etc/dae/ui'        # 可选: 托管该目录下的静态文件（无需令牌）
 }
 ```
+
+> `api_token` 是唯一的鉴权凭据：所有 `/api/*` 都需要它，`api_ui_dir` 下的
+> 静态文件则公开可读。dae 不再有独立的 `command_port` 文本命令口，也不再有
+> `metrics_port` 指标端口——两者都并入了这个 API。
+
+### 认证
+
+三种等价方式，按优先级：`Authorization: Bearer <token>`、Cookie
+`dae_token`、`?token=<token>`。浏览器里用 Cookie 会话更省事：
+
+```bash
+curl -X POST /api/auth/login -d '{"token":"change-me"}'   # 下发 HttpOnly Cookie
+curl -X POST /api/auth/logout                              # 清除
+```
+
+Cookie 带 `HttpOnly` + `SameSite=Strict`，`Path=/api`，只能用于 API 请求；
+浏览器里就不必每次请求都手动带 token。
+
+### 状态
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/status
+```
+
+### 指标（Prometheus）
+
+`/api/metrics` 直接输出 Prometheus exposition（同源、令牌鉴权，零分配渲染），
+不需要单独的监听端口，Prometheus 直接抓这个地址即可：
+
+```yaml
+scrape_configs:
+  - job_name: dae
+    metrics_path: /api/metrics
+    authorization:
+      credentials: change-me
+    static_configs:
+      - targets: ['192.168.1.1:1112']
+```
+
+主要指标（前缀 `dae_`）：
+
+| 指标 | 含义 |
+|---|---|
+| `active_connections{outbound,subtag,dialer,network}` | 活动连接数（TCP 中继 + UDP 端点） |
+| `traffic_up_bytes` / `traffic_down_bytes` | 累计上行/下行字节（每次抓取时刷新） |
+| `rss_kb` / `heap_inuse_kb` / `heap_idle_kb` / `heap_released_kb` / `stack_inuse_kb` | 进程内存（10s 采样） |
+| `mem_limit_bytes` | Go 软内存上限（GOMEMLIMIT） |
+| `buffer_retained_bytes` | 缓冲池当前驻留字节 |
+| `buffer_pool_{gets,puts,ring_hits,pool_hits,allocs,demoted,occupancy}` | 缓冲池统计（按 class） |
+| `check_latency` / `check_moving_latency` / `dialer_select_index` | 连通性检查与选中状态 |
+| `dns_cache_size` / `core_bitmap_count` / `traffic_bytes` | DNS 与分流统计 |
+| `error_count` / `datapath_events` / `routing_tuples_entries` | 转发错误与数据面事件 |
+
+> 速率由 Prometheus 侧用 `rate()` 计算；dae 只 expose 累计值（见下文流量 API 的说明）。
+
+### 连接表
+
+```bash
+# 当前连接（按 id 降序 = 最新在前）
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/connections
+```
+
+每行字段：`id, network(tcp|udp), src, dst, outbound, dialer, domain, up, down,
+start_unix_ms`。`domain` 来自嗅探：blocking-sniff 连接在注册时就有，其余在
+relay 期间嗅到后回填。
+
+**增量流**：`?stream=1` 返回 NDJSON —— 首行是完整快照，之后每秒一行只带计数
+变化的行（稳态几十字节）：
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/connections?stream=1'
+# {"type":"snapshot","connections":[...]}
+# {"type":"delta","changes":[{"id":12,"up":..,"down":..}],"removed":[7]}
+```
+
+**关闭连接**：
+
+```bash
+# 关闭全部
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/connections?all=true'
+
+# 按选择器 (可组合)
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/connections?network=udp&outbound=mix&src=192.168.1.20'
+
+# 按明确的 id 列表（关闭"当前看到的这批"）
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/connections?ids=12,15,31'
+
+# 单个
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://192.168.1.1:1112/api/connections/12
+```
+
+不带任何选择器会被拒绝（400），避免误删全部；`ids=` 最多 4096 个。
+
+### 流量
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/traffic
+# {"upTotal":487020,"downTotal":368781}
+```
+
+只给**累计值**，不给速率：速率是两次采样之差，客户端用自己的间隔去除
+（`(t2-t1)/Δt`），轮询延迟或漏采样都不会算错，服务端也不必维护 1 秒采样器。
+`?stream=1` 每秒推送一行同样的 JSON。
+
+### 日志
+
+```bash
+# 原始日志尾部（纯文本；服务端按行流式输出，内存恒定）
+curl -H "Authorization: Bearer $TOKEN" 'http://192.168.1.1:1112/api/log/raw?lines=2000'
+
+# 过滤 + 分页（默认返回纯文本，?format=json 返回 JSON）
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/log/events?q=<->&level=warning&page=1&per_page=500'
+```
+
+`log/events` 的响应头 `X-Total-Matched` 给出匹配总数，便于客户端分页。
+`lines` 上限 200000，`per_page` 上限 500。
+
+### 配置
+
+```bash
+# 读取/写入入口配置
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/raw
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"content":"..."}' http://192.168.1.1:1112/api/config/raw
+
+# 拆分配置: 列出可编辑的文件（入口 + include 进来的分片）
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/files
+
+# 读取/保存其中一个分片
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/config/file?name=config.d/dns.dae'
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"content":"..."}' \
+  'http://192.168.1.1:1112/api/config/file?name=config.d/dns.dae'
+
+# 热更新
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/reload
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/sub
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/dns
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/routing
+
+# 重启服务
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/system/restart
+```
+
+写入都会先**校验**再落盘，并保留上一版为 `.bak`。`update-sub` 引用的分片写错
+（比如 `dns` 段语法错误）会返回 400 并把文件**回滚**到旧内容。分片单独无法
+校验（一个片段没有 `global` 段），所以服务端是把候选内容装上去、再用入口配置
+整体重新解析。
+
+> 拆分配置的写法见上游文档
+> [拆分配置文件](https://github.com/daeuniverse/dae/blob/main/docs/zh/configuration/separate-config.md)：
+> 入口文件里写 `include { config.d/*.dae }`，相对路径按入口文件所在目录解析。
 
 ### Redirect 管理
 
@@ -219,6 +378,10 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   http://192.168.1.1:1112/api/priorities/hk
 ```
 
+返回里 `priority` 是配置里写的注解值（可编辑），`current_priority` 是按条件
+规则与延迟解算后的**生效值**（只读，不要写回）；`add_latency_ms` 是该节点在
+选择时叠加的延迟偏移（可正可负），`selected` 给出每种网络当前选中的 dialer。
+
 > 结合 redirect 和 priority API 可以实现**手动切换节点**：将某个 group redirect 到单节点 group，或将特定节点的 priority 提升到最大值以强制流量走该节点。
 
 ### 反向 IP 查询
@@ -244,6 +407,14 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/sta
 ```
 
 > 静态 DNS 响应**不被缓存**，因此更新即时生效。
+
+### 缓冲池
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
+```
+
+按 class 给出 gets/puts/命中率/占用，用于判断中转与 QUIC 缓冲是否退化。
 
 ## DNS Enhancements
 

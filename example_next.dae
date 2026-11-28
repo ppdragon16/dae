@@ -21,6 +21,17 @@ global {
     # subscription_auto_update_interval: 24h
     udp_check_dns: 'one.one.one.one:53,1.1.1.1' # No ipv6 connectivity test
     enable_traffic_log: true # default: false, save traffic info to "traffic.log" file
+
+    # Control API: the only management surface.
+    # The token is the only credential: every /api/* route needs it.
+    #   - routes:   /api/{status,metrics,connections,traffic,logs,config,redirects,
+    #               priorities,static,lookup,buffer}
+    #   - Prometheus scrapes /api/metrics directly (same origin, token-checked),
+    #     so no separate metrics port is needed.
+    api_listen: '127.0.0.1:1112'
+    api_token: 'change-me-at-least-16-random-bytes'
+    # Optional: serve static files from this directory without a token.
+    api_ui_dir: '/etc/dae/ui'
 }
 
 subscription {
@@ -176,80 +187,66 @@ routing {
     fallback: fb
 }
 
-### Command server usage:
+### Control API usage (token: see api_token above; X = api_listen address):
 
-## List all outbounds with redirects
-#  curl http://localhost:1111/redirect
-#  output:
-#  - direct
-#  - block
-#  - macbook -> tw
-#  - wg -> hk
-#  - fb -> hk
-#  - ai -> sg
-#  - yt -> hk
-#  - hk
-#  - tw
-#  - sg
+## List all outbounds with their redirect targets (config declaration order)
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/redirects
+#  output: [{"outbound":"direct"},{"outbound":"block"},{"outbound":"fb","redirect":"tw"},...]
 
-## Redirects 'fb' outbound to 'tw'
-#  curl -X PUT http://localhost:1111/redirect/fb -H "Content-Type: text/plain" -d 'tw'
+## Redirect 'fb' to 'tw'; an empty target removes the redirect
+#  curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+#       -d '{"target":"tw"}' http://X/api/redirects/fb
+#  curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+#       -d '{"target":""}'   http://X/api/redirects/fb
 
-## List all priorities
-#  curl http://localhost:1111/priority
-#  output:
-#  *** Outbound 'direct':
-#  -   [] direct: 0;[]
-#  *** Outbound 'block':
-#  -   [] block: 0;[]
-#  *** Outbound 'macbook':
-#  -   [sub1] [sub1]香港: 0;[]
-#  *** Outbound 'wg':
-#  -   [sub1] [sub1]香港: 0;[]
-#  *** Outbound 'fb':
-#  -   [sub1] [sub1]香港: 0;[]
-#  *** Outbound 'ai':
-#  -   [sub1] [sub1]香港: 0;[]
-#  *** Outbound 'yt':
-#  -   [sub1] [sub1]香港: 0;[]
-#  *** Outbound 'hk':
-#  -   [sub3] [sub3]香港: 0;[]
-#  -   [sub2] [sub2]香港: 0;[(1,0s,200ms)]
-#  -   [sub1] [sub1]香港: 0;[(2,0s,300ms)]
-#  *** Outbound 'tw':
-#  -   [sub3] [sub3]台湾: 0;[]
-#  -   [sub2] [sub2]台湾: 0;[(1,0s,200ms)]
-#  -   [sub1] [sub1]台湾: 0;[(2,0s,300ms)]
-#  *** Outbound 'sg':
-#  -   [sub3] [sub3]新加坡: 0;[]
-#  -   [sub2] [sub2]新加坡: 0;[(1,0s,200ms)]
-#  -   [sub1] [sub1]新加坡: 0;[(2,0s,300ms)]
+## List priorities
+## priority         = annotation as written in this file (editable)
+## current_priority = effective value after conditional rules + latency (read-only)
+## add_latency_ms   = offset added at selection time (may be negative)
+## selected         = dialer chosen per network type
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/priorities
 
-## Changes a specific dialer's priority
-#  curl -X PUT http://localhost:1111/priority/outbound:hk/subtag:sub3/dialer:香港 -H "Content-Type: text/plain" -d '0,3(,300ms)'
+## Change a specific dialer's priority
+#  curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+#       -d '{"dialer":"香港","subtag":"sub3","priority":"0,3(,300ms)"}' \
+#       http://X/api/priorities/hk
 
-## Static DNS Entries (dynamic, no restart required)
-## Note: Static entries must be defined in config first, then can be updated via API
+## Connections (newest first); ?stream=1 gives an NDJSON snapshot + per-second deltas
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/connections
+## Close all / by selector / by explicit ids / single
+#  curl -X DELETE -H "Authorization: Bearer $TOKEN" 'http://X/api/connections?all=true'
+#  curl -X DELETE -H "Authorization: Bearer $TOKEN" 'http://X/api/connections?network=udp&outbound=mix'
+#  curl -X DELETE -H "Authorization: Bearer $TOKEN" 'http://X/api/connections?ids=12,15'
+#  curl -X DELETE -H "Authorization: Bearer $TOKEN" http://X/api/connections/12
 
-### List all static entries
-#  curl http://localhost:1111/static
-#  output:
-#  local_nas:
-#    a: [192.168.16.42]
-#    aaaa: [fdfe::be24:11ff:fe64:3598]
+## Traffic: cumulative totals only, ?stream=1 pushes one line per second
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/traffic
 
-### Get a specific static entry
-#  curl http://localhost:1111/static/local_nas
-#  output:
-#  a: [192.168.16.42]
-#  aaaa: [fdfe::be24:11ff:fe64:3598]
+## Prometheus: scrape this instead of a separate metrics port
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/metrics
 
-### Update a static entry (only existing entries can be updated)
-### Multi-field update — use $'...' with \n for newlines:
-### Inside single quotes, \ is literal, so '...\n...' would send literal backslash.
-### $'...' interprets \n as a newline character.
-#  curl -X PUT http://localhost:1111/static/local_nas -H "Content-Type: text/plain" -d $'a: 192.168.16.42\naaaa: fdfe::be24:11ff:fe64:1234\nttl: 3600'
-#  output:
-#  OK
+## Logs: raw tail (lines<=200000) and filtered+paged events (per_page<=500)
+#  curl -H "Authorization: Bearer $TOKEN" 'http://X/api/log/raw?lines=2000'
+#  curl -H "Authorization: Bearer $TOKEN" 'http://X/api/log/events?q=<->&level=warning&per_page=500'
+
+## Config: read/write the entry file, or one split-config fragment
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/config/raw
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/config/files
+#  curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+#       -d '{"content":"..."}' 'http://X/api/config/file?name=config.d/dns.dae'
+## Hot updates + restart
+#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/reload
+#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update/sub
+#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update/dns
+#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update/routing
+#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/system/restart
+
+## Static DNS entries (dynamic, no restart; must exist in config first)
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/static
+#  curl -H "Authorization: Bearer $TOKEN" http://X/api/static/local_nas
+#  curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+#       -d '{"a":["192.168.16.42"],"aaaa":["fdfe::be24:11ff:fe64:1234"],"ttl":3600}' \
+#       http://X/api/static/local_nas
+#  curl -X DELETE -H "Authorization: Bearer $TOKEN" http://X/api/static/local_nas
 #
 #  Note: Static DNS responses are NOT cached, so updates take effect immediately.

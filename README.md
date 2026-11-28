@@ -11,7 +11,7 @@ Like upstream dae, it is a high-performance transparent proxy solution that leve
 ```
 dae (daeuniverse/dae)          — Original project
  └─ dae-next (LostAttractor/dae) — Refactored outbound interface, new config options
-      └─ dae-ppdn (this repo)    — HTTP APIs, DNS enhancements, extended protocol support
+      └─ dae-ppdn (this repo)    — control API, DNS enhancements, extended protocol support
 ```
 
 ### dae-next vs dae
@@ -30,7 +30,7 @@ dae (daeuniverse/dae)          — Original project
 
 | Category | Additions |
 |---|---|
-| Control API + dashboard | `api_listen` / `api_token` front a token-checked HTTP API (connections, traffic, metrics, logs, config, redirects, priorities, static DNS) and ship a single-page dashboard at `/ui/` |
+| Control API | `api_listen` / `api_token` front a token-checked HTTP API (connections, traffic, metrics, logs, config, redirects, priorities, static DNS) |
 | `udp_sniff_ports` | Configurable UDP port list for traffic sniffing (default: `443`) |
 | DNS `dns_cache_tag` | Dialer-level DNS cache domain annotation (`-l`), allowing dialers on the same VPS/region to share DNS cache |
 | DNS `ecs` | EDNS0 Client Subnet control: global `dns.ecs` default (`strip`) plus per-dialer `[ecs: ...]` annotation (`strip`/`<cidr>`/`pass`) — stops client-subnet leaks and CDN region mismatch through proxies |
@@ -184,18 +184,183 @@ Hot-swaps the routing rule table. The command will fail if a routing rule refere
 
 ## Control API
 
-The dashboard (`/ui/`) and every management action go through one token-checked
-HTTP API. Set `api_listen` and `api_token` in the global section:
+Every management action goes through one HTTP API. Set `api_listen` and
+`api_token` in the global section:
 
 ```jsonc
 global {
-    api_listen: '192.168.1.1:1112'
-    api_token: 'change-me'
-    api_ui_dir: '/etc/dae/ui'   # static dashboard assets (public, no auth)
+    api_listen: '192.168.1.1:1112'   # listen address
+    api_token: 'change-me'           # access token; the API is off when empty
+    api_ui_dir: '/etc/dae/ui'        # optional: serve static files here (no token)
 }
 ```
 
-Authenticate with `Authorization: Bearer <api_token>`.
+> `api_token` is the only credential: every `/api/*` route needs it, while files
+> under `api_ui_dir` are readable without one. There is no separate
+> `command_port` text server and no `metrics_port` listener any more -- both
+> folded into this API.
+
+### Authentication
+
+Three equivalent ways, in priority order: `Authorization: Bearer <token>`, the
+`dae_token` cookie, `?token=<token>`. A browser can keep the cookie session
+instead of attaching the header to every request:
+
+```bash
+curl -X POST /api/auth/login -d '{"token":"change-me"}'   # sets an HttpOnly cookie
+curl -X POST /api/auth/logout                              # clears it
+```
+
+The cookie is `HttpOnly`, `SameSite=Strict`, `Path=/api`.
+
+### Status
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/status
+```
+
+### Metrics (Prometheus)
+
+`/api/metrics` renders the Prometheus exposition natively, same origin and
+token-checked, with no separate listener. Point Prometheus straight at it:
+
+```yaml
+scrape_configs:
+  - job_name: dae
+    metrics_path: /api/metrics
+    authorization:
+      credentials: change-me
+    static_configs:
+      - targets: ['192.168.1.1:1112']
+```
+
+Key series (all prefixed `dae_`):
+
+| Metric | Meaning |
+|---|---|
+| `active_connections{outbound,subtag,dialer,network}` | live connections (TCP relays + UDP endpoints) |
+| `traffic_up_bytes` / `traffic_down_bytes` | cumulative bytes per direction, refreshed on every scrape |
+| `rss_kb` / `heap_inuse_kb` / `heap_idle_kb` / `heap_released_kb` / `stack_inuse_kb` | process memory (10s sampler) |
+| `mem_limit_bytes` | Go soft memory limit (GOMEMLIMIT) |
+| `buffer_retained_bytes` | bytes currently held by the buffer pools |
+| `buffer_pool_{gets,puts,ring_hits,pool_hits,allocs,demoted,occupancy}` | buffer pool stats per class |
+| `check_latency` / `check_moving_latency` / `dialer_select_index` | connectivity checks and selection |
+| `dns_cache_size` / `core_bitmap_count` / `traffic_bytes` | DNS and routing counters |
+| `error_count` / `datapath_events` / `routing_tuples_entries` | forwarding errors and datapath events |
+
+> Rates belong to Prometheus (`rate()`): dae exposes cumulative totals only, for
+> the reason the traffic endpoint explains below.
+
+### Connections
+
+```bash
+# current table, newest first
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/connections
+```
+
+Each row: `id, network(tcp|udp), src, dst, outbound, dialer, domain, up, down,
+start_unix_ms`. `domain` comes from sniffing: blocking-sniff connections carry it
+at registration, the rest get it backfilled when the sniffer sees it during the
+relay.
+
+**Delta stream**: `?stream=1` returns NDJSON -- a full snapshot line first, then
+one line per second carrying only the rows whose counters moved (a few dozen
+bytes in steady state):
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/connections?stream=1'
+# {"type":"snapshot","connections":[...]}
+# {"type":"delta","changes":[{"id":12,"up":..,"down":..}],"removed":[7]}
+```
+
+**Closing**:
+
+```bash
+# everything
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/connections?all=true'
+
+# by selector (combinable)
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/connections?network=udp&outbound=mix&src=192.168.1.20'
+
+# by explicit id list (close "the batch currently on screen")
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/connections?ids=12,15,31'
+
+# single
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://192.168.1.1:1112/api/connections/12
+```
+
+A request with no selector is rejected (400) so a typo cannot wipe the table;
+`ids=` accepts at most 4096 entries.
+
+### Traffic
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/traffic
+# {"upTotal":487020,"downTotal":368781}
+```
+
+Cumulative totals only, no rate: a rate is the difference between two samples, so
+the client divides the delta by its own elapsed time (`(t2-t1)/Δt`). That stays
+correct when a poll is late or missed, and lets the server skip any one-second
+sampler. `?stream=1` pushes the same JSON once per second.
+
+### Logs
+
+```bash
+# raw tail (text; streamed line by line with constant memory)
+curl -H "Authorization: Bearer $TOKEN" 'http://192.168.1.1:1112/api/log/raw?lines=2000'
+
+# filtered + paginated (text by default, ?format=json for JSON)
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/log/events?q=<->&level=warning&page=1&per_page=500'
+```
+
+`log/events` returns `X-Total-Matched` so a client can paginate. `lines` caps at
+200000, `per_page` at 500.
+
+### Configuration
+
+```bash
+# read / write the entry config
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/raw
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"content":"..."}' http://192.168.1.1:1112/api/config/raw
+
+# split configs: list the editable files (entry + included fragments)
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/files
+
+# read / save one fragment
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/config/file?name=config.d/dns.dae'
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"content":"..."}' \
+  'http://192.168.1.1:1112/api/config/file?name=config.d/dns.dae'
+
+# hot updates
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/reload
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/sub
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/dns
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/routing
+
+# restart the service
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/system/restart
+```
+
+Every write is validated before it lands and keeps the previous version as
+`.bak`. A fragment that makes the merged config unparseable is rejected with 400
+and **rolled back**: a fragment cannot be validated alone (it has no `global`
+section), so the candidate is installed, the entry is re-parsed as a whole, and
+the file is restored if that fails.
+
+> The layout is upstream's
+> [split config](https://github.com/daeuniverse/dae/blob/main/docs/zh/configuration/separate-config.md):
+> the entry file declares `include { config.d/*.dae }` and relative patterns
+> resolve against the entry file's directory.
 
 ### Redirect Management
 
@@ -225,6 +390,12 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
   http://192.168.1.1:1112/api/priorities/hk
 ```
 
+`priority` is the annotation as written in the config (editable);
+`current_priority` is the value after conditional rules and latency are resolved
+(read-only -- never write it back); `add_latency_ms` is the offset added at
+selection time (may be negative); `selected` reports the dialer chosen per
+network type.
+
 > Redirects plus priorities give manual node switching: redirect a group to a
 > single-node group, or raise one node's priority so traffic is forced through it.
 
@@ -251,6 +422,15 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/sta
 ```
 
 > Static DNS responses are **not** cached, so updates take effect immediately.
+
+### Buffer Pools
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
+```
+
+Per-class gets/puts/hit rates/occupancy, for spotting a degraded relay or QUIC
+buffer.
 
 ## DNS Enhancements
 
