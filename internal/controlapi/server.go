@@ -10,6 +10,7 @@ package controlapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,9 +24,11 @@ import (
 // Plane is the subset of *control.ControlPlane the API needs. Keeping it an
 // interface makes the server testable without a real control plane.
 type Plane interface {
-	// Redirects
-	RedirectsSnapshot() map[string]string // from-name -> to-name ("" = none)
-	SetRedirect(from, to string) error    // to == "" clears
+	// Redirects lists every outbound in config order with its redirect target
+	// ("" = none). An ordered slice, not a map: /api/redirects is a list and map
+	// iteration order would reshuffle the dashboard rows on every refresh.
+	Redirects() []RedirectEntry
+	SetRedirect(from, to string) error // to == "" clears
 	// Priorities
 	PrioritiesSnapshot() []OutboundPriorities
 	SetPriority(outbound, dialerName, subtag, priority string) (int, error)
@@ -52,10 +55,17 @@ type Plane interface {
 	CloseConnections(filter ConnectionCloseFilter) (closed, failed int)
 }
 
-// ConnectionEntry is one live proxied connection as seen by the control API.
+// RedirectEntry is one outbound and where it redirects to.
+type RedirectEntry struct {
+	Outbound string `json:"outbound"`
+	Redirect string `json:"redirect,omitempty"`
+}
+
+// ConnectionEntry is one live proxied flow as seen by the control API: a TCP
+// relay or a UDP endpoint (Network says which).
 type ConnectionEntry struct {
 	ID       uint64 `json:"id"`
-	Network  string `json:"network"`
+	Network  string `json:"network"` // "tcp" or "udp"
 	Src      string `json:"src"`
 	Dst      string `json:"dst"`
 	Outbound string `json:"outbound"`
@@ -70,14 +80,35 @@ type ConnectionEntry struct {
 type OutboundPriorities struct {
 	Outbound string           `json:"outbound"`
 	Dialers  []DialerPriority `json:"dialers"`
+	// Selected maps a network type ("tcp4", "tcp6", "udp4", "udp6") to the
+	// dialer name the group currently picks for it; absent when nothing alive.
+	Selected map[string]string `json:"selected,omitempty"`
 }
 
 // DialerPriority is one dialer's priority state inside a group.
 type DialerPriority struct {
-	Subtag       string `json:"subtag,omitempty"`
-	Name         string `json:"name"`
+	Subtag string `json:"subtag,omitempty"`
+	Name   string `json:"name"`
+	// Priority is the annotation's fixed value -- what SetPriority writes back,
+	// so an editor must use this one.
 	Priority     int    `json:"priority"`
 	CondPriority string `json:"cond_priority,omitempty"`
+	// CurrentPriority is the priority sorting applies right now: conditional
+	// priorities resolve against the observed latency, so this differs from
+	// Priority when a latency-conditioned rule is active.
+	CurrentPriority int `json:"current_priority"`
+	// AddLatencyMs is the add_latency annotation in milliseconds (may be
+	// negative); sorting uses latency + this.
+	AddLatencyMs int64 `json:"add_latency_ms"`
+	// Latencies live in /api/metrics (dae_check_latency / dae_check_moving_
+	// latency), which carries every network type, so this payload does not
+	// duplicate them.
+	// Networks is the connectivity-check support matrix as compact letters:
+	// t4/t6/u4/u6 in that order ("t46u4"). Empty means nothing is supported,
+	// i.e. the dialer is not usable.
+	Networks string `json:"networks"`
+	// Alive is the dialer's overall liveness (same flag eBPF short-circuits on).
+	Alive bool `json:"alive"`
 }
 
 // LookupResult mirrors control.IpDomainLookupResult for JSON.
@@ -118,6 +149,14 @@ type Files interface {
 	LogPath() string
 	ReadConfig() ([]byte, error)
 	WriteConfig(content []byte) error
+	// ConfigFiles lists the entry config plus the split-config fragments the
+	// panel may edit (entry, included files, other .dae in include dirs).
+	ConfigFiles() ([]ConfigFile, error)
+	// ReadConfigFile reads one listed file; the name must be listed.
+	ReadConfigFile(name string) ([]byte, error)
+	// WriteConfigFile validates and saves one listed file, rolling back an
+	// include fragment whose combination with the entry no longer loads.
+	WriteConfigFile(name string, content []byte) error
 	// TailLogStream writes the last lines lines as plain text with constant
 	// memory (two-pass, no intermediate joins).
 	TailLogStream(w io.Writer, lines int) error
@@ -152,11 +191,15 @@ type ConnectionCloseFilter struct {
 	Network  string // "tcp" / "udp" / "" = any
 	Outbound string // outbound name / "" = any
 	Src      string // source IP without the port / "" = any
+	// IDs, when non-empty, restricts the close to exactly these connections.
+	// The dashboard uses it to close "what the user is looking at" (a filtered
+	// table) instead of either everything or a single row.
+	IDs []uint64
 }
 
 // Empty reports whether the filter selects nothing in particular.
 func (f ConnectionCloseFilter) Empty() bool {
-	return !f.All && f.Network == "" && f.Outbound == "" && f.Src == ""
+	return !f.All && f.Network == "" && f.Outbound == "" && f.Src == "" && len(f.IDs) == 0
 }
 
 // ConnectionUpdate is one row of a connection delta: the current counters of a
@@ -179,14 +222,12 @@ type ConnectionDiffer interface {
 	Next(changes []ConnectionUpdate, removed []uint64) ([]ConnectionUpdate, []uint64)
 }
 
-// TrafficSample is one traffic reading, in the shape clash's /traffic uses:
-// up/down are bytes in the last sampling second, the Totals are cumulative
-// since process start. The field names are clash's (camelCase) on purpose --
-// this endpoint deliberately mirrors that contract so existing dashboards and
-// scripts port over unchanged.
+// TrafficSample is one traffic reading: cumulative bytes per direction since
+// process start. Rates are NOT included -- a rate is the difference between two
+// samples, so a client divides the delta by its own elapsed time. That keeps the
+// number correct when a poll is late or dropped, and removes the need for a
+// server-side one-second sampler. The field names stay clash's camelCase.
 type TrafficSample struct {
-	Up        int64 `json:"up"`
-	Down      int64 `json:"down"`
 	UpTotal   int64 `json:"upTotal"`
 	DownTotal int64 `json:"downTotal"`
 }
@@ -315,13 +356,26 @@ func (s *Server) auth(next http.Handler) http.Handler {
 func (s *Server) tokenOk(r *http.Request) bool {
 	auth := r.Header.Get("Authorization")
 	const prefix = "Bearer "
-	if strings.HasPrefix(auth, prefix) && auth[len(prefix):] == s.cfg.Token {
+	if strings.HasPrefix(auth, prefix) && constEq(auth[len(prefix):], s.cfg.Token) {
 		return true
 	}
-	if cookie, err := r.Cookie(AuthCookieName); err == nil && cookie.Value == s.cfg.Token {
+	if cookie, err := r.Cookie(AuthCookieName); err == nil && constEq(cookie.Value, s.cfg.Token) {
 		return true
 	}
-	return r.URL.Query().Get("token") == s.cfg.Token
+	return constEq(r.URL.Query().Get("token"), s.cfg.Token)
+}
+
+// constEq compares two secrets in constant time. Equal panics when the
+// lengths differ (which would leak length via panic/no-panic), so both inputs
+// are padded to a common length first: the loop count then depends only on
+// the padded size, never on how much of a guessed prefix matched.
+func constEq(a, b string) bool {
+	if len(a) != len(b) {
+		n := max(len(a), len(b))
+		a += strings.Repeat("\x00", n-len(a))
+		b += strings.Repeat("\x00", n-len(b))
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 // ---- shared JSON helpers ----

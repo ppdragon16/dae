@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -19,17 +20,20 @@ import (
 // JSON server. Both servers stay available; the implementations below are
 // thin locks-and-copy versions of the text server's switch cases.
 
-// RedirectsSnapshot returns from-name -> to-name ("" value = no redirect).
-func (c *ControlPlane) RedirectsSnapshot() map[string]string {
+// Redirects returns every outbound in config order with its redirect target
+// ("" = no redirect). The order is the outbound declaration order -- the same
+// order the text command server prints and the config file declares -- so the
+// dashboard does not shuffle rows between refreshes.
+func (c *ControlPlane) Redirects() []controlapi.RedirectEntry {
 	c.muOutboundRedirects.RLock()
 	defer c.muOutboundRedirects.RUnlock()
-	out := make(map[string]string, len(c.outbounds))
+	out := make([]controlapi.RedirectEntry, 0, len(c.outbounds))
 	for i, dg := range c.outbounds {
+		entry := controlapi.RedirectEntry{Outbound: dg.Name}
 		if to, exists := c.outboundRedirects[consts.OutboundIndex(i)]; exists {
-			out[dg.Name] = c.outbounds[to].Name
-		} else {
-			out[dg.Name] = ""
+			entry.Redirect = c.outbounds[to].Name
 		}
+		out = append(out, entry)
 	}
 	return out
 }
@@ -77,11 +81,18 @@ func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
 				cond = sb.String()
 			}
 			g.Dialers = append(g.Dialers, controlapi.DialerPriority{
-				Subtag:       d.SubscriptionTag,
-				Name:         d.Name,
-				Priority:     anno.Priority,
-				CondPriority: cond,
+				Subtag:          d.SubscriptionTag,
+				Name:            d.Name,
+				Priority:        anno.Priority,
+				CondPriority:    cond,
+				CurrentPriority: dg.CurrentPriority(d),
+				AddLatencyMs:    anno.AddLatency.Milliseconds(),
+				Networks:        supportedNetworks(d),
+				Alive:           d.Alive(),
 			})
+		}
+		if selected := selectedDialers(dg); len(selected) > 0 {
+			g.Selected = selected
 		}
 		out = append(out, g)
 	}
@@ -166,26 +177,10 @@ func (c *ControlPlane) PutStaticEntry(name string, entry controlapi.StaticEntry)
 	return c.dnsController.UpdateStaticEntry(name, e)
 }
 
-// Connections lists live proxied connections (TCP through the control plane;
-// UDP flows are not tracked per-connection).
+// Connections lists live proxied flows: TCP relays and UDP endpoints, both
+// registered by the data path.
 func (c *ControlPlane) Connections() []controlapi.ConnectionEntry {
-	entries := connectionsSnapshot()
-	out := make([]controlapi.ConnectionEntry, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, controlapi.ConnectionEntry{
-			ID:       e.ID,
-			Network:  e.Network,
-			Src:      e.Src,
-			Dst:      e.Dst,
-			Outbound: e.Outbound,
-			Dialer:   e.Dialer,
-			Domain:   e.Domain,
-			Up:       e.Up.Load(),
-			Down:     e.Down.Load(),
-			Start:    e.Start,
-		})
-	}
-	return out
+	return connectionEntries(connectionsSnapshot())
 }
 
 // TrafficSnapshot reports the last second's bytes per direction and the
@@ -214,4 +209,59 @@ func staticEntryToAPI(e *config.DnsStaticEntry) controlapi.StaticEntry {
 		return controlapi.StaticEntry{}
 	}
 	return controlapi.StaticEntry{A: e.A, AAAA: e.AAAA, TXT: e.TXT, TTL: e.TTL}
+}
+
+// supportedNetworks renders the dialer's connectivity-check support mask as
+// compact letters in tcp4, tcp6, udp4, udp6 order ("t46u4"). The initial check
+// establishes this matrix once; the steady-state check then uses a single
+// network type per dialer, so this is a capability view, not per-network
+// latency.
+func supportedNetworks(d *dialer.Dialer) string {
+	var mask uint32
+	for i := range 4 {
+		if d.Supported(i) {
+			mask |= 1 << uint(i)
+		}
+	}
+	return formatNetworkMask(mask)
+}
+
+// formatNetworkMask renders the support mask as compact letters in the order
+// createCheckOptions probes: tcp6, tcp4, udp6, udp4. Bit i is network type i
+// (tcp4, tcp6, udp4, udp6), so 0b1111 -> "t64u64", 0b0101 -> "t4u4", 0 -> ""
+// (a group's prefix is written once, before its first supported version).
+func formatNetworkMask(mask uint32) string {
+	var sb strings.Builder
+	prefixes := [2]byte{'t', 'u'} // tcp group, udp group
+	for group := range 2 {
+		wrotePrefix := false
+		for _, j := range [2]int{1, 0} { // ipv6 first, matching the probe order
+			i := group*2 + j
+			if mask&(1<<uint(i)) == 0 {
+				continue
+			}
+			if !wrotePrefix {
+				sb.WriteByte(prefixes[group])
+				wrotePrefix = true
+			}
+			if j == 1 {
+				sb.WriteByte('6')
+			} else {
+				sb.WriteByte('4')
+			}
+		}
+	}
+	return sb.String()
+}
+
+// selectedDialers reports which dialer the group picks per network type.
+func selectedDialers(dg *outbound.DialerGroup) map[string]string {
+	selected := make(map[string]string, 4)
+	for i := range 4 {
+		networkType := common.IndexToNetworkType(i)
+		if d := dg.Selected(networkType); d != nil {
+			selected[networkType.String()] = d.Name
+		}
+	}
+	return selected
 }

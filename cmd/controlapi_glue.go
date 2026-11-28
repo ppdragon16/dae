@@ -75,17 +75,12 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 		return err
 	}
 	controlAPIServer = srv
-	// Start the one-second traffic rate sampler with the API: /api/traffic's
-	// up/down numbers are rates, and the sampler is what turns the per-chunk
-	// counters into them.
-	control.StartTrafficSampler()
 	std.Infof("Control API listening on %v", addr)
 	return nil
 }
 
 // stopControlAPIServer shuts the API server down (called on exit).
 func stopControlAPIServer() {
-	control.StopTrafficSampler()
 	if controlAPIServer != nil {
 		controlAPIServer.Close()
 		controlAPIServer = nil
@@ -155,7 +150,10 @@ func restartDaemon(ctx context.Context) error {
 	} else {
 		return errors.New("no systemctl or /etc/init.d/dae found to restart the service")
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
+	// Detach from the request context: an HTTP client that disconnects early
+	// must not kill the service-manager call mid-restart, or the daemon could
+	// end up half-stopped with the start never issued.
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), name, args...)
 	// Detach from this process group so the service manager's kill of the
 	// cgroup does not take the restart command down with the daemon.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

@@ -2,10 +2,7 @@
 
 package control
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestRecordTrafficKeepsDirectionsApart(t *testing.T) {
 	before := TrafficSnapshot()
@@ -23,28 +20,22 @@ func TestRecordTrafficKeepsDirectionsApart(t *testing.T) {
 	}
 }
 
-// TestTrafficSamplerPublishesRate pins the one-second swap: bytes recorded in a
-// tick window become that window's up/down rate, and the totals keep them.
-func TestTrafficSamplerPublishesRate(t *testing.T) {
-	// Record first, then start: whatever earlier tests left in the temp
-	// counters lands in the same window, so the sample is an upper bound.
-	before := TrafficSnapshot()
+// TestTrafficTotalsAreCumulative pins the contract the dashboards rely on:
+// totals only grow, and recordTraffic ignores non-positive lengths.
+func TestTrafficTotalsAreCumulative(t *testing.T) {
+	up0, down0 := TrafficTotals()
 	recordTraffic(true, 4096)
 	recordTraffic(false, 8192)
-	StartTrafficSampler()
-	defer StopTrafficSampler()
-	StartTrafficSampler() // idempotent: a second call must not spawn a second sampler
+	recordTraffic(true, -5) // no-op
+	up1, down1 := TrafficTotals()
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		sample := TrafficSnapshot()
-		if sample.Up >= 4096 && sample.Down >= 8192 {
-			if got, want := sample.UpTotal-before.UpTotal, int64(4096); got != want {
-				t.Fatalf("up total delta = %d, want %d", got, want)
-			}
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+	if got := up1 - up0; got != 4096 {
+		t.Fatalf("up delta = %d, want 4096", got)
 	}
-	t.Fatalf("sampler never published the window: %+v", TrafficSnapshot())
+	if got := down1 - down0; got != 8192 {
+		t.Fatalf("down delta = %d, want 8192", got)
+	}
+	if snap := TrafficSnapshot(); snap.UpTotal != up1 || snap.DownTotal != down1 {
+		t.Fatalf("snapshot disagrees with totals: %+v vs %d/%d", snap, up1, down1)
+	}
 }

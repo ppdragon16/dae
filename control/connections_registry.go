@@ -4,6 +4,7 @@ package control
 
 import (
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,26 +18,69 @@ import (
 // value from struct{} to this struct costs nothing; the only per-call cost is
 // two atomic adds per relay read/write for the byte counters.
 type connectionEntry struct {
-	conn     atomic.Pointer[ConnRef] // set after dial; Close targets this
-	ID       uint64                  `json:"id"`
-	Network  string                  `json:"network"` // "tcp" (udp flows are not tracked here yet)
-	Src      string                  `json:"src"`     // client side (from the tproxy listener)
-	Dst      string                  `json:"dst"`     // dial target (domain if known, else ip:port)
-	Outbound string                  `json:"outbound"`
-	Dialer   string                  `json:"dialer,omitempty"`
-	Domain   string                  `json:"domain,omitempty"` // sniffed, when routing used it
-	Up       atomic.Int64            `json:"up"`
-	Down     atomic.Int64            `json:"down"`
-	Start    int64                   `json:"start_unix_ms"`
+	conn atomic.Pointer[ConnRef] // set after dial; Close targets this
+	// detail groups every string field the API reads. It is published through
+	// detailPtr as an immutable value: readers grab the pointer atomically and
+	// never touch the struct's string fields directly, which keeps concurrent
+	// API reads (differ snapshots, connection lists) race-free even though the
+	// accept path fills the fields after registration.
+	detailPtr atomic.Pointer[connectionDetail]
+	ID        uint64       `json:"id"`
+	Up        atomic.Int64 `json:"up"`
+	Down      atomic.Int64 `json:"down"`
+	Start     int64        `json:"start_unix_ms"`
 
 	once sync.Once
+}
+
+// connectionDetail carries the descriptive fields of one connection. It is
+// always published fully constructed (write-then-publish), so a snapshot that
+// reads it through the atomic pointer sees a consistent set.
+type connectionDetail struct {
+	Network  string `json:"network"` // "tcp" or "udp"
+	Src      string `json:"src"`     // client side (from the tproxy listener)
+	Dst      string `json:"dst"`     // dial target (domain if known, else ip:port)
+	Outbound string `json:"outbound"`
+	Dialer   string `json:"dialer,omitempty"`
+	Domain   string `json:"domain,omitempty"` // sniffed, when routing used it
+}
+
+// detail returns the published fields; never nil in practice (registered
+// entries always have at least the initial detail), with a safe fallback.
+func (e *connectionEntry) detail() *connectionDetail {
+	if d := e.detailPtr.Load(); d != nil {
+		return d
+	}
+	return &connectionDetail{Network: "tcp"}
+}
+
+// setDomain publishes the sniffed domain learned after the entry was created.
+// In the common (non-blocking-sniff) path the dial starts before the peer
+// speaks, so the entry is registered with an empty domain and the domain only
+// arrives later, during the relay -- until this existed the log line carried it
+// while the connection table did not.
+func (e *connectionEntry) setDomain(domain string) {
+	if e == nil || domain == "" {
+		return
+	}
+	prev := e.detail()
+	if prev.Domain == domain {
+		return
+	}
+	e.detailPtr.Store(&connectionDetail{
+		Network:  prev.Network,
+		Src:      prev.Src,
+		Dst:      prev.Dst,
+		Outbound: prev.Outbound,
+		Dialer:   prev.Dialer,
+		Domain:   domain,
+	})
 }
 
 // ConnRef pairs the relay-side remote connection with its dialer name, so the
 // API can close a single connection without knowing the registry internals.
 type ConnRef struct {
-	Conn        interface{ Close() error }
-	DialerNamer any
+	Conn interface{ Close() error }
 }
 
 // connectionRegistry is the process-wide connection table for the control
@@ -72,10 +116,9 @@ func connectionsSnapshot() []*connectionEntry {
 	for _, e := range connectionRegistry.byID {
 		out = append(out, e)
 	}
-	// Newest first: dashboards show recent activity on top.
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
-	}
+	// Order is map-iteration random; sort newest-first so dashboards show
+	// recent activity on top (and get a stable order between fetches).
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
 	return out
 }
 
@@ -117,21 +160,31 @@ func NewConnectionDiffer() controlapi.ConnectionDiffer {
 // Snapshot returns every live connection and seeds the delta baseline, so the
 // first delta after a snapshot never repeats rows the client already has.
 func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
-	entries := connectionsSnapshot()
+	out := connectionEntries(connectionsSnapshot())
+	// Seed the baseline from the exported rows, so the counters are read once.
+	for _, e := range out {
+		d.prev[e.ID] = [2]int64{e.Up, e.Down}
+	}
+	return out
+}
+
+// connectionEntries converts registry entries to the API's row shape. Both the
+// plain listing and the streaming snapshot go through it, so the two paths
+// cannot drift apart.
+func connectionEntries(entries []*connectionEntry) []controlapi.ConnectionEntry {
 	out := make([]controlapi.ConnectionEntry, 0, len(entries))
 	for _, e := range entries {
-		up, down := e.Up.Load(), e.Down.Load()
-		d.prev[e.ID] = [2]int64{up, down}
+		d := e.detail()
 		out = append(out, controlapi.ConnectionEntry{
 			ID:       e.ID,
-			Network:  e.Network,
-			Src:      e.Src,
-			Dst:      e.Dst,
-			Outbound: e.Outbound,
-			Dialer:   e.Dialer,
-			Domain:   e.Domain,
-			Up:       up,
-			Down:     down,
+			Network:  d.Network,
+			Src:      d.Src,
+			Dst:      d.Dst,
+			Outbound: d.Outbound,
+			Dialer:   d.Dialer,
+			Domain:   d.Domain,
+			Up:       e.Up.Load(),
+			Down:     e.Down.Load(),
 			Start:    e.Start,
 		})
 	}
@@ -167,7 +220,19 @@ func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, removed [
 // that matched but could not be closed yet (accepted but not dialled, so there
 // is nothing to close) is reported as failed rather than silently skipped.
 func closeConnections(filter controlapi.ConnectionCloseFilter) (closed, failed int) {
+	var ids map[uint64]struct{}
+	if len(filter.IDs) > 0 {
+		ids = make(map[uint64]struct{}, len(filter.IDs))
+		for _, id := range filter.IDs {
+			ids[id] = struct{}{}
+		}
+	}
 	for _, e := range connectionsSnapshot() {
+		if ids != nil {
+			if _, ok := ids[e.ID]; !ok {
+				continue
+			}
+		}
 		if !filterMatches(filter, e) {
 			continue
 		}
@@ -186,13 +251,14 @@ func filterMatches(filter controlapi.ConnectionCloseFilter, e *connectionEntry) 
 	if filter.All {
 		return true
 	}
-	if filter.Network != "" && !strings.EqualFold(filter.Network, e.Network) {
+	d := e.detail()
+	if filter.Network != "" && !strings.EqualFold(filter.Network, d.Network) {
 		return false
 	}
-	if filter.Outbound != "" && filter.Outbound != e.Outbound {
+	if filter.Outbound != "" && filter.Outbound != d.Outbound {
 		return false
 	}
-	if filter.Src != "" && !srcMatches(e.Src, filter.Src) {
+	if filter.Src != "" && !srcMatches(d.Src, filter.Src) {
 		return false
 	}
 	return true

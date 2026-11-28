@@ -1,10 +1,13 @@
 package common
 
 import (
+	"fmt"
 	"hash/maphash"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -184,8 +187,14 @@ func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
 
 func (s *Series) Set(val int64) { s.value.Store(val) }
 func (s *Series) Add(val int64) { s.value.Add(val) }
-func (s *Series) Inc()          { s.value.Add(1) }
-func (s *Series) Dec()          { s.value.Add(-1) }
+
+// Load reports the series' current value. The control API reads the runtime
+// gauges (heap/stack) through it instead of calling runtime.ReadMemStats per
+// request: those gauges are refreshed by the daemon's 10s sampler, and
+// ReadMemStats stops the world.
+func (s *Series) Load() int64 { return s.value.Load() }
+func (s *Series) Inc()        { s.value.Add(1) }
+func (s *Series) Dec()        { s.value.Add(-1) }
 
 // --- 流式输出：彻底解决 Gather 时的内存积压 ---
 
@@ -273,6 +282,13 @@ var Metrics = struct {
 	BufferPoolDemoted   *Gauge
 	BufferPoolOccupancy *Gauge
 	BufferPoolMax       *Gauge
+	// Process-level gauges reported alongside the runtime ones so a dashboard
+	// can render memory and traffic totals from a single /api/metrics fetch.
+	RssKb            *Gauge
+	MemLimit         *Gauge
+	BufferRetained   *Gauge
+	TrafficUpBytes   *Gauge
+	TrafficDownBytes *Gauge
 	// Datapath event pipeline: exact (never throttled) failure counts per
 	// event type and site, the last error code seen, and how full the routing
 	// tuple map is. See control/datapath_events.go.
@@ -308,7 +324,33 @@ func InitMetrics() {
 	Metrics.BufferPoolDemoted = NewGauge("dae_buffer_pool_demoted", "class")
 	Metrics.BufferPoolOccupancy = NewGauge("dae_buffer_pool_occupancy", "class")
 	Metrics.BufferPoolMax = NewGauge("dae_buffer_pool_max", "class")
+	Metrics.RssKb = NewGauge("dae_rss_kb")
+	Metrics.MemLimit = NewGauge("dae_mem_limit_bytes")
+	Metrics.BufferRetained = NewGauge("dae_buffer_retained_bytes")
+	Metrics.TrafficUpBytes = NewGauge("dae_traffic_up_bytes")
+	Metrics.TrafficDownBytes = NewGauge("dae_traffic_down_bytes")
 	Metrics.DatapathEvents = NewGauge("dae_datapath_events_total", "event", "site")
 	Metrics.DatapathEventLastErrno = NewGauge("dae_datapath_event_last_errno", "event", "site")
 	Metrics.RoutingTuplesEntries = NewGauge("dae_routing_tuples_entries")
+}
+
+// ReadRSSKb reports the process' resident set size in KB, read from
+// /proc/self/status. One small file read costs far less than runtime.ReadMemStats
+// and yields the number operators compare against a memory budget.
+func ReadRSSKb() (int64, error) {
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "VmRSS:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			break
+		}
+		return strconv.ParseInt(fields[1], 10, 64)
+	}
+	return 0, fmt.Errorf("VmRSS not found in /proc/self/status")
 }

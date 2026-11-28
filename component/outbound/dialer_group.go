@@ -184,6 +184,43 @@ func (g *DialerGroup) GetPriority(d *dialer.Dialer, latency time.Duration) int {
 	return anno.Priority
 }
 
+// Selected returns the dialer currently chosen for networkType, or nil. Unlike
+// Select it never reports unavailability, so read-only callers (the control
+// API) can ask without side effects on the dialer's state.
+func (g *DialerGroup) Selected(networkType *common.NetworkType) *dialer.Dialer {
+	if g.selector == nil {
+		return nil
+	}
+	return g.selector.Select(networkType)
+}
+
+// CurrentLatency returns the latency the selector sorts d by under the group's
+// selection policy, without the add_latency annotation. Zero means no sample
+// has been taken yet.
+func (g *DialerGroup) CurrentLatency(d *dialer.Dialer) time.Duration {
+	switch g.GetSelectionPolicy() {
+	case consts.DialerSelectionPolicy_MinLastLatency:
+		lat, _ := d.Latencies10[g].LastLatency()
+		return lat
+	case consts.DialerSelectionPolicy_MinAverage10Latencies:
+		lat, _ := d.Latencies10[g].AvgLatency()
+		return lat
+	case consts.DialerSelectionPolicy_MinMovingAverageLatencies:
+		return d.MovingAverage[g]
+	default:
+		return 0
+	}
+}
+
+// CurrentPriority returns the priority sorting actually applies to d right now.
+// Conditional priorities depend on the observed latency, so the annotation's
+// fixed Priority is not the effective one; callers that display "the priority"
+// want this.
+func (g *DialerGroup) CurrentPriority(d *dialer.Dialer) int {
+	latency := g.CurrentLatency(d) + g.GetAnnotation(d).AddLatency
+	return g.GetPriority(d, latency)
+}
+
 func (g *DialerGroup) GetSelectionPolicy() (policy consts.DialerSelectionPolicy) {
 	return g.selectionPolicy.Policy
 }

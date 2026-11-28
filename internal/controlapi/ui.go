@@ -51,8 +51,8 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 			}
 		}
 		// A directory serves its index.html when there is one, and falls back
-		// to FileServer's listing otherwise: the deskcal layout has no
-		// index.html, and hard-coding one would 404 the root page.
+		// to FileServer's listing otherwise: a layout without an index.html
+		// would 404 on the root page if the name were hard-coded.
 		if st, err := os.Stat(full); err == nil && st.IsDir() {
 			if _, err := os.Stat(filepath.Join(full, "index.html")); err != nil {
 				http.ServeFile(w, r, full) // FileServer's directory listing

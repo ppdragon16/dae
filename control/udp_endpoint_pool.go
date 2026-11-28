@@ -44,6 +44,10 @@ type UdpEndpoint struct {
 	counterTraffic *common.Series
 	sniffedDomain  string
 	receivedReply  bool
+
+	// connEntry is this endpoint's row in the control API connection table,
+	// so a UDP flow shows up (and can be closed) next to the TCP ones.
+	connEntry *connectionEntry
 }
 
 type ReadPacketFunc func(buf []byte) (int, netip.AddrPort, error)
@@ -109,6 +113,9 @@ func (ue *UdpEndpoint) run() {
 		}
 		ue.counterTraffic.Add(int64(n))
 		recordTraffic(false, int64(n))
+		if ue.connEntry != nil {
+			ue.connEntry.Down.Add(int64(n))
+		}
 		atomic.AddInt64(&ue.trafficSinceLastCheck, int64(n))
 		// Only print routing for new connection to avoid the log exploded (Quic and BT).
 		if !ue.receivedReply {
@@ -165,6 +172,9 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 	}
 	ue.counterTraffic.Add(int64(n))
 	recordTraffic(true, int64(n))
+	if ue.connEntry != nil {
+		ue.connEntry.Up.Add(int64(n))
+	}
 	return n, err
 }
 

@@ -152,11 +152,13 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	var connEntry *connectionEntry
 	if !istcpdns {
 		connEntry = &connectionEntry{
+			Start: time.Now().UnixMilli(),
+		}
+		connEntry.detailPtr.Store(&connectionDetail{
 			Network: "tcp",
 			Src:     src.String(),
 			Dst:     dst.String(),
-			Start:   time.Now().UnixMilli(),
-		}
+		})
 		connEntry.ID = registerConnection(connEntry)
 		defer unregisterConnection(connEntry.ID)
 	}
@@ -259,6 +261,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			snap := *routingResult
 			w := sniffing.NewWatchOnlyConnSniffer(lConn, sniffingTimeout, func(domain string) {
 				LogDial(src, dst, domain, dialOption, networkType, &snap)
+				// The connection table learned nothing about the domain on this
+				// path: the entry was registered at accept time and the dial
+				// started before the peer spoke. Publish it now so the table
+				// matches what the log line reports.
+				connEntry.setDomain(domain)
 			})
 			lConnRelay = w
 			watchOnly = true
@@ -275,10 +282,18 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		networkType.String(),
 	}
 	if connEntry != nil {
-		connEntry.Outbound = dialOption.Outbound.Name
-		connEntry.Dialer = dialOption.Dialer.Name
-		connEntry.Dst = dialOption.DialTarget
-		connEntry.Domain = sniffedDomain
+		// Routing resolved: publish the enriched detail as a fresh immutable
+		// value. Concurrent snapshots keep reading the accept-time fields
+		// until this store, then flip to the complete set -- no torn strings.
+		prev := connEntry.detail()
+		connEntry.detailPtr.Store(&connectionDetail{
+			Network:  prev.Network,
+			Src:      prev.Src,
+			Dst:      dialOption.DialTarget,
+			Outbound: dialOption.Outbound.Name,
+			Dialer:   dialOption.Dialer.Name,
+			Domain:   sniffedDomain,
+		})
 	}
 
 	// Dial
@@ -330,6 +345,12 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// blocking Write(lConn); rConn close alone can't reach it.
 	dialOption.Dialer.RegisterConn(lConnRelay, rConn)
 	defer dialOption.Dialer.UnregisterConn(rConn)
+	// Make the registry entry closable: from here on, DELETE /api/connections/
+	// {id} targets rConn. Storing before the not-alive bail-out below keeps
+	// "connection exists but nothing to close" window as short as possible.
+	if connEntry != nil {
+		connEntry.conn.Store(&ConnRef{Conn: rConn})
+	}
 
 	// Defensive: if the dialer flipped to not-alive between Select() and
 	// RegisterConn, don't leave a "zombie" conn in the registry that would
@@ -358,6 +379,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	activeConnectionsCounter.Inc()
 	defer activeConnectionsCounter.Dec()
 
+	// 记录基础回调（trafficLogger 可能没有），最后统一叠加 registry 计数。
 	var onTraffic func(dir string, n int64)
 	if c.trafficLogger != nil {
 		srcStr := src.Addr().String()
@@ -365,19 +387,13 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		onTraffic = func(dir string, n int64) {
 			c.trafficLogger.Log(srcStr, dstStr, dir, n)
 		}
-	} else if connEntry != nil {
-		onTraffic = func(dir string, n int64) {
-			if dir == "up" {
-				connEntry.Up.Add(n)
-			} else {
-				connEntry.Down.Add(n)
-			}
-		}
 	}
-	if connEntry != nil && c.trafficLogger != nil {
+	if connEntry != nil {
 		base := onTraffic
 		onTraffic = func(dir string, n int64) {
-			base(dir, n)
+			if base != nil {
+				base(dir, n)
+			}
 			if dir == "up" {
 				connEntry.Up.Add(n)
 			} else {

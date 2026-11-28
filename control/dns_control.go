@@ -1242,6 +1242,11 @@ func (c *DnsController) updateLookupCache(qname string, domainBitmap []uint32, i
 	if len(ips) == 0 {
 		return nil
 	}
+	if c.coreIpDomainCache == nil {
+		// The controller is being torn down (update-dns swapped it out); caching
+		// into a dead controller is pointless and must not panic a live request.
+		return nil
+	}
 	lookupTTL := max(ttl, c.minSniffingTtl)
 	// Avoid caching bytes from pool.
 	var bitmapToCache *[32]uint32
@@ -1692,14 +1697,22 @@ func (c *DnsController) ReplayDomainBitmaps(matchBitmap func(fqdn string, bitmap
 // TransferDomainState moves all domain cache entries from c to dst so
 // that the BPF domain maps stay in sync with the surviving controller.
 // Called from UpdateDns() before the old DnsController is closed.
+//
+// The source cache is closed (its time wheel stops) but deliberately NOT set to
+// nil: in-flight DNS requests still hold this controller and call
+// updateLookupCache, which would dereference nil and panic. A closed cache keeps
+// serving Get/SaveWithTTL fine, and the whole controller is dropped shortly
+// after, so nothing leaks that the GC would not reclaim anyway.
 func (c *DnsController) TransferDomainState(dst *DnsController) {
+	if c.coreIpDomainCache == nil {
+		return
+	}
 	// Transfer all coreIpDomainCache entries.
 	c.coreIpDomainCache.Range(func(key HashKey, v coreIpDomainCacheValue, ttl time.Duration) bool {
 		dst.coreIpDomainCache.SaveWithTTL(key, v, ttl)
 		return true
 	})
 	c.coreIpDomainCache.Close()
-	c.coreIpDomainCache = nil
 }
 
 func (c *DnsController) Close() error {

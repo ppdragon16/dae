@@ -170,6 +170,22 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	ue.counterTraffic = common.Metrics.TrafficBytes.With4(labels)
 	ue.sniffedDomain = sniffingResult.domain
 
+	// Expose the flow in the control API's connection table (same row type as
+	// TCP, so listing, filtering and closing work uniformly). The endpoint is
+	// closable through the registry because UdpEndpoint.Close satisfies the
+	// ConnRef interface.
+	ue.connEntry = &connectionEntry{Start: time.Now().UnixMilli()}
+	ue.connEntry.detailPtr.Store(&connectionDetail{
+		Network:  "udp",
+		Src:      ueKey.Src.String(),
+		Dst:      dialOption.DialTarget,
+		Outbound: dialOption.Outbound.Name,
+		Dialer:   dialOption.Dialer.Name,
+		Domain:   sniffingResult.domain,
+	})
+	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
+	ue.connEntry.ID = registerConnection(ue.connEntry)
+
 	LogDial(src, dst, ue.sniffedDomain, dialOption, networkType, routingResult)
 
 	// Track the endpoint on its dialer so an alive -> not-alive transition
@@ -181,6 +197,9 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	go func() {
 		<-ue.ctx.Done()
 		unregisterUe()
+		// Drop the API row with the endpoint, whichever path closed it: NAT
+		// timeout, pool removal, dialer abort or the connection API.
+		unregisterConnection(ue.connEntry.ID)
 	}()
 
 	// Receive UDP messages.

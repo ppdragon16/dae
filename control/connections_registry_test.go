@@ -3,19 +3,57 @@
 package control
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/internal/controlapi"
 )
+
+// connectionsSnapshotOf runs the production reader over one entry without
+// touching the global registry (which other tests in this package mutate).
+func connectionsSnapshotOf(e *connectionEntry) []controlapi.ConnectionEntry {
+	return connectionEntries([]*connectionEntry{e})
+}
+
+// TestConnectionsSnapshotIsNewestFirst pins the ordering the dashboard relies
+// on: the registry is a map, so without an explicit sort the row order was
+// random and the previous "reverse" was a no-op.
+func TestConnectionsSnapshotIsNewestFirst(t *testing.T) {
+	var entries []*connectionEntry
+	for i := 0; i < 5; i++ {
+		e := &connectionEntry{Start: time.Now().UnixMilli()}
+		e.detailPtr.Store(&connectionDetail{Network: "tcp", Src: fmt.Sprintf("10.0.0.%d:1", i)})
+		e.ID = registerConnection(e)
+		entries = append(entries, e)
+		defer unregisterConnection(e.ID)
+	}
+
+	got := connectionEntries(connectionsSnapshot())
+	if len(got) < len(entries) {
+		t.Fatalf("snapshot returned %d rows, want >= %d", len(got), len(entries))
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i-1].ID < got[i].ID {
+			t.Fatalf("row %d (id %d) precedes id %d: not newest-first", i-1, got[i-1].ID, got[i].ID)
+		}
+	}
+}
 
 // TestConnectionDifferReportsOnlyChanges pins the contract the dashboard relies
 // on: the snapshot seeds the baseline, an unchanged tick is empty (so the line
 // is a heartbeat), only moved counters are re-sent, and a vanished id is
 // reported once.
 func TestConnectionDifferReportsOnlyChanges(t *testing.T) {
-	entry := &connectionEntry{Network: "tcp", Src: "192.168.1.10:1234", Dst: "example.com:443"}
+	entry := &connectionEntry{Start: time.Now().UnixMilli()}
+	entry.detailPtr.Store(&connectionDetail{Network: "tcp", Src: "192.168.1.10:1234", Dst: "example.com:443"})
 	id := registerConnection(entry)
 	differ := NewConnectionDiffer()
 
@@ -77,23 +115,27 @@ func (f *fakeCloser) Close() error {
 // connections close, a match that is not closable yet counts as failed, and the
 // other connections keep running.
 func TestCloseConnectionsFilters(t *testing.T) {
-	for _, e := range []*connectionEntry{
-		{Network: "tcp", Src: "10.1.1.1:1000", Outbound: "bulkA"},
-		{Network: "udp", Src: "10.1.1.1:1001", Outbound: "bulkA"},
-		{Network: "tcp", Src: "10.1.1.1:1002", Outbound: "bulkB"},
-		{Network: "tcp", Src: "10.1.1.1:1003", Outbound: "bulkA"}, // never dialled
-	} {
+	specs := []struct{ network, src, outbound string }{
+		{"tcp", "10.1.1.1:1000", "bulkA"},
+		{"udp", "10.1.1.1:1001", "bulkA"},
+		{"tcp", "10.1.1.1:1002", "bulkB"},
+		{"tcp", "10.1.1.1:1003", "bulkA"}, // never dialled
+	}
+	for _, spec := range specs {
+		e := &connectionEntry{Start: time.Now().UnixMilli()}
+		e.detailPtr.Store(&connectionDetail{Network: spec.network, Src: spec.src, Outbound: spec.outbound})
 		registerConnection(e)
 	}
 	entries := connectionsSnapshot()
 	var target, untouched, notClosable *connectionEntry
 	for _, e := range entries {
+		d := e.detail()
 		switch {
-		case e.Outbound == "bulkA" && e.Network == "tcp" && strings.HasSuffix(e.Src, ":1000"):
+		case d.Outbound == "bulkA" && d.Network == "tcp" && strings.HasSuffix(d.Src, ":1000"):
 			target = e
-		case e.Outbound == "bulkA" && e.Network == "tcp" && strings.HasSuffix(e.Src, ":1003"):
+		case d.Outbound == "bulkA" && d.Network == "tcp" && strings.HasSuffix(d.Src, ":1003"):
 			notClosable = e
-		case e.Outbound == "bulkB", e.Network == "udp" && e.Outbound == "bulkA":
+		case d.Outbound == "bulkB", d.Network == "udp" && d.Outbound == "bulkA":
 			untouched = e
 		}
 	}
@@ -123,4 +165,164 @@ func TestCloseConnectionsFilters(t *testing.T) {
 		}
 	}
 	t.Fatal("non-matching connection was closed")
+}
+
+// TestConnectionEntryConcurrentReads pins the publish discipline the race
+// detector caught: detail fields are replaced atomically (write-then-publish),
+// so readers may loop forever over a live entry without a torn read.
+func TestConnectionEntryConcurrentReads(t *testing.T) {
+	entry := &connectionEntry{Start: time.Now().UnixMilli()}
+	entry.detailPtr.Store(&connectionDetail{Network: "tcp", Src: "10.0.0.1:1", Dst: "a.example.com:443"})
+	entry.conn.Store(&ConnRef{Conn: &fakeCloser{}})
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	// Writer: keep replacing the detail like the dial path does.
+	go func() {
+		defer close(done)
+		i := 0
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			i++
+			entry.detailPtr.Store(&connectionDetail{
+				Network:  "tcp",
+				Src:      "10.0.0.1:1",
+				Dst:      fmt.Sprintf("dst-%d.example.com:443", i),
+				Outbound: fmt.Sprintf("out-%d", i),
+				Dialer:   fmt.Sprintf("dial-%d", i),
+				Domain:   fmt.Sprintf("dom-%d.example.com", i),
+			})
+		}
+	}()
+
+	// Readers: snapshot and close-filter, exactly what the API serves.
+	deadline := time.After(300 * time.Millisecond)
+	for {
+		select {
+		case <-deadline:
+			close(stop)
+			<-done
+			return
+		default:
+		}
+		for _, e := range connectionsSnapshotOf(entry) {
+			_ = e.Domain + e.Outbound + e.Dialer
+			closeConnections(controlapi.ConnectionCloseFilter{All: true})
+		}
+	}
+}
+
+// fakePacketConn is the minimum a UdpEndpoint's Close touches.
+type fakePacketConn struct{ closed atomic.Bool }
+
+func (f *fakePacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, io.EOF }
+func (f *fakePacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	return len(b), nil
+}
+func (f *fakePacketConn) Close() error                     { f.closed.Store(true); return nil }
+func (f *fakePacketConn) LocalAddr() net.Addr              { return nil }
+func (f *fakePacketConn) SetDeadline(time.Time) error      { return nil }
+func (f *fakePacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (f *fakePacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+// TestUDPFlowIsTrackedAndClosable pins the fix for the connection table only
+// knowing TCP: a UDP endpoint registers the same row type, the network=udp
+// filter selects it, and closing it through the API tears the endpoint down
+// (context cancelled + socket closed) instead of reporting a phantom success.
+func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	pc := &fakePacketConn{}
+	common.InitMetrics()
+	ue := &UdpEndpoint{
+		conn: pc, ctx: ctx, cancel: cancel,
+		counterTraffic: common.Metrics.TrafficBytes.With4([4]string{"udpout", "sub", "dns", "udp"}),
+	}
+	ue.connEntry = &connectionEntry{Start: time.Now().UnixMilli()}
+	ue.connEntry.detailPtr.Store(&connectionDetail{
+		Network: "udp", Src: "10.7.7.7:5353", Dst: "8.8.8.8:53", Outbound: "udpout", Dialer: "dns",
+	})
+	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
+	ue.connEntry.ID = registerConnection(ue.connEntry)
+	defer unregisterConnection(ue.connEntry.ID)
+
+	if !filterMatches(controlapi.ConnectionCloseFilter{Network: "udp"}, ue.connEntry) {
+		t.Fatal("network=udp did not select a UDP row")
+	}
+	if filterMatches(controlapi.ConnectionCloseFilter{Network: "tcp"}, ue.connEntry) {
+		t.Fatal("network=tcp selected a UDP row")
+	}
+
+	// Counters flow into the row (Up from WriteTo, Down from the read loop).
+	ue.WriteTo([]byte("abc"), netip.MustParseAddrPort("8.8.8.8:53"))
+	if got := ue.connEntry.Up.Load(); got != 3 {
+		t.Fatalf("up counter = %d, want 3", got)
+	}
+
+	status, err := closeConnection(ue.connEntry.ID)
+	if err != nil || status != controlapi.CloseOK {
+		t.Fatalf("close udp: status=%v err=%v", status, err)
+	}
+	if !pc.closed.Load() {
+		t.Fatal("endpoint socket was not closed")
+	}
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("endpoint context was not cancelled")
+	}
+}
+
+// TestSetDomainPublishesLateSniff pins the fix for connection rows missing the
+// domain the log already showed: in the watch-only sniff path the entry is
+// registered before the peer speaks, so the domain has to be published later.
+func TestSetDomainPublishesLateSniff(t *testing.T) {
+	entry := &connectionEntry{Start: time.Now().UnixMilli()}
+	entry.detailPtr.Store(&connectionDetail{
+		Network: "tcp", Src: "10.0.0.1:1", Dst: "1.2.3.4:443", Outbound: "mix", Dialer: "d1",
+	})
+
+	entry.setDomain("")            // no-op: nothing sniffed yet
+	entry.setDomain("example.com") // learned during relay
+	got := entry.detail()
+	if got.Domain != "example.com" {
+		t.Fatalf("domain = %q, want example.com", got.Domain)
+	}
+	// The rest of the detail must survive the republish.
+	if got.Network != "tcp" || got.Src != "10.0.0.1:1" || got.Outbound != "mix" || got.Dialer != "d1" {
+		t.Fatalf("detail lost fields: %+v", got)
+	}
+}
+
+// TestCloseConnectionsByIDs pins that an explicit id set closes exactly those
+// connections and nothing else -- the dashboard's "close what I filtered" path.
+func TestCloseConnectionsByIDs(t *testing.T) {
+	mk := func(network string) (*connectionEntry, *fakeCloser) {
+		e := &connectionEntry{}
+		e.detailPtr.Store(&connectionDetail{Network: network, Src: "10.9.9.9:1", Dst: "x:1"})
+		closer := &fakeCloser{}
+		e.conn.Store(&ConnRef{Conn: closer})
+		registerConnection(e)
+		return e, closer
+	}
+	keep, keepCloser := mk("tcp")
+	drop, dropCloser := mk("tcp")
+	defer func() {
+		unregisterConnection(keep.ID)
+		unregisterConnection(drop.ID)
+	}()
+
+	closed, failed := closeConnections(controlapi.ConnectionCloseFilter{IDs: []uint64{drop.ID}})
+	if closed != 1 || failed != 0 {
+		t.Fatalf("closed=%d failed=%d, want 1/0", closed, failed)
+	}
+	if !dropCloser.closed.Load() {
+		t.Fatal("listed id was not closed")
+	}
+	if keepCloser.closed.Load() {
+		t.Fatal("an id outside the set was closed")
+	}
 }

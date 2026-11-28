@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +32,20 @@ type stubPlane struct {
 	closeFilter ConnectionCloseFilter
 }
 
-func (p *stubPlane) RedirectsSnapshot() map[string]string { return p.redirects }
+func (p *stubPlane) Redirects() []RedirectEntry {
+	// Deterministic order so the test asserts ordering, mirroring the real
+	// plane's config-declaration order.
+	out := make([]RedirectEntry, 0, len(p.redirects))
+	names := make([]string, 0, len(p.redirects))
+	for name := range p.redirects {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		out = append(out, RedirectEntry{Outbound: name, Redirect: p.redirects[name]})
+	}
+	return out
+}
 func (p *stubPlane) SetRedirect(from, to string) error {
 	if from == "nope" {
 		return fmt.Errorf("outbound not found: nope")
@@ -104,7 +119,7 @@ func (p *stubPlane) CloseConnections(filter ConnectionCloseFilter) (int, int) {
 }
 
 func (p *stubPlane) TrafficSnapshot() TrafficSample {
-	return TrafficSample{Up: 1024, Down: 2048, UpTotal: 1 << 20, DownTotal: 2 << 20}
+	return TrafficSample{UpTotal: 1 << 20, DownTotal: 2 << 20}
 }
 
 func (p *stubPlane) Connections() []ConnectionEntry {
@@ -149,13 +164,31 @@ func (o *stubOps) record(target string) error {
 	return o.updateErr
 }
 
+func newTestServerWithFiles(t *testing.T, token string, files Files) (*Server, *stubPlane, *stubOps) {
+	t.Helper()
+	plane := &stubPlane{
+		redirects:  map[string]string{"proxy": "sg"},
+		lookup:     map[string][]LookupResult{"1.2.3.4": {{QName: "example.com", TTL: "10s"}}},
+		static:     map[string]StaticEntry{"test.com": {A: []string{"1.2.3.4"}, TTL: 300}},
+		bufferJSON: json.RawMessage(`{"classes":[]}`),
+	}
+	ops := &stubOps{}
+	s := New(Config{Listen: "127.0.0.1:0", Token: token}, plane, ops, files)
+	return s, plane, ops
+}
+
 func newTestServer(t *testing.T, token string) (*Server, *stubPlane, *stubOps) {
 	t.Helper()
 	plane := &stubPlane{
 		redirects: map[string]string{"proxy": "sg"},
 		prios: []OutboundPriorities{{
 			Outbound: "proxy",
-			Dialers:  []DialerPriority{{Name: "n1", Priority: 5, Subtag: "lxy"}},
+			Dialers: []DialerPriority{{
+				Name: "n1", Priority: 5, Subtag: "lxy",
+				CurrentPriority: 2, AddLatencyMs: -50,
+				Networks: "t46u46", Alive: true,
+			}},
+			Selected: map[string]string{"tcp4": "n1"},
 		}},
 		lookup:     map[string][]LookupResult{"1.2.3.4": {{QName: "example.com", TTL: "10s"}}},
 		static:     map[string]StaticEntry{"test.com": {A: []string{"1.2.3.4"}, TTL: 300}},
@@ -216,6 +249,12 @@ func TestRedirects(t *testing.T) {
 	if len(entries) != 1 || entries[0]["outbound"] != "proxy" {
 		t.Fatalf("entries: %v", entries)
 	}
+	// Order is the plane's, not map iteration order: refreshing must not
+	// reshuffle the dashboard rows.
+	if _, ok := entries[0]["redirect"]; !ok {
+		t.Fatalf("target outbound must carry its redirect: %v", entries[0])
+	}
+
 	rec = do(t, s, "PUT", "/api/redirects/proxy", "k", `{"target":"us"}`)
 	if rec.Code != 200 || plane.redirects["proxy"] != "us" {
 		t.Fatalf("put: %d %v", rec.Code, plane.redirects)
@@ -241,6 +280,35 @@ func TestPriorities(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &res)
 	if res["matched"] != float64(2) {
 		t.Fatalf("matched: %v", res)
+	}
+
+	// dae_dialer.html reads the effective priority, the add_latency offset, the
+	// check latency, the supported-network mask and the per-network selection
+	// from the same payload.
+	rec = do(t, s, "GET", "/api/priorities", "k", "")
+	var groups []map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &groups)
+	if len(groups) != 1 {
+		t.Fatalf("groups: %v", groups)
+	}
+	d := groups[0]["dialers"].([]any)[0].(map[string]any)
+	for key, want := range map[string]any{
+		"priority":         float64(5), // the editable annotation value
+		"current_priority": float64(2), // what sorting applies right now
+		"add_latency_ms":   float64(-50),
+		"networks":         "t46u46",
+		"alive":            true,
+	} {
+		if d[key] != want {
+			t.Fatalf("dialer[%q] = %v, want %v", key, d[key], want)
+		}
+	}
+	if sel := groups[0]["selected"].(map[string]any); sel["tcp4"] != "n1" {
+		t.Fatalf("selected: %v", sel)
+	}
+	// Latency deliberately lives in /api/metrics only.
+	if _, ok := d["latency_ms"]; ok {
+		t.Fatalf("latency_ms must not be in the priorities payload: %v", d)
 	}
 	rec = do(t, s, "PUT", "/api/priorities/proxy", "k", `{"dialer":"","subtag":"","priority":"1"}`)
 	if rec.Code != 400 {
@@ -507,8 +575,22 @@ func TestConnectionsBulkDelete(t *testing.T) {
 		t.Fatalf("filter = %+v", f)
 	}
 
+	// ids= closes exactly the rows the dashboard is showing (a filtered view),
+	// which the free-text filter cannot express server-side.
+	rec = do(t, s, "DELETE", "/api/connections?ids=7,9,11", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("ids: %d %s", rec.Code, rec.Body.String())
+	}
+	if f := plane.closeFilter; len(f.IDs) != 3 || f.IDs[0] != 7 || f.IDs[2] != 11 {
+		t.Fatalf("ids filter = %+v", f)
+	}
+	// ids alone is a selector, so it must not need all=true.
+	if plane.closeFilter.All {
+		t.Fatalf("ids must not imply all: %+v", plane.closeFilter)
+	}
+
 	// Bad selectors are rejected instead of matching nothing silently.
-	for _, q := range []string{"?network=sctp", "?src=192.168.16.999", "?src=host:1234"} {
+	for _, q := range []string{"?network=sctp", "?src=192.168.16.999", "?src=host:1234", "?ids=1,abc,3"} {
 		if rec := do(t, s, "DELETE", "/api/connections"+q, "k", ""); rec.Code != 400 {
 			t.Fatalf("%s = %d, want 400", q, rec.Code)
 		}
@@ -516,6 +598,33 @@ func TestConnectionsBulkDelete(t *testing.T) {
 	// The single-connection route still works next to it.
 	if rec := do(t, s, "DELETE", "/api/connections/42", "k", ""); rec.Code != 200 {
 		t.Fatalf("single delete: %d", rec.Code)
+	}
+}
+
+// TestTrafficTotalsOnly pins /api/traffic's shape: cumulative totals per
+// direction, no server-computed rate (clients diff samples and divide by their
+// own elapsed time).
+func TestTrafficTotalsOnly(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+	rec := do(t, s, "GET", "/api/traffic", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("traffic: %d", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["upTotal"] != float64(1<<20) || body["downTotal"] != float64(2<<20) {
+		t.Fatalf("totals: %v", body)
+	}
+	for _, gone := range []string{"up", "down"} {
+		if _, ok := body[gone]; ok {
+			t.Fatalf("rate field %q must not be served: %v", gone, body)
+		}
+	}
+	// /api/memory merged into /api/metrics -> the route is gone.
+	if rec := do(t, s, "GET", "/api/memory", "k", ""); rec.Code != 404 {
+		t.Fatalf("/api/memory = %d, want 404", rec.Code)
 	}
 }
 
@@ -565,27 +674,15 @@ func TestConnectionsStream(t *testing.T) {
 	}
 }
 
-func TestTrafficSnapshotAndStream(t *testing.T) {
+func TestTrafficStream(t *testing.T) {
 	s, _, _ := newTestServer(t, "k")
-
-	rec := do(t, s, "GET", "/api/traffic", "k", "")
-	if rec.Code != 200 {
-		t.Fatalf("snapshot: %d", rec.Code)
-	}
-	var res map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &res)
-	// clash's field names, on purpose.
-	if res["up"] != float64(1024) || res["down"] != float64(2048) ||
-		res["upTotal"] != float64(1<<20) || res["downTotal"] != float64(2<<20) {
-		t.Fatalf("snapshot body: %v", res)
-	}
 
 	// ?stream=1 holds the connection open and writes one JSON object per line.
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	req := httptest.NewRequest("GET", "/api/traffic?stream=1", nil).WithContext(ctx)
 	req.Header.Set("Authorization", "Bearer k")
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	s.routes().ServeHTTP(rec, req)
 
 	if ct := rec.Header().Get("Content-Type"); ct != "application/x-ndjson" {
@@ -599,8 +696,11 @@ func TestTrafficSnapshotAndStream(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &sample); err != nil {
 		t.Fatalf("stream line is not JSON: %q (%v)", lines[0], err)
 	}
-	if sample["up"] != float64(1024) || sample["down"] != float64(2048) {
+	if sample["upTotal"] != float64(1<<20) || sample["downTotal"] != float64(2<<20) {
 		t.Fatalf("stream sample: %v", sample)
+	}
+	if _, ok := sample["up"]; ok {
+		t.Fatalf("stream must not carry a rate: %v", sample)
 	}
 }
 
@@ -665,6 +765,55 @@ func TestMetricsNative(t *testing.T) {
 // TestAuthCookieSession covers the cookie channel end to end: login sets an
 // HttpOnly /api-scoped cookie, the cookie authenticates /api routes, logout
 // clears it, and a bad token is refused without setting anything.
+func TestLoginRateLimit(t *testing.T) {
+	s, _, _ := newTestServer(t, "sekrit")
+	try := func() int {
+		req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"token":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "10.9.9.9:5555"
+		rec := httptest.NewRecorder()
+		s.routes().ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	codes := []int{}
+	for i := 0; i < loginBurst+2; i++ {
+		codes = append(codes, try())
+	}
+	// 前 loginBurst 次是 401（wrong token 正常应答），之后 429 限流。
+	for i, c := range codes {
+		want := 401
+		if i >= loginBurst {
+			want = 429
+		}
+		if c != want {
+			t.Fatalf("attempt %d = %d, want %d (all: %v)", i, c, want, codes)
+		}
+	}
+	// 另一个 IP 不受影响。
+	req := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"token":"wrong"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "10.9.9.8:5555"
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	if rec.Code != 401 {
+		t.Fatalf("other ip = %d, want 401", rec.Code)
+	}
+}
+
+func TestQueryIntStrictParse(t *testing.T) {
+	r := httptest.NewRequest("GET", "/x?lines=12abc&page=-5", nil)
+	if got := queryInt(r, "lines"); got != 0 {
+		t.Fatalf(`"12abc" parsed as %d, want 0`, got)
+	}
+	if got := queryInt(r, "page"); got != -5 {
+		t.Fatalf("-5 parsed as %d, want -5 (clamp handles it)", got)
+	}
+	if got := queryInt(r, "absent"); got != 0 {
+		t.Fatalf("absent = %d", got)
+	}
+}
+
 func TestAuthCookieSession(t *testing.T) {
 	s, _, _ := newTestServer(t, "sekrit")
 	doRaw := func(method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
@@ -865,5 +1014,133 @@ func TestLogEventsStreaming(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &res)
 	if res["total_matched"] != float64(25) || len(res["events"].([]any)) != 5 {
 		t.Fatalf("json page 3: %v", res)
+	}
+}
+
+// TestMetricsCarriesFreshTrafficTotals pins that /api/metrics refreshes the
+// traffic gauges at scrape time. A dashboard diffs consecutive samples once a
+// second; if the value only moved every 10s, most diffs would read zero.
+func TestMetricsCarriesFreshTrafficTotals(t *testing.T) {
+	common.InitMetrics()
+	s, _, _ := newTestServer(t, "k")
+
+	rec := do(t, s, "GET", "/api/metrics", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("metrics: %d", rec.Code)
+	}
+	body := rec.Body.String()
+	// The stub plane reports upTotal=1<<20, downTotal=2<<20.
+	if !strings.Contains(body, "dae_traffic_up_bytes 1048576") {
+		t.Fatalf("up total missing from exposition")
+	}
+	if !strings.Contains(body, "dae_traffic_down_bytes 2097152") {
+		t.Fatalf("down total missing from exposition")
+	}
+}
+
+// TestConfigFilesListsSplitLayout covers the split-config panel: the entry file
+// plus every fragment the include globs resolve to, plus loose .dae files
+// sitting in the include directory (marked as not included).
+func TestConfigFilesListsSplitLayout(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("include {\n  config.d/*.dae\n}\nglobal {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+	if err := os.MkdirAll(filepath.Join(dir, "config.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "config.d", "dns.dae"), []byte("dns {\n}\n"), 0640)
+	_ = os.WriteFile(filepath.Join(dir, "config.d", "spare.dae.txt~"), []byte("x"), 0640)
+	_ = os.WriteFile(filepath.Join(dir, "config.d", "notes.md"), []byte("x"), 0640)
+
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, nil))
+
+	rec := do(t, s, "GET", "/api/config/files", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("files: %d %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Entry string       `json:"entry"`
+		Files []ConfigFile `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Entry != cfg {
+		t.Fatalf("entry = %q, want %q", body.Entry, cfg)
+	}
+	if len(body.Files) != 2 {
+		t.Fatalf("files = %+v, want entry + dns fragment", body.Files)
+	}
+	if body.Files[0].Name != "config.dae" || body.Files[0].Kind != "entry" {
+		t.Fatalf("first entry: %+v", body.Files[0])
+	}
+	if body.Files[1].Name != "config.d/dns.dae" || body.Files[1].Kind != "include" || !body.Files[1].Included {
+		t.Fatalf("fragment: %+v", body.Files[1])
+	}
+
+	// Reading a listed fragment works; anything else is refused.
+	rec = do(t, s, "GET", "/api/config/file?name=config.d/dns.dae", "k", "")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "dns {") {
+		t.Fatalf("read fragment: %d %s", rec.Code, rec.Body.String())
+	}
+	for _, bad := range []string{"../config.dae", "/etc/passwd", "config.d/notes.md", "nope.dae"} {
+		rec = do(t, s, "GET", "/api/config/file?name="+url.QueryEscape(bad), "k", "")
+		if rec.Code != 404 {
+			t.Fatalf("read %q = %d, want 404", bad, rec.Code)
+		}
+	}
+}
+
+// TestConfigFileWriteRollsBackUnloadableFragment pins the include-save path: a
+// fragment cannot be validated alone, so the write is installed, the entry is
+// re-validated as a whole, and a failure restores the previous bytes.
+func TestConfigFileWriteRollsBackUnloadableFragment(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("include {\n  config.d/*.dae\n}\nglobal {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+	_ = os.MkdirAll(filepath.Join(dir, "config.d"), 0755)
+	frag := filepath.Join(dir, "config.d", "dns.dae")
+	_ = os.WriteFile(frag, []byte("dns {\n  upstream {\n    a: 'udp://1.1.1.1:53'\n  }\n}\n"), 0640)
+
+	// The validator rejects content containing "BAD", seeing the fragment
+	// through the entry's include glob.
+	validate := func(b []byte) error {
+		merged := string(b)
+		if fb, err := os.ReadFile(frag); err == nil {
+			merged += string(fb)
+		}
+		if strings.Contains(merged, "BAD") {
+			return fmt.Errorf("dns: unknown field")
+		}
+		return nil
+	}
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, validate))
+
+	rec := do(t, s, "PUT", "/api/config/file?name=config.d/dns.dae", "k", `{"content":"dns {\n  BAD\n}\n"}`)
+	if rec.Code != 400 {
+		t.Fatalf("bad fragment: %d %s", rec.Code, rec.Body.String())
+	}
+	got, _ := os.ReadFile(frag)
+	if strings.Contains(string(got), "BAD") {
+		t.Fatal("invalid fragment was left on disk")
+	}
+
+	rec = do(t, s, "PUT", "/api/config/file?name=config.d/dns.dae", "k", `{"content":"dns {\n  upstream {\n    b: 'udp://8.8.8.8:53'\n  }\n}\n"}`)
+	if rec.Code != 200 {
+		t.Fatalf("good fragment: %d %s", rec.Code, rec.Body.String())
+	}
+	got, _ = os.ReadFile(frag)
+	if !strings.Contains(string(got), "8.8.8.8") {
+		t.Fatalf("fragment not saved: %q", got)
+	}
+	// Mode must stay loader-friendly (no group write, nothing for others).
+	if fi, err := os.Stat(frag); err == nil {
+		if perm := fi.Mode().Perm(); perm&0037 != 0 {
+			t.Fatalf("fragment mode = %04o, dae refuses to load it", perm)
+		}
 	}
 }

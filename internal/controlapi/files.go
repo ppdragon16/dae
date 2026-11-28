@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 )
 
 // LogEvent is one log line classified for the activity dashboard.
@@ -61,12 +64,22 @@ func ValidateConfigContent(cfgFile string, content []byte, load func(path string
 	if load == nil {
 		return nil
 	}
-	tmp := cfgFile + ".api-validate.dae"
-	if err := os.WriteFile(tmp, content, 0640); err != nil {
+	// CreateTemp: a fixed name lets two concurrent PUTs validate each other's
+	// content (one write overwrites the file the other is about to load).
+	dir := filepath.Dir(cfgFile)
+	f, err := os.CreateTemp(dir, "*.dae")
+	if err != nil {
 		return fmt.Errorf("write temp config: %w", err)
 	}
-	defer os.Remove(tmp)
-	return load(tmp)
+	defer os.Remove(f.Name())
+	if _, err := f.Write(content); err != nil {
+		f.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	return load(f.Name())
 }
 
 // ReadConfig returns the raw config file.
@@ -87,8 +100,24 @@ func (f *FilesImpl) WriteConfig(content []byte) error {
 	if err == nil && len(old) > 0 {
 		_ = os.WriteFile(f.cfgPath+".bak", old, 0640)
 	}
-	tmp := f.cfgPath + ".api.tmp"
-	if err := os.WriteFile(tmp, content, 0640); err != nil {
+	// Same CreateTemp discipline as validation: a fixed .api.tmp name would
+	// let two concurrent saves race each other's bytes into the final rename.
+	tmpFile, err := os.CreateTemp(filepath.Dir(f.cfgPath), "*.api.tmp")
+	if err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(content); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := os.Chmod(tmp, 0640); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write temp file: %w", err)
 	}
 	if err := os.Rename(tmp, f.cfgPath); err != nil {
@@ -312,6 +341,10 @@ func pageWindow(filter LogFilter, total int) (int, int) {
 // the dae CLI uses (dae reload / dae update-sub / systemctl restart), so the
 // API's behaviour matches the commands exactly, including in-flight guards.
 type OpsImpl struct {
+	// opMu serializes operations: they share one progress file, so two
+	// concurrent ops would overwrite each other's codes and waitForDone could
+	// observe the other's terminal state.
+	opMu sync.Mutex
 	// ProgressPath is /var/run/dae.progress by default.
 	ProgressPath string
 	// SendFunc writes a *Send code and signals the daemon (SIGUSR1 /
@@ -329,6 +362,8 @@ type OpsImpl struct {
 
 // Reload waits until the reload finishes, mirroring `dae reload`'s loop.
 func (o *OpsImpl) Reload(ctx context.Context) error {
+	o.opMu.Lock()
+	defer o.opMu.Unlock()
 	if o.SignalReload == nil {
 		return errors.New("reload is not wired")
 	}
@@ -341,6 +376,8 @@ func (o *OpsImpl) Reload(ctx context.Context) error {
 // UpdateDns sends the update-dns signal: it rebuilds the DNS controller,
 // clearing its caches, and re-applies the dns config section.
 func (o *OpsImpl) UpdateDns(ctx context.Context) error {
+	o.opMu.Lock()
+	defer o.opMu.Unlock()
 	if o.SignalUpdateDns == nil {
 		return errors.New("update-dns is not wired")
 	}
@@ -353,6 +390,8 @@ func (o *OpsImpl) UpdateDns(ctx context.Context) error {
 // UpdateRouting sends the update-routing signal: it re-resolves the routing
 // ruleset (geoip/geosite providers) without a full reload.
 func (o *OpsImpl) UpdateRouting(ctx context.Context) error {
+	o.opMu.Lock()
+	defer o.opMu.Unlock()
 	if o.SignalUpdateRouting == nil {
 		return errors.New("update-routing is not wired")
 	}
@@ -364,6 +403,8 @@ func (o *OpsImpl) UpdateRouting(ctx context.Context) error {
 
 // UpdateSubs waits until the subscription update finishes.
 func (o *OpsImpl) UpdateSubs(ctx context.Context) error {
+	o.opMu.Lock()
+	defer o.opMu.Unlock()
 	if o.SignalUpdateSubs == nil {
 		return errors.New("update-sub is not wired")
 	}
@@ -442,4 +483,247 @@ func waitForDone(progressPath string, ctx context.Context, want opResult) error 
 		case <-time.After(poll):
 		}
 	}
+}
+
+// ConfigFile is one file the config panel can edit: the entry config plus every
+// .dae file its include globs resolve to (dae's split-config layout), and any
+// other .dae sitting in those include directories.
+type ConfigFile struct {
+	// Name is relative to the entry config's directory, slash separated, e.g.
+	// "config.dae" or "config.d/dns.dae". It is the identifier used by the API.
+	Name string `json:"name"`
+	// Kind is "entry" for the file passed to `dae run -c`, "include" for a file
+	// the entry includes, "dir" for a .dae found in an include directory that no
+	// glob currently matches.
+	Kind string `json:"kind"`
+	// Included reports whether a merge of the entry file actually loads it.
+	Included  bool  `json:"included"`
+	Size      int64 `json:"size"`
+	ModUnixMs int64 `json:"mod_unix_ms"`
+}
+
+// includePatterns returns the glob patterns the entry file's include sections
+// name. Relative patterns are resolved against the entry's directory, exactly
+// like dae's config merger does.
+func (f *FilesImpl) includePatterns() []string {
+	b, err := os.ReadFile(f.cfgPath)
+	if err != nil {
+		return nil
+	}
+	sections, err := config_parser.Parse(string(b))
+	if err != nil {
+		return nil
+	}
+	dir := filepath.Dir(f.cfgPath)
+	var out []string
+	for _, sec := range sections {
+		if sec.Name != "include" {
+			continue
+		}
+		for _, item := range sec.Items {
+			p, ok := item.Value.(*config_parser.Param)
+			if !ok || item.Type != config_parser.ItemType_Param {
+				continue
+			}
+			out = append(out, filepath.Join(dir, p.Val))
+		}
+	}
+	return out
+}
+
+// ConfigFiles lists what the panel can edit, entry first. It is the authority
+// for ReadConfigFile/WriteConfigFile: a name that is not listed is rejected, so
+// the API can never read or write an arbitrary path.
+func (f *FilesImpl) ConfigFiles() ([]ConfigFile, error) {
+	dir := filepath.Dir(f.cfgPath)
+	entryName := filepath.Base(f.cfgPath)
+
+	type state struct {
+		kind     string
+		included bool
+	}
+	seen := map[string]*state{entryName: {kind: "entry", included: true}}
+	order := []string{}
+
+	add := func(path, kind string, included bool) {
+		rel, err := filepath.Rel(dir, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return // outside the entry directory: not ours to expose
+		}
+		rel = filepath.ToSlash(rel)
+		if cur, ok := seen[rel]; ok {
+			cur.included = cur.included || included
+			return
+		}
+		seen[rel] = &state{kind: kind, included: included}
+		order = append(order, rel)
+	}
+
+	patterns := f.includePatterns()
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		matched := map[string]bool{}
+		for _, m := range matches {
+			if !strings.HasSuffix(m, ".dae") {
+				continue
+			}
+			if fi, err := os.Stat(m); err != nil || fi.IsDir() {
+				continue
+			}
+			matched[m] = true
+			add(m, "include", true)
+		}
+		// Everything else living in that pattern's directory: the operator can
+		// still open it (commented-out include, spare fragment, ...).
+		globDir := filepath.Dir(pattern)
+		entries, err := os.ReadDir(globDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".dae") {
+				continue
+			}
+			p := filepath.Join(globDir, e.Name())
+			if matched[p] {
+				continue
+			}
+			add(p, "dir", false)
+		}
+	}
+	// No include at all: still surface the conventional directories so the
+	// panel can show fragments waiting to be wired up.
+	if len(patterns) == 0 {
+		for _, name := range []string{"config.d", "conf.d"} {
+			globDir := filepath.Join(dir, name)
+			entries, err := os.ReadDir(globDir)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".dae") {
+					continue
+				}
+				add(filepath.Join(globDir, e.Name()), "dir", false)
+			}
+		}
+	}
+
+	out := make([]ConfigFile, 0, len(order)+1)
+	appendOne := func(rel string) {
+		path := filepath.Join(dir, filepath.FromSlash(rel))
+		fi, err := os.Stat(path)
+		if err != nil {
+			return
+		}
+		st := seen[rel]
+		out = append(out, ConfigFile{
+			Name:      rel,
+			Kind:      st.kind,
+			Included:  st.included,
+			Size:      fi.Size(),
+			ModUnixMs: fi.ModTime().UnixMilli(),
+		})
+	}
+	appendOne(entryName)
+	for _, rel := range order {
+		appendOne(rel)
+	}
+	return out, nil
+}
+
+// resolveConfigFile maps an API name onto a real path, refusing anything that is
+// not currently listed (which also covers traversal and absolute paths).
+func (f *FilesImpl) resolveConfigFile(name string) (string, ConfigFile, error) {
+	files, err := f.ConfigFiles()
+	if err != nil {
+		return "", ConfigFile{}, err
+	}
+	want := filepath.ToSlash(strings.TrimSpace(name))
+	for _, cf := range files {
+		if cf.Name == want {
+			return filepath.Join(filepath.Dir(f.cfgPath), filepath.FromSlash(cf.Name)), cf, nil
+		}
+	}
+	return "", ConfigFile{}, fmt.Errorf("unknown config file %q", name)
+}
+
+// ReadConfigFile returns the content of one listed config file.
+func (f *FilesImpl) ReadConfigFile(name string) ([]byte, error) {
+	path, _, err := f.resolveConfigFile(name)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+// WriteConfigFile saves one listed config file. An include file cannot be
+// validated on its own (a fragment has no global section), so the candidate is
+// installed first and the entry config is then re-validated as a whole: the
+// merger sees the new fragment and any error rolls the file back. The previous
+// content is also kept next to it as .bak.
+func (f *FilesImpl) WriteConfigFile(name string, content []byte) error {
+	path, cf, err := f.resolveConfigFile(name)
+	if err != nil {
+		return err
+	}
+	if cf.Kind == "entry" {
+		return f.WriteConfig(content) // validation + backup + atomic replace
+	}
+
+	old, readErr := os.ReadFile(path)
+	if err := f.installConfigFile(path, content); err != nil {
+		return err
+	}
+	if f.validate != nil {
+		entryContent, err := os.ReadFile(f.cfgPath)
+		if err == nil {
+			if verr := f.validate(entryContent); verr != nil {
+				// Roll back so a bad fragment cannot break the next reload.
+				if readErr == nil {
+					_ = f.installConfigFile(path, old)
+				}
+				return fmt.Errorf("config validation failed: %w", verr)
+			}
+		}
+	}
+	if readErr == nil && len(old) > 0 {
+		_ = os.WriteFile(path+".bak", old, 0640)
+	}
+	return nil
+}
+
+// installConfigFile atomically replaces path, keeping the permission bits the
+// daemon's loader requires (not group-writable, not readable by others).
+func (f *FilesImpl) installConfigFile(path string, content []byte) error {
+	mode := os.FileMode(0640)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), "*.api.tmp")
+	if err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(content); err != nil {
+		tmpFile.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace config file: %w", err)
+	}
+	return nil
 }

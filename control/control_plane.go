@@ -929,6 +929,34 @@ func (c *ControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// publishProcessGauges refreshes the slow-moving process gauges (heap, stack,
+// RSS, memory limit, retained buffer bytes). Called by the 10s sampler. Traffic
+// totals are excluded on purpose -- see handleMetrics.
+func (c *ControlPlane) publishProcessGauges() {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	common.Metrics.StackInuse.With0().Set(int64(ms.StackInuse) / 1024)
+	common.Metrics.HeapInuse.With0().Set(int64(ms.HeapInuse) / 1024)
+	common.Metrics.HeapIdle.With0().Set(int64(ms.HeapIdle) / 1024)
+	common.Metrics.HeapReleased.With0().Set(int64(ms.HeapReleased) / 1024)
+	if rss, err := common.ReadRSSKb(); err == nil {
+		common.Metrics.RssKb.With0().Set(rss)
+	}
+	common.Metrics.MemLimit.With0().Set(debug.SetMemoryLimit(-1))
+
+	var stats pool.StatsSnapshot
+	pool.PoolStats(&stats)
+	var retained int64
+	for i, s := range stats {
+		retained += int64(s.Occupancy) << uint(i)
+	}
+	common.Metrics.BufferRetained.With0().Set(retained)
+
+	// Traffic totals are deliberately NOT published here: /api/metrics refreshes
+	// them at scrape time, because a 1s dashboard poll diffs consecutive samples
+	// and a value frozen for this 10s interval would read zero most of the time.
+}
+
 // formatClassSize renders a power-of-two class size compactly (e.g. "4K", "64K").
 func formatClassSize(size int) string {
 	if size < 1<<10 {
@@ -1349,19 +1377,19 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 
 	sentReady = true
 	readyChan <- true
-	// Reports memory usage every 10 seconds.
+	// Reports process gauges every 10 seconds: runtime heap/stack, RSS, the Go
+	// soft memory limit, the bytes still held by the buffer pools, and the
+	// traffic totals. Publishing them here (instead of per request) keeps
+	// /api/metrics a single cheap fetch for dashboards: ReadMemStats stops the
+	// world, and the traffic totals are just two atomic loads.
+	common.Metrics.MemLimit.With0().Set(debug.SetMemoryLimit(-1))
 	tickerMem := time.NewTicker(10 * time.Second)
 	go func() {
 		defer tickerMem.Stop()
 		for {
 			select {
 			case <-tickerMem.C:
-				var ms runtime.MemStats
-				runtime.ReadMemStats(&ms)
-				common.Metrics.StackInuse.With0().Set(int64(ms.StackInuse) / 1024)
-				common.Metrics.HeapInuse.With0().Set(int64(ms.HeapInuse) / 1024)
-				common.Metrics.HeapIdle.With0().Set(int64(ms.HeapIdle) / 1024)
-				common.Metrics.HeapReleased.With0().Set(int64(ms.HeapReleased) / 1024)
+				c.publishProcessGauges()
 			case <-c.ctx.Done():
 				return
 			}

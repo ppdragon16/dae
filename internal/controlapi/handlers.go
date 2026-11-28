@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
-
-	"github.com/daeuniverse/dae/common"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/daeuniverse/dae/common"
 )
 
 // register wires every route onto the mux. Grouped by dashboard page they
@@ -24,6 +24,10 @@ func (s *Server) register(mux *http.ServeMux) {
 	// Config & lifecycle (dae_conf.html)
 	mux.HandleFunc("GET /api/config/raw", s.guardFiles(s.handleConfigGet))
 	mux.HandleFunc("PUT /api/config/raw", s.guardFiles(s.handleConfigPut))
+	// Split-config: one editable file at a time (entry + include fragments).
+	mux.HandleFunc("GET /api/config/files", s.guardFiles(s.handleConfigFiles))
+	mux.HandleFunc("GET /api/config/file", s.guardFiles(s.handleConfigFileGet))
+	mux.HandleFunc("PUT /api/config/file", s.guardFiles(s.handleConfigFilePut))
 	mux.HandleFunc("POST /api/config/reload", s.guardOps(s.handleReload))
 	// One endpoint per dae update target: `dae update sub|dns|routing`.
 	mux.HandleFunc("POST /api/config/update/{target}", s.guardOps(s.handleConfigUpdate))
@@ -115,6 +119,62 @@ func (s *Server) handleConfigGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": s.files.ConfigPath(), "content": string(raw)})
 }
 
+// handleConfigFiles lists the entry config and the split-config fragments the
+// panel can edit (dae's separate-config layout).
+func (s *Server) handleConfigFiles(w http.ResponseWriter, r *http.Request) {
+	files, err := s.files.ConfigFiles()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
+		return
+	}
+	if files == nil {
+		files = []ConfigFile{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entry": s.files.ConfigPath(),
+		"files": files,
+	})
+}
+
+// configFileName pulls the ?name= selector of the per-file endpoints.
+func configFileName(r *http.Request) string {
+	return strings.TrimSpace(r.URL.Query().Get("name"))
+}
+
+func (s *Server) handleConfigFileGet(w http.ResponseWriter, r *http.Request) {
+	name := configFileName(r)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "name is required")
+		return
+	}
+	content, err := s.files.ReadConfigFile(name)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "content": string(content)})
+}
+
+func (s *Server) handleConfigFilePut(w http.ResponseWriter, r *http.Request) {
+	name := configFileName(r)
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "name is required")
+		return
+	}
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := readJSONBody(r, &body, 4<<20); err != nil {
+		errAdapter(http.StatusBadRequest)(w, err)
+		return
+	}
+	if err := s.files.WriteConfigFile(name, []byte(body.Content)); err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "status": "saved"})
+}
+
 func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Content string `json:"content"`
@@ -181,14 +241,11 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 // ---- redirects ----
 
 func (s *Server) handleRedirectsGet(w http.ResponseWriter, r *http.Request) {
-	snap := s.plane.RedirectsSnapshot()
-	type entry struct {
-		Outbound string `json:"outbound"`
-		Redirect string `json:"redirect,omitempty"`
-	}
-	out := make([]entry, 0, len(snap))
-	for from, to := range snap {
-		out = append(out, entry{Outbound: from, Redirect: to})
+	// Already ordered by the plane (config declaration order); writing it
+	// directly keeps the dashboard's row order stable across refreshes.
+	out := s.plane.Redirects()
+	if out == nil {
+		out = []RedirectEntry{}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -245,7 +302,11 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 // ---- logs ----
 
 func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
-	lines := clampInt(queryInt(r, "lines"), 20, 10000, 200)
+	// The raw view (dae_log_raw.html) deliberately pulls the whole file, so the
+	// ceiling is high enough to cover a multi-MB rotated log rather than a
+	// page-sized tail. It is still bounded: an unbounded value would let one
+	// request read an arbitrarily large file.
+	lines := clampInt(queryInt(r, "lines"), 20, 200000, 200)
 	// Streamed as text/plain with constant memory (no JSON escaping of the
 	// whole tail); dae.py's api_log_lines reads the body as text.
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -349,14 +410,32 @@ func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
 
 // handleMetrics serves the Prometheus exposition natively on the API: no
 // separate listener, no port config, token-checked like every /api route.
+//
+// The traffic totals are refreshed here, at scrape time, rather than by the
+// daemon's 10s sampler: a dashboard that polls once a second diffs consecutive
+// samples to get a rate, and a value frozen for ten seconds makes nine of those
+// diffs read zero. Two atomic loads plus two gauge stores per scrape is nothing
+// next to formatting the exposition.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if s.plane != nil {
+		sample := s.plane.TrafficSnapshot()
+		setGauge(common.Metrics.TrafficUpBytes, sample.UpTotal)
+		setGauge(common.Metrics.TrafficDownBytes, sample.DownTotal)
+	}
 	common.MetricsHandler(w, r)
 }
 
-// handleTraffic serves clash-shaped traffic numbers. Without ?stream it
-// returns one sample; with ?stream=1 it holds the connection open and writes
-// one JSON object per second (NDJSON), which is what clash's /traffic does with
-// chunked HTTP.
+// setGauge tolerates an uninitialized registry (a bare test binary).
+func setGauge(g *common.Gauge, v int64) {
+	if g != nil {
+		g.With0().Set(v)
+	}
+}
+
+// handleTraffic serves the cumulative byte counters. Without ?stream it returns
+// one sample; with ?stream=1 it holds the connection open and writes one JSON
+// object per second (NDJSON), each carrying the totals -- a client diffs
+// consecutive lines to get a rate, so the server needs no rate sampler.
 func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("stream") == "" {
 		writeJSON(w, http.StatusOK, s.plane.TrafficSnapshot())
@@ -373,11 +452,7 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	writeSample := func() error {
 		sample := s.plane.TrafficSnapshot()
 		b := line[:0]
-		b = append(b, `{"up":`...)
-		b = strconv.AppendInt(b, sample.Up, 10)
-		b = append(b, `,"down":`...)
-		b = strconv.AppendInt(b, sample.Down, 10)
-		b = append(b, `,"upTotal":`...)
+		b = append(b, `{"upTotal":`...)
 		b = strconv.AppendInt(b, sample.UpTotal, 10)
 		b = append(b, `,"downTotal":`...)
 		b = strconv.AppendInt(b, sample.DownTotal, 10)
@@ -509,9 +584,33 @@ func (s *Server) handleConnectionsDelete(w http.ResponseWriter, r *http.Request)
 		Outbound: q.Get("outbound"),
 		Src:      strings.TrimSpace(q.Get("src")),
 	}
+	if raw := strings.TrimSpace(q.Get("ids")); raw != "" {
+		// Comma-separated ids, capped so one request cannot enumerate a huge
+		// table: the dashboard sends what its filtered view contains.
+		const maxIDs = 4096
+		parts := strings.Split(raw, ",")
+		if len(parts) > maxIDs {
+			writeErr(w, http.StatusBadRequest, "bad_request",
+				fmt.Sprintf("too many ids (max %d)", maxIDs))
+			return
+		}
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			id, err := strconv.ParseUint(part, 10, 64)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "bad_request",
+					fmt.Sprintf("ids must be comma-separated numbers, got %q", part))
+				return
+			}
+			filter.IDs = append(filter.IDs, id)
+		}
+	}
 	if filter.Empty() {
 		writeErr(w, http.StatusBadRequest, "bad_request",
-			"refusing to close every connection: pass all=true, or at least one of network=, outbound=, src=")
+			"refusing to close every connection: pass all=true, or at least one of ids=, network=, outbound=, src=")
 		return
 	}
 	if filter.Network != "" && filter.Network != "tcp" && filter.Network != "udp" {
@@ -566,8 +665,11 @@ func queryInt(r *http.Request, key string) int {
 	if v == "" {
 		return 0
 	}
-	var n int
-	_, _ = fmt.Sscanf(v, "%d", &n)
+	// Strict parse: "12abc" is garbage, not 12 (Sscanf happily took a prefix).
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0
+	}
 	return n
 }
 
@@ -583,5 +685,3 @@ func clampInt(v, min, max, def int) int {
 	}
 	return v
 }
-
-var _ = json.Marshal // keep json import for RawMessage types
