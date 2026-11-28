@@ -100,6 +100,10 @@ type ControlPlane struct {
 	udpTaskPool *UdpTaskPool[AddrPortPair, emitParam]
 
 	bpfMapJanitor bpfMapJanitor
+	// closeOnce/closeErr make Close idempotent; a plane can be closed by a
+	// reload and again by the deferred shutdown path.
+	closeOnce sync.Once
+	closeErr  error
 
 	// Subscription update support.
 	cfgFile                        string
@@ -2219,7 +2223,18 @@ func (c *ControlPlane) AbortConnections() (err error) {
 	return errors.Join(errs...)
 }
 
+// Close tears the planedown. It is idempotent: a plane is closed either by a
+// reload (the old plane) or by process shutdown (the current one), and calling
+// it twice used to panic inside the BPF map janitor's Stop (close of a closed
+// channel) while also re-running every defer func.
 func (c *ControlPlane) Close() (err error) {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.close()
+	})
+	return c.closeErr
+}
+
+func (c *ControlPlane) close() (err error) {
 	c.dnsRouteCache.Close()
 	c.dnsRoutingResultCache.Close()
 

@@ -180,7 +180,10 @@ func Run(conf *config.Config, externGeoDataDirs []string) {
 		}
 	}()
 
-	defer exit(c)
+	// Closure, not `defer exit(c)`: a reload swaps c, and the startup plane has
+	// already been closed by that reload. Capturing c at defer time made the
+	// shutdown close a dead plane a second time.
+	defer func() { exit(c) }()
 
 	reloadingErr := error(nil)
 	isSuspend := false
@@ -270,10 +273,16 @@ loop:
 					// Load last config back.
 					newC, err = newControlPlane(obj, conf, externGeoDataDirs)
 					if err != nil {
-						sdnotify.Stopping()
-						obj.Close()
-						c.Close()
-						std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to roll back configuration"))
+						// Both the reload and the rollback failed: keep the
+						// running plane untouched (it still owns the datapath)
+						// instead of swapping in a nil plane and closing it here,
+						// which the oldC.Close() below would close twice.
+						// EjectBpf only detached the close-defer, so hand the BPF
+						// state back or the plane would never close it.
+						c.InjectBpf(obj)
+						std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to roll back configuration; keeping the running control plane"))
+						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
+						continue
 					}
 					newConf = conf
 					std.Errorln("[Reload] Last reload failed; rolled back configuration")

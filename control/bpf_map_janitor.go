@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -111,6 +112,7 @@ type bpfMapJanitor struct {
 	pressureLogAt atomic.Int64
 	// pressureSweepAt is when the last urgent sweep started.
 	pressureSweepAt      atomic.Int64
+	stopOnce             sync.Once
 	cookiePidScratch     janitorScratch[uint64, bpfPidPname]
 	redirectScratch      janitorScratch[bpfRedirectTuple, bpfRedirectEntry]
 	routingTuplesScratch janitorScratch[bpfTuplesKey, bpfRoutingResult]
@@ -299,7 +301,14 @@ func (j *bpfMapJanitor) Start(ctx context.Context) {
 	}()
 }
 
+// Stop ends the janitor and waits for it to finish. Idempotent: a plane can be
+// closed by both a reload and the shutdown path, and closing j.wake twice
+// panics.
 func (j *bpfMapJanitor) Stop() {
+	j.stopOnce.Do(j.stop)
+}
+
+func (j *bpfMapJanitor) stop() {
 	close(j.wake)
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
