@@ -122,6 +122,35 @@ func (f *FilesImpl) WriteConfig(content []byte) error {
 	return nil
 }
 
+// LogFileSize returns the current size of the daemon log, used by the streaming
+// tail to detect new bytes and rotation (a size smaller than the reader's offset
+// means the file was rotated or truncated).
+func (f *FilesImpl) LogFileSize() (int64, error) {
+	st, err := os.Stat(f.logPath)
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
+}
+
+// LogReadFrom reads up to max bytes of the daemon log starting at offset.
+func (f *FilesImpl) LogReadFrom(offset, max int64) ([]byte, error) {
+	file, err := os.Open(f.logPath)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, max)
+	n, err := io.ReadFull(file, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	return buf[:n], nil
+}
+
 // TailLogStream writes the last n lines of the log file to w as plain text
 // with constant memory: pass 1 counts lines (no per-line allocations), the
 // file is rewound, and pass 2 skips to the tail and streams the rest. The

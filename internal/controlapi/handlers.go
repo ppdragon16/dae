@@ -3,6 +3,7 @@
 package controlapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -382,7 +383,17 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 
 // ---- logs ----
 
+// handleLogRaw serves the raw log either as one tail (default) or as a live
+// stream (?stream=1): the client loads the file once, then keeps one connection
+// open and receives only the bytes appended since, one line-delimited JSON
+// message per tick. It replaces the polling loop the pages used to run -- for
+// dae_log_raw that loop re-fetched a tail window every 2s and merged it by
+// hand, and for dae_log it re-checked the event total every 5s.
 func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("stream") != "" {
+		s.streamLogRaw(w, r)
+		return
+	}
 	// The raw view (dae_log_raw.html) deliberately pulls the whole file, so the
 	// ceiling is high enough to cover a multi-MB rotated log rather than a
 	// page-sized tail. It is still bounded: an unbounded value would let one
@@ -393,6 +404,99 @@ func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = s.files.TailLogStream(w, lines)
+}
+
+// streamLogRaw follows the log file: the first message reports the byte offset
+// the stream starts at (the client loads the history itself), then every tick
+// sends the complete lines appended since. A shrink in file size means rotation,
+// so the client gets a reset marker and reloads instead of being fed the new
+// file's bytes at an offset that no longer means anything.
+func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	flush := func() {
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	offset, err := s.files.LogFileSize()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
+		return
+	}
+	enc := json.NewEncoder(w)
+	// Log lines are full of <, > and & (addresses use "<->"); the default HTML
+	// escaping would inflate every one of them by six bytes.
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]any{"type": "started", "size": offset}); err != nil {
+		return
+	}
+	flush()
+
+	interval := s.cfg.LogStreamInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	// A line longer than this is not worth buffering: drop the partial carry and
+	// resynchronise at the next newline.
+	const maxPerTick = 4 << 20
+	const maxCarry = 1 << 20
+	var carry []byte
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+		}
+
+		size, err := s.files.LogFileSize()
+		if err != nil {
+			return
+		}
+		if size < offset {
+			// Rotated or truncated: tell the client to reload, then follow the
+			// new file from its current end.
+			offset = size
+			carry = carry[:0]
+			if err := enc.Encode(map[string]any{"type": "reset"}); err != nil {
+				return
+			}
+			flush()
+			continue
+		}
+		if size == offset {
+			continue
+		}
+
+		data, err := s.files.LogReadFrom(offset, maxPerTick)
+		if err != nil {
+			return
+		}
+		offset += int64(len(data))
+		buf := append(carry, data...)
+		idx := bytes.LastIndexByte(buf, '\n')
+		if idx < 0 {
+			if len(buf) > maxCarry {
+				buf = buf[:0]
+			}
+			carry = append([]byte(nil), buf...)
+			continue
+		}
+		body := buf[:idx]
+		carry = append([]byte(nil), buf[idx+1:]...)
+		lines := strings.Split(string(body), "\n")
+		if err := enc.Encode(map[string]any{"type": "append", "lines": lines}); err != nil {
+			return
+		}
+		flush()
+	}
 }
 
 func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {

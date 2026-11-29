@@ -1419,3 +1419,102 @@ func TestStatusReportsUptime(t *testing.T) {
 		t.Fatalf("uptime_s = %d, want ~90", up)
 	}
 }
+
+// TestLogRawStreamPushesAppends pins the streaming tail: the first message
+// carries the starting offset, appended bytes arrive as complete lines, a
+// partial line waits for its newline, and a shrinking file produces a reset.
+func TestLogRawStreamPushesAppends(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	logPath := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("global {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(logPath, []byte("old line\n"), 0640)
+
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, logPath, func([]byte) error { return nil }))
+	s.cfg.LogStreamInterval = 20 * time.Millisecond
+	ts := httptest.NewServer(s.routes()) // full middleware: auth + routes
+	defer ts.Close()
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/log/raw?stream=1", nil)
+	req.Header.Set("Authorization", "Bearer k")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "ndjson") {
+		t.Fatalf("content type = %q", ct)
+	}
+
+	dec := json.NewDecoder(resp.Body)
+	var first map[string]any
+	if err := dec.Decode(&first); err != nil {
+		t.Fatalf("started: %v", err)
+	}
+	if first["type"] != "started" || first["size"].(float64) != float64(len("old line\n")) {
+		t.Fatalf("first message = %v", first)
+	}
+
+	// Append a complete line and a partial one.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("new line\npartial")
+	_ = f.Close()
+
+	msg := readStreamMessage(t, dec, 2*time.Second)
+	if msg["type"] != "append" {
+		t.Fatalf("want append, got %v", msg)
+	}
+	lines := msg["lines"].([]any)
+	if len(lines) != 1 || lines[0] != "new line" {
+		t.Fatalf("lines = %v", lines)
+	}
+
+	// Finish the partial line: it must arrive as its own line now.
+	f, _ = os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0640)
+	_, _ = f.WriteString(" line\n")
+	_ = f.Close()
+	msg = readStreamMessage(t, dec, 2*time.Second)
+	if msg["type"] != "append" {
+		t.Fatalf("want append, got %v", msg)
+	}
+	if lines := msg["lines"].([]any); len(lines) != 1 || lines[0] != "partial line" {
+		t.Fatalf("lines = %v", lines)
+	}
+
+	// Truncate (rotation): the client must be told to reload.
+	if err := os.WriteFile(logPath, []byte("x\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	msg = readStreamMessage(t, dec, 2*time.Second)
+	if msg["type"] != "reset" {
+		t.Fatalf("want reset, got %v", msg)
+	}
+}
+
+// readStreamMessage waits for the next NDJSON message with a deadline.
+func readStreamMessage(t *testing.T, dec *json.Decoder, timeout time.Duration) map[string]any {
+	t.Helper()
+	type result struct {
+		msg map[string]any
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		var m map[string]any
+		err := dec.Decode(&m)
+		ch <- result{m, err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("decode: %v", r.err)
+		}
+		return r.msg
+	case <-time.After(timeout):
+		t.Fatalf("timeout waiting for a stream message")
+		return nil
+	}
+}

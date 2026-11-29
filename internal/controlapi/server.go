@@ -180,6 +180,10 @@ type Files interface {
 	// TailLogStream writes the last lines lines as plain text with constant
 	// memory (two-pass, no intermediate joins).
 	TailLogStream(w io.Writer, lines int) error
+	// LogFileSize reports the log's current size (rotation detection).
+	LogFileSize() (int64, error)
+	// LogReadFrom returns up to max bytes of the log starting at offset.
+	LogReadFrom(offset, max int64) ([]byte, error)
 	// LogEventsCount counts the matching lines in the window without
 	// per-line allocations (used for pagination headers).
 	LogEventsCount(filter LogFilter) (int, error)
@@ -276,6 +280,9 @@ type Config struct {
 	// StartedAt is the daemon's start time, reported by /api/status so a
 	// dashboard can label a cumulative number ("since ..."). Zero omits it.
 	StartedAt time.Time
+	// LogStreamInterval is the tick of the streaming log tail (default 1s).
+	// Tests shorten it; the daemon leaves it zero.
+	LogStreamInterval time.Duration
 }
 
 // Server is the control API HTTP server.
