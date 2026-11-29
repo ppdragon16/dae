@@ -293,33 +293,24 @@ func MetricsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 var Metrics = struct {
-	ActiveConnections   *Gauge
-	CoreIpDomainBitmap  *Gauge
-	CoreBitmapCount     *Gauge
-	DnsCacheSize        *Gauge
-	CheckLatency        *Gauge
-	CheckMovingLatency  *Gauge
-	CheckSelectLatency  *Gauge
-	DialerSelectIndex   *Gauge
-	ErrorCount          *Gauge
-	TrafficBytes        *Gauge
-	StackInuse          *Gauge
-	HeapInuse           *Gauge
-	HeapIdle            *Gauge
-	HeapReleased        *Gauge
-	BufferPoolGets      *Gauge
-	BufferPoolPuts      *Gauge
-	BufferPoolRingHits  *Gauge
-	BufferPoolPoolHits  *Gauge
-	BufferPoolAllocs    *Gauge
-	BufferPoolDemoted   *Gauge
-	BufferPoolOccupancy *Gauge
-	BufferPoolMax       *Gauge
+	ActiveConnections  *Gauge
+	CoreIpDomainBitmap *Gauge
+	CoreBitmapCount    *Gauge
+	DnsCacheSize       *Gauge
+	CheckLatency       *Gauge
+	CheckMovingLatency *Gauge
+	CheckSelectLatency *Gauge
+	DialerSelectIndex  *Gauge
+	ErrorCount         *Gauge
+	TrafficBytes       *Gauge
+	StackInuse         *Gauge
+	HeapInuse          *Gauge
+	HeapIdle           *Gauge
+	HeapReleased       *Gauge
 	// Process-level gauges reported alongside the runtime ones so a dashboard
 	// can render memory and traffic totals from a single /api/metrics fetch.
 	RssKb            *Gauge
 	MemLimit         *Gauge
-	BufferRetained   *Gauge
 	TrafficUpBytes   *Gauge
 	TrafficDownBytes *Gauge
 	// Datapath event pipeline: exact (never throttled) failure counts per
@@ -349,17 +340,8 @@ func InitMetrics() {
 	Metrics.HeapInuse = NewGauge("dae_heap_inuse_kb")
 	Metrics.HeapIdle = NewGauge("dae_heap_idle_kb")
 	Metrics.HeapReleased = NewGauge("dae_heap_released_kb")
-	Metrics.BufferPoolGets = NewGauge("dae_buffer_pool_gets", "class")
-	Metrics.BufferPoolPuts = NewGauge("dae_buffer_pool_puts", "class")
-	Metrics.BufferPoolRingHits = NewGauge("dae_buffer_pool_ring_hits", "class")
-	Metrics.BufferPoolPoolHits = NewGauge("dae_buffer_pool_pool_hits", "class")
-	Metrics.BufferPoolAllocs = NewGauge("dae_buffer_pool_allocs", "class")
-	Metrics.BufferPoolDemoted = NewGauge("dae_buffer_pool_demoted", "class")
-	Metrics.BufferPoolOccupancy = NewGauge("dae_buffer_pool_occupancy", "class")
-	Metrics.BufferPoolMax = NewGauge("dae_buffer_pool_max", "class")
 	Metrics.RssKb = NewGauge("dae_rss_kb")
 	Metrics.MemLimit = NewGauge("dae_mem_limit_bytes")
-	Metrics.BufferRetained = NewGauge("dae_buffer_retained_bytes")
 	Metrics.TrafficUpBytes = NewGauge("dae_traffic_up_bytes")
 	Metrics.TrafficDownBytes = NewGauge("dae_traffic_down_bytes")
 	Metrics.DatapathEvents = NewGauge("dae_datapath_events_total", "event", "site")

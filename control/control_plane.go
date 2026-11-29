@@ -256,7 +256,6 @@ func NewControlPlane(
 	}()
 
 	common.InitMetrics()
-	startBufferPoolMetrics()
 	if os.Getenv("DAE_BUFFER_TRACK_STACK") == "1" {
 		pool.EnableTrackingStack.Store(true)
 		log.Warnln("Buffer pool stack tracking enabled (DAE_BUFFER_TRACK_STACK=1). This records a stack on every GetBuffer/PutBuffer and is for leak diagnosis only.")
@@ -677,14 +676,6 @@ func (c *ControlPlane) publishProcessGauges() {
 		common.Metrics.RssKb.With0().Set(rss)
 	}
 	common.Metrics.MemLimit.With0().Set(debug.SetMemoryLimit(-1))
-
-	var stats pool.StatsSnapshot
-	pool.PoolStats(&stats)
-	var retained int64
-	for i, s := range stats {
-		retained += int64(s.Occupancy) << uint(i)
-	}
-	common.Metrics.BufferRetained.With0().Set(retained)
 
 	// Traffic totals are deliberately NOT published here: /api/metrics refreshes
 	// them at scrape time, because a 1s dashboard poll diffs consecutive samples

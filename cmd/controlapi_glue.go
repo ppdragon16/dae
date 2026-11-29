@@ -39,7 +39,9 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	}
 	// History is process-wide (it outlives reloads) but pointless without the
 	// API to read it, so an absent api section disables both.
-	history := stopMetricsHistory()
+	// Stop any previous history sampler; its recorder only matters once the
+	// API section confirms it is wanted.
+	stopMetricsHistory()
 	if apiCfg.Listen == "" {
 		return nil
 	}
@@ -49,7 +51,7 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	if err := controlapi.ValidateUIDir(apiCfg.UIDir); err != nil {
 		return fmt.Errorf("api.ui_dir: %w", err)
 	}
-	history = startMetricsHistory(apiCfg)
+	history := startMetricsHistory(apiCfg)
 	if logFile == "" {
 		logFile = "/var/log/dae/dae.log"
 	}
