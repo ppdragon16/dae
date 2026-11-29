@@ -244,6 +244,7 @@
 
     async function savePriority(outbound, unit, inputPri, persistBox, btn) {
       const first = unit.dialers[0];
+      const originalValue = unit.set ? (unit.spec || '') : '';
       const original = btn.textContent;
       btn.disabled = true;
       btn.textContent = '...';
@@ -274,6 +275,9 @@
           alert(t('pri.saved'));
         }
       } catch (e) {
+        // 没写成功: 输入框退回保存前的值 (未设置的单元退回空白占位)
+        inputPri.value = originalValue;
+        if (inputPri._sync) inputPri._sync();
         alert('❌ ' + t('persist.conflict', {msg: e.message}));
       } finally {
         btn.disabled = false;
@@ -349,6 +353,7 @@
       btn.onclick = () => savePriority(group.outbound, unit, input, persistBox, btn);
       // 留空 = 沿用默认 (不写回配置), 此时没什么可保存
       const syncBtn = () => { btn.disabled = input.value.trim() === ''; };
+      input._sync = syncBtn;   // 保存失败回滚输入框后, 用它恢复按钮状态
       input.addEventListener('input', syncBtn);
       syncBtn();
       controls.appendChild(btn);

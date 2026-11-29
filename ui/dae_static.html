@@ -252,8 +252,8 @@
 
     // from = 该条目在配置里的当前记录（面板加载时看到的）; 服务端写回前校验，
     // 不一致就拒绝，避免覆盖别处未应用的改动。
-    async function putEntry(name, from, fields, persist, btn) {
-      const original = btn.textContent;
+    async function putEntry(name, from, original, fields, persist, btn) {
+      const btnText = btn.textContent;
       btn.disabled = true;
       btn.textContent = '...';
       try {
@@ -281,15 +281,25 @@
           alert(t('static.saved', {name: name}));
         }
       } catch (err) {
+        // 没写成功: 输入框退回保存前的记录 (新建时没有旧值, 保留用户输入)
+        if (original) restoreFields(fields, original);
         alert(t('static.saveFailed', {msg: err.message}));
       } finally {
         btn.disabled = false;
-        btn.textContent = original;
+        btn.textContent = btnText;
       }
     }
 
+    // 把输入框写回成配置里当前的记录 (保存失败时用)
+    function restoreFields(fields, entry) {
+      fields.a.value = (entry.a || []).join(', ');
+      fields.aaaa.value = (entry.aaaa || []).join(', ');
+      fields.txt.value = (entry.txt || []).join(', ');
+      fields.ttl.value = String(entry.ttl || 0);
+    }
+
     function save(name, from, aInput, aaaaInput, txtInput, ttlInput, persist, btn) {
-      return putEntry(name, from, {
+      return putEntry(name, from, from, {
         a: aInput.value, aaaa: aaaaInput.value, txt: txtInput.value, ttl: ttlInput.value
       }, persist, btn);
     }
@@ -371,7 +381,7 @@
         if (!name) { alert(t('static.needName')); nameInput.focus(); return; }
         if (!persistBox.checked) { alert(t('static.needPersist')); return; }
         // 新建条目: 期望"配置里还没有它" = 空记录
-        putEntry(name, {}, {
+        putEntry(name, {}, null, {
           a: aInput.value, aaaa: aaaaInput.value, txt: txtInput.value, ttl: ttlInput.value
         }, true, btn).then(() => {
           nameInput.value = ''; aInput.value = ''; aaaaInput.value = '';

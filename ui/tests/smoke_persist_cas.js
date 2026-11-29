@@ -19,6 +19,12 @@ function loadPanel(file, opts) {
   const alerts = [];
   const apiJSON = async (url, o) => {
     calls.push({ url, body: o && o.body ? JSON.parse(o.body) : null, method: o && o.method });
+    if (opts.conflictPriority && String(url).includes('/api/priorities/')) {
+      throw new Error('priority conflict: config says "1", request expected "9"');
+    }
+    if (opts.conflictStatic && String(url).includes('/api/static/')) {
+      throw new Error('static conflict: config says "1.1.1.1", request expected "7.7.7.7"');
+    }
     if (opts.conflict && String(url).includes('/api/redirects/')) {
       throw new Error('redirect conflict: config says "mix", request expected "v4"');
     }
@@ -53,7 +59,8 @@ function loadPanel(file, opts) {
   }
   const fn = new Function('window','document','t','I18N','apiJSON','apiText','alert','setInterval','console',
     inline + '\nreturn { updateRedirect: typeof updateRedirect !== "undefined" ? updateRedirect : null,' +
-    ' savePriority: typeof savePriority !== "undefined" ? savePriority : null };');
+    ' savePriority: typeof savePriority !== "undefined" ? savePriority : null,' +
+    ' putEntry: typeof putEntry !== "undefined" ? putEntry : null };');
   const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, apiJSON, apiText,
     m => alerts.push(m), () => 0, console);
   return { mod, calls, alerts };
@@ -63,9 +70,11 @@ function loadPanel(file, opts) {
   // ---- dae_redir: 带 from/to, 409 时提示且不重复提交 ----
   const r = loadPanel('dae_redir.html', { conflict: true });
   const btn = { textContent: '', disabled: false };
-  await r.mod.updateRedirect('fb', 'mix', 'us', true, btn);
+  const select = { value: 'us' };   // 用户选了 us
+  await r.mod.updateRedirect('fb', 'mix', 'us', true, btn, select);
   eq('PUT 路径与 body', r.calls.map(c => [c.url.split('/').pop(), c.body]), [['fb', { to: 'us', persist: true, from: 'mix' }]]);
   eq('冲突时提示写回被拒绝', /写回被拒绝/.test(r.alerts[0] || ''), true);
+  eq('下拉框退回保存前的值', select.value, 'mix');
   eq('按钮恢复可用', btn.disabled, false);
 
   // 勾掉写回: 不带 from (服务端跳过校验)
@@ -82,11 +91,26 @@ function loadPanel(file, opts) {
   await p.mod.savePriority('mix', unit, inputPri, persistBox, { textContent: '', disabled: false });
   eq('priority 带 from', p.calls[0].body, { dialer: 'd1', subtag: 'x', priority: '2', persist: true, from: '1,2(,150ms)' });
 
+  // 冲突时: 输入框退回 spec, 未设置的退回空白并重新禁用保存
+  const pc = loadPanel('dae_pri.html', { conflictPriority: true });
+  const inputPriC = { value: '9', _sync() { this.synced = this.value.trim() === ''; } };
+  await pc.mod.savePriority('mix', unit, inputPriC, { checked: true }, { textContent: '', disabled: false });
+  eq('priority 冲突时输入框回滚', inputPriC.value, '1,2(,150ms)');
   // 未设置的单元: from 为空串
   p.calls.length = 0;
   const unitUnset = { set: false, spec: '0', dialers: [{ name: 'd2', subtag: '' }] };
   await p.mod.savePriority('mix', unitUnset, { value: '5' }, { checked: true }, { textContent: '', disabled: false });
   eq('未设置时 from=""', p.calls[0].body.from, '');
+
+  // ---- dae_static: 冲突时输入框退回记录 ----
+  const st = loadPanel('dae_static.html', { conflictStatic: true });
+  const fields = { a: { value: '7.7.7.7' }, aaaa: { value: '' }, txt: { value: '' }, ttl: { value: '30' } };
+  const loaded = { a: ['1.1.1.1'], aaaa: ['::1'], txt: ['hello'], ttl: 600 };
+  await st.mod.putEntry('op', loaded, loaded, fields, true, { textContent: '', disabled: false });
+  eq('static 冲突时 A 回滚', fields.a.value, '1.1.1.1');
+  eq('static 冲突时 AAAA 回滚', fields.aaaa.value, '::1');
+  eq('static 冲突时 TXT 回滚', fields.txt.value, 'hello');
+  eq('static 冲突时 TTL 回滚', fields.ttl.value, '600');
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

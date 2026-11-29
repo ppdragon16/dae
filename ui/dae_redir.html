@@ -226,7 +226,7 @@
     // from = 配置文件里当前的值（面板加载时看到的），to = 新目标。
     // 服务端会先校验"文件里还是不是 from"，不是就拒绝（409），
     // 所以我们不会把别处未应用的改动覆盖掉。
-    async function updateRedirect(group, from, to, persist, btn) {
+    async function updateRedirect(group, from, to, persist, btn, select) {
       const original = btn.textContent;
       btn.disabled = true;
       btn.textContent = '...';
@@ -244,6 +244,8 @@
           alert(t('redir.saved'));
         }
       } catch (err) {
+        // 没写成功: 把下拉框退回保存前的值, 否则界面会显示一个并未生效的目标
+        if (select) select.value = from;
         alert('❌ ' + t('persist.conflict', {msg: err.message}));
       } finally {
         btn.disabled = false;
@@ -304,7 +306,7 @@
         const btn = document.createElement('button');
         btn.textContent = t('redir.save');
         // fromMap[from] 是配置/运行时里当前的目标；写回时作为 CAS 的期望值
-        btn.onclick = () => updateRedirect(from, fromMap[from] || '', select.value, persistBox.checked, btn);
+        btn.onclick = () => updateRedirect(from, fromMap[from] || '', select.value, persistBox.checked, btn, select);
         row.appendChild(btn);
 
         card.appendChild(row);
