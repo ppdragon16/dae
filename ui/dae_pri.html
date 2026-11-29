@@ -223,6 +223,15 @@
     .loading, .error { text-align: center; padding: 30px 10px; font-size: 13px; }
     .loading { color: var(--grey); }
     .error { color: var(--red); }
+
+    /* 窄屏: 控件从右侧换到自己一行, 输入框吃掉剩余宽度 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .unit { grid-template-columns: minmax(0, 1fr); }
+      .unit-controls { justify-self: start; width: 100%; flex-wrap: wrap; }
+      .unit-controls input[type="text"] { flex: 1 1 90px; width: auto; min-width: 0; }
+    }
   </style>
 </head>
 <body>

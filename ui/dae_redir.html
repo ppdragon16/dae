@@ -197,6 +197,16 @@
     .loading, .error { text-align: center; padding: 30px 10px; font-size: 13px; }
     .loading { color: var(--grey); }
     .error { color: var(--red); }
+
+    /* 窄屏: 一行放不下"源 → 目标 + 写回 + 保存", 换成两行 (源独占第一行) */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .row { flex-wrap: wrap; row-gap: 8px; }
+      .from { flex: 1 1 100%; }
+      .arrow { display: none; }
+      .row select { flex: 1 1 140px; }
+    }
   </style>
 </head>
 <body>

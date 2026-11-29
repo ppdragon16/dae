@@ -218,6 +218,14 @@
     .loading, .error { text-align: center; padding: 30px 10px; font-size: 13px; }
     .loading { color: var(--grey); }
     .error { color: var(--red); }
+
+    /* 窄屏: 标题行折行, TTL 输入框不再固定 110px */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .entry-head { flex-wrap: wrap; }
+      .entry-grid input.ttl { width: 100%; }
+    }
   </style>
 </head>
 <body>

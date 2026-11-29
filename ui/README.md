@@ -49,6 +49,11 @@ Conventions worth keeping:
   needs its own `I18N.apply(root)`.
 - Pages with a time range use `RANGE.init(segId, onChange)` and one
   `range.label` line, so a single control drives every chart on the page.
+- Every page ends its `<style>` with an `@media (max-width: 620px)` block (the same
+  threshold nav.js uses for its two-row bar): toolbars wrap, form rows stack, and
+  wide tables get a `min-width` so they scroll inside their card instead of
+  squeezing columns into unreadable slivers. `tests/check_narrow.js` fails when a
+  page is missing the block or a known-wide structure is not covered.
 
 ## Tests
 

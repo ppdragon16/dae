@@ -335,6 +335,16 @@
       padding: 1px 6px;
     }
     #lookup-bubble .bubble-msg { padding-right: 14px; }
+
+    /* 窄屏: 工具栏右侧换行, 搜索框占满剩余宽度; 表格横向滚动 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .toolbar .right { flex-wrap: wrap; width: 100%; }
+      input[type="search"] { flex: 1 1 140px; width: auto; min-width: 0; }
+      .table-wrap table { min-width: 720px; }
+      #lookup-bubble { max-width: calc(100vw - 16px); }
+    }
   </style>
 </head>
 <body>
@@ -569,6 +579,10 @@
           top = Math.max(scrollY + 8, window.innerHeight + scrollY - bubbleRect.height - 8);
         }
 
+        // 最后再夹一次: 手机上表格横向滚动时, 上面两条只会换成"贴左边",
+        // 结果仍可能超出右边界。
+        const maxLeft = scrollX + window.innerWidth - bubbleRect.width - 8;
+        if (left > maxLeft) left = Math.max(scrollX + 8, maxLeft);
         bubble.style.left = left + 'px';
         bubble.style.top = top + 'px';
       }

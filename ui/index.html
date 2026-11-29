@@ -337,6 +337,18 @@
       color: var(--muted);
       text-align: center;
     }
+
+    /* 窄屏 (与顶栏同一阈值 620px): 操作按钮两列排, 饼图缩小给图例让位 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .act-card .act { flex: 1 1 46%; }
+      .live-row { gap: 6px 16px; }
+      .range-bar { flex-wrap: wrap; justify-content: flex-start; }
+      .trend-bar { flex-wrap: wrap; }
+      .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
+      .pie-body svg { width: 120px; height: 120px; }
+      .pie-legend { flex: 1 1 100%; width: 100%; }
+    }
   </style>
 </head>
 <body>

@@ -182,6 +182,16 @@
       font-size: 13px;
     }
     .refresh:disabled { opacity: 0.6; }
+
+    /* 窄屏: 11 列统计表在卡片内横向滚动, 而不是把数字挤成竖排 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; overflow-x: auto; }
+      /* 11 列: 数字要能整段显示, 不给到 ~720px 就会被折行 */
+      table { min-width: 720px; }
+      .metric-row { gap: 6px; }
+      .metric { padding: 6px 0; }
+    }
   </style>
 </head>
 <body>

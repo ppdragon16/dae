@@ -252,6 +252,16 @@
     tr.picked { background: var(--chip-info-bg); }
     tr.picked td { cursor: pointer; }
     tbody tr { cursor: pointer; }
+
+    /* 窄屏: 表头/工具行折行; 5 列表格保持可读宽度横向滚动 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .group-head { flex-wrap: wrap; }
+      .range-bar { flex-wrap: wrap; justify-content: flex-start; }
+      .selected-row { gap: 4px 10px; }
+      .scroll table { min-width: 560px; }
+    }
   </style>
 </head>
 <body>

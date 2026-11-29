@@ -241,6 +241,21 @@
     .loading, .error { text-align: center; margin-top: 50px; }
     .loading { color: var(--muted); }
     .error { color: var(--red); }
+
+    /* 窄屏: 指标两列, 左右分栏改单列, 饼图缩小 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .metric-row { flex-wrap: wrap; }
+      .metric { flex: 1 1 40%; padding: 8px 0; }
+      .metric .value { font-size: 22px; }
+      .split { grid-template-columns: 1fr; }
+      .range-bar { flex-wrap: wrap; justify-content: flex-start; }
+      .hd { flex-wrap: wrap; }
+      .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
+      .pie-body svg { width: 120px; height: 120px; }
+      .pie-legend { flex: 1 1 100%; width: 100%; }
+    }
   </style>
 </head>
 <body>

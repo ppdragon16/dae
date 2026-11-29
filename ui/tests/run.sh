@@ -16,6 +16,7 @@ node tests/check_keys.js
 python3 tests/check_theme.py
 python3 tests/check_vars.py
 python3 tests/check_dynamic_i18n.py
+node tests/check_narrow.js
 
 echo
 echo '== 行为测试'

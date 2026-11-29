@@ -253,6 +253,18 @@
     .loading, .error { text-align: center; margin-top: 50px; }
     .loading { color: var(--muted); }
     .error { color: var(--red); }
+
+    /* 窄屏: 工具栏换行; 8 列连接表不再挤成一团, 保持可读宽度横向滚动 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .toolbar { flex-wrap: wrap; }
+      input[type="search"] { flex: 1 1 140px; min-width: 0; }
+      .range-bar { flex-wrap: wrap; justify-content: flex-start; }
+      .hd { flex-wrap: wrap; }
+      .scroll { -webkit-overflow-scrolling: touch; }
+      .scroll table { min-width: 720px; }
+    }
   </style>
 </head>
 <body>

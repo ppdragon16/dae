@@ -262,13 +262,29 @@
       font-size: 11.5px;
       color: var(--primary-color);
       margin-right: 8px;
+      /* 分片名可以很长: 让它缩, 别把工具栏顶出屏幕 */
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
+    #statsText { flex: 0 0 auto; }
     kbd {
             background: var(--chip-bg);
       border: 1px solid var(--divider-color);
       border-radius: 4px;
       padding: 1px 5px;
       font-size: 10.5px;
+    }
+
+    /* 窄屏: 编辑器工具栏折行, 状态条独占一行, 编辑区按视口高度给足 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .editor-meta { flex-wrap: wrap; align-items: flex-start; }
+      .editor-controls { flex-wrap: wrap; justify-content: flex-start; width: 100%; }
+      #statusBar { flex: 1 1 100%; }
+      #contentArea { height: 60vh; min-height: 220px; }
     }
   </style>
 </head>

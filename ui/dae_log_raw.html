@@ -250,6 +250,14 @@
     @keyframes spin { to { transform: rotate(360deg); } }
     .error { color: var(--red); }
     .hidden { display: none !important; }
+
+    /* 窄屏: find 输入框独占一行, 其余控件折行 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      input[type="text"] { flex: 1 1 100%; width: 100%; }
+      #findInfo { min-width: 0; text-align: left; }
+    }
   </style>
 </head>
 <body>
