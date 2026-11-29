@@ -65,7 +65,17 @@ const group = { outbound: 'g' };
 const boxSet = mod.renderUnit(group, units[0]);
 const controlsSet = boxSet.children[1].children;
 eq('已设置: 输入框预填配置值', controlsSet[0].value, '1,2(,150ms)');
-eq('已设置: 保存可用', controlsSet[2].disabled, false);
+// 没改动时没什么可保存 (CAS 的 from 也会与文件一致)
+eq('已设置: 未修改时保存禁用', controlsSet[2].disabled, true);
+controlsSet[0].value = '2';
+controlsSet[0].oninput();
+eq('已设置: 改值后可保存', controlsSet[2].disabled, false);
+// 清空 = 删除 priority 注解, 也必须可以保存
+controlsSet[0].value = '';
+controlsSet[0].oninput();
+eq('已设置: 清空后可保存(删除注解)', controlsSet[2].disabled, false);
+controlsSet[0].value = '1,2(,150ms)';
+controlsSet[0].oninput();
 
 const boxUnset = mod.renderUnit(group, units[1]);
 const controlsUnset = boxUnset.children[1].children;
@@ -75,7 +85,7 @@ eq('未设置: 保存禁用', controlsUnset[2].disabled, true);
 // 用户输入后才可保存
 controlsUnset[0].value = '0';
 controlsUnset[0].oninput();
-eq('输入后保存可用', controlsUnset[2].disabled, false);
+eq('输入后可保存', controlsUnset[2].disabled, false);
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

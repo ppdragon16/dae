@@ -244,7 +244,7 @@
 
     async function savePriority(outbound, unit, inputPri, persistBox, btn) {
       const first = unit.dialers[0];
-      const originalValue = unit.set ? (unit.spec || '') : '';
+      let originalValue = unit.set ? (unit.spec || '') : '';
       const original = btn.textContent;
       btn.disabled = true;
       btn.textContent = '...';
@@ -265,6 +265,12 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
         });
+        // 服务端已接受: 记下新的配置值, 供下一次 CAS 与按钮状态使用
+        const next = inputPri.value.trim();
+        unit.set = next !== '';
+        unit.spec = next;
+        originalValue = next;
+        if (inputPri._sync) inputPri._sync();
         if (res.persisted) {
           const p = res.persisted;
           alert(t('pri.savedPersisted', {
@@ -280,7 +286,8 @@
         if (inputPri._sync) inputPri._sync();
         alert('❌ ' + t('persist.conflict', {msg: e.message}));
       } finally {
-        btn.disabled = false;
+        // 用与输入框同源的规则恢复按钮状态: 保存成功后值未变 -> 应该再次禁用
+        if (inputPri._sync) inputPri._sync(); else btn.disabled = false;
         btn.textContent = original;
       }
     }
@@ -335,7 +342,7 @@
       const input = document.createElement('input');
       input.type = 'text';
       input.value = unit.set ? (unit.spec || (unit.dialers[0].priority_spec ?? '0')) : '';
-      if (!unit.set) input.placeholder = t('pri.unsetPlaceholder');
+      input.placeholder = t('pri.unsetPlaceholder');
       input.title = t('pri.specHint');
       controls.appendChild(input);
 
@@ -352,7 +359,10 @@
       btn.textContent = t('pri.save');
       btn.onclick = () => savePriority(group.outbound, unit, input, persistBox, btn);
       // 留空 = 沿用默认 (不写回配置), 此时没什么可保存
-      const syncBtn = () => { btn.disabled = input.value.trim() === ''; };
+      // 与当前配置值不同才可保存: 清空一个"已设置"的行 = 删除 priority 注解.
+      // unit.spec 在保存成功后会被更新, 所以这里每次都读它.
+      const configValue = () => ((unit.set ? (unit.spec || '') : '')).trim();
+      const syncBtn = () => { btn.disabled = input.value.trim() === configValue(); };
       input._sync = syncBtn;   // 保存失败回滚输入框后, 用它恢复按钮状态
       input.addEventListener('input', syncBtn);
       syncBtn();

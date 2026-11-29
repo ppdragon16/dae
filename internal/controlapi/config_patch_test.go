@@ -376,3 +376,58 @@ func TestPatchCompareAndSwap(t *testing.T) {
 		t.Fatalf("nil from must not check: %v", err)
 	}
 }
+
+// TestPatchPriorityRemove pins the "not set" direction: an empty spec deletes the
+// priority key, keeping the rest of the annotation (and dropping the brackets when
+// nothing else is left).
+func TestPatchPriorityRemove(t *testing.T) {
+	str := func(s string) *string { return &s }
+
+	// priority alongside another annotation: only the key goes.
+	in := "group {\n  g {\n    filter: subtag(x) && name(n) [priority: '1', dns_cache_tag: 'hk']\n  }\n}\n"
+	got, err := PatchPriority(in, "g", 0, "", str("1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "group {\n  g {\n    filter: subtag(x) && name(n) [dns_cache_tag: 'hk']\n  }\n}\n"
+	if got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+
+	// priority first, another annotation after it.
+	in2 := "group {\n  g {\n    filter: x [priority: '1',dns_cache_tag: 'hk']\n  }\n}\n"
+	got, err = PatchPriority(in2, "g", 0, "", str("1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "[dns_cache_tag: 'hk']") {
+		t.Fatalf("kept annotation malformed: %q", got)
+	}
+
+	// priority alone: the whole annotation goes, including the space before it.
+	in3 := "group {\n  g {\n    filter: subtag(x) && name(n) [priority: '1']\n  }\n}\n"
+	got, err = PatchPriority(in3, "g", 0, "", str("1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want3 := "group {\n  g {\n    filter: subtag(x) && name(n)\n  }\n}\n"
+	if got != want3 {
+		t.Fatalf("got %q\nwant %q", got, want3)
+	}
+
+	// Nothing to remove: a stale expectation is a conflict, an empty one is a no-op.
+	if _, err := PatchPriority(in3, "g", 0, "", str("2")); err == nil {
+		t.Fatal("expected a conflict when the annotation differs")
+	}
+	if _, err := PatchPriority(in3, "g", 0, "", str("")); err == nil {
+		t.Fatal("expected a conflict when the line has no annotation")
+	}
+	noAnno := "group {\n  g {\n    filter: subtag(x)\n  }\n}\n"
+	out, err := PatchPriority(noAnno, "g", 0, "", str(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != noAnno {
+		t.Fatalf("nothing to remove must be a no-op, got %q", out)
+	}
+}

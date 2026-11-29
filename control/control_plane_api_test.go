@@ -130,3 +130,34 @@ func TestSetPriorityMarksTheLineSet(t *testing.T) {
 		t.Fatalf("spec = %q priority = %d", got.PrioritySpec, got.Priority)
 	}
 }
+
+// TestSetPriorityClear pins the "not set" direction at runtime: an empty spec
+// removes the annotation so the panel shows the empty state again.
+func TestSetPriorityClear(t *testing.T) {
+	common.InitMetrics()
+	option := &dialer.GlobalOption{
+		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
+		CheckInterval:     time.Hour,
+	}
+	proxy := &raceStubProxy{}
+	d := dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: "btf"}}, false)
+	g := outbound.NewDialerGroup(option, "us", []*dialer.Dialer{d},
+		[]*dialer.Annotation{{Priority: 2, HasPriority: true}},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_MinLastLatency},
+		func(alive bool, networkType *common.NetworkType) {})
+	c := &ControlPlane{outbounds: []*outbound.DialerGroup{g}}
+
+	if snap := c.PrioritiesSnapshot(); !snap[0].Dialers[0].PrioritySet {
+		t.Fatalf("expected a set line: %+v", snap[0].Dialers[0])
+	}
+	if _, err := c.SetPriority("us", "btf", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	got := c.PrioritiesSnapshot()[0].Dialers[0]
+	if got.PrioritySet {
+		t.Fatalf("cleared line still reports set: %+v", got)
+	}
+	if got.Priority != 0 || got.PrioritySpec != "0" {
+		t.Fatalf("cleared line should default to 0, got %+v", got)
+	}
+}

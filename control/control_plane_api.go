@@ -121,9 +121,18 @@ func (c *ControlPlane) SetPriority(outboundName, dialerName, subtag, priority st
 	if group == nil {
 		return 0, fmt.Errorf("outbound '%s' not found", outboundName)
 	}
-	pri, condPris, err := dialer.ParsePriority(priority)
-	if err != nil {
-		return 0, fmt.Errorf("failed to parse priority %q: %w", priority, err)
+	// "" means "no priority": clear the annotation and fall back to the default.
+	clearing := strings.TrimSpace(priority) == ""
+	var (
+		pri      int
+		condPris []*dialer.Priority
+		err      error
+	)
+	if !clearing {
+		pri, condPris, err = dialer.ParsePriority(priority)
+		if err != nil {
+			return 0, fmt.Errorf("failed to parse priority %q: %w", priority, err)
+		}
 	}
 	matched := 0
 	for _, d := range group.Dialers {
@@ -135,7 +144,8 @@ func (c *ControlPlane) SetPriority(outboundName, dialerName, subtag, priority st
 			// The line carries an explicit priority now, which is what the panel
 			// reports as "set" and uses as the write-back precondition; without
 			// this it kept saying "not set (default 0)" after a successful save.
-			anno.HasPriority = true
+			// Clearing flips it back so the panel shows the empty state again.
+			anno.HasPriority = !clearing
 			matched++
 		}
 	}

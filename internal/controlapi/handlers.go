@@ -379,7 +379,9 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Dialer   string `json:"dialer"`   // substring match, as the text API
 		Subtag   string `json:"subtag"`   // exact match, as the text API
-		Priority string `json:"priority"` // config syntax: "5" or "0,2(,300ms)"
+		// Priority is the config syntax ("5" or "0,2(,300ms)"); "" removes the
+		// annotation, i.e. the line goes back to the default (0).
+		Priority string `json:"priority"`
 		// From is the priority spec the caller believes the config file holds
 		// ("" = the line carries no annotation). Omit to skip the check.
 		From *string `json:"from"`

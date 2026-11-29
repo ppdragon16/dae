@@ -94,7 +94,9 @@ function loadPanel(file, opts) {
   // 冲突时: 输入框退回 spec, 未设置的退回空白并重新禁用保存
   const pc = loadPanel('dae_pri.html', { conflictPriority: true });
   const inputPriC = { value: '9', _sync() { this.synced = this.value.trim() === ''; } };
-  await pc.mod.savePriority('mix', unit, inputPriC, { checked: true }, { textContent: '', disabled: false });
+  // 用新的 unit: 上一次成功的保存会把 unit.spec 更新成新值
+  const unitConflict = { set: true, spec: '1,2(,150ms)', dialers: [{ name: 'd1', subtag: 'x' }] };
+  await pc.mod.savePriority('mix', unitConflict, inputPriC, { checked: true }, { textContent: '', disabled: false });
   eq('priority 冲突时输入框回滚', inputPriC.value, '1,2(,150ms)');
   // 未设置的单元: from 为空串
   p.calls.length = 0;
@@ -111,6 +113,15 @@ function loadPanel(file, opts) {
   eq('static 冲突时 AAAA 回滚', fields.aaaa.value, '::1');
   eq('static 冲突时 TXT 回滚', fields.txt.value, 'hello');
   eq('static 冲突时 TTL 回滚', fields.ttl.value, '600');
+
+  // ---- 保存"未设置": 清空已设置的行 -> priority="" (服务端删除注解) ----
+  const pclr = loadPanel('dae_pri.html', { reply: { persisted: { file: 'g.dae', dialers_on_line: 1 } } });
+  const unitSet = { set: true, spec: '1', dialers: [{ name: 'btf', subtag: '' }] };
+  const inputClr = { value: '', _sync() { this.disabled = this.value === ''; } };
+  await pclr.mod.savePriority('us', unitSet, inputClr, { checked: true }, { textContent: '', disabled: false });
+  eq('清空后发送 priority=""', pclr.calls[0].body.priority, '');
+  eq('清空时 from 仍是原值', pclr.calls[0].body.from, '1');
+  eq('保存成功后单元标记为未设置', unitSet.set, false);
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

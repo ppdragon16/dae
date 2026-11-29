@@ -436,6 +436,8 @@ func annotationSpans(val string) [][2]int {
 
 // PatchPriority rewrites the `[priority: ...]` annotation of the lineIndex-th
 // `filter:` line of a group, appending the annotation when the line has none.
+// An empty spec removes the annotation instead (a line with none is left as is),
+// which is how the panel's "not set" state is saved.
 func PatchPriority(text, group string, lineIndex int, spec string, expect *string) (string, error) {
 	if strings.ContainsAny(spec, "\n\r'\"#{}[]") {
 		return "", syntaxErrorf("invalid priority spec %q", spec)
@@ -501,6 +503,25 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 			if err := expectOK(expect, bareValue(old)); err != nil {
 				return "", &ConflictError{Area: "priority", Current: bareValue(old), Expected: derefExpect(expect)}
 			}
+			if spec == "" {
+				// "" means "no priority": drop the key, and the whole annotation
+				// when nothing else is in it. inner still carries its brackets,
+				// so the key offsets shift by one.
+				content := inner[1 : len(inner)-1]
+				newContent := trimPriorityKey(content, abs-1, vEnd-1)
+				var newVal string
+				if strings.TrimSpace(strings.Trim(newContent, ",")) == "" {
+					bracketStart := span[0]
+					for bracketStart > 0 && (val[bracketStart-1] == ' ' || val[bracketStart-1] == '\t') {
+						bracketStart--
+					}
+					newVal = val[:bracketStart] + val[span[1]:]
+				} else {
+					newVal = val[:span[0]] + "[" + newContent + "]" + val[span[1]:]
+				}
+				patched := body[:f.valStart] + newVal + body[f.valEnd:]
+				return text[:start] + patched + text[end:], nil
+			}
 			newInner := inner[:vStart] + quoteLike(old, spec) + inner[vEnd:]
 			newVal := val[:span[0]] + newInner + val[span[1]:]
 			patched := body[:f.valStart] + newVal + body[f.valEnd:]
@@ -510,6 +531,10 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 
 	if err := expectOK(expect, ""); err != nil {
 		return "", &ConflictError{Area: "priority", Current: "", Expected: derefExpect(expect)}
+	}
+	if spec == "" {
+		// Clearing a line that has no annotation: nothing to do.
+		return text, nil
 	}
 	// No priority annotation: append one at the end of the filter value.
 	spans := annotationSpans(val)
@@ -537,6 +562,35 @@ func FilterLineCount(text, group string) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// trimPriorityKey removes the `priority: value` entry at [keyStart, valueEnd) from
+// an annotation body, taking one neighbouring separator with it so the remaining
+// entries stay well formed ("a: 1, priority: 2" -> "a: 1").
+func trimPriorityKey(inner string, keyStart, valueEnd int) string {
+	after := valueEnd
+	for after < len(inner) && (inner[after] == ' ' || inner[after] == '\t') {
+		after++
+	}
+	if after < len(inner) && inner[after] == ',' {
+		after++
+		for after < len(inner) && (inner[after] == ' ' || inner[after] == '\t') {
+			after++
+		}
+		return inner[:keyStart] + inner[after:]
+	}
+	before := keyStart
+	for before > 0 && (inner[before-1] == ' ' || inner[before-1] == '\t') {
+		before--
+	}
+	if before > 0 && inner[before-1] == ',' {
+		before--
+		for before > 0 && (inner[before-1] == ' ' || inner[before-1] == '\t') {
+			before--
+		}
+		return inner[:before] + inner[valueEnd:]
+	}
+	return inner[:keyStart] + inner[valueEnd:]
 }
 
 // HasGroup reports whether text defines a group with this name.
