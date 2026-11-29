@@ -31,6 +31,7 @@ dae (daeuniverse/dae)          — Original project
 | Category | Additions |
 |---|---|
 | Control API | `api { listen / token }` fronts a token-checked HTTP API (connections, traffic, metrics, logs, config, redirects, priorities, static DNS) |
+| Dashboard | Static pages under `ui/` (no build step) served through `api.ui_dir`: live counters and trend charts, log tail with follow, connections, traffic, dialers, config editor, redirects, static DNS, priorities |
 | `udp_sniff_ports` | Configurable UDP port list for traffic sniffing (default: `443`) |
 | DNS `dns_cache_tag` | Dialer-level DNS cache domain annotation (`-l`), allowing dialers on the same VPS/region to share DNS cache |
 | DNS `ecs` | EDNS0 Client Subnet control: global `dns.ecs` default (`strip`) plus per-dialer `[ecs: ...]` annotation (`strip`/`<cidr>`/`pass`) — stops client-subnet leaks and CDN region mismatch through proxies |
@@ -215,6 +216,24 @@ api {
 > `/api/metrics/history?window=1h&names=...`. It is a dashboard cache -- put it on
 > a tmpfs; it does not survive a reboot.
 
+### Dashboard
+
+`ui/` in this repository is that dashboard: eleven plain HTML pages and five
+shared scripts, no build step and no vendor bundle. Install it by copying the
+directory to wherever `ui_dir` points:
+
+```bash
+cp -r ui /etc/dae/ui
+```
+
+`index` shows live counters plus 10m/1h/6h trends and the traffic/DNS-cache
+distribution; the log pages can follow the file over a streamed connection; the
+connections and dialers pages plot per-group trends; the config, redirects,
+static-DNS and priority pages edit the config with format-preserving patching.
+See `ui/README.md` for the file list and the conventions, and `make check-ui` to
+run the audits (dictionary, theme tokens, CSS variables, dynamic i18n) and the
+behaviour tests -- Node and Python 3 only, no packages.
+
 ### Authentication
 
 Three equivalent ways, in priority order: `Authorization: Bearer <token>`, the
@@ -233,6 +252,9 @@ The cookie is `HttpOnly`, `SameSite=Strict`, `Path=/api`.
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/status
 ```
+
+Returns `service`, the `endpoints` list, and -- since a dashboard wants to label
+cumulative numbers -- `started_at` (unix seconds) and `uptime_s`.
 
 ### Metrics (Prometheus)
 
@@ -369,6 +391,18 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 `log/events` returns `X-Total-Matched` so a client can paginate. `lines` caps at
 200000, `per_page` at 500.
+
+`/api/log/raw?stream=1` keeps the connection open and pushes the new bytes as
+NDJSON, one message per second, so a reader never re-downloads the file:
+
+```
+{"type":"started","size":45370}          the client loads the history itself
+{"type":"append","lines":["..."]}        complete lines appended since last tick
+{"type":"reset"}                         the file shrank (rotation): reload
+```
+
+Only complete lines are sent (a trailing partial line waits for its newline), and
+a rotation is reported instead of feeding the new file's bytes at a stale offset.
 
 ### Configuration
 

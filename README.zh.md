@@ -31,6 +31,7 @@ dae (daeuniverse/dae)          — 原始项目
 | 类别 | 新增内容 |
 |---|---|
 | 控制 API | `api { listen / token }` 提供带鉴权的 HTTP API（连接、流量、指标、日志、配置、redirect、priority、静态 DNS） |
+| 面板 | `ui/` 下的静态页面（无需构建），通过 `api.ui_dir` 托管：实时指标与趋势图、日志跟随、连接、流量、拨号器、配置编辑、映射、静态 DNS、优先级 |
 | `udp_sniff_ports` | 可配置的 UDP 流量嗅探端口列表（默认 `443`） |
 | DNS `dns_cache_tag` | 节点级 DNS 缓存域标注（`-l`），同 VPS/地区的节点可共享 DNS 缓存 |
 | DNS `ecs` | EDNS0 Client Subnet 控制：全局 `dns.ecs` 默认值（`strip`）+ 节点级 `[ecs: ...]` 标注（`strip`/`<cidr>`/`pass`）——防止客户端网段经代理泄漏与 CDN 区域错配 |
@@ -207,6 +208,20 @@ api {
 > 通过 `/api/metrics/history?window=1h&names=...` 读取。它是面板的缓存，
 > 建议放 tmpfs；重启即失，不作为持久数据。
 
+### 面板
+
+仓库里的 `ui/` 就是这套面板：11 个 HTML 页面 + 5 个共享脚本，无需构建、没有第三方
+打包。把目录拷到 `ui_dir` 指向的位置即可：
+
+```bash
+cp -r ui /etc/dae/ui
+```
+
+`总览` 是实时数字 + 10m/1h/6h 趋势 + 流量/缓存分布；日志页可以跟随（服务端长连接
+推送新行）；连接与拨号器页有按组的趋势图；配置、映射、静态 DNS、优先级页在改配置时
+用保格式的补丁写回。文件清单与约定见 `ui/README.md`；`make check-ui` 会跑一致性审计
+（词典、主题 token、CSS 变量、动态 i18n）与行为测试，只需要 Node 与 Python 3，无依赖。
+
 ### 认证
 
 三种等价方式，按优先级：`Authorization: Bearer <token>`、Cookie
@@ -225,6 +240,9 @@ Cookie 带 `HttpOnly` + `SameSite=Strict`，`Path=/api`，只能用于 API 请�
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/status
 ```
+
+返回 `service`、`endpoints` 列表，以及给面板标注累计值用的 `started_at`（unix 秒）
+与 `uptime_s`。
 
 ### 指标（Prometheus）
 
@@ -352,6 +370,18 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 `log/events` 的响应头 `X-Total-Matched` 给出匹配总数，便于客户端分页。
 `lines` 上限 200000，`per_page` 上限 500。
+
+`/api/log/raw?stream=1` 保持连接不断，用 NDJSON 每秒推送新增内容，读日志不再重复
+下载整份文件：
+
+```
+{"type":"started","size":45370}         历史由客户端自己加载
+{"type":"append","lines":["..."]}       上次 tick 之后新增的完整行
+{"type":"reset"}                        文件变小（轮转）：请重载
+```
+
+只推送完整的行（尾部半行等到换行再发），文件轮转时发 `reset` 而不是拿旧偏移去读新
+文件。
 
 ### 配置
 
