@@ -89,6 +89,7 @@ func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
 			g.Dialers = append(g.Dialers, controlapi.DialerPriority{
 				Owner:           owner,
 				PrioritySpec:    FormatPrioritySpec(anno.Priority, anno.ConditionalPriority),
+				PrioritySet:     anno.HasPriority,
 				Subtag:          d.SubscriptionTag,
 				Name:            d.Name,
 				Priority:        anno.Priority,

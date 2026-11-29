@@ -287,7 +287,13 @@
         const key = d.owner || ('single#' + i);
         let u = byKey.get(key);
         if (!u) {
-          u = { key: key, owner: d.owner || '', dialers: [], spec: d.priority_spec };
+          u = {
+            key: key, owner: d.owner || '', dialers: [],
+            spec: d.priority_spec,
+            // 配置里没写 priority 时后端只给默认值 0: 输入框留空、显示提示,
+            // 免得用户一点保存就往 filter 行里塞 `priority: '0'`
+            set: d.priority_set !== false,
+          };
           byKey.set(key, u);
           units.push(u);
         }
@@ -321,7 +327,8 @@
 
       const input = document.createElement('input');
       input.type = 'text';
-      input.value = unit.spec || (unit.dialers[0].priority_spec ?? '0');
+      input.value = unit.set ? (unit.spec || (unit.dialers[0].priority_spec ?? '0')) : '';
+      if (!unit.set) input.placeholder = t('pri.unsetPlaceholder');
       input.title = t('pri.specHint');
       controls.appendChild(input);
 
@@ -337,6 +344,10 @@
       const btn = document.createElement('button');
       btn.textContent = t('pri.save');
       btn.onclick = () => savePriority(group.outbound, unit, input, persistBox, btn);
+      // 留空 = 沿用默认 (不写回配置), 此时没什么可保存
+      const syncBtn = () => { btn.disabled = input.value.trim() === ''; };
+      input.addEventListener('input', syncBtn);
+      syncBtn();
       controls.appendChild(btn);
 
       box.appendChild(controls);

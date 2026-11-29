@@ -60,6 +60,11 @@ type EcsSpec struct {
 type Annotation struct {
 	AddLatency time.Duration
 	Priority   int
+	// HasPriority reports whether the annotation actually carried a `priority:`
+	// key. Priority alone cannot tell "priority: 0" from "not set" (0 is the
+	// default), and the dashboard must not write `priority: '0'` back into a
+	// filter line that never had one.
+	HasPriority bool
 	// Optional conditional priorities based on latency range.
 	ConditionalPriority []*Priority
 	// DnsCacheTag groups dialers sharing the same DNS cache.
@@ -161,6 +166,7 @@ func NewAnnotation(annotation []*config_parser.Param) (*Annotation, error) {
 			}
 			anno.Priority = pri
 			anno.ConditionalPriority = condPris
+			anno.HasPriority = true
 		case AnnotationKey_DnsCacheTag:
 			anno.DnsCacheTag = param.Val
 		case AnnotationKey_Ecs:

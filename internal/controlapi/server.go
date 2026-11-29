@@ -104,7 +104,11 @@ type DialerPriority struct {
 	Name         string `json:"name"`
 	// Priority is the annotation's fixed value -- what SetPriority writes back,
 	// so an editor must use this one.
-	Priority     int    `json:"priority"`
+	Priority int `json:"priority"`
+	// PrioritySet is false when the owning filter line has no `priority:`
+	// annotation: Priority/PrioritySpec then carry the default (0), and an
+	// editor should leave the line untouched instead of writing it back.
+	PrioritySet  bool   `json:"priority_set"`
 	CondPriority string `json:"cond_priority,omitempty"`
 	// CurrentPriority is the priority sorting applies right now: conditional
 	// priorities resolve against the observed latency, so this differs from
