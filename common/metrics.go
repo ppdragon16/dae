@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,8 +30,12 @@ var (
 
 // Series 存储预格式化的标签前缀和原子数值
 type Series struct {
-	prefix []byte       // 预生成的 "metric_name{label1="v1",...} "
-	value  atomic.Int64 // 原子操作，确保高频更新无锁
+	prefix []byte // 预生成的 "metric_name{label1="v1",...} "
+	// ident is prefix without the trailing space: the column name the metrics
+	// history stores once per file. Computed at creation so a sample (every 30s)
+	// does not copy a string per series.
+	ident string
+	value atomic.Int64 // 原子操作，确保高频更新无锁
 }
 
 // Gauge 核心结构
@@ -162,7 +166,7 @@ func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
 	// 标准 Prometheus 格式：指标名与数值之间必须有一个空格
 	buf = append(buf, ' ')
 
-	newS := &Series{prefix: buf}
+	newS := &Series{prefix: buf, ident: strings.TrimSuffix(string(buf), " ")}
 
 	// 使用 LoadOrStore 确保并发环境下 Series 的唯一性
 	actual, _ := g.series.LoadOrStore(key, newS)
@@ -246,16 +250,13 @@ func Snapshot() (idents []string, values []int64) {
 	for _, g := range globalRegistry {
 		g.series.Range(func(_, v any) bool {
 			s := v.(*Series)
-			pairs = append(pairs, pair{
-				id: strings.TrimSuffix(string(s.prefix), " "),
-				v:  s.value.Load(),
-			})
+			pairs = append(pairs, pair{id: s.ident, v: s.value.Load()})
 			return true
 		})
 	}
 	registryMu.RUnlock()
 
-	sort.Slice(pairs, func(i, j int) bool { return pairs[i].id < pairs[j].id })
+	slices.SortFunc(pairs, func(a, b pair) int { return strings.Compare(a.id, b.id) })
 	idents = make([]string, len(pairs))
 	values = make([]int64, len(pairs))
 	for i, p := range pairs {

@@ -26,6 +26,7 @@ package metricshistory
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -48,6 +49,12 @@ const (
 	samplesMarker = "#samples"
 	fileSuffix    = ".mh"
 
+	// streamReadBuf is the reader size for either history file: one sample line of
+	// a few hundred columns fits comfortably, and a longer one is skipped rather
+	// than buffered without limit.
+	streamReadBuf  = 256 << 10
+	streamWriteBuf = 64 << 10
+
 	// fileLimitBytes caps one file. At ~1 KiB per sample this is about 8.7 h,
 	// so a one-hour window reads one or two files and a reader never has to
 	// scan a huge file to skip past the window.
@@ -64,6 +71,24 @@ const (
 	// dirPerm/filePerm for the history directory and its files.
 	dirPerm  = 0o750
 	filePerm = 0o640
+)
+
+// Buffers for one stream request. A 1h window is a ~25 KB response but the
+// readers and writers are far larger than the payload, so they are pooled: the
+// dashboard polls this on a 64 MiB-goroutine-limit router.
+var (
+	streamWriterPool = sync.Pool{New: func() any {
+		return bufio.NewWriterSize(io.Discard, streamWriteBuf)
+	}}
+	streamReaderPool = sync.Pool{New: func() any {
+		return bufio.NewReaderSize(nil, streamReadBuf)
+	}}
+)
+
+var (
+	formatHeaderBytes  = []byte(formatHeader)
+	schemaMarkerBytes  = []byte(schemaMarker)
+	samplesMarkerBytes = []byte(samplesMarker)
 )
 
 // Recorder samples the metric registry into one file per schema epoch.
@@ -461,8 +486,12 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	// yet, so without them the window would end at the last flush.
 	pendingSchema, pending := r.pendingSnapshot()
 
-	bw := bufio.NewWriterSize(w, 64<<10)
-	defer bw.Flush()
+	bw := streamWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	defer func() {
+		_ = bw.Flush()
+		streamWriterPool.Put(bw)
+	}()
 	for _, f := range files[start:] {
 		if err := streamFile(bw, f.path, fromUnix, names); err != nil {
 			return err
@@ -534,10 +563,20 @@ func keepColumns(schema []string, names map[string]struct{}) []int {
 // writeBlockHeader writes one "#schema N" block header followed by the selected
 // column names, the framing both the in-memory and the on-disk readers emit.
 func writeBlockHeader(w *bufio.Writer, schema []string, keep []int) error {
-	if _, err := w.WriteString(formatHeader + "\n"); err != nil {
+	if _, err := w.Write(formatHeaderBytes); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "%s%d\n", schemaMarker, len(keep)); err != nil {
+	if err := w.WriteByte('\n'); err != nil {
+		return err
+	}
+	if _, err := w.Write(schemaMarkerBytes); err != nil {
+		return err
+	}
+	var n [16]byte
+	if _, err := w.Write(strconv.AppendInt(n[:0], int64(len(keep)), 10)); err != nil {
+		return err
+	}
+	if err := w.WriteByte('\n'); err != nil {
 		return err
 	}
 	for _, i := range keep {
@@ -545,10 +584,19 @@ func writeBlockHeader(w *bufio.Writer, schema []string, keep []int) error {
 			return err
 		}
 	}
-	_, err := w.WriteString(samplesMarker + "\n")
-	return err
+	if _, err := w.Write(samplesMarkerBytes); err != nil {
+		return err
+	}
+	return w.WriteByte('\n')
 }
 
+// streamFile copies one history file to w, keeping only the columns (and samples)
+// the request asked for.
+//
+// The file is read through a pooled bufio.Reader and each line is parsed in place:
+// a 1h window is ~25 KB of output, but a naive read (Scanner.Text copies the line,
+// strings.Fields allocates a slice of it) threw away close to a megabyte per
+// request. Only the schema names are copied out, because they are kept and compared.
 func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]struct{}) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -556,24 +604,42 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 	}
 	defer f.Close()
 
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	br := streamReaderPool.Get().(*bufio.Reader)
+	br.Reset(f)
+	defer streamReaderPool.Put(br)
 
 	var (
 		schema  []string
 		keep    []int
 		writing bool
 		rowBuf  []byte
+		spans   []span
 	)
 	expectSchema := 0
-	for sc.Scan() {
-		line := sc.Text()
+	for {
+		line, readErr := br.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			// A single line longer than the reader buffer: not ours to keep.
+			for readErr == bufio.ErrBufferFull {
+				_, readErr = br.ReadSlice('\n')
+			}
+			if readErr != nil && readErr != io.EOF {
+				return readErr
+			}
+			continue
+		}
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		// Trim the newline (and a stray CR).
+		line = bytes.TrimRight(line, "\r\n")
+
 		switch {
 		case expectSchema > 0:
-			schema = append(schema, line)
+			schema = append(schema, string(line))
 			expectSchema--
 			if expectSchema > 0 {
-				continue
+				goto nextLine
 			}
 			// Schema complete: decide which columns this window keeps.
 			keep = keepColumns(schema, names)
@@ -584,55 +650,96 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 			if err := writeBlockHeader(w, schema, keep); err != nil {
 				return err
 			}
-			continue
-		case line == samplesMarker:
-			continue
-		case strings.HasPrefix(line, schemaMarker):
-			n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, schemaMarker)))
+		case bytes.Equal(line, samplesMarkerBytes):
+			// Marker line: nothing to do.
+		case bytes.HasPrefix(line, schemaMarkerBytes):
+			n, err := parseIntBytes(line[len(schemaMarkerBytes):])
 			if err != nil || n < 0 {
 				return fmt.Errorf("%s: bad schema header %q", path, line)
 			}
 			schema = schema[:0]
-			expectSchema = n
+			expectSchema = int(n)
 			if n == 0 {
 				writing = false
 			}
-			continue
-		case strings.HasPrefix(line, "#"):
-			continue
-		}
-		if !writing || len(keep) == 0 {
-			continue
-		}
-		// Sample line: <unix> <v>...
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		ts, err := strconv.ParseInt(fields[0], 10, 64)
-		if err != nil {
-			continue
-		}
-		if ts < fromUnix {
-			continue
-		}
-		rowBuf = rowBuf[:0]
-		rowBuf = append(rowBuf, fields[0]...)
-		for _, i := range keep {
-			// fields[0] is the timestamp, so column i lives at i+1.
-			if i+1 < len(fields) {
-				rowBuf = append(rowBuf, ' ')
-				rowBuf = append(rowBuf, fields[i+1]...)
-			} else {
-				rowBuf = append(rowBuf, ' ', '0')
+		case len(line) > 0 && line[0] == '#':
+			// Comment / format header.
+		case !writing:
+			// Nothing wanted from this file.
+		default:
+			rowBuf, spans = appendSampleRow(rowBuf, spans, line, keep)
+			if rowBuf == nil {
+				goto nextLine // unparseable timestamp
+			}
+			ts, _ := parseIntBytes(rowBuf[:bytes.IndexByte(rowBuf, ' ')])
+			if ts < fromUnix {
+				goto nextLine
+			}
+			if _, err := w.Write(rowBuf); err != nil {
+				return err
 			}
 		}
-		rowBuf = append(rowBuf, '\n')
-		if _, err := w.Write(rowBuf); err != nil {
-			return err
+	nextLine:
+		if readErr == io.EOF {
+			return nil
 		}
 	}
-	return sc.Err()
+}
+
+// span is one whitespace-separated field of a sample line.
+type span struct{ start, end int }
+
+// appendSampleRow renders "<ts> <kept columns...>" into dst (reused across lines).
+// It returns nil when the line has no parseable timestamp.
+func appendSampleRow(dst []byte, spans []span, line []byte, keep []int) ([]byte, []span) {
+	spans = spans[:0]
+	i := 0
+	for i < len(line) {
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		start := i
+		for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+			i++
+		}
+		spans = append(spans, span{start, i})
+	}
+	if len(spans) == 0 {
+		return nil, spans
+	}
+	if _, err := parseIntBytes(line[spans[0].start:spans[0].end]); err != nil {
+		return nil, spans
+	}
+	dst = dst[:0]
+	dst = append(dst, line[spans[0].start:spans[0].end]...)
+	for _, col := range keep {
+		dst = append(dst, ' ')
+		// Column i lives at field i+1 because field 0 is the timestamp.
+		if col+1 < len(spans) {
+			dst = append(dst, line[spans[col+1].start:spans[col+1].end]...)
+		} else {
+			dst = append(dst, '0')
+		}
+	}
+	return append(dst, '\n'), spans
+}
+
+// parseIntBytes parses a base-10 non-negative integer without allocating.
+func parseIntBytes(b []byte) (int64, error) {
+	if len(b) == 0 {
+		return 0, fmt.Errorf("empty number")
+	}
+	var n int64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("bad number %q", b)
+		}
+		n = n*10 + int64(c-'0')
+	}
+	return n, nil
 }
 
 func hasName(ident string, names map[string]struct{}) bool {

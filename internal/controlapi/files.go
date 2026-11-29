@@ -100,6 +100,28 @@ func (f *FilesImpl) WriteConfig(content []byte) error {
 	return f.installConfigFile(f.cfgPath, content, 0640)
 }
 
+// Log scanning runs over the whole file per request (twice for the paginated
+// view), so the scanner's buffer is borrowed from a pool and the newline write is
+// shared: a page fetch used to leave ~650 KB of garbage for a 2 MB log.
+var (
+	newlineBytes = []byte("\n")
+	logBufPool   = sync.Pool{New: func() any {
+		b := make([]byte, 0, 32<<10)
+		return &b
+	}}
+)
+
+// newLogScanner builds a scanner over r that borrows its buffer from the pool;
+// the returned func gives it back. A line longer than the borrowed buffer still
+// works (the scanner grows up to the 1 MiB limit, and that grown buffer is simply
+// dropped instead of being returned).
+func newLogScanner(r io.Reader) (*bufio.Scanner, func()) {
+	p := logBufPool.Get().(*[]byte)
+	sc := bufio.NewScanner(r)
+	sc.Buffer((*p)[:0], 1<<20)
+	return sc, func() { logBufPool.Put(p) }
+}
+
 // LogFileSize returns the current size of the daemon log, used by the streaming
 // tail to detect new bytes and rotation (a size smaller than the reader's offset
 // means the file was rotated or truncated).
@@ -143,12 +165,13 @@ func (f *FilesImpl) TailLogStream(w io.Writer, lines int) error {
 	defer file.Close()
 
 	total := 0
-	sc := bufio.NewScanner(file)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc, release := newLogScanner(file)
 	for sc.Scan() {
 		total++
 	}
-	if err := sc.Err(); err != nil {
+	err = sc.Err()
+	release()
+	if err != nil {
 		return err
 	}
 	skip := total - lines
@@ -158,8 +181,8 @@ func (f *FilesImpl) TailLogStream(w io.Writer, lines int) error {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	sc = bufio.NewScanner(file)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc, release = newLogScanner(file)
+	defer release()
 	i := 0
 	wrote := false
 	for sc.Scan() {
@@ -168,7 +191,7 @@ func (f *FilesImpl) TailLogStream(w io.Writer, lines int) error {
 			continue
 		}
 		if wrote {
-			if _, err := w.Write([]byte("\n")); err != nil {
+			if _, err := w.Write(newlineBytes); err != nil {
 				return err
 			}
 		}
@@ -178,7 +201,7 @@ func (f *FilesImpl) TailLogStream(w io.Writer, lines int) error {
 		wrote = true
 	}
 	if wrote {
-		_, err = w.Write([]byte("\n"))
+		_, err = w.Write(newlineBytes)
 		return err
 	}
 	return nil
@@ -217,8 +240,8 @@ func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, o
 	// Lower the query once; per-line matching is allocation-free.
 	lowered := []byte(strings.ToLower(filter.Query))
 
-	sc := bufio.NewScanner(file)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc, release := newLogScanner(file)
+	defer release()
 	total, idx := 0, 0
 	for sc.Scan() {
 		idx++
@@ -242,7 +265,7 @@ func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, o
 			if _, werr := w.Write(line); werr != nil {
 				return total, werr
 			}
-			if _, werr := w.Write([]byte("\n")); werr != nil {
+			if _, werr := w.Write(newlineBytes); werr != nil {
 				return total, werr
 			}
 		case out != nil:

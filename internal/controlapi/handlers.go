@@ -587,7 +587,11 @@ func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		data, err := s.files.LogReadFrom(offset, maxPerTick)
+		// Size the read to what is actually there: passing maxPerTick allocated
+		// 4 MiB per tick while the page was open, i.e. ~4 MB/s of garbage to read
+		// a few hundred bytes of new log.
+		want := min(size-offset, maxPerTick)
+		data, err := s.files.LogReadFrom(offset, want)
 		if err != nil {
 			return
 		}
