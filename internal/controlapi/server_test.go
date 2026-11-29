@@ -1617,3 +1617,55 @@ func TestPriorityPersistRefusesMovedLine(t *testing.T) {
 		t.Fatalf("matching line: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// TestStatusAdvertisesExactlyTheMountedRoutes keeps the two consumers of the route
+// table in step: every endpoint /api/status lists must be mounted (not 404/405), and
+// every mounted API route must be listed. The two lists used to be maintained by hand
+// and drifted (writes for redirects, priorities and static entries were missing).
+func TestStatusAdvertisesExactlyTheMountedRoutes(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+	rec := do(t, s, "GET", "/api/status", "k", "")
+	var body struct {
+		Endpoints []string `json:"endpoints"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Endpoints) == 0 {
+		t.Fatal("no endpoints advertised")
+	}
+
+	placeholder := strings.NewReplacer(
+		"{ip}", "1.1.1.1", "{outbound}", "g", "{name}", "n", "{target}", "sub", "{id}", "1",
+	)
+	// The auth endpoints sit on the outer mux (login earns the credential), so a
+	// bogus-method probe there falls through to the /api/ subtree instead; they are
+	// covered by their own tests. Probe the authenticated ones.
+	inner := map[string]bool{}
+	for _, rt := range s.apiRoutes() {
+		inner[rt.method+" "+rt.pattern] = true
+	}
+	advertised := map[string]bool{}
+	for _, ep := range body.Endpoints {
+		method, path, ok := strings.Cut(ep, " ")
+		if !ok || method == "" || !strings.HasPrefix(path, "/api/") {
+			t.Fatalf("malformed endpoint %q", ep)
+		}
+		advertised[ep] = true
+		// Route membership is checked with a method no endpoint uses: a mounted
+		// path answers 405, an unknown one 404. (Querying the real method would
+		// also match handler-level 404s, e.g. an IP the lookup has not seen.)
+		if !inner[ep] {
+			continue
+		}
+		got := do(t, s, "PATCH", placeholder.Replace(path), "k", "").Code
+		if got == http.StatusNotFound {
+			t.Fatalf("%s is advertised but not mounted (status %d)", ep, got)
+		}
+	}
+	for _, rt := range append(s.apiRoutes(), s.authRoutes()...) {
+		if !advertised[rt.method+" "+rt.pattern] {
+			t.Fatalf("mounted route %s %s is missing from /api/status", rt.method, rt.pattern)
+		}
+	}
+}

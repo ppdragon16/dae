@@ -10,14 +10,6 @@ import (
 	"time"
 )
 
-// registerAuth mounts the cookie session endpoints on the OUTER mux: login is
-// the request that earns the credential, so it cannot sit behind auth(). They
-// enforce their own rules instead (see handleAuthLogin).
-func (s *Server) registerAuth(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
-	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
-}
-
 // loginLimiter is a fixed-size token bucket per client IP. Login is the one
 // unauthenticated mutating endpoint, so without it an attacker can try tokens
 // at line rate; 5 attempts then one per 6 seconds makes an online guess

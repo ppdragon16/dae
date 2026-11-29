@@ -328,22 +328,6 @@ func expectOK(expect *string, current string) error {
 	return &ConflictError{Area: "config", Current: current, Expected: *expect}
 }
 
-// RedirectTarget reads (without editing) the raw `redirect:` value of a group,
-// or "" when the group has none.
-func RedirectTarget(text, group string) (string, error) {
-	start, end, err := groupBody(text, group)
-	if err != nil {
-		return "", err
-	}
-	body := text[start:end]
-	for _, p := range bodyParams(body) {
-		if p.key == "redirect" {
-			return bareValue(body[p.valStart:p.valEnd]), nil
-		}
-	}
-	return "", nil
-}
-
 // PatchRedirect rewrites (or inserts) the `redirect:` value of a group,
 // preserving everything else in the file byte for byte.
 func PatchRedirect(text, group, target string, expect *string) (string, error) {

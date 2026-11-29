@@ -364,9 +364,9 @@ func (s *Server) routes() http.Handler {
 	// it unreachable. They enforce their own rules (login refuses when no
 	// token is configured; logout only clears a cookie).
 	api := http.NewServeMux()
-	s.register(api)
+	mount(api, s.apiRoutes())
 	mux.Handle("/api/", s.auth(api))
-	s.registerAuth(mux)
+	mount(mux, s.authRoutes())
 	return mux
 }
 
@@ -432,11 +432,9 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]string{"error": code, "message": msg})
 }
 
-// errAdapter converts (status, error) returns into JSON error responses.
-func errAdapter(status int) func(http.ResponseWriter, error) {
-	return func(w http.ResponseWriter, err error) {
-		writeErr(w, status, "bad_request", err.Error())
-	}
+// badJSON answers a request whose body could not be read as JSON.
+func badJSON(w http.ResponseWriter, err error) {
+	writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
 }
 
 func readJSONBody[T any](r *http.Request, dst *T, limit int64) error {

@@ -82,9 +82,9 @@ func ValidateConfigContent(cfgFile string, content []byte, load func(path string
 	return load(f.Name())
 }
 
-// WriteConfig validates, backs up and writes the new config. The config file
-// is only replaced after validation passes, so a bad edit can never leave the
-// daemon unable to start on next restart.
+// WriteConfig validates, backs up and writes the entry config. The file is only
+// replaced after validation passes, so a bad edit can never leave the daemon
+// unable to start on next restart.
 func (f *FilesImpl) WriteConfig(content []byte) error {
 	if f.validate != nil {
 		if err := f.validate(content); err != nil {
@@ -95,31 +95,9 @@ func (f *FilesImpl) WriteConfig(content []byte) error {
 	if err == nil && len(old) > 0 {
 		_ = os.WriteFile(f.cfgPath+".bak", old, 0640)
 	}
-	// Same CreateTemp discipline as validation: a fixed .api.tmp name would
-	// let two concurrent saves race each other's bytes into the final rename.
-	tmpFile, err := os.CreateTemp(filepath.Dir(f.cfgPath), "*.api.tmp")
-	if err != nil {
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	tmp := tmpFile.Name()
-	if _, err := tmpFile.Write(content); err != nil {
-		tmpFile.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := os.Chmod(tmp, 0640); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := os.Rename(tmp, f.cfgPath); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("replace config: %w", err)
-	}
-	return nil
+	// The entry must stay 0640 (the loader refuses group-writable or
+	// world-readable files), even if the file on disk drifted.
+	return f.installConfigFile(f.cfgPath, content, 0640)
 }
 
 // LogFileSize returns the current size of the daemon log, used by the streaming
@@ -699,7 +677,14 @@ func (f *FilesImpl) WriteConfigFile(name string, content []byte) error {
 	}
 
 	old, readErr := os.ReadFile(path)
-	if err := f.installConfigFile(path, content); err != nil {
+	// Keep the fragment's own permission bits; fall back to the loader's 0640.
+	mode := os.FileMode(0640)
+	if readErr == nil {
+		if fi, err := os.Stat(path); err == nil {
+			mode = fi.Mode().Perm()
+		}
+	}
+	if err := f.installConfigFile(path, content, mode); err != nil {
 		return err
 	}
 	if f.validate != nil {
@@ -708,7 +693,7 @@ func (f *FilesImpl) WriteConfigFile(name string, content []byte) error {
 			if verr := f.validate(entryContent); verr != nil {
 				// Roll back so a bad fragment cannot break the next reload.
 				if readErr == nil {
-					_ = f.installConfigFile(path, old)
+					_ = f.installConfigFile(path, old, mode)
 				}
 				return fmt.Errorf("config validation failed: %w", verr)
 			}
@@ -798,13 +783,9 @@ func (f *FilesImpl) PatchConfigFile(name string, edit func(content string) (stri
 	return f.WriteConfigFile(name, []byte(patched))
 }
 
-// installConfigFile atomically replaces path, keeping the permission bits the
-// daemon's loader requires (not group-writable, not readable by others).
-func (f *FilesImpl) installConfigFile(path string, content []byte) error {
-	mode := os.FileMode(0640)
-	if fi, err := os.Stat(path); err == nil {
-		mode = fi.Mode().Perm()
-	}
+// installConfigFile atomically replaces path: a temp file in the same directory,
+// then a rename. mode is the permission the file must end up with.
+func (f *FilesImpl) installConfigFile(path string, content []byte, mode os.FileMode) error {
 	tmpFile, err := os.CreateTemp(filepath.Dir(path), "*.api.tmp")
 	if err != nil {
 		return fmt.Errorf("write temp file: %w", err)

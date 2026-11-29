@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -17,99 +18,129 @@ import (
 	"github.com/daeuniverse/dae/common"
 )
 
-// register wires every route onto the mux. Grouped by dashboard page they
-// serve.
-func (s *Server) register(mux *http.ServeMux) {
-	// Discovery / status
-	mux.HandleFunc("GET /api/status", s.handleStatus)
-
-	// Config & lifecycle (dae_conf.html)
-	// The entry file is edited like any other: /api/config/file?name=<entry>.
-	// There used to be a dedicated /api/config/raw pair for it; with the file
-	// listing in place it was a second path to the same bytes.
-	// Split-config: one editable file at a time (entry + include fragments).
-	mux.HandleFunc("GET /api/config/files", s.guardFiles(s.handleConfigFiles))
-	mux.HandleFunc("GET /api/config/file", s.guardFiles(s.handleConfigFileGet))
-	mux.HandleFunc("PUT /api/config/file", s.guardFiles(s.handleConfigFilePut))
-	mux.HandleFunc("POST /api/config/reload", s.guardOps(s.handleReload))
-	// One endpoint per dae update target: `dae update sub|dns|routing`.
-	mux.HandleFunc("POST /api/config/update/{target}", s.guardOps(s.handleConfigUpdate))
-	mux.HandleFunc("POST /api/system/restart", s.guardOps(s.handleRestart))
-
-	// Redirects (dae_redir.html)
-	mux.HandleFunc("GET /api/redirects", s.guardPlane(s.handleRedirectsGet))
-	mux.HandleFunc("PUT /api/redirects/{outbound}", s.guardPlane(s.handleRedirectPut))
-
-	// Priorities (dae_pri.html)
-	mux.HandleFunc("GET /api/priorities", s.guardPlane(s.handlePrioritiesGet))
-	mux.HandleFunc("PUT /api/priorities/{outbound}", s.guardPlane(s.handlePriorityPut))
-
-	// Logs (dae.log / dae_log.html)
-	mux.HandleFunc("GET /api/log/raw", s.guardFiles(s.handleLogRaw))
-	mux.HandleFunc("GET /api/log/events", s.guardFiles(s.handleLogEvents))
-
-	// Diagnostics
-	mux.HandleFunc("GET /api/lookup/{ip}", s.guardPlane(s.handleLookup))
-	mux.HandleFunc("GET /api/static", s.guardPlane(s.handleStaticList))
-	mux.HandleFunc("GET /api/static/{name}", s.guardPlane(s.handleStaticGet))
-	mux.HandleFunc("PUT /api/static/{name}", s.guardPlane(s.handleStaticPut))
-	mux.HandleFunc("DELETE /api/static/{name}", s.guardPlane(s.handleStaticDelete))
-	mux.HandleFunc("GET /api/buffer", s.guardPlane(s.handleBuffer))
-	mux.HandleFunc("GET /api/traffic", s.guardPlane(s.handleTraffic))
-	// Native same-origin Prometheus output: no separate listener and no port
-	// config, token-checked like every other /api route.
-	mux.HandleFunc("GET /api/metrics", s.handleMetrics)
-	// Metrics history: the internal time series, not Prometheus format.
-	mux.HandleFunc("GET /api/metrics/history", s.handleMetricsHistory)
-	mux.HandleFunc("GET /api/connections", s.guardPlane(s.handleConnections))
-	mux.HandleFunc("DELETE /api/connections", s.guardPlane(s.handleConnectionsDelete))
-	mux.HandleFunc("DELETE /api/connections/{id}", s.guardPlane(s.handleConnectionClose))
+// route is one API endpoint. The table is the single source of truth: register()
+// mounts it and /api/status advertises it, so the two cannot drift apart (they
+// had: the advertised list was missing several write endpoints).
+type route struct {
+	method  string
+	pattern string // without the method, e.g. "/api/status"
+	// guard answers 503 when the dependency this endpoint needs is missing.
+	guard   func(http.HandlerFunc) http.HandlerFunc
+	handler http.HandlerFunc
 }
 
-// guardPlane answers 503 when no plane is wired.
-func (s *Server) guardPlane(h http.HandlerFunc) http.HandlerFunc {
+// apiRoutes lists the endpoints behind auth(), grouped by the page they serve.
+func (s *Server) apiRoutes() []route {
+	return []route{
+		// Discovery / status
+		{"GET", "/api/status", nil, s.handleStatus},
+
+		// Config & lifecycle (dae_conf.html)
+		{"GET", "/api/config/files", s.guardFiles, s.handleConfigFiles},
+		{"GET", "/api/config/file", s.guardFiles, s.handleConfigFileGet},
+		{"PUT", "/api/config/file", s.guardFiles, s.handleConfigFilePut},
+		{"POST", "/api/config/reload", s.guardOps, s.handleReload},
+		// One endpoint per dae update target: `dae update sub|dns|routing`.
+		{"POST", "/api/config/update/{target}", s.guardOps, s.handleConfigUpdate},
+		{"POST", "/api/system/restart", s.guardOps, s.handleRestart},
+
+		// Redirects (dae_redir.html)
+		{"GET", "/api/redirects", s.guardPlane, s.handleRedirectsGet},
+		{"PUT", "/api/redirects/{outbound}", s.guardPlane, s.handleRedirectPut},
+
+		// Priorities (dae_pri.html)
+		{"GET", "/api/priorities", s.guardPlane, s.handlePrioritiesGet},
+		{"PUT", "/api/priorities/{outbound}", s.guardPlane, s.handlePriorityPut},
+
+		// Logs (dae.log / dae_log.html); ?stream=1 follows in both cases
+		{"GET", "/api/log/raw", s.guardFiles, s.handleLogRaw},
+		{"GET", "/api/log/events", s.guardFiles, s.handleLogEvents},
+
+		// Diagnostics
+		{"GET", "/api/lookup/{ip}", s.guardPlane, s.handleLookup},
+		{"GET", "/api/static", s.guardPlane, s.handleStaticList},
+		{"GET", "/api/static/{name}", s.guardPlane, s.handleStaticGet},
+		{"PUT", "/api/static/{name}", s.guardPlane, s.handleStaticPut},
+		{"DELETE", "/api/static/{name}", s.guardPlane, s.handleStaticDelete},
+		{"GET", "/api/buffer", s.guardPlane, s.handleBuffer},
+		{"GET", "/api/traffic", s.guardPlane, s.handleTraffic},
+		// Native same-origin Prometheus output: no separate listener and no port
+		// config, token-checked like every other /api route.
+		{"GET", "/api/metrics", nil, s.handleMetrics},
+		// Metrics history: the internal time series, not Prometheus format.
+		{"GET", "/api/metrics/history", nil, s.handleMetricsHistory},
+		{"GET", "/api/connections", s.guardPlane, s.handleConnections},
+		{"DELETE", "/api/connections", s.guardPlane, s.handleConnectionsDelete},
+		{"DELETE", "/api/connections/{id}", s.guardPlane, s.handleConnectionClose},
+	}
+}
+
+// authRoutes are mounted on the outer mux: login is the request that earns the
+// credential, so it cannot sit behind auth().
+func (s *Server) authRoutes() []route {
+	return []route{
+		{"POST", "/api/auth/login", nil, s.handleAuthLogin},
+		{"POST", "/api/auth/logout", nil, s.handleAuthLogout},
+	}
+}
+
+// mount registers the routes on mux, applying each guard.
+func mount(mux *http.ServeMux, routes []route) {
+	for _, rt := range routes {
+		h := rt.handler
+		if rt.guard != nil {
+			h = rt.guard(h)
+		}
+		mux.HandleFunc(rt.method+" "+rt.pattern, h)
+	}
+}
+
+// apiEndpoints lists the advertised endpoints as "METHOD /path", the form a
+// client can copy into curl.
+func (s *Server) apiEndpoints() []string {
+	routes := append(s.apiRoutes(), s.authRoutes()...)
+	out := make([]string, 0, len(routes))
+	for _, rt := range routes {
+		out = append(out, rt.method+" "+rt.pattern)
+	}
+	return out
+}
+
+// guardWired answers 503 when a dependency is not wired into the API, so the
+// handler itself can assume everything it needs is present. The check runs per
+// request (not at registration) so a Server that is wired after construction
+// still works.
+func guardWired(ok func() bool, code, msg string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.plane == nil {
-			writeErr(w, http.StatusServiceUnavailable, "plane_unavailable", "control plane is not wired into the API")
+		if !ok() {
+			writeErr(w, http.StatusServiceUnavailable, code, msg)
 			return
 		}
 		h(w, r)
 	}
+}
+
+func (s *Server) guardPlane(h http.HandlerFunc) http.HandlerFunc {
+	return guardWired(func() bool { return s.plane != nil },
+		"plane_unavailable", "control plane is not wired into the API", h)
 }
 
 func (s *Server) guardOps(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if s.ops == nil {
-			writeErr(w, http.StatusServiceUnavailable, "ops_unavailable", "lifecycle operations are not wired into the API")
-			return
-		}
-		h(w, r)
-	}
+	return guardWired(func() bool { return s.ops != nil },
+		"ops_unavailable", "lifecycle operations are not wired into the API", h)
 }
 
 func (s *Server) guardFiles(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if s.files == nil {
-			writeErr(w, http.StatusServiceUnavailable, "files_unavailable", "file access is not wired into the API")
-			return
-		}
-		h(w, r)
-	}
+	return guardWired(func() bool { return s.files != nil },
+		"files_unavailable", "file access is not wired into the API", h)
 }
 
 // ---- status ----
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	body := map[string]any{
-		"service": "dae-control-api",
-		"endpoints": []string{
-			"/api/status", "/api/config/files", "/api/config/file",
-			"/api/config/reload", "/api/config/update/{target}", "/api/system/restart",
-			"/api/redirects",
-			"/api/priorities", "/api/log/raw", "/api/log/events", "/api/lookup/{ip}",
-			"/api/static", "/api/buffer", "/api/traffic", "/api/connections",
-			"/api/connections/{id}", "/api/metrics", "/api/metrics/history",
-		},
+		"service":   "dae-control-api",
+		"endpoints": s.apiEndpoints(),
 	}
 	// Uptime lets a dashboard write "since <start>" next to a cumulative total
 	// (traffic, the per-group pie) without guessing.
@@ -268,7 +299,7 @@ func (s *Server) handleConfigFilePut(w http.ResponseWriter, r *http.Request) {
 		Content string `json:"content"`
 	}
 	if err := readJSONBody(r, &body, 4<<20); err != nil {
-		errAdapter(http.StatusBadRequest)(w, err)
+		badJSON(w, err)
 		return
 	}
 	if err := s.files.WriteConfigFile(name, []byte(body.Content)); err != nil {
@@ -355,7 +386,7 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 		Persist bool `json:"persist"`
 	}
 	if err := readJSONBody(r, &body, 4096); err != nil {
-		errAdapter(http.StatusBadRequest)(w, err)
+		badJSON(w, err)
 		return
 	}
 
@@ -402,7 +433,7 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 		Persist bool `json:"persist"`
 	}
 	if err := readJSONBody(r, &body, 4096); err != nil {
-		errAdapter(http.StatusBadRequest)(w, err)
+		badJSON(w, err)
 		return
 	}
 	if body.Dialer == "" && body.Subtag == "" {
@@ -457,35 +488,66 @@ func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
 	_ = s.files.TailLogStream(w, lines)
 }
 
+// ndjsonStream is the framing both streaming endpoints share: the headers a
+// browser needs to consume lines as they are produced, and a flush after every
+// message. HTML escaping stays off -- log lines are full of "<->" and escaping
+// every one of them costs six bytes each.
+type ndjsonStream struct {
+	w   io.Writer
+	f   http.Flusher
+	enc *json.Encoder
+}
+
+func newNDJSONStream(w http.ResponseWriter) *ndjsonStream {
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	f, _ := w.(http.Flusher)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return &ndjsonStream{w: w, f: f, enc: enc}
+}
+
+// send encodes v as one line.
+func (st *ndjsonStream) send(v any) error {
+	if err := st.enc.Encode(v); err != nil {
+		return err
+	}
+	st.flush()
+	return nil
+}
+
+// sendRaw writes an already-encoded line (used where the caller builds the
+// bytes itself to stay allocation-free).
+func (st *ndjsonStream) sendRaw(line []byte) error {
+	if _, err := st.w.Write(line); err != nil {
+		return err
+	}
+	st.flush()
+	return nil
+}
+
+func (st *ndjsonStream) flush() {
+	if st.f != nil {
+		st.f.Flush()
+	}
+}
+
 // streamLogRaw follows the log file: the first message reports the byte offset
 // the stream starts at (the client loads the history itself), then every tick
 // sends the complete lines appended since. A shrink in file size means rotation,
 // so the client gets a reset marker and reloads instead of being fed the new
 // file's bytes at an offset that no longer means anything.
 func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
-	flush := func() {
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
+	st := newNDJSONStream(w)
 
 	offset, err := s.files.LogFileSize()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
 		return
 	}
-	enc := json.NewEncoder(w)
-	// Log lines are full of <, > and & (addresses use "<->"); the default HTML
-	// escaping would inflate every one of them by six bytes.
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(map[string]any{"type": "started", "size": offset}); err != nil {
+	if err := st.send(map[string]any{"type": "started", "size": offset}); err != nil {
 		return
 	}
-	flush()
 
 	interval := s.cfg.LogStreamInterval
 	if interval <= 0 {
@@ -516,10 +578,9 @@ func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
 			// new file from its current end.
 			offset = size
 			carry = carry[:0]
-			if err := enc.Encode(map[string]any{"type": "reset"}); err != nil {
+			if err := st.send(map[string]any{"type": "reset"}); err != nil {
 				return
 			}
-			flush()
 			continue
 		}
 		if size == offset {
@@ -543,10 +604,9 @@ func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
 		body := buf[:idx]
 		carry = append([]byte(nil), buf[idx+1:]...)
 		lines := strings.Split(string(body), "\n")
-		if err := enc.Encode(map[string]any{"type": "append", "lines": lines}); err != nil {
+		if err := st.send(map[string]any{"type": "append", "lines": lines}); err != nil {
 			return
 		}
-		flush()
 	}
 }
 
@@ -633,7 +693,7 @@ func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 		Persist bool `json:"persist"`
 	}
 	if err := readJSONBody(r, &body, 64<<10); err != nil {
-		errAdapter(http.StatusBadRequest)(w, err)
+		badJSON(w, err)
 		return
 	}
 	entry := body.StaticEntry
@@ -875,21 +935,16 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 // table every interval (724 bytes per connection, measured); a dashboard only
 // needs the rows that changed, so the steady state here is a few dozen bytes.
 func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
+	st := newNDJSONStream(w)
 
 	differ := s.plane.NewConnectionDiffer()
 	// The snapshot is one allocation of the whole table (same cost as the
 	// non-stream endpoint), encoded by the standard encoder for correctness.
-	if err := json.NewEncoder(w).Encode(map[string]any{
+	if err := st.send(map[string]any{
 		"type":        "snapshot",
 		"connections": differ.Snapshot(),
 	}); err != nil {
 		return
-	}
-	if flusher != nil {
-		flusher.Flush()
 	}
 
 	// Reused slices and buffer: a steady tick builds its line with
@@ -939,11 +994,8 @@ func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
 		// Sent even when empty: it is the stream's heartbeat, and it tells the
 		// client the table is unchanged rather than stalled.
 		line = append(line, '}', '\n')
-		if _, err := w.Write(line); err != nil {
+		if err := st.sendRaw(line); err != nil {
 			return
-		}
-		if flusher != nil {
-			flusher.Flush()
 		}
 	}
 }
