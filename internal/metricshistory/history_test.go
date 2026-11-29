@@ -280,3 +280,38 @@ func TestSamplesAppendToTheOpenFile(t *testing.T) {
 		t.Fatalf("rows = %d, want %d in one file", len(rows), total)
 	}
 }
+
+// TestStreamIncludesBufferedSamples pins that the API does not wait for the first
+// flush: samples held in memory are part of the window, otherwise a freshly
+// started daemon would answer with an empty series for its first minutes.
+func TestStreamIncludesBufferedSamples(t *testing.T) {
+	common.NewGauge("test_hist_buf").With0().Set(7)
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64, []string{"test_hist_buf"})
+	base := time.Unix(1795927744, 0)
+	// Fewer than bufferSamples: nothing is flushed to disk yet.
+	for i := 0; i < 3; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(historyFiles(t, dir)); n != 0 {
+		t.Fatalf("files = %d, want none before the flush", n)
+	}
+
+	var buf bytes.Buffer
+	if err := rec.Stream(&buf, base.Add(-time.Minute), map[string]struct{}{"test_hist_buf": {}}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, schemaMarker+"1\ntest_hist_buf\n") {
+		t.Fatalf("buffered schema missing: %q", out)
+	}
+	rows := strings.Split(strings.TrimSpace(out[strings.Index(out, samplesMarker+"\n")+len(samplesMarker)+1:]), "\n")
+	if len(rows) != 3 {
+		t.Fatalf("rows = %d, want the 3 buffered samples", len(rows))
+	}
+	if got, want := rows[0], "1795927744 7"; got != want {
+		t.Fatalf("first row = %q, want %q", got, want)
+	}
+}

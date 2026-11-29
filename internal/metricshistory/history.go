@@ -417,10 +417,7 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 		return errors.New("metrics history is not configured")
 	}
 	entries, err := os.ReadDir(r.dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	type file struct {
@@ -442,9 +439,6 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 		}
 		files = append(files, file{filepath.Join(r.dir, e.Name()), ts})
 	}
-	if len(files) == 0 {
-		return nil
-	}
 	sort.Slice(files, func(i, j int) bool { return files[i].ts < files[j].ts })
 
 	// The file that started just before the window may still contain samples
@@ -459,6 +453,10 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 		break
 	}
 
+	// Samples still buffered in memory are the newest ones; they are not on disk
+	// yet, so without them the window would end at the last flush.
+	pendingSchema, pending := r.pendingSnapshot()
+
 	bw := bufio.NewWriterSize(w, 64<<10)
 	defer bw.Flush()
 	for _, f := range files[start:] {
@@ -466,7 +464,71 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 			return err
 		}
 	}
-	return bw.Flush()
+	return streamSamples(bw, pendingSchema, pending, fromUnix, names)
+}
+
+// pendingSnapshot copies the not-yet-written samples and their schema.
+func (r *Recorder) pendingSnapshot() ([]string, []sample) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.pending) == 0 || len(r.schema) == 0 {
+		return nil, nil
+	}
+	rows := make([]sample, len(r.pending))
+	copy(rows, r.pending)
+	return append([]string(nil), r.schema...), rows
+}
+
+// streamSamples writes one #schema block for a set of in-memory samples,
+// applying the same window and column filters as the on-disk reader.
+func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int64, names map[string]struct{}) error {
+	if len(rows) == 0 || len(schema) == 0 {
+		return nil
+	}
+	keep := make([]int, 0, len(schema))
+	for i, id := range schema {
+		if names == nil || hasName(id, names) {
+			keep = append(keep, i)
+		}
+	}
+	if len(keep) == 0 {
+		return nil
+	}
+	if _, err := w.WriteString(formatHeader + "\n"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "%s%d\n", schemaMarker, len(keep)); err != nil {
+		return err
+	}
+	for _, i := range keep {
+		if _, err := w.WriteString(schema[i] + "\n"); err != nil {
+			return err
+		}
+	}
+	if _, err := w.WriteString(samplesMarker + "\n"); err != nil {
+		return err
+	}
+	var buf []byte
+	for _, s := range rows {
+		if s.ts < fromUnix {
+			continue
+		}
+		buf = buf[:0]
+		buf = strconv.AppendInt(buf, s.ts, 10)
+		for _, i := range keep {
+			buf = append(buf, ' ')
+			if i < len(s.vals) {
+				buf = strconv.AppendInt(buf, s.vals[i], 10)
+			} else {
+				buf = append(buf, '0')
+			}
+		}
+		buf = append(buf, '\n')
+		if _, err := w.Write(buf); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]struct{}) error {
