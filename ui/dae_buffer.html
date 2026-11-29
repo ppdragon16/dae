@@ -1,0 +1,333 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>缓冲池 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 640px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    .card h3 {
+      margin: 0 0 10px;
+      font-size: 15px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    th, td {
+      padding: 6px 8px;
+      text-align: right;
+      border-bottom: 1px solid var(--divider-color);
+      font-variant-numeric: tabular-nums;
+    }
+
+    th:first-child, td:first-child { text-align: left; }
+    th { color: var(--grey); font-weight: 600; white-space: nowrap; }
+    tr:last-child td { border-bottom: none; }
+
+    .hit { color: var(--green); }
+    .warn { color: var(--orange); }
+
+    .meta {
+      font-size: 12px;
+      color: var(--grey);
+      margin-top: 6px;
+    }
+
+    .metric-row { display: flex; gap: 12px; }
+    .metric { flex: 1; text-align: center; padding: 8px 0; }
+    .metric .value { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .metric .label { font-size: 12px; color: var(--grey); margin-top: 4px; }
+
+    .loading { text-align: center; color: var(--muted); margin-top: 50px; }
+    .error { text-align: center; color: var(--red); margin-top: 50px; }
+
+    .refresh {
+      align-self: flex-end;
+      background: var(--primary-color);
+      color: var(--card-bg);
+      border: none;
+      padding: 8px 18px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .refresh:disabled { opacity: 0.6; }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <button class="refresh" id="refreshBtn" data-i18n="common.refresh">刷新</button>
+    <div class="loading" data-i18n="common.loading">加载中...</div>
+  </div>
+
+  <script>
+    const fmt = n => (n ?? 0).toLocaleString('en-US');
+    // 命中率的分母是 Gets；Gets=0 的类显示为 "-"
+    const pct = (hit, gets) => gets > 0 ? ((hit / gets) * 100).toFixed(1) + '%' : '-';
+
+    // 单位与数值必须同步: 先除 1024 再对照单位, 否则 KiB 数值会被标成 MiB
+    // (494896 B 曾显示成 "483 MiB", 实际 483 KiB)。
+    const fmtBytesHuman = n => {
+      if (!n) return '0 B';
+      let v = n;
+      for (const u of ['B', 'KiB', 'MiB', 'GiB']) {
+        if (v < 1024) return v.toFixed(v < 10 && u !== 'B' ? 1 : 0) + ' ' + u;
+        v /= 1024;
+      }
+      return v.toFixed(0) + ' TiB';
+    };
+
+    function render(data) {
+      const main = document.getElementById('main');
+      main.innerHTML = '';
+
+      // retained = 环里现在活着的缓冲（按档位字节计值），即"池当前占多少内存"
+      // 的答案；同一数值也出现在 /api/metrics 的 dae_buffer_retained_bytes。
+      const retained = data.retained || {};
+      const retainedCard = document.createElement('div');
+      retainedCard.className = 'card';
+      retainedCard.innerHTML = `
+        <h3>${t('buffer.retained')}</h3>
+        <div class="metric-row">
+          <div class="metric"><div class="value" style="color:var(--primary-color)">${fmt(retained.buffers)}</div><div class="label">buffers</div></div>
+          <div class="metric"><div class="value">${fmtBytesHuman(retained.bytes)}</div><div class="label">${t('buffer.memory')}</div></div>
+        </div>
+        <div class="meta" style="text-align:center">${t('buffer.split', {userspace: fmtBytesHuman(retained.userspace_bytes), quic: fmtBytesHuman(retained.quic_bytes)})}</div>`;
+      main.appendChild(retainedCard);
+
+      const total = data.total || {};
+      const totalCard = document.createElement('div');
+      totalCard.className = 'card';
+      totalCard.innerHTML = `
+        <h3>${t('buffer.total')}</h3>
+        <div class="meta">
+          gets ${fmt(total.gets)} · puts ${fmt(total.puts)} ·
+          ${t('buffer.ringPoolHit', {ring: fmt(total.ring_hit), pool: fmt(total.pool_hit)})} ·
+          alloc ${fmt(total.alloc)} · occupancy ${fmt(total.occupancy)} ·
+          demoted ${fmt(total.demoted)}
+        </div>`;
+      main.appendChild(totalCard);
+
+      // 用户态 TCP/UDP 中转缓冲: 按字节档位一行一档。
+      const pools = data.pools || [];
+      if (pools.length) {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <h3>${t('buffer.transit')}</h3>
+          <table>
+            <thead><tr>
+              <th>${t('buffer.col.class')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
+              <th>${t('buffer.col.hit')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.resident')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>`;
+        const tbody = card.querySelector('tbody');
+        pools.forEach(p => {
+          const tr = document.createElement('tr');
+          const hit = pct((p.ring_hit || 0) + (p.pool_hit || 0), p.gets);
+          tr.innerHTML = `
+            <td>${p.class}</td>
+            <td>${fmt(p.gets)}</td>
+            <td>${fmt(p.puts)}</td>
+            <td>${fmt(p.ring_hit)}</td>
+            <td>${fmt(p.pool_hit)}</td>
+            <td class="${p.gets > 0 && (p.ring_hit + p.pool_hit) / p.gets < 0.9 ? 'warn' : 'hit'}">${hit}</td>
+            <td>${fmt(p.alloc)}</td>
+            <td>${fmt(p.occupancy)}</td>
+            <td>${fmtBytesHuman(p.bytes)}</td>
+            <td>${fmt(p.max)}</td>
+            <td>${p.demoted ? `<span class="warn">${fmt(p.demoted)}</span>` : '0'}</td>`;
+          tbody.appendChild(tr);
+        });
+        main.appendChild(card);
+      }
+
+      // QUIC 缓冲: 命名池，字段大写是 quic-go 侧原样。
+      const quic = data.quic || [];
+      if (quic.length) {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <h3>${t('buffer.quic')}</h3>
+          <table>
+            <thead><tr>
+              <th>${t('buffer.col.name')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
+              <th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th><th>${t('buffer.col.bytes')}</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>`;
+        const tbody = card.querySelector('tbody');
+        quic.forEach(q => {
+          const st = q.stats || {};
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td>${q.name}</td>
+            <td>${fmt(st.Gets)}</td>
+            <td>${fmt(st.Puts)}</td>
+            <td>${fmt(st.RingHit)}</td>
+            <td>${fmt(st.PoolHit)}</td>
+            <td>${fmt(st.Alloc)}</td>
+            <td>${fmt(st.Occupancy)}</td>
+            <td>${fmt(st.Max)}</td>
+            <td>${st.Demoted ? `<span class="warn">${fmt(st.Demoted)}</span>` : '0'}</td>
+            <td>${fmt(st.ByteSize)}</td>`;
+          tbody.appendChild(tr);
+        });
+        main.appendChild(card);
+      }
+
+      const btn = document.createElement('button');
+      btn.className = 'refresh';
+      btn.id = 'refreshBtn';
+      btn.textContent = t('common.refresh');
+      btn.onclick = load;
+      main.appendChild(btn);
+    }
+
+    async function load() {
+      const main = document.getElementById('main');
+      try {
+        render(await apiJSON('/api/buffer'));
+      } catch (err) {
+        main.innerHTML = `<div class="error">${t('buffer.loadFailed', {msg: err.message})}</div>`;
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);   // 静态文案先换
+      load();
+    });
+  </script>
+</body>
+</html>

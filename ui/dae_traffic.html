@@ -1,0 +1,608 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>流量 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="chart.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --chart-1: #0071e3;
+      --chart-2: #30b0c7;
+      --chart-3: #5e5ce6;
+      --chart-4: #af52de;
+      --chart-5: #ff9500;
+      --chart-6: #ffcc00;
+      --chart-7: #34c759;
+      --chart-8: #8e8e93;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --chart-1: #0a84ff;
+      --chart-2: #40c8e0;
+      --chart-3: #7d7aff;
+      --chart-4: #bf5af2;
+      --chart-5: #ff9f0a;
+      --chart-6: #ffd60a;
+      --chart-7: #30d158;
+      --chart-8: #98989d;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 860px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    .metric-row { display: flex; gap: 12px; }
+    .metric {
+      flex: 1;
+      text-align: center;
+      padding: 14px 0;
+    }
+    .metric .value { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .metric .label { font-size: 12px; color: var(--grey); margin-top: 4px; }
+    .up .value { color: var(--primary-color); }
+    .down .value { color: var(--green); }
+
+    .totals { font-size: 12px; color: var(--grey); text-align: center; }
+
+    canvas { width: 100%; height: 160px; display: block; }
+
+    .meta { font-size: 11px; color: var(--grey); }
+
+    /* 页面级时间范围 (与 index 同一个控件样式) */
+    .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .range-bar .k { font-size: 11.5px; color: var(--grey); }
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--divider-color);
+      border-radius: 7px;
+      overflow: hidden;
+    }
+    .seg button {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border: none;
+      background: transparent;
+      color: var(--grey);
+      cursor: pointer;
+    }
+    .seg button + button { border-left: 1px solid var(--divider-color); }
+    .seg button.on { background: var(--primary-color); color: #fff; }
+
+    /* 卡片标题行: 左标题, 右当前值 */
+    .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .hd .k { font-size: 12.5px; font-weight: 700; }
+    .hd .now { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .chart { display: block; width: 100%; height: 130px; overflow: visible; }
+
+    /* 出站流量 + dialer 排行 并排 */
+    .split {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 12px;
+    }
+    .pie-body { display: flex; align-items: center; gap: 18px; }
+    .pie-body svg { width: 132px; height: 132px; flex: none; }
+    .pie-legend { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+    .pie-legend .row {
+      display: grid;
+      grid-template-columns: 10px minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .pie-legend .swatch { width: 9px; height: 9px; border-radius: 50%; }
+    .pie-legend .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pie-legend .val { font-weight: 600; text-align: right; }
+    .pie-legend .pct { color: var(--muted); text-align: right; min-width: 34px; }
+    .pie-legend .empty { font-size: 11.5px; color: var(--muted); }
+
+    .trend-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+      font-size: 11.5px;
+      color: var(--grey);
+      margin-top: 4px;
+    }
+    .trend-legend .item { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+    .trend-legend .item:hover { color: var(--text-color); }
+    .trend-legend .item.off { opacity: .45; }
+    .trend-legend .item.off .name { text-decoration: line-through; }
+    .trend-legend .swatch { width: 9px; height: 9px; border-radius: 50%; }
+    .trend-legend .val { color: var(--text-color); font-variant-numeric: tabular-nums; }
+
+    table.rank { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+    table.rank td { padding: 5px 6px; border-bottom: 1px solid var(--grid-line); }
+    table.rank tr:last-child td { border-bottom: none; }
+    table.rank td.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    table.rank td.num { text-align: right; white-space: nowrap; }
+    table.rank td.pct { text-align: right; color: var(--muted); white-space: nowrap; }
+    table.rank .empty { color: var(--muted); text-align: center; }
+
+    .loading, .error { text-align: center; margin-top: 50px; }
+    .loading { color: var(--muted); }
+    .error { color: var(--red); }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <div class="loading" data-i18n="common.loading">加载中...</div>
+  </div>
+
+  <script>
+    // 同步除法与单位 (dae_buffer 页曾因标签滞后一位把 KiB 标成 MiB)。
+    const fmtBytes = n => {
+      if (n === undefined || n === null) return '-';
+      let v = n;
+      for (const u of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
+        if (v < 1024) return v.toFixed(v < 10 && u !== 'B' ? 2 : 0) + ' ' + u;
+        v /= 1024;
+      }
+      return v.toFixed(0) + ' PiB';
+    };
+    const fmtRate = n => fmtBytes(n) + '/s';
+    const MAX_POINTS = 120; // 2 分钟的 1s 采样
+
+    const history = { up: [], down: [] };
+
+    // canvas 不吃 CSS 变量: 每次绘制都从 computed style 取当前主题的颜色
+    function cssVar(name) {
+      return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    }
+    // 主题切换后 canvas 需要重绘
+    if (window.THEME) {
+      THEME.onChange(() => {
+        const chart = document.getElementById('chart');
+        if (chart) drawChart(chart);
+      });
+    }
+
+    function drawChart(canvas) {
+      const ctx = canvas.getContext('2d');
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth, h = canvas.clientHeight;
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      // y 轴取两侧的最大值，一个刻度共用到两个序列，图形可直接比大小。
+      const peak = Math.max(1, ...history.up, ...history.down);
+      const grid = 4;
+      ctx.strokeStyle = cssVar('--grid-line');
+      ctx.fillStyle = cssVar('--muted');
+      ctx.font = '10px -apple-system';
+      ctx.textAlign = 'left';
+      for (let i = 0; i <= grid; i++) {
+        const y = (h - 14) * i / grid + 2;
+        ctx.beginPath();
+        ctx.moveTo(34, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+        ctx.fillText(fmtRate(peak * (grid - i) / grid), 2, y + 8);
+      }
+
+      const draw = (series, color) => {
+        if (series.length < 2) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        const n = series.length;
+        const x0 = 34;
+        for (let i = 0; i < n; i++) {
+          const x = x0 + (w - x0) * i / (MAX_POINTS - 1);
+          const y = (h - 14) * (1 - series[i] / peak) + 2;
+          i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      };
+      draw(history.up, cssVar('--primary-color'));
+      draw(history.down, cssVar('--green'));
+
+      ctx.fillStyle = cssVar('--primary-color');
+      ctx.fillText('↑ ' + fmtRate(history.up[history.up.length - 1] || 0), 40, 12);
+      ctx.fillStyle = cssVar('--green');
+      ctx.fillText('↓ ' + fmtRate(history.down[history.down.length - 1] || 0), 130, 12);
+    }
+
+    // /api/traffic 只给累计字节; 速率是两次采样的差值 / 实际间隔秒数,
+    // 这样轮询延迟或漏采样都不会把数字算错。
+    let prev = null; // {up, down, at}
+
+    function ratesFromTotals(sample) {
+      const now = Date.now();
+      const upTotal = sample.upTotal || 0;
+      const downTotal = sample.downTotal || 0;
+      let up = 0, down = 0;
+      if (prev) {
+        const dt = (now - prev.at) / 1000;
+        if (dt > 0) {
+          up = Math.max(0, Math.round((upTotal - prev.up) / dt));
+          down = Math.max(0, Math.round((downTotal - prev.down) / dt));
+        }
+      }
+      prev = { up: upTotal, down: downTotal, at: now };
+      return { up, down, upTotal, downTotal };
+    }
+
+    function render(sample) {
+      const rate = ratesFromTotals(sample);
+      history.up.push(rate.up);
+      history.down.push(rate.down);
+      if (history.up.length > MAX_POINTS) { history.up.shift(); history.down.shift(); }
+
+      let chart = document.getElementById('chart');
+      if (!chart) {
+        const main = document.getElementById('main');
+        main.innerHTML = `
+          <div class="range-bar">
+            <span class="k" data-i18n="range.title">时间范围</span>
+            <div class="seg" id="rangeWindow">
+              <button type="button" data-window="10m">10m</button>
+              <button type="button" data-window="1h" class="on">1h</button>
+              <button type="button" data-window="6h">6h</button>
+            </div>
+          </div>
+          <div class="card" data-no-i18n><div class="metric-row">
+            <div class="metric up"><div class="value" id="v-up"></div><div class="label">${t('traffic.up')}</div></div>
+            <div class="metric down"><div class="value" id="v-down"></div><div class="label">${t('traffic.down')}</div></div>
+          </div></div>
+          <div class="card">
+            <canvas id="chart" height="160"></canvas>
+            <div class="meta" style="margin-top:8px">${t('traffic.hint', {n: MAX_POINTS})}</div>
+          </div>
+          <div class="card">
+            <div class="hd"><span class="k" data-i18n="traffic.historyTitle">流量趋势</span><span class="now" id="rate-now"></span></div>
+            <div class="meta" id="range-label" style="margin-bottom:2px"></div>
+            <div class="meta" id="step-hint" style="margin-bottom:4px"></div>
+            <svg id="rate-chart" class="chart"></svg>
+            <div class="trend-legend" id="rate-legend"></div>
+          </div>
+          <div class="split">
+            <div class="card">
+              <div class="hd"><span class="k" data-i18n="pie.title">出站流量</span></div>
+              <div class="meta" id="pie-label" style="margin-bottom:6px"></div>
+              <div class="pie-body">
+                <svg id="pie" viewBox="0 0 140 140"></svg>
+                <div class="pie-legend" id="pie-legend"></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="hd"><span class="k" data-i18n="traffic.byDialer">按 dialer 排行</span></div>
+              <div class="meta" style="margin-bottom:6px"></div>
+              <table class="rank" data-no-i18n><tbody id="rank-body"></tbody></table>
+            </div>
+          </div>
+          <div class="card totals" id="totals"></div>`;
+        // 这段模板是脚本里生成的, 插入后要再翻译一次 (load 时的 I18N.apply 早于它)
+        I18N.apply(main);
+        chart = document.getElementById('chart');
+      }
+      document.getElementById('v-up').textContent = fmtRate(rate.up);
+      document.getElementById('v-down').textContent = fmtRate(rate.down);
+      document.getElementById('totals').textContent =
+        t('traffic.totals', {up: fmtBytes(rate.upTotal), down: fmtBytes(rate.downTotal)});
+      drawChart(chart);
+      startHistory();
+    }
+
+    // ---- 历史部分: 速率趋势 / 出站流量分布 / dialer 排行 ----
+    // 三个视图共用同一个时间窗口 (RANGE), 一次请求取回所需指标。
+    let historyStarted = false;
+    let historyBusy = false;
+    let lastBlocks = null;
+
+    const HISTORY_NAMES = 'dae_traffic_up_bytes,dae_traffic_down_bytes,dae_traffic_bytes';
+
+    // 每个 outbound 一条线; 每个点的值 = 该采样间隔内的平均速率 (字节/秒),
+    // 这样采样间隔有抖动 (29/30/31s) 时点之间依然可比。
+    // 点图例可以隐藏/显示对应线, 纵轴只按可见线重新算 scale。
+    let rateBlocks = null;
+    const hiddenOut = new Set();
+
+    function renderRateChart(blocks) {
+      rateBlocks = blocks;
+      const per = HIST.groupedSeries(blocks, 'dae_traffic_bytes', 'outbound');
+      const names = [...per.keys()].sort();
+      const svg = document.getElementById('rate-chart');
+      const legend = document.getElementById('rate-legend');
+      const now = document.getElementById('rate-now');
+      const hint = document.getElementById('step-hint');
+
+      legend.innerHTML = '';
+      if (!names.length) {
+        svg.innerHTML = '';
+        now.textContent = '';
+        hint.textContent = t('traffic.rankEmpty');
+        return;
+      }
+
+      let lastTotal = 0;
+      let visible = 0;
+      const seriesList = [];
+      const items = [];
+
+      names.forEach((name, i) => {
+        // rate() = (本点累计 - 上一点累计) / 实际间隔秒数, 负值钳 0 (重启回绕)
+        const points = HIST.rate(per.get(name));
+        const color = CHART.pieColor(i);
+        const hidden = hiddenOut.has(name);
+        const last = points.length ? points[points.length - 1].v : 0;
+        if (!hidden) {
+          seriesList.push({ points, color });
+          lastTotal += last;
+          visible++;
+        }
+        items.push({ name, color, value: last, off: hidden });
+      });
+
+      CHART.legend(legend, items, {
+        title: t('trend.toggleHint'),
+        fmt: v => CHART.fmtRate(v, { binary: true }),
+        onToggle: (name) => {
+          if (hiddenOut.has(name)) hiddenOut.delete(name); else hiddenOut.add(name);
+          renderRateChart(rateBlocks || []);
+        },
+      });
+
+      hint.textContent = t('traffic.rateHint');
+      now.textContent = visible ? CHART.fmtRate(lastTotal, { binary: true }) : '';
+
+      if (!visible) {
+        svg.innerHTML = ''; // 全隐藏: 清空画布, 图例仍可点回来
+        return;
+      }
+      // 纵轴只统计可见线: 隐藏掉一条大流量的线后, 其余线会自动放大
+      const drawn = CHART.line(svg, seriesList, {
+        fmtY: v => CHART.fmtRate(v, { binary: true }),
+        zeroBased: true,
+        height: 150,
+      });
+      if (!drawn) svg.innerHTML = '';
+    }
+
+    function renderTrafficPie(blocks) {
+      const groups = HIST.groupDeltas(blocks, 'dae_traffic_bytes');
+      const rows = [...groups.entries()]
+        .map(([key, bytes]) => ({ key, bytes }))
+        .filter(g => g.bytes > 0)
+        .sort((a, b) => b.bytes - a.bytes);
+      const total = rows.reduce((s, g) => s + g.bytes, 0);
+      const legend = document.getElementById('pie-legend');
+
+      if (!total) {
+        document.getElementById('pie').innerHTML = '';
+        legend.innerHTML = '<span class="empty">' + t('pie.empty') + '</span>';
+        return;
+      }
+      // 图例最多 6 项, 其余合并成"其他"
+      const slices = rows.slice(0, 6).map((g, i) => ({
+        name: g.key, bytes: g.bytes, color: CHART.pieColor(i),
+      }));
+      const rest = rows.slice(6).reduce((s, g) => s + g.bytes, 0);
+      if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: CHART.pieColor(slices.length) });
+
+      CHART.donut(document.getElementById('pie'), slices, total, { fmt: v => CHART.fmtBytes(v, { binary: true }) });
+
+      legend.innerHTML = '';
+      for (const s of slices) {
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.innerHTML = '<span class="swatch"></span><span class="name"></span>' +
+          '<span class="val"></span><span class="pct"></span>';
+        row.querySelector('.swatch').style.background = s.color;
+        const name = row.querySelector('.name');
+        name.textContent = s.name;
+        name.title = s.name;
+        row.querySelector('.val').textContent = CHART.fmtBytes(s.bytes, { binary: true });
+        row.querySelector('.pct').textContent = CHART.fmtPct(s.bytes / total * 100);
+        legend.appendChild(row);
+      }
+    }
+
+    function renderDialerRank(blocks) {
+      const per = HIST.perLabelDeltas(blocks, 'dae_traffic_bytes', 'dialer');
+      const rows = [...per.entries()]
+        .map(([dialer, v]) => ({ dialer, bytes: v.bytes, group: v.group }))
+        .sort((a, b) => b.bytes - a.bytes)
+        .slice(0, 10);
+      const tbody = document.getElementById('rank-body');
+      tbody.innerHTML = '';
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td class="empty">' + t('traffic.rankEmpty') + '</td></tr>';
+        return;
+      }
+      const total = [...per.values()].reduce((s, v) => s + v.bytes, 0) || 1;
+      for (const r of rows) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td class="name"></td><td class="num"></td><td class="pct"></td>';
+        const name = tr.querySelector('.name');
+        name.textContent = r.dialer;
+        name.title = r.dialer + ' · ' + r.group;
+        tr.querySelector('.num').textContent = CHART.fmtBytes(r.bytes, { binary: true });
+        tr.querySelector('.pct').textContent = CHART.fmtPct(r.bytes / total * 100);
+        tbody.appendChild(tr);
+      }
+    }
+
+    function renderHistoryLabels() {
+      const label = RANGE.label();
+      for (const id of ['range-label', 'pie-label']) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = label;
+      }
+    }
+
+    async function refreshHistory() {
+      if (historyBusy) return;
+      historyBusy = true;
+      try {
+        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
+          '&names=' + HISTORY_NAMES);
+        lastBlocks = HIST.blocks(text);
+        renderHistoryLabels();
+        renderRateChart(lastBlocks);
+        renderTrafficPie(lastBlocks);
+        renderDialerRank(lastBlocks);
+      } catch (err) {
+        const svg = document.getElementById('rate-chart');
+        if (svg) svg.innerHTML = '';
+        console.debug('traffic history unavailable:', err.message);
+      } finally {
+        historyBusy = false;
+      }
+    }
+
+    function startHistory() {
+      if (historyStarted) return;
+      historyStarted = true;
+      RANGE.init('rangeWindow', () => refreshHistory());
+      refreshHistory();
+      // 历史按 60s 重取即可 (6h 窗口的响应约 150KB); 页面隐藏时跳过
+      setInterval(() => { if (!document.hidden) refreshHistory(); }, 60000);
+    }
+
+    async function poll() {
+      try {
+        render(await apiJSON('/api/traffic'));
+      } catch (err) {
+        // 保持图表；只闪一行错误，瞬时失败不打断轮询。
+        const main = document.getElementById('main');
+        let bar = document.getElementById('errbar');
+        if (!bar) {
+          bar = document.createElement('div');
+          bar.className = 'meta error';
+          bar.id = 'errbar';
+          main.prepend(bar);
+        }
+        bar.textContent = t('traffic.fetchFailed', {msg: err.message});
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);   // 静态文案先换
+      poll();
+      setInterval(poll, 1000);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,1117 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>总览 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="chart.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --chart-1: #0071e3;
+      --chart-2: #30b0c7;
+      --chart-3: #5e5ce6;
+      --chart-4: #af52de;
+      --chart-5: #ff9500;
+      --chart-6: #ffcc00;
+      --chart-7: #34c759;
+      --chart-8: #8e8e93;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --chart-1: #0a84ff;
+      --chart-2: #40c8e0;
+      --chart-3: #7d7aff;
+      --chart-4: #bf5af2;
+      --chart-5: #ff9f0a;
+      --chart-6: #ffd60a;
+      --chart-7: #30d158;
+      --chart-8: #98989d;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 24px 20px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 860px;
+    }
+
+
+
+    /* 操作卡片: 面板级动作按钮 + 一行结果反馈 */
+    .act-card {
+      background: var(--card-bg);
+      padding: 10px 12px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .act {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 8px;
+      border: none;
+      background: var(--primary-color);
+      color: var(--card-bg);
+      cursor: pointer;
+      transition: opacity .15s ease;
+    }
+    .act:hover { opacity: .88; }
+    .act:disabled { opacity: .5; cursor: not-allowed; }
+    .act.danger { background: var(--red); }
+
+    .act-status { font-size: 11.5px; color: var(--grey); }
+    .act-status.ok { color: var(--green); }
+    .act-status.bad { color: var(--red); }
+
+    /* 实时状态卡: 两行 — 第一行内存, 第二行连接 + 流量; 每秒刷新 */
+    .live-card {
+      background: var(--card-bg);
+      padding: 14px 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .live-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 26px;
+      align-items: baseline;
+    }
+    /* 两行之间的细分隔线, 让分组更清楚 */
+    .live-row + .live-row {
+      border-top: 1px solid var(--divider-color);
+      padding-top: 8px;
+    }
+    .live-item { display: flex; align-items: baseline; gap: 7px; }
+    .live-item .k { font-size: 11.5px; color: var(--grey); }
+    .live-item .v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .live-item .v.up { color: var(--primary-color); }
+    .live-item .v.down { color: var(--green); }
+    .live-item .sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .live-card .err { font-size: 11px; color: var(--red); }
+
+    /* 出站下载量饼图: 左环右图例, 与截图一致 */
+    /* 出站流量 + DNS 缓存: 同一行两张卡片, 窄屏自动堆叠 */
+    .split {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .pie-card {
+      background: var(--card-bg);
+      padding: 14px 16px 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+      min-width: 0;
+    }
+    /* 右卡片: 标题 + 当前值, 下面是同高的折线 */
+    .dns-card { display: flex; flex-direction: column; }
+    .dns-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+    .dns-head .k { font-size: 12.5px; font-weight: 700; }
+    .dns-head .now { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .dns-card svg { display: block; width: 100%; flex: 1; min-height: 120px; overflow: visible; }
+    .pie-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 6px;
+    }
+    .pie-head .k { font-size: 12.5px; font-weight: 700; }
+    .pie-sub { font-size: 11px; color: var(--muted); margin: -1px 0 6px; }
+    .pie-body {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .pie-body svg { width: 132px; height: 132px; flex: none; }
+    .pie-legend { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+    .pie-legend .row {
+      display: grid;
+      grid-template-columns: 10px minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .pie-legend .swatch { width: 9px; height: 9px; border-radius: 50%; }
+    .pie-legend .name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-color);
+    }
+    .pie-legend .val { color: var(--text-color); font-weight: 600; text-align: right; }
+    .pie-legend .pct { color: var(--muted); text-align: right; min-width: 34px; }
+    .pie-legend .empty { font-size: 11.5px; color: var(--muted); }
+
+    /* 趋势图: 最近 10 分钟的 metrics history, 纵向排列, 带纵横坐标 */
+    .live-trends {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 14px;
+      border-top: 1px solid var(--divider-color);
+      padding-top: 10px;
+    }
+    .trend { min-width: 0; }
+    .trend .k {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--grey);
+      margin-bottom: 2px;
+    }
+    .trend .k .now { color: var(--text-color); font-variant-numeric: tabular-nums; }
+    .trend svg { display: block; width: 100%; height: 120px; overflow: visible; }
+    .trend-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+      font-size: 11.5px;
+      color: var(--grey);
+      margin-top: 2px;
+    }
+    .trend-legend .item { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+    .trend-legend .item:hover { color: var(--text-color); }
+    .trend-legend .item.off { opacity: .45; }
+    .trend-legend .item.off .name { text-decoration: line-through; }
+    .trend-legend .swatch { width: 9px; height: 9px; border-radius: 50%; }
+
+    /* 趋势条: 左侧说明, 右侧时间窗口切换 */
+    .range-bar {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .range-bar .k { font-size: 11.5px; color: var(--grey); }
+    .trend-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 2px;
+    }
+    .trend-bar .k { font-size: 11.5px; color: var(--grey); }
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--divider-color);
+      border-radius: 7px;
+      overflow: hidden;
+    }
+    .seg button {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border: none;
+      background: transparent;
+      color: var(--grey);
+      cursor: pointer;
+    }
+    .seg button + button { border-left: 1px solid var(--divider-color); }
+    .seg button.on { background: var(--primary-color); color: #fff; }
+
+    .footer {
+      margin-top: 16px;
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="main">
+
+    <!-- 面板级操作: 原来在 dae_conf 工具栏里 -->
+    <div class="card act-card" id="actCard">
+      <button id="reloadBtn" class="act" title="reload config.dae">dae reload</button>
+      <button id="updateSubBtn" class="act" title="update subscriptions">dae update-sub</button>
+      <button id="updateDnsBtn" class="act" title="update DNS cache">dae update-dns</button>
+      <button id="updateRoutingBtn" class="act" title="update routing assets">dae update-routing</button>
+      <button id="restartBtn" class="act danger" title="service dae restart" data-i18n="action.restart">restart</button>
+      <span class="act-status" id="actStatus"></span>
+    </div>
+    <!-- 页面级时间范围: 下面所有图 (趋势 / 出站流量 / DNS 缓存) 共用 -->
+    <div class="range-bar">
+      <span class="k" data-i18n="range.title">时间范围</span>
+      <div class="seg" id="rangeWindow">
+        <button type="button" data-window="10m">10m</button>
+        <button type="button" data-window="1h" class="on">1h</button>
+        <button type="button" data-window="6h">6h</button>
+      </div>
+    </div>
+
+    <div class="live-card" id="liveCard">
+      <!-- 第一行: 内存 -->
+      <div class="live-row">
+        <div class="live-item">
+          <span class="k" data-i18n="live.memory">内存</span>
+          <span class="v" id="v-rss">—</span>
+          <span class="sub" id="s-mem"></span>
+        </div>
+      </div>
+      <!-- 第二行: 连接 + 流量 -->
+      <div class="live-row">
+        <div class="live-item">
+          <span class="k" data-i18n="live.connections">连接</span>
+          <span class="v" id="v-conn">—</span>
+        </div>
+        <div class="live-item">
+          <span class="k">↑</span>
+          <span class="v up" id="v-up">—</span>
+        </div>
+        <div class="live-item">
+          <span class="k">↓</span>
+          <span class="v down" id="v-down">—</span>
+        </div>
+        <div class="live-item">
+          <span class="k" data-i18n="live.total">累计</span>
+          <span class="sub" id="s-total">—</span>
+        </div>
+      </div>
+      <div class="live-trends" id="liveTrends" hidden>
+        <div class="trend-bar">
+          <span class="k" data-i18n="live.trends">趋势</span>
+          <span class="k" id="trendRange"></span>
+        </div>
+        <div class="trend">
+          <span class="k"><span data-i18n="live.trendMemory">内存</span><span class="now" id="now-mem"></span></span>
+          <svg id="spark-mem"></svg>
+        </div>
+        <div class="trend">
+          <span class="k"><span data-i18n="live.trendConn">连接</span><span class="now" id="now-conn"></span></span>
+          <svg id="spark-conn"></svg>
+        </div>
+        <div class="trend">
+          <span class="k"><span data-i18n="live.trendTraffic">流量</span><span class="now" id="now-traffic"></span></span>
+          <svg id="spark-traffic"></svg>
+          <div class="trend-legend" id="legend-traffic"></div>
+        </div>
+      </div>
+      <span class="err" id="liveErr"></span>
+    </div>
+
+    <!-- 一行两张卡片: 出站流量分布 + DNS 缓存条数趋势 (共用下面的时间窗口) -->
+    <div class="split">
+      <div class="pie-card" id="pieCard">
+        <div class="pie-head">
+          <span class="k" data-i18n="pie.title">出站流量</span>
+        </div>
+        <div class="pie-sub"><span id="pieRange"></span></div>
+        <div class="pie-body">
+          <svg id="pie" viewBox="0 0 140 140"></svg>
+          <div class="pie-legend" id="pieLegend"><span class="empty" data-i18n="pie.empty">还没有流量</span></div>
+        </div>
+      </div>
+
+      <div class="pie-card dns-card">
+        <div class="dns-head">
+          <span class="k" data-i18n="dns.title">DNS 缓存</span>
+          <span class="now" id="dnsNow"></span>
+        </div>
+        <div class="pie-sub"><span id="dnsRange"></span></div>
+        <svg id="spark-dns"></svg>
+      </div>
+    </div>
+
+    <div class="footer" id="footer"></div>
+  </div>
+
+  <script>
+    // 每秒轮询得到的实时状态
+    const lastTraffic = { up: 0, down: 0, upTotal: 0, downTotal: 0 };
+    let lastConnCount = 0;
+    // 速率由两次采样求差 / 实际间隔算出 (服务端只给累计值)
+    let prevTotals = null;   // {up, down, at}
+
+    const fmtShort = n => {
+      if (n >= 1048576) return (n / 1048576).toFixed(1) + 'M';
+      if (n >= 1024) return (n / 1024).toFixed(0) + 'K';
+      return String(n ?? 0);
+    };
+    // KB -> "12.3 MB"
+    const fmtKb = kb => (kb / 1024).toFixed(kb / 1024 < 10 ? 1 : 0) + ' MB';
+    const fmtMB = bytes => (bytes / 1048576).toFixed(1) + ' MB';
+
+    // 状态点: /api/status 只要认证通过就是活的。没存 token 时显示"未认证",
+    // 不弹输入框——进具体页面时再问。
+    async function checkStatus() {
+      const dot = document.getElementById('dot');
+      const text = document.getElementById('statusText');
+      const footer = document.getElementById('footer');
+      try {
+        // cookie 会话（api.js 的 ensureSession 建立）自动随请求携带;
+        // 没有会话时状态点是灰色, 进具体页面时会要求登录。
+        const resp = await fetch('/api/status');
+        if (resp.ok) {
+          dot.className = 'dot ok';
+          text.textContent = t('status.connected');
+          try {
+            const st = await resp.json();
+            NAV.setStartedAt(st.started_at);
+          } catch (_) { /* 老服务端没有该字段: 顶栏不显示运行时长 */ }
+          startLive();
+        } else if (resp.status === 401) {
+          NAV.setStartedAt(0);
+          text.textContent = t('status.needToken');
+        } else {
+          text.textContent = t('status.apiError', {status: resp.status});
+        }
+      } catch (e) {
+        dot.className = 'dot bad';
+        NAV.setStartedAt(0);
+        text.textContent = t('status.unreachable');
+        footer.textContent = t('footer.apiUnreachable', {msg: e.message});
+      }
+    }
+    // ---- 面板级操作 (原 dae_conf 工具栏) ----
+    // 每个动作都是一次 POST; 忙碌时禁用按钮, 结果写在操作卡片右侧。
+    // restart 特殊: 守护进程会退出重启, 请求可能拿不到响应, 所以单独处理。
+    const actStatus = () => document.getElementById('actStatus');
+
+    function setActStatus(msg, kind) {
+      const el = actStatus();
+      el.textContent = msg;
+      el.className = 'act-status' + (kind ? ' ' + kind : '');
+      if (kind === 'ok') {
+        setTimeout(() => { if (el.textContent === msg) { el.textContent = ''; el.className = 'act-status'; } }, 4000);
+      }
+    }
+
+    async function runAction(btn, path, busyText, okText) {
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = busyText;
+      setActStatus(busyText + '…');
+      try {
+        await api(path, { method: 'POST' });
+        setActStatus(okText, 'ok');
+      } catch (err) {
+        setActStatus(okText + ' 失败: ' + err.message, 'bad');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = original;
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      document.getElementById('reloadBtn').addEventListener('click', (e) =>
+        runAction(e.currentTarget, '/api/config/reload', '...', 'reload OK'));
+      document.getElementById('updateSubBtn').addEventListener('click', (e) =>
+        runAction(e.currentTarget, '/api/config/update/sub', '...', 'update-sub OK'));
+      document.getElementById('updateDnsBtn').addEventListener('click', (e) =>
+        runAction(e.currentTarget, '/api/config/update/dns', '...', 'update-dns OK'));
+      document.getElementById('updateRoutingBtn').addEventListener('click', (e) =>
+        runAction(e.currentTarget, '/api/config/update/routing', '...', 'update-routing OK'));
+
+      // restart: 202 表示已受理, 之后进程重启、连接可能直接断, 这不算失败。
+      document.getElementById('restartBtn').addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        if (!confirm(t('action.restartConfirm'))) return;
+        btn.disabled = true;
+        setActStatus(t('action.restarting'));
+        try {
+          await api('/api/system/restart', { method: 'POST' });
+        } catch (_) {
+          // 预期之内: 进程正在退出
+        }
+        setActStatus(t('action.restartSent'), 'ok');
+        setTimeout(() => { btn.disabled = false; }, 8000);
+      });
+    });
+
+    // ---- 迷你趋势: 最近 10 分钟的 metrics history ----
+    // 数据来自 /api/metrics/history（dae 内部的列式文本）：每个 #schema 块给出一组
+    // 列，随后的行是 <unix> 值...。趋势按时间戳聚合成一条序列后再画。
+    const TREND_POLL_MS = 10000;
+    // 时间窗口记在 localStorage, 刷新后保持; 后端支持 30m/1h/6h/24h
+    // 页面级时间范围: 趋势图 / 出站流量 / DNS 缓存共用同一个窗口
+    const RANGE_WINDOWS = ['10m', '1h', '6h'];
+    let rangeWindow = localStorage.getItem('dae.rangeWindow');
+    if (!RANGE_WINDOWS.includes(rangeWindow)) rangeWindow = '1h';
+    let trendTimer = null;
+    let trendBusy = false;
+
+    // 把响应切成 [{schema:[标识], rows:[[ts, ...值]]}]
+    function parseHistoryBlocks(text) {
+      const blocks = [];
+      let block = null;
+      let need = 0;
+      for (const line of text.split('\n')) {
+        if (!line) continue;
+        if (line.startsWith('#schema ')) {
+          need = parseInt(line.slice(8), 10) || 0;
+          block = { schema: [], rows: [] };
+          blocks.push(block);
+          continue;
+        }
+        if (line === '#samples') continue;
+        if (!block) continue;
+        if (block.schema.length < need) { block.schema.push(line); continue; }
+        const f = line.split(' ');
+        const ts = parseInt(f[0], 10);
+        if (!Number.isFinite(ts)) continue;
+        const row = [ts];
+        for (let i = 1; i < f.length; i++) row.push(parseInt(f[i], 10));
+        block.rows.push(row);
+      }
+      return blocks;
+    }
+
+    // 按时间戳聚合: rss / conn(求和) / up / down
+    function aggregateHistory(blocks) {
+      const byTs = new Map();
+      for (const b of blocks) {
+        const names = b.schema.map(id => id.split('{')[0]);
+        for (const row of b.rows) {
+          const ts = row[0];
+          let acc = byTs.get(ts);
+          if (!acc) byTs.set(ts, acc = { t: ts, rss: null, conn: null, up: null, down: null, dns: null });
+          for (let i = 0; i < names.length; i++) {
+            const v = row[i + 1];
+            if (!Number.isFinite(v)) continue;
+            switch (names[i]) {
+              // rss 为 0 表示该 series 当时还不存在（内存采样器还没发布），不是真值
+              case 'dae_rss_kb': if (v > 0) acc.rss = v; break;
+              case 'dae_active_connections': acc.conn = (acc.conn ?? 0) + v; break;
+              case 'dae_traffic_up_bytes': acc.up = v; break;
+              case 'dae_traffic_down_bytes': acc.down = v; break;
+              case 'dae_dns_cache_size': acc.dns = v; break;
+            }
+          }
+        }
+      }
+      return [...byTs.values()].sort((a, b) => a.t - b.t);
+    }
+
+    // 累计值 -> 速率（相邻点差分 / 实际间隔）
+    function rateSeries(rows, key) {
+      const out = [];
+      for (let i = 1; i < rows.length; i++) {
+        const a = rows[i - 1], b = rows[i];
+        if (a[key] == null || b[key] == null) continue;
+        const dt = b.t - a.t;
+        if (dt <= 0) continue;
+        out.push({ t: b.t, v: Math.max(0, (b[key] - a[key]) / dt) });
+      }
+      return out;
+    }
+
+    const TREND_H = 120; // 与 CSS 中 .trend svg 的高度一致
+
+    function svgEl(name, attrs) {
+      const e = document.createElementNS('http://www.w3.org/2000/svg', name);
+      for (const k in attrs) e.setAttribute(k, attrs[k]);
+      return e;
+    }
+    function hhmm(unixSec) {
+      const d = new Date(unixSec * 1000);
+      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    }
+    function fmtMemKb(kb) {
+      return kb >= 1024 ? (kb / 1024).toFixed(0) + ' MB' : Math.round(kb) + ' KB';
+    }
+    function fmtRate(bps) { return fmtShort(Math.round(bps)) + '/s'; }
+    const fmtCount = v => String(Math.round(v));
+
+    // 带纵横坐标的折线图。series: [{points:[{t,v}], color}]
+    // zeroBased=false 时纵轴围绕数据范围（内存这类远离 0 的指标），刻度写真实值。
+    function drawChart(svg, series, fmtY, zeroBased, height) {
+      const h = height || TREND_H;
+      const width = Math.max(200, Math.round(svg.clientWidth || (svg.parentElement && svg.parentElement.clientWidth) || 320));
+      svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h);
+      svg.innerHTML = '';
+
+      const points = series.flatMap(s => s.points).filter(p => p.v != null);
+      if (points.length < 2) return false;
+
+      const t0 = Math.min(...points.map(p => p.t));
+      const t1 = Math.max(...points.map(p => p.t));
+      let vMin = Math.min(...points.map(p => p.v));
+      let vMax = Math.max(...points.map(p => p.v));
+      if (vMax === vMin) vMax = vMin + Math.abs(vMin || 1) * 0.1;
+      const span = vMax - vMin;
+      if (zeroBased) vMin = Math.min(0, vMin);
+      vMax += span * 0.12;
+      if (!zeroBased) vMin -= span * 0.12;
+
+      const padL = 2, padR = 46, padT = 6, padB = 14;
+      const plotW = width - padL - padR;
+      const plotH = h - padT - padB;
+      const x = t => padL + ((t - t0) / Math.max(1, t1 - t0)) * plotW;
+      const y = v => padT + plotH - ((v - vMin) / Math.max(1e-9, vMax - vMin)) * plotH;
+
+      // 3 条水平网格 + 右侧刻度值
+      for (let i = 0; i <= 2; i++) {
+        const v = vMin + (vMax - vMin) * (i / 2);
+        const gy = y(v);
+        svg.appendChild(svgEl('line', {
+          x1: padL, x2: padL + plotW, y1: gy, y2: gy,
+          stroke: 'var(--divider-color)', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke',
+        }));
+        const label = svgEl('text', {
+          x: width - 2, y: gy + 3, 'text-anchor': 'end', 'font-size': 9,
+        });
+        label.style.fill = 'var(--grey)';
+        label.textContent = fmtY(v);
+        svg.appendChild(label);
+      }
+
+      // 底部时间轴: 起 / 中 / 止 三个刻度
+      [t0, Math.round((t0 + t1) / 2), t1].forEach((t, i) => {
+        const label = svgEl('text', {
+          x: x(t), y: h - 3,
+          'text-anchor': i === 0 ? 'start' : (i === 2 ? 'end' : 'middle'),
+          'font-size': 9,
+        });
+        label.style.fill = 'var(--muted)';
+        label.textContent = hhmm(t);
+        svg.appendChild(label);
+      });
+
+      // 数据线（两系列时共用同一纵轴）
+      for (const s of series) {
+        const pts = s.points.filter(p => p.v != null);
+        if (pts.length < 2) continue;
+        const line = pts.map((p, i) => (i ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1)).join(' ');
+        svg.appendChild(svgEl('path', {
+          d: line + ' L' + x(pts[pts.length - 1].t).toFixed(1) + ' ' + (padT + plotH) +
+             ' L' + x(pts[0].t).toFixed(1) + ' ' + (padT + plotH) + ' Z',
+          fill: s.color, 'fill-opacity': 0.12,
+        }));
+        svg.appendChild(svgEl('path', {
+          d: line, fill: 'none', stroke: s.color, 'stroke-width': 1.5, 'vector-effect': 'non-scaling-stroke',
+        }));
+        const last = pts[pts.length - 1];
+        svg.appendChild(svgEl('circle', { cx: x(last.t), cy: y(last.v), r: 2, fill: s.color }));
+      }
+      return true;
+    }
+
+    // 画三张图; rows 变化或窗口尺寸变化都走这里
+    function renderTrends(rows) {
+      lastTrendRows = rows;
+      const trends = document.getElementById('liveTrends');
+      if (!rows || rows.length < 2) {
+        trends.hidden = true; // 历史还没攒到两个点
+        return;
+      }
+      trends.hidden = false;
+
+      const memPts = rows.map(r => ({ t: r.t, v: r.rss })).filter(p => p.v != null);
+      const connPts = rows.map(r => ({ t: r.t, v: r.conn })).filter(p => p.v != null);
+      const upPts = rateSeries(rows, 'up');
+      const downPts = rateSeries(rows, 'down');
+
+      drawChart(document.getElementById('spark-mem'), [{ points: memPts, color: 'var(--primary-color)' }], fmtMemKb, false);
+      drawChart(document.getElementById('spark-conn'), [{ points: connPts, color: 'var(--primary-color)' }], fmtCount, true);
+
+      // 流量是两条线: 点图例可以单独隐藏上行/下行, 纵轴按剩下的线重算
+      const upColor = 'var(--primary-color)';
+      const downColor = 'var(--green)';
+      const trafficSeries = [];
+      if (!trendHidden.up) trafficSeries.push({ points: upPts, color: upColor });
+      if (!trendHidden.down) trafficSeries.push({ points: downPts, color: downColor });
+      drawChart(document.getElementById('spark-traffic'), trafficSeries, fmtRate, true);
+      CHART.legend(document.getElementById('legend-traffic'), [
+        { name: t('traffic.up'), color: upColor, off: trendHidden.up },
+        { name: t('traffic.down'), color: downColor, off: trendHidden.down },
+      ], {
+        title: t('trend.toggleHint'),
+        onToggle: (name) => {
+          const key = name === t('traffic.up') ? 'up' : 'down';
+          trendHidden[key] = !trendHidden[key];
+          renderTrends(lastTrendRows);
+        },
+      });
+
+      // 与图上最后一点对应的当前值
+      const last = rows[rows.length - 1];
+      const fmt = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+      const lastOf = arr => (arr.length ? arr[arr.length - 1].v : 0);
+      fmt('now-mem', last.rss ? fmtMemKb(last.rss) : '');
+      fmt('now-conn', last.conn != null ? String(last.conn) : '');
+      const parts = [];
+      if (!trendHidden.up) parts.push('↑' + fmtRate(lastOf(upPts)));
+      if (!trendHidden.down) parts.push('↓' + fmtRate(lastOf(downPts)));
+      fmt('now-traffic', parts.join(' '));
+    }
+
+    let trendRows = null;      // 最近一次数据, resize 时按新宽度重画
+    let lastTrendRows = null;  // renderTrends 的输入, 图例切换时原地重画
+    const trendHidden = { up: false, down: false };
+    let trendResizeTimer = null;
+
+    async function pollTrends() {
+      if (trendBusy) return;
+      trendBusy = true;
+      try {
+        const text = await apiText('/api/metrics/history?window=' + rangeWindow +
+          '&names=dae_rss_kb,dae_active_connections,dae_traffic_up_bytes,dae_traffic_down_bytes');
+        trendRows = aggregateHistory(parseHistoryBlocks(text));
+        renderTrends(trendRows);
+      } catch (err) {
+        // 历史没配置时后端返回 503: 隐藏趋势行, 数字部分照常工作
+        const trends = document.getElementById('liveTrends');
+        if (trends) trends.hidden = true;
+        console.debug('metrics history unavailable:', err.message);
+      } finally {
+        trendBusy = false;
+      }
+    }
+
+    function startTrends() {
+      if (trendTimer) return;
+      window.addEventListener('resize', () => {
+        clearTimeout(trendResizeTimer);
+        trendResizeTimer = setTimeout(() => { if (trendRows) renderTrends(trendRows); }, 150);
+      });
+      pollTrends();
+      trendTimer = setInterval(() => {
+        if (document.hidden) return;
+        pollTrends();
+      }, TREND_POLL_MS);
+    }
+
+    // ---- 每秒刷新: 内存 / 连接数 / 流量 ----
+    // 三个端点都很小(内存 ~200B, 连接数是计数, 流量四个整数), 一次 1s 轮询
+    // 在局域网上代价可以忽略; 页面切到后台时暂停, 回来立刻补一次。
+    let liveTimer = null;
+    let liveBusy = false;
+
+    // ---- 出站流量饼图: 选定窗口内, 按 outbound|subtag 的分布 ----
+    // 数据来自 metrics history: 对每个 series 取窗口内的正增量之和（重启导致
+    // 计数器回绕时也不会算出负值），再按 outbound|subtag 汇总。
+    const PIE_POLL_MS = 30000;
+    let pieTimer = null;
+    let pieBusy = false;
+    let pieSignature = '';     // 数据没变就不重建 DOM
+
+    const pieColor = i => 'var(--chart-' + ((i % 8) + 1) + ')';
+
+    function fmtBytes(b) {
+      if (b >= 1e12) return (b / 1e12).toFixed(1) + ' TB';
+      if (b >= 1e9) return (b / 1e9).toFixed(0) + ' GB';
+      if (b >= 1e6) return (b / 1e6).toFixed(0) + ' MB';
+      if (b >= 1e3) return (b / 1e3).toFixed(0) + ' KB';
+      return Math.round(b) + ' B';
+    }
+    const fmtPct = p => (p >= 10 ? p.toFixed(0) : p.toFixed(1)) + '%';
+
+    // id -> [{t,v}]，再按 series 求窗口内增量
+    function seriesPoints(blocks) {
+      const byId = new Map();
+      for (const b of blocks) {
+        const ids = b.schema;
+        for (const row of b.rows) {
+          for (let i = 0; i < ids.length; i++) {
+            const v = row[i + 1];
+            if (!Number.isFinite(v)) continue;
+            let arr = byId.get(ids[i]);
+            if (!arr) byId.set(ids[i], arr = []);
+            arr.push([row[0], v]);
+          }
+        }
+      }
+      for (const arr of byId.values()) arr.sort((a, b) => a[0] - b[0]);
+      return byId;
+    }
+
+    // 只累加正向增量: dae 重启后计数器归零, 简单做 last-first 会得到负数
+    function seriesDelta(points) {
+      let d = 0;
+      for (let i = 1; i < points.length; i++) {
+        const step = points[i][1] - points[i - 1][1];
+        if (step > 0) d += step;
+      }
+      return d;
+    }
+
+    function groupKey(id) {
+      const ob = /outbound="([^"]*)"/.exec(id);
+      const st = /subtag="([^"]*)"/.exec(id);
+      if (!ob) return id;
+      return st && st[1] ? ob[1] + '|' + st[1] : ob[1];
+    }
+
+    // 分组增量: Map<key, bytes>
+    function trafficDeltas(blocks) {
+      const groups = new Map();
+      for (const [id, points] of seriesPoints(blocks)) {
+        if (!id.startsWith('dae_traffic_bytes')) continue;
+        const delta = seriesDelta(points);
+        if (!delta) continue;
+        const key = groupKey(id);
+        groups.set(key, (groups.get(key) || 0) + delta);
+      }
+      return groups;
+    }
+
+    function drawDonut(slices, total) {
+      const svg = document.getElementById('pie');
+      svg.innerHTML = '';
+      const c = 70, r = 54, w = 18, circ = 2 * Math.PI * r;
+      svg.appendChild(svgEl('circle', {
+        cx: c, cy: c, r, fill: 'none', stroke: 'var(--divider-color)', 'stroke-width': w,
+      }));
+      let offset = 0;
+      for (const s of slices) {
+        const len = s.bytes / total * circ;
+        svg.appendChild(svgEl('circle', {
+          cx: c, cy: c, r, fill: 'none', stroke: s.color, 'stroke-width': w,
+          'stroke-dasharray': len.toFixed(2) + ' ' + (circ - len).toFixed(2),
+          'stroke-dashoffset': (-offset).toFixed(2),
+          transform: 'rotate(-90 ' + c + ' ' + c + ')',
+        }));
+        offset += len;
+      }
+      const label = svgEl('text', {
+        x: c, y: c, 'text-anchor': 'middle', 'dominant-baseline': 'central',
+        'font-size': 15, 'font-weight': 700,
+      });
+      label.style.fill = 'var(--text-color)';
+      label.textContent = fmtBytes(total);
+      svg.appendChild(label);
+    }
+
+    function renderPie(groups) {
+      const legend = document.getElementById('pieLegend');
+      const rows = [...groups.entries()]
+        .map(([key, bytes]) => ({ key, bytes }))
+        .filter(g => g.bytes > 0)
+        .sort((a, b) => b.bytes - a.bytes);
+      const total = rows.reduce((s, g) => s + g.bytes, 0);
+
+      const sig = rangeWindow + '|' + rows.map(g => g.key + ':' + g.bytes).join(',');
+      if (sig === pieSignature) return;
+      pieSignature = sig;
+
+      if (!total) {
+        document.getElementById('pie').innerHTML = '';
+        legend.innerHTML = '<span class="empty">' + t('pie.empty') + '</span>';
+        return;
+      }
+
+      const slices = rows.slice(0, 6).map((g, i) => ({ name: g.key, bytes: g.bytes, color: pieColor(i) }));
+      const rest = rows.slice(6).reduce((s, g) => s + g.bytes, 0);
+      if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: pieColor(slices.length) });
+
+      drawDonut(slices, total);
+
+      legend.innerHTML = '';
+      for (const s of slices) {
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.innerHTML = '<span class="swatch"></span><span class="name"></span>' +
+          '<span class="val"></span><span class="pct"></span>';
+        row.querySelector('.swatch').style.background = s.color;
+        const name = row.querySelector('.name');
+        name.textContent = s.name;
+        name.title = s.name;
+        row.querySelector('.val').textContent = fmtBytes(s.bytes);
+        row.querySelector('.pct').textContent = fmtPct(s.bytes / total * 100);
+        legend.appendChild(row);
+      }
+    }
+
+    // ---- DNS 缓存条数趋势: 与饼图共用同一时间窗口 ----
+    let dnsBusy = false;
+
+    async function pollDnsCache() {
+      if (dnsBusy) return;
+      dnsBusy = true;
+      try {
+        const text = await apiText('/api/metrics/history?window=' + rangeWindow +
+          '&names=dae_dns_cache_size');
+        const rows = aggregateHistory(parseHistoryBlocks(text));
+        const pts = rows.map(r => ({ t: r.t, v: r.dns })).filter(p => p.v != null);
+        const svg = document.getElementById('spark-dns');
+        const now = document.getElementById('dnsNow');
+        if (pts.length < 2) {
+          svg.innerHTML = '';
+          now.textContent = pts.length ? String(pts[0].v) : '—';
+          return;
+        }
+        // 卡片里的图比趋势图高, 宽度也随卡片变化
+        const height = Math.max(110, svg.clientHeight || 150);
+        drawChart(svg, [{ points: pts, color: 'var(--primary-color)' }], fmtCount, true, height);
+        now.textContent = String(pts[pts.length - 1].v);
+      } catch (err) {
+        console.debug('dns cache history unavailable:', err.message);
+      } finally {
+        dnsBusy = false;
+      }
+    }
+
+    // 页面级窗口: 一处状态, 三处标签 + 控件高亮
+    function syncRange() {
+      const range = t('range.' + rangeWindow);
+      document.getElementById('pieRange').textContent =
+        t('range.label', { range }) + ' · ' + t('pie.total');
+      document.getElementById('dnsRange').textContent = t('range.label', { range });
+      document.getElementById('trendRange').textContent = t('range.label', { range });
+      document.querySelectorAll('#rangeWindow button').forEach(b => {
+        b.classList.toggle('on', b.dataset.window === rangeWindow);
+      });
+    }
+
+    async function pollPie() {
+      if (pieBusy) return;
+      pieBusy = true;
+      try {
+        const text = await apiText('/api/metrics/history?window=' + rangeWindow +
+          '&names=dae_traffic_bytes');
+        renderPie(trafficDeltas(parseHistoryBlocks(text)));
+      } catch (err) {
+        console.debug('pie history unavailable:', err.message);
+      } finally {
+        pieBusy = false;
+      }
+    }
+
+    function startPie() {
+      if (pieTimer) return;
+      syncRange();
+      // 唯一的窗口控件: 切换后三组图一起重取
+      document.querySelectorAll('#rangeWindow button').forEach(btn => {
+        btn.addEventListener('click', () => {
+          rangeWindow = btn.dataset.window;
+          localStorage.setItem('dae.rangeWindow', rangeWindow);
+          pieSignature = '';
+          syncRange();
+          pollTrends();
+          pollPie();
+          pollDnsCache();
+        });
+      });
+      pollPie();
+      pollDnsCache();
+      pieTimer = setInterval(() => {
+        if (document.hidden) return;
+        pollPie();
+        pollDnsCache();
+      }, PIE_POLL_MS);
+    }
+
+    function renderLive(m) {
+      const upTotal = m.totals.up || 0;
+      const downTotal = m.totals.down || 0;
+      const now = Date.now();
+
+      // 速率 = 两次采样的差值 / 实际间隔秒数。间隔不是恰好 1s（轮询抖动、
+      // 后台标签页跳过）时这样算依然正确。
+      if (prevTotals) {
+        const dt = (now - prevTotals.at) / 1000;
+        if (dt > 0) {
+          lastTraffic.up = Math.max(0, Math.round((upTotal - prevTotals.up) / dt));
+          lastTraffic.down = Math.max(0, Math.round((downTotal - prevTotals.down) / dt));
+        }
+      }
+      prevTotals = { up: upTotal, down: downTotal, at: now };
+      lastTraffic.upTotal = upTotal;
+      lastTraffic.downTotal = downTotal;
+      lastConnCount = m.connections || 0;
+
+      document.getElementById('v-rss').textContent = m.rssKb ? fmtKb(m.rssKb) : '—';
+      // 细分: 堆 / 缓冲池驻留 / Go 软上限
+      const parts = [];
+      if (m.heapKb) parts.push(t('live.heap') + ' ' + fmtKb(m.heapKb));
+      if (m.retained) parts.push(t('live.buffer') + ' ' + fmtMB(m.retained));
+      if (m.memLimit > 0) parts.push(t('live.limit') + ' ' + fmtMB(m.memLimit));
+      document.getElementById('s-mem').textContent = parts.join(' · ');
+
+      document.getElementById('v-conn').textContent = lastConnCount;
+      document.getElementById('v-up').textContent = fmtShort(lastTraffic.up) + '/s';
+      document.getElementById('v-down').textContent = fmtShort(lastTraffic.down) + '/s';
+      document.getElementById('s-total').textContent =
+        '↑' + fmtShort(lastTraffic.upTotal) + ' ↓' + fmtShort(lastTraffic.downTotal);
+      document.getElementById('liveErr').textContent = '';
+    }
+
+    // 所有实时数据都来自一次 /api/metrics（Prometheus 文本）:
+    //   dae_active_connections{...}  求和 = 当前连接数
+    //   dae_rss_kb / dae_heap_inuse_kb / dae_mem_limit_bytes / dae_buffer_retained_bytes
+    //   dae_traffic_up_bytes / dae_traffic_down_bytes = 累计字节
+    function parseMetrics(text) {
+      const out = { connections: 0, totals: {} };
+      for (const line of text.split('\n')) {
+        if (line.charCodeAt(0) === 35) continue; // '#' 注释行
+        const sp = line.lastIndexOf(' ');
+        if (sp < 0) continue;
+        const value = parseInt(line.slice(sp + 1), 10);
+        if (!Number.isFinite(value)) continue;
+        const brace = line.indexOf('{');
+        const name = brace < 0 ? line.slice(0, sp) : line.slice(0, brace);
+        if (name === 'dae_active_connections') {
+          out.connections += value;
+        } else if (name === 'dae_rss_kb') {
+          out.rssKb = value;
+        } else if (name === 'dae_heap_inuse_kb') {
+          out.heapKb = value;
+        } else if (name === 'dae_mem_limit_bytes') {
+          out.memLimit = value;
+        } else if (name === 'dae_buffer_retained_bytes') {
+          out.retained = value;
+        } else if (name === 'dae_traffic_up_bytes') {
+          out.totals.up = value;
+        } else if (name === 'dae_traffic_down_bytes') {
+          out.totals.down = value;
+        }
+      }
+      return out;
+    }
+
+    async function pollLive() {
+      if (liveBusy) return;
+      liveBusy = true;
+      try {
+        const m = parseMetrics(await apiText('/api/metrics'));
+        renderLive(m);
+      } catch (err) {
+        document.getElementById('liveErr').textContent = '实时数据获取失败: ' + err.message;
+      } finally {
+        liveBusy = false;
+      }
+    }
+
+    function startLive() {
+      if (liveTimer) return;
+      pollLive();
+      startTrends();
+      startPie();
+      liveTimer = setInterval(() => {
+        if (document.hidden) return; // 后台标签页不必每秒打三个请求
+        pollLive();
+      }, 1000);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) pollLive(); // 回到前台立即刷新一次
+      });
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);   // 先把静态文案换掉, 再渲染动态部分
+      checkStatus();
+    });
+  </script>
+</body>
+</html>

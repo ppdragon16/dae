@@ -14,3 +14,7 @@ node_modules/
 .build_tags
 .checkpatch-camelcase.git.
 venv
+
+# Python bytecode from ui/tests
+__pycache__/
+*.pyc

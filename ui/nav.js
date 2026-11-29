@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// 顶部导航: 每个页面都注入同一条粘性标签栏, 让面板之间可以直接跳转,
+// 不用先回总览. 与 api.js / i18n.js / theme.js 同级, 页面只需引入这一行.
+//
+// 设计要点:
+//   - 固定定位, 不参与各页 body 的 flex 居中布局, 所以 560px 与 1600px 宽的
+//     页面都不受影响; body 用内联 padding-top 给导航让位.
+//   - 链接统一带上 ?lang= / ?theme= (走 I18N/THEME 的 with* 助手), 否则从
+//     带参数的页面跳走会掉回 localStorage 里的偏好.
+//   - 标签文案复用 i18n 的 tile.*.name, 不新增一套词条; 元素同时带 data-i18n,
+//     切换语言时现有的 applyI18n(document) 会把它们一起刷新.
+//   - 窄屏横向滚动, 当前项自动滚入视野.
+(function (global) {
+  'use strict';
+
+  // 顺序与 index.html 的磁贴一致: 总览在最前.
+  var NAV = [
+    { href: 'index.html',       icon: '🏠', nameKey: 'nav.overview' },
+    { href: 'dae_log.html',     icon: '📋', nameKey: 'tile.log.name' },
+    { href: 'dae_log_raw.html', icon: '📜', nameKey: 'tile.logRaw.name' },
+    { href: 'dae_conn.html',    icon: '🔗', nameKey: 'tile.conn.name' },
+    { href: 'dae_traffic.html', icon: '📈', nameKey: 'tile.traffic.name' },
+    { href: 'dae_dialer.html',  icon: '📡', nameKey: 'tile.dialer.name' },
+    { href: 'dae_buffer.html',  icon: '🧺', nameKey: 'tile.buffer.name' },
+    { href: 'dae_conf.html',    icon: '⚙️', nameKey: 'tile.conf.name' },
+    { href: 'dae_redir.html',   icon: '🔀', nameKey: 'tile.redir.name' },
+    { href: 'dae_static.html',  icon: '🗂️', nameKey: 'tile.static.name' },
+    { href: 'dae_pri.html',     icon: '📊', nameKey: 'tile.pri.name' }
+  ];
+
+  var HEIGHT = 44;
+
+  function t(key, vars) {
+    // 转发 vars: '启动于 {time}' 这类带占位符的文案靠它替换
+    return typeof global.t === 'function' ? global.t(key, vars) : key;
+  }
+
+  // 当前页: 比较 pathname 的最后一段. /ui/ 与 /ui/index.html 都算总览.
+  function currentHref() {
+    var path = (global.location && global.location.pathname) || '';
+    var base = path.substring(path.lastIndexOf('/') + 1).toLowerCase();
+    if (base === '' || base === 'index.html') return 'index.html';
+    return base;
+  }
+
+  // 带 ?lang= / ?theme= 的链接
+  function decorate(href) {
+    var out = href;
+    if (global.THEME && global.THEME.withTheme) out = global.THEME.withTheme(out);
+    if (global.I18N && global.I18N.withLang) out = global.I18N.withLang(out);
+    return out;
+  }
+
+  function injectStyle() {
+    if (document.getElementById('topnav-style')) return;
+    var css = ''
+      + '.topnav {'
+      + '  position: fixed; top: 0; left: 0; right: 0; z-index: 200;'
+      + '  display: flex; align-items: center; gap: 6px;'
+      + '  height: ' + HEIGHT + 'px; padding: 0 10px;'
+      + '  background: var(--card-bg);'
+      + '  box-shadow: inset 0 -1px 0 var(--divider-color);'
+      + '}'
+      + '.topnav .nav-items {'
+      + '  display: flex; align-items: center; gap: 2px;'
+      + '  flex: 1 1 auto; min-width: 0;'
+      + '  overflow-x: auto; overflow-y: hidden;'
+      + '  -webkit-overflow-scrolling: touch; scrollbar-width: none;'
+      + '}'
+      + '.topnav .nav-items::-webkit-scrollbar { display: none; }'
+      + '.topnav .nav-controls { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }'
+      + '.nav-seg { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 7px; overflow: hidden; }'
+      + '.nav-seg button {'
+      + '  font: inherit; font-size: 11.5px; font-weight: 600; line-height: 1.4;'
+      + '  padding: 3px 7px; border: none; background: var(--card-bg); color: var(--grey); cursor: pointer;'
+      + '}'
+      + '.nav-seg button:hover { color: var(--text-color); }'
+      + '.nav-seg button.on { background: var(--primary-color); color: #fff; }'
+      + '.topnav a {'
+      + '  display: inline-flex; align-items: center; gap: 5px;'
+      + '  flex: 0 0 auto; padding: 5px 10px; border-radius: 8px;'
+      + '  font-size: 12.5px; color: var(--grey); text-decoration: none;'
+      + '  white-space: nowrap;'
+      + '}'
+      + '.topnav a:hover { background: var(--row-hover); color: var(--text-color); }'
+      + '.topnav a:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 1px; }'
+      + '.topnav a[aria-current="page"] {'
+      + '  background: var(--primary-color); color: #fff; font-weight: 600;'
+      + '}'
+      + '.topnav .nav-icon { font-size: 13px; line-height: 1; }'
+      + '.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;'
+      + '  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }'
+      + '.nav-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--grey); white-space: nowrap; }'
+      + '.nav-status .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--muted); }'
+      + '.nav-status .dot.ok { background: var(--green); }'
+      + '.nav-status .dot.bad { background: var(--red); }'
+      + '.nav-uptime { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }'
+      // theme.js 生成的开关沿用 .theme-switch 类名, 在导航里也套用分段样式
+      + '.topnav .theme-switch { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 7px; overflow: hidden; }'
+      + '.topnav .theme-switch button {'
+      + '  font: inherit; font-size: 11.5px; font-weight: 600; line-height: 1.4;'
+      + '  padding: 3px 7px; border: none; background: var(--card-bg); color: var(--grey); cursor: pointer;'
+      + '}'
+      + '.topnav .theme-switch button:hover { color: var(--text-color); }'
+      + '.topnav .theme-switch button.on { background: var(--primary-color); color: #fff; }';
+    var style = document.createElement('style');
+    style.id = 'topnav-style';
+    style.textContent = css;
+    document.head.appendChild(style);
+  }
+
+  // 语言开关: 中 / EN. 切换后整页重载 —— 各页的动态文案是用 t() 在渲染时
+  // 取得的, 重载是让它们一致刷新最省事、也最不容易漏的做法 (语言是低频操作).
+  function buildLangSwitch() {
+    var box = document.createElement('span');
+    box.className = 'nav-seg';
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-label', 'language');
+    [['zh', '中'], ['en', 'EN']].forEach(function (pair) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('data-lang', pair[0]);
+      btn.textContent = pair[1];
+      if (global.I18N && global.I18N.lang === pair[0]) btn.classList.add('on');
+      box.appendChild(btn);
+    });
+    box.addEventListener('click', function (e) {
+      var btn = e.target.closest('button[data-lang]');
+      if (!btn) return;
+      var next = btn.getAttribute('data-lang');
+      if (!global.I18N || next === global.I18N.lang) return;
+      global.I18N.setLang(next);   // 写 localStorage + 清掉 URL 里的 ?lang=
+      if (global.location && global.location.reload) global.location.reload();
+    });
+    return box;
+  }
+
+  // 状态指示只在总览页有意义: 它由该页的 checkStatus() 更新, 元素 id 与之对应.
+  function buildStatus() {
+    var box = document.createElement('span');
+    box.className = 'nav-status';
+    var dot = document.createElement('span');
+    dot.className = 'dot';
+    dot.id = 'dot';
+    var text = document.createElement('span');
+    text.id = 'statusText';
+    text.setAttribute('data-i18n', 'status.checking');
+    text.textContent = t('status.checking');
+    var up = document.createElement('span');
+    up.className = 'nav-uptime';
+    up.id = 'navUptime';
+    up.hidden = true;
+    box.appendChild(dot);
+    box.appendChild(text);
+    box.appendChild(up);
+    return box;
+  }
+
+  function buildControls(isIndex) {
+    var controls = document.createElement('div');
+    controls.className = 'nav-controls';
+    if (isIndex) controls.appendChild(buildStatus());
+    if (global.THEME && global.THEME.createSwitch) {
+      global.THEME.createSwitch(controls);
+    }
+    controls.appendChild(buildLangSwitch());
+    return controls;
+  }
+
+  function build() {
+    var nav = document.createElement('nav');
+    nav.className = 'topnav';
+    nav.setAttribute('aria-label', t('nav.label'));
+
+    var items = document.createElement('div');
+    items.className = 'nav-items';
+
+    var current = currentHref();
+    var currentLink = null;
+    NAV.forEach(function (item) {
+      var a = document.createElement('a');
+      var isCurrent = item.href === current;
+      a.href = decorate(item.href);
+      if (isCurrent) a.setAttribute('aria-current', 'page');
+      a.setAttribute('data-i18n-title', item.nameKey);
+
+      var icon = document.createElement('span');
+      icon.className = 'nav-icon';
+      icon.textContent = item.icon;
+
+      var label = document.createElement('span');
+      label.setAttribute('data-i18n', item.nameKey);
+      label.textContent = t(item.nameKey);
+
+      a.appendChild(icon);
+      a.appendChild(label);
+      items.appendChild(a);
+      if (isCurrent) currentLink = a;
+    });
+
+    nav.appendChild(items);
+    nav.appendChild(buildControls(current === 'index.html'));
+
+    document.body.insertBefore(nav, document.body.firstChild);
+
+    // 视觉上没有页面标题 (顶栏已经标出当前页), 但保留一个读屏可见的 h1.
+    var currentItem = NAV.filter(function (it) { return it.href === current; })[0];
+    var h1 = document.createElement('h1');
+    h1.className = 'sr-only';
+    if (currentItem) h1.setAttribute('data-i18n', currentItem.nameKey);
+    h1.textContent = currentItem ? t(currentItem.nameKey) : t('nav.overview');
+    document.body.insertBefore(h1, nav.nextSibling);
+
+    // 浏览器标签页标题: "<页面名> · dae", 与 h1 同源, 所以各页一致且跟随语言.
+    // 页面里的 <title> 只是 JS 之前的兜底文案.
+    if (currentItem) {
+      document.title = t(currentItem.nameKey) + ' · dae';
+    }
+    // 固定定位的导航条不参与页面流, 用内联 padding 给内容让位
+    document.body.style.paddingTop = (HEIGHT + 12) + 'px';
+
+    // 窄屏: 把当前项滚到可见区域中央
+    if (currentLink && currentLink.scrollIntoView) {
+      try {
+        currentLink.scrollIntoView({ inline: 'center', block: 'nearest' });
+      } catch (_) {
+        /* 老浏览器忽略可选参数 */
+      }
+    }
+  }
+
+  function init() {
+    if (document.querySelector('.topnav')) return;
+    injectStyle();
+    build();
+  }
+
+  // 运行时长: 页面把 /api/status 的 started_at 交进来, 这里本地按 30s 推进,
+  // 不再额外请求接口. 顶栏空间紧, 用 3h12m / 2d4h 这种紧凑写法.
+  var startedAt = 0;
+  var uptimeTimer = null;
+
+  function fmtUptime(sec) {
+    if (sec < 60) return sec + 's';
+    var m = Math.floor(sec / 60);
+    if (m < 60) return m + 'm';
+    var h = Math.floor(m / 60);
+    if (h < 24) return h + 'h' + (m % 60 ? (m % 60) + 'm' : '');
+    var d = Math.floor(h / 24);
+    return d + 'd' + (h % 24 ? (h % 24) + 'h' : '');
+  }
+
+  function syncUptime() {
+    var el = document.getElementById('navUptime');
+    if (!el) return;
+    if (!startedAt) {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    var sec = Math.max(0, Math.floor(Date.now() / 1000) - startedAt);
+    el.hidden = false;
+    el.textContent = fmtUptime(sec);
+    el.title = t('status.startedAt', { time: new Date(startedAt * 1000).toLocaleString() });
+  }
+
+  // startedAt=0 表示"不知道/未连接", 隐藏运行时长
+  function setStartedAt(unix) {
+    startedAt = unix || 0;
+    syncUptime();
+    if (!uptimeTimer) uptimeTimer = setInterval(syncUptime, 30000);
+  }
+
+  // nav.js 在 <head> 里引入, 监听器先于页面脚本注册, 所以导航会在页面的
+  // I18N.apply() 之前进入 DOM, 由页面的 applyI18n 一并完成翻译.
+  document.addEventListener('DOMContentLoaded', init);
+  global.NAV = { items: NAV, currentHref: currentHref, setStartedAt: setStartedAt, fmtUptime: fmtUptime };
+})(window);

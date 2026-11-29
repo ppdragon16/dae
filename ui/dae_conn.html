@@ -1,0 +1,553 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>连接 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="chart.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --chart-1: #0071e3;
+      --chart-2: #30b0c7;
+      --chart-3: #5e5ce6;
+      --chart-4: #af52de;
+      --chart-5: #ff9500;
+      --chart-6: #ffcc00;
+      --chart-7: #34c759;
+      --chart-8: #8e8e93;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --chart-1: #0a84ff;
+      --chart-2: #40c8e0;
+      --chart-3: #7d7aff;
+      --chart-4: #bf5af2;
+      --chart-5: #ff9f0a;
+      --chart-6: #ffd60a;
+      --chart-7: #30d158;
+      --chart-8: #98989d;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 960px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    input[type="search"] {
+      flex: 1;
+      padding: 8px 12px;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      font-size: 13px;
+      outline: none;
+    }
+    input[type="search"]:focus { border-color: var(--primary-color); }
+
+    button.danger {
+      background: var(--red);
+      color: var(--card-bg);
+      border: none;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button.danger:disabled { opacity: 0.5; }
+
+    .meta { font-size: 12px; color: var(--grey); }
+
+    /* 固定列宽: 目标列可能很长(域名)也可能很短(纯 IP:port), 不锁定的话
+       每次刷新列宽都会随内容变化, 表格会左右跳。 */
+    table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+    th, td {
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--divider-color);
+      text-align: left;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    /* 表头吸顶: .scroll 是滚动容器, sticky 相对它生效。用 box-shadow 画底线
+       而不是 border-bottom —— border-collapse: collapse 下 sticky 的边框会跟着
+       内容滚走。 */
+    thead th {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: var(--card-bg);
+      color: var(--grey);
+      font-weight: 600;
+      border-bottom: none;
+      box-shadow: inset 0 -1px 0 var(--divider-color);
+    }
+    td.num { text-align: right; }
+    /* 固定列宽下, 超长内容截断成省略号而不是撑开列 */
+    td { overflow: hidden; text-overflow: ellipsis; }
+    td.out { color: var(--primary-color); font-weight: 600; }
+    tr:last-child td { border-bottom: none; }
+
+    .scroll { max-height: 70vh; overflow: auto; }
+
+    /* 顶部连接数趋势: 与其它页面一致的时间范围控件 + 图例 */
+    .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .range-bar .k { font-size: 11.5px; color: var(--grey); }
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--divider-color);
+      border-radius: 7px;
+      overflow: hidden;
+    }
+    .seg button {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border: none;
+      background: transparent;
+      color: var(--grey);
+      cursor: pointer;
+    }
+    .seg button + button { border-left: 1px solid var(--divider-color); }
+    .seg button.on { background: var(--primary-color); color: #fff; }
+    .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .hd .k { font-size: 12.5px; font-weight: 700; }
+    .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .meta { font-size: 11px; color: var(--grey); }
+    .chart { display: block; width: 100%; height: 150px; overflow: visible; }
+    .trend-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+      font-size: 11.5px;
+      color: var(--grey);
+      margin-top: 2px;
+    }
+    .trend-legend .item { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+    .trend-legend .item:hover { color: var(--text-color); }
+    .trend-legend .item.off { opacity: .45; }
+    .trend-legend .item.off .name { text-decoration: line-through; }
+    .trend-legend .swatch { width: 9px; height: 9px; border-radius: 50%; }
+    .trend-legend .val { color: var(--text-color); font-variant-numeric: tabular-nums; }
+
+    .loading, .error { text-align: center; margin-top: 50px; }
+    .loading { color: var(--muted); }
+    .error { color: var(--red); }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <div class="loading" data-i18n="common.loading">加载中...</div>
+  </div>
+
+  <script>
+    // 同步除法与单位 (其它页曾因标签滞后一位把 KiB 标成 MiB)。
+    const fmtBytes = n => {
+      if (n === undefined || n === null) return '-';
+      let v = n;
+      for (const u of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
+        if (v < 1024) return v.toFixed(v < 10 && u !== 'B' ? 1 : 0) + ' ' + u;
+        v /= 1024;
+      }
+      return v.toFixed(0) + ' PiB';
+    };
+    const fmtDur = ms => {
+      const s = Math.floor(ms / 1000);
+      if (s < 60) return s + 's';
+      if (s < 3600) return Math.floor(s / 60) + 'm' + (s % 60) + 's';
+      return Math.floor(s / 3600) + 'h' + Math.floor((s % 3600) / 60) + 'm';
+    };
+    // "host:port" / "[v6]:port" -> { host, port }
+    function splitAddr(s) {
+      const m = String(s || '').match(/^\[?(.*?)\]?:(\d+)$/);
+      return m ? { host: m[1], port: m[2] } : { host: s || '', port: '' };
+    }
+
+    let allConnections = [];
+    let searchTerm = '';
+
+    const matches = c => {
+      const t = searchTerm.toLowerCase();
+      return !t ||
+        (c.domain || '').toLowerCase().includes(t) ||
+        (c.dst || '').toLowerCase().includes(t) ||
+        (c.src || '').toLowerCase().includes(t) ||
+        (c.outbound || '').toLowerCase().includes(t) ||
+        (c.dialer || '').toLowerCase().includes(t) ||
+        (c.network || '').toLowerCase().includes(t); // "tcp" / "udp"
+    };
+
+    function buildTable(rows) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = `
+        <div class="meta" style="margin-bottom:10px">${t('conn.showing', {shown: rows.length, total: allConnections.length})}</div>
+        <div class="scroll" data-no-i18n>
+        <table>
+          <colgroup>
+            <col style="width:6%">   <!-- 网络 -->
+            <col style="width:21%">  <!-- 来源 -->
+            <col style="width:26%">  <!-- 目标 (固定) -->
+            <col style="width:9%">   <!-- 出口 -->
+            <col style="width:14%">  <!-- 拨号器 -->
+            <col style="width:7%">   <!-- ↑ -->
+            <col style="width:8%">   <!-- ↓ -->
+            <col style="width:9%">   <!-- 时长 -->
+          </colgroup>
+          <thead><tr>
+            <th>${t('conn.col.network')}</th><th>${t('conn.col.src')}</th><th>${t('conn.col.dst')}</th>
+            <th>${t('conn.col.outbound')}</th><th>${t('conn.col.dialer')}</th><th style="text-align:right">↑</th><th style="text-align:right">↓</th><th>${t('conn.col.age')}</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table></div>`;
+      const tbody = card.querySelector('tbody');
+      rows.forEach(c => {
+        const tr = document.createElement('tr');
+        const src = splitAddr(c.src), dst = splitAddr(c.dst);
+        const dur = c.start_unix_ms ? fmtDur(Date.now() - c.start_unix_ms) : '-';
+        tr.innerHTML = `
+          <td>${c.network || ''}</td>
+          <td title="${c.src}">${src.host}:${src.port}</td>
+          <td class="dst" title="${c.dst}">${(c.domain || dst.host) + (dst.port ? ':' + dst.port : '')}</td>
+          <td class="out">${c.outbound || ''}</td>
+          <td>${c.dialer || ''}</td>
+          <td class="num">${fmtBytes(c.up)}</td>
+          <td class="num">${fmtBytes(c.down)}</td>
+          <td>${dur}</td>`;
+        tbody.appendChild(tr);
+      });
+      return card;
+    }
+
+    // 趋势卡片只建一次; 每秒刷新只重建 #body (工具栏 + 表格),
+    // 这样时间范围控件的监听器不会丢。
+    function ensureLayout() {
+      const main = document.getElementById('main');
+      if (document.getElementById('body')) return;
+      main.innerHTML = '';
+      const trend = document.createElement('div');
+      trend.className = 'card';
+      trend.id = 'trend-card';
+      trend.innerHTML = `
+        <div class="range-bar">
+          <span class="k" data-i18n="range.title">时间范围</span>
+          <div class="seg" id="rangeWindow">
+            <button type="button" data-window="10m">10m</button>
+            <button type="button" data-window="1h" class="on">1h</button>
+            <button type="button" data-window="6h">6h</button>
+          </div>
+        </div>
+        <div class="hd"><span class="k" data-i18n="conn.trendTitle">连接数趋势</span><span class="now" id="trend-now"></span></div>
+        <div class="meta" id="trend-range"></div>
+        <svg id="trend-chart" class="chart"></svg>
+        <div class="trend-legend" id="trend-legend"></div>`;
+      main.appendChild(trend);
+      I18N.apply(trend);
+      const body = document.createElement('div');
+      body.id = 'body';
+      main.appendChild(body);
+    }
+
+    function render() {
+      ensureLayout();
+      const body = document.getElementById('body');
+      const focus = body.querySelector('input');
+      const pos = focus ? [focus.value, focus.selectionStart] : null;
+      // 每秒重渲染会重建表格容器, 滚动位置必须显式保存/恢复,
+      // 否则列表会自动跳回顶部(用户往下翻时特别难受)。
+      const oldScroll = body.querySelector('.scroll');
+      const scrollTop = oldScroll ? oldScroll.scrollTop : 0;
+      const pageScrollY = window.scrollY;
+
+      body.innerHTML = '';
+      const bar = document.createElement('div');
+      bar.className = 'card toolbar';
+      const search = document.createElement('input');
+      search.type = 'search';
+      search.placeholder = t('conn.searchPlaceholder');
+      search.value = searchTerm;
+      search.oninput = () => { searchTerm = search.value; render(); };
+      const visible = allConnections.filter(matches);
+      const btn = document.createElement('button');
+      btn.className = 'danger';
+      // 有过滤词时只关闭筛选出来的那些, 否则就是全部
+      btn.textContent = searchTerm
+        ? t('conn.closeFiltered', {n: visible.length})
+        : t('conn.closeAll');
+      btn.onclick = async () => {
+        const scope = searchTerm
+          ? t('conn.scopeFiltered', {n: visible.length, q: searchTerm})
+          : t('conn.scopeAll', {n: allConnections.length});
+        if (!confirm(t('conn.confirmClose', {scope: scope}))) return;
+        try {
+          // 带 ids= 时服务端只关这些 id, 与 all=true 互斥。
+          const url = searchTerm
+            ? '/api/connections?ids=' + visible.map(c => c.id).join(',')
+            : '/api/connections?all=true';
+          const res = await apiJSON(url, { method: 'DELETE' });
+          alert(t('conn.closed', {n: res.closed}) + (res.failed ? t('conn.closedFailed', {n: res.failed}) : ''));
+        } catch (e) { alert('❌ ' + e.message); }
+      };
+      bar.appendChild(search);
+      bar.appendChild(btn);
+      body.appendChild(bar);
+      body.appendChild(buildTable(visible));
+
+      // 恢复滚动位置（表格容器 + 页面本身）
+      const newScroll = body.querySelector('.scroll');
+      if (newScroll) newScroll.scrollTop = scrollTop;
+      if (pageScrollY) window.scrollTo(0, pageScrollY);
+
+      // 每秒重渲染不打断输入：恢复焦点与光标。
+      if (pos !== null) {
+        const inp = body.querySelector('input');
+        inp.value = pos[0];
+        inp.focus();
+        inp.setSelectionRange(pos[1], pos[1]);
+      }
+
+      renderTrend();
+      startTrend();
+    }
+
+    // ---- 顶部连接数趋势: 一条 all (全部连接) + 每个 outbound|subtag 一条 ----
+    // 默认只显示 all; 点图例可以单独看某几个分组。
+    const ALL_KEY = '__all__';
+    const hiddenGroup = new Set();
+    let trendBlocks = null;
+    let trendBusy = false;
+    let trendStarted = false;
+    let trendDefaulted = false;
+
+    function renderTrend() {
+      const svg = document.getElementById('trend-chart');
+      const legend = document.getElementById('trend-legend');
+      const now = document.getElementById('trend-now');
+      const rangeEl = document.getElementById('trend-range');
+      if (!svg || !legend) return;
+      if (rangeEl) rangeEl.textContent = RANGE.label();
+
+      const blocks = trendBlocks || [];
+      const per = HIST.groupedSeries(blocks, 'dae_active_connections', id => HIST.groupKey(id));
+      // all = 所有标签组合求和, 即当前连接总数
+      const allPoints = HIST.series(blocks, 'dae_active_connections', { sum: true });
+      const names = [...per.keys()].sort();
+
+      if (!names.length && !allPoints.length) {
+        svg.innerHTML = '';
+        legend.innerHTML = '';
+        if (now) now.textContent = '';
+        return;
+      }
+
+      // 首次拿到数据: 默认只显示 all
+      if (!trendDefaulted) {
+        names.forEach(n => hiddenGroup.add(n));
+        trendDefaulted = true;
+      }
+
+      const seriesList = [];
+      const items = [];
+      const lastOf = pts => (pts.length ? pts[pts.length - 1].v : 0);
+
+      const allVisible = !hiddenGroup.has(ALL_KEY);
+      if (allVisible) seriesList.push({ points: allPoints, color: 'var(--muted)' });
+      items.push({
+        name: ALL_KEY,
+        label: t('conn.all'),
+        color: 'var(--muted)',
+        value: lastOf(allPoints),
+        off: !allVisible,
+      });
+
+      let visibleGroupTotal = 0;
+      names.forEach((name, i) => {
+        const points = per.get(name);
+        const color = CHART.pieColor(i);
+        const hidden = hiddenGroup.has(name);
+        if (!hidden) {
+          seriesList.push({ points, color });
+          visibleGroupTotal += lastOf(points);
+        }
+        items.push({ name, color, value: lastOf(points), off: hidden });
+      });
+
+      CHART.legend(legend, items, {
+        title: t('trend.toggleHint'),
+        fmt: v => String(Math.round(v)),
+        onToggle: (name) => {
+          if (hiddenGroup.has(name)) hiddenGroup.delete(name); else hiddenGroup.add(name);
+          renderTrend();
+        },
+      });
+
+      // 右上角: all 可见时它就是总数; 否则统计可见分组之和 (避免重复计算)
+      if (now) now.textContent = allVisible ? String(Math.round(lastOf(allPoints))) : String(Math.round(visibleGroupTotal));
+
+      const drawn = CHART.line(svg, seriesList, { fmtY: CHART.fmtCount, zeroBased: true, height: 150 });
+      if (!drawn) svg.innerHTML = '';
+    }
+
+    async function refreshTrend() {
+      if (trendBusy) return;
+      trendBusy = true;
+      try {
+        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
+          '&names=dae_active_connections');
+        trendBlocks = HIST.blocks(text);
+        renderTrend();
+      } catch (err) {
+        console.debug('connections history unavailable:', err.message);
+      } finally {
+        trendBusy = false;
+      }
+    }
+
+    function startTrend() {
+      if (trendStarted) return;
+      trendStarted = true;
+      RANGE.init('rangeWindow', () => { renderTrend(); refreshTrend(); });
+      refreshTrend();
+      setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
+    }
+
+    async function load() {
+      try {
+        const data = await apiJSON('/api/connections');
+        allConnections = data.connections || [];
+        render();
+      } catch (err) {
+        ensureLayout();
+        document.getElementById('body').innerHTML =
+          `<div class="error">${t('conn.loadFailed', {msg: err.message})}</div>`;
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);   // 静态文案先换
+      load();
+      setInterval(load, 1000);
+    });
+  </script>
+</body>
+</html>

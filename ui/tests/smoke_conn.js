@@ -1,0 +1,135 @@
+// dae_conn: 顶部趋势卡片常驻 (每秒刷新不重建) + 按 outbound|subtag 分组 + 图例显隐
+const path = require('path');
+const UI = path.join(__dirname, '..');
+
+const fs = require('fs');
+function el(tag) {
+  const n = {
+    tagName: tag, children: [], attrs: {}, style: {}, textContent: '', className: '', _html: '', _id: '',
+    dataset: {}, _width: 800, _height: 150, value: '', selectionStart: 0,
+    focus() { this._focused = true; }, setSelectionRange() {}, select() {},
+    setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    appendChild(c) { this.children.push(c); return c; },
+    get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
+    get parentElement() { return { clientWidth: this._width }; },
+    set innerHTML(v) { if (v === '') { this.children = []; } this._html = v; },
+    get innerHTML() { return this._html; },
+    querySelector(sel) { this._q = this._q || {}; return this._q[sel] = this._q[sel] || el(sel); },
+    querySelectorAll() { return []; },
+    addEventListener(_, fn) { this._click = fn; },
+    classList: {
+      _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
+      contains(c) { return this._s.has(c); }, toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); },
+    },
+  };
+  Object.defineProperty(n, 'firstChild', { get: () => n.children[0] || null });
+  Object.defineProperty(n, 'id', {
+    get() { return this._id; },
+    set(v) { this._id = v; if (v) byId[v] = this; },
+  });
+  return n;
+}
+const gid = {};  // 保留以防页面内部用到
+const byId = {};
+const doc = {
+  hidden: false,
+  documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
+  // 只返回真正注册过的 id: ensureLayout 的 "if (#body 已存在) return" 才能生效
+  getElementById: id => byId[id] || null,
+  createElement: el, createElementNS: (_, t) => el(t),
+  addEventListener() {}, body: el('body'),
+  querySelector: () => null, querySelectorAll: () => [],
+};
+const store = {};
+const localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+const win = {
+  document: doc, localStorage,
+  location: { pathname: '/ui/dae_conn.html', search: '', href: '', reload() {} },
+  navigator: { languages: ['zh-CN'] },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  history: { replaceState() {} },
+  URLSearchParams, URL, scrollY: 0, scrollTo() {},
+};
+win.window = win;
+for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
+  new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+    fs.readFileSync(UI + '/' + f, 'utf8'))(
+    win, doc, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
+}
+
+const historyText = [
+  '#schema 3',
+  'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp6"}',
+  'dae_active_connections{outbound="mix",subtag="evo",dialer="d2",network="tcp4"}',
+  '#samples', '1000 3 4 7', '1030 5 6 9', '1060 6 8 11',
+].join('\n');
+
+// 模板里的元素桩解析不出来, 预先登记
+for (const id of ['main', 'trend-chart', 'trend-legend', 'trend-now', 'trend-range', 'rangeWindow']) {
+  const e = el('div');
+  e.id = id;
+}
+const src = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
+const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
+const apiJSON = async url => (String(url).includes('/api/connections') && !String(url).includes('DELETE')
+  ? { connections: [] } : { closed: 0 });
+const apiText = async () => historyText;
+const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
+  'apiJSON','apiText','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
+  inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, hidden: () => [...hiddenGroup] };`);
+const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
+  apiJSON, apiText, () => 0, () => {}, console, () => {}, () => {}, localStorage);
+
+let fail = 0;
+const eq = (label, got, want) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (!ok) fail++;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
+};
+
+mod.ensureLayout();
+const main = byId['main'];
+eq('main 里有趋势卡片 + #body 两个子节点', main.children.length, 2);
+eq('第一个子节点是趋势卡片', main.children[0].className, 'card');
+eq('#body 存在', !!byId['body'], true);
+
+// 每秒刷新只重建 #body, 趋势卡片对象不变
+mod.render();
+const trendSvgBefore = byId['trend-chart'];
+mod.render();
+eq('刷新后趋势图元素是同一个', byId['trend-chart'] === trendSvgBefore, true);
+
+// 趋势数据: 按 outbound|subtag 分组, us|ddo 求和 3+4=7 → 5+6=11 → 6+8=14
+setTimeout(async () => {
+  await mod.refreshTrend();
+  const per = win.HIST.groupedSeries(win.HIST.blocks(historyText), 'dae_active_connections', id => win.HIST.groupKey(id));
+  eq('分组键 (all 不在此列)', [...per.keys()].sort(), ['mix|evo', 'us|ddo']);
+  const allSeries = win.HIST.series(win.HIST.blocks(historyText), 'dae_active_connections', { sum: true });
+  eq('all 序列 = 每点求和', allSeries.map(p => p.v), [14, 20, 25]);
+  eq('us|ddo 末值(3+4=7 起始, 6+8=14)', per.get('us|ddo')[2].v, 14);
+
+  const svg = byId['trend-chart'];
+  const paths = () => svg.children.filter(c => c.tagName === 'path').length;
+  // 默认只显示 all: 一条线 = 面积 + 描边
+  eq('默认只有 all 一条线', paths(), 2);
+  eq('图例 = all + 2 个分组', byId['trend-legend'].children.length, 3);
+  eq('分组默认隐藏', mod.hidden().sort(), ['mix|evo', 'us|ddo']);
+  // all = 每个时间点所有组的和: 末值 (6+8) + 11 = 25
+  eq('右上角 = 连接总数', byId['trend-now'].textContent, '25');
+
+  // 打开 us|ddo: 两条线, all 仍可见, 右上角仍是总数(不重复计算)
+  byId['trend-legend'].children[2]._click();
+  eq('打开一个分组后两条线', paths(), 4);
+  eq('all 可见时右上角仍是总数', byId['trend-now'].textContent, '25');
+  eq('隐藏集合只剩 mix|evo', mod.hidden().sort(), ['mix|evo']);
+
+  // 关掉 all: 只剩 us|ddo, 右上角 = 该组末值
+  byId['trend-legend'].children[0]._click();
+  eq('关掉 all 后只剩一条线', paths(), 2);
+  eq('关掉 all 后右上角是该组末值', byId['trend-now'].textContent, '14');
+  eq('all 的图例项带 off', /\boff\b/.test(byId['trend-legend'].children[0].className), true);
+
+  console.log(fail ? 'FAIL' : 'ok   全部通过');
+  process.exit(fail ? 1 : 0);
+}, 20);

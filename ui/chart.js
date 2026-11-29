@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// 图表与 metrics history 的共用工具。
+//
+// 只做三件事: 解析 /api/metrics/history 的列式文本、把序列画成带坐标轴的 SVG
+// 折线或环形图、维护页面级的时间范围控件 (10m / 1h / 6h)。页面自己决定取哪些
+// 指标、怎么组合。
+//
+// 注意: index.html 目前仍带着自己的一份等价实现 (先于本文件写成并已有测试),
+// 后续可以整体迁移到这里; 新页面一律只用本文件, 避免出现第三份拷贝。
+(function (global) {
+  'use strict';
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const DEFAULT_LINE_HEIGHT = 120;
+
+  function svgEl(name, attrs) {
+    const el = document.createElementNS(SVG_NS, name);
+    for (const k in attrs) el.setAttribute(k, attrs[k]);
+    return el;
+  }
+
+  function hhmm(unixSec) {
+    const d = new Date(unixSec * 1000);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  // ---------- 格式化 ----------
+
+  // 默认十进制 (TB/GB/MB, 与面板截图一致); binary:true 用 KiB/MiB/GiB,
+  // 与 dae 日志和 dae_traffic 页原有的写法一致。
+  function fmtBytes(n, opts) {
+    if (n === undefined || n === null || !Number.isFinite(n)) return '—';
+    const binary = !!(opts && opts.binary);
+    const step = binary ? 1024 : 1000;
+    const units = binary
+      ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
+      : ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    let v = Math.abs(n);
+    let i = 0;
+    while (v >= step && i < units.length - 1) { v /= step; i++; }
+    const digits = i === 0 ? 0 : (v < 10 ? 2 : (v < 100 ? 1 : 0));
+    return (n < 0 ? '-' : '') + v.toFixed(digits) + ' ' + units[i];
+  }
+
+  function fmtRate(n, opts) { return fmtBytes(n, opts) + '/s'; }
+  function fmtPct(p) { return (p >= 10 ? p.toFixed(0) : p.toFixed(1)) + '%'; }
+  function fmtCount(v) { return String(Math.round(v)); }
+
+  // ---------- metrics history ----------
+
+  // 文本 -> [{schema:[标识], rows:[[ts, ...值]]}]
+  function blocks(text) {
+    const out = [];
+    let block = null;
+    let need = 0;
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      if (line.startsWith('#schema ')) {
+        need = parseInt(line.slice(8), 10) || 0;
+        block = { schema: [], rows: [] };
+        out.push(block);
+        continue;
+      }
+      if (line === '#samples') continue;
+      if (!block) continue;
+      if (block.schema.length < need) { block.schema.push(line); continue; }
+      const f = line.split(' ');
+      const ts = parseInt(f[0], 10);
+      if (!Number.isFinite(ts)) continue;
+      const row = [ts];
+      for (let i = 1; i < f.length; i++) row.push(parseInt(f[i], 10));
+      block.rows.push(row);
+    }
+    return out;
+  }
+
+  function nameOf(id) {
+    const i = id.indexOf('{');
+    return i < 0 ? id : id.slice(0, i);
+  }
+
+  function labelOf(id, key) {
+    const m = new RegExp(key + '="([^"]*)"').exec(id);
+    return m ? m[1] : '';
+  }
+
+  // 分组键: outbound|subtag (没有 subtag 时只用 outbound)
+  function groupKey(id) {
+    const ob = labelOf(id, 'outbound');
+    if (!ob) return id;
+    const st = labelOf(id, 'subtag');
+    return st ? ob + '|' + st : ob;
+  }
+
+  function matches(id, match) {
+    if (!match) return true;
+    for (const k in match) if (labelOf(id, k) !== match[k]) return false;
+    return true;
+  }
+
+  // 一个指标的序列 [{t,v}]。opts.sum 把该指标的全部标签组合相加;
+  // opts.match 只取指定标签值的 series (如 {dialer: 'xxx'})。
+  function series(bl, name, opts) {
+    const sum = !!(opts && opts.sum);
+    const match = opts && opts.match;
+    const byTs = new Map();
+    for (const b of bl) {
+      for (const row of b.rows) {
+        let acc = 0;
+        let hit = false;
+        for (let i = 0; i < b.schema.length; i++) {
+          const id = b.schema[i];
+          if (nameOf(id) !== name || !matches(id, match)) continue;
+          const v = row[i + 1];
+          if (!Number.isFinite(v)) continue;
+          hit = true;
+          if (sum) acc += v; else byTs.set(row[0], v);
+        }
+        if (sum && hit) byTs.set(row[0], acc);
+      }
+    }
+    return [...byTs.entries()].map(([t, v]) => ({ t, v })).sort((a, b) => a.t - b.t);
+  }
+
+  // 累计值 -> 速率 (相邻点差分 / 实际间隔)
+  function rate(points) {
+    const out = [];
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      const dt = b.t - a.t;
+      if (dt <= 0) continue;
+      out.push({ t: b.t, v: Math.max(0, (b.v - a.v) / dt) });
+    }
+    return out;
+  }
+
+  // 窗口内增量: 只累加正向增量, 所以 dae 重启导致计数器归零也不会出负数
+  function delta(points) {
+    let d = 0;
+    for (let i = 1; i < points.length; i++) {
+      const step = points[i].v - points[i - 1].v;
+      if (step > 0) d += step;
+    }
+    return d;
+  }
+
+  // 按某个标签值 (或自定义 key 函数) 聚合的序列: Map<key, [{t,v}]>。
+  // 同一 key 下的多个 series (不同 subtag/dialer/network) 在每个时间点相加。
+  // labelKey 传函数时可组合多个标签, 如 id => groupKey(id) 得到 outbound|subtag。
+  function groupedSeries(bl, name, labelKey) {
+    const keyOf = typeof labelKey === 'function'
+      ? labelKey
+      : (id) => labelOf(id, labelKey) || id;
+    const perKeyTs = new Map();
+    for (const b of bl) {
+      for (const row of b.rows) {
+        for (let i = 0; i < b.schema.length; i++) {
+          const id = b.schema[i];
+          if (nameOf(id) !== name) continue;
+          const v = row[i + 1];
+          if (!Number.isFinite(v)) continue;
+          const key = keyOf(id);
+          let m = perKeyTs.get(key);
+          if (!m) perKeyTs.set(key, m = new Map());
+          m.set(row[0], (m.get(row[0]) || 0) + v);
+        }
+      }
+    }
+    const out = new Map();
+    for (const [k, m] of perKeyTs) {
+      out.set(k, [...m.entries()].map(([t, v]) => ({ t, v })).sort((a, b) => a.t - b.t));
+    }
+    return out;
+  }
+
+  // 每个 series 的窗口增量, 按分组键 (outbound|subtag) 汇总
+  function groupDeltas(bl, name) {
+    const perId = new Map();
+    for (const b of bl) {
+      for (const row of b.rows) {
+        for (let i = 0; i < b.schema.length; i++) {
+          const id = b.schema[i];
+          if (nameOf(id) !== name) continue;
+          const v = row[i + 1];
+          if (!Number.isFinite(v)) continue;
+          let arr = perId.get(id);
+          if (!arr) perId.set(id, arr = []);
+          arr.push({ t: row[0], v });
+        }
+      }
+    }
+    const out = new Map();
+    for (const [id, arr] of perId) {
+      arr.sort((a, b) => a.t - b.t);
+      const d = delta(arr);
+      if (!d) continue;
+      const key = groupKey(id);
+      out.set(key, (out.get(key) || 0) + d);
+    }
+    return out;
+  }
+
+  // 每个指定标签值的窗口增量, 如 perLabelDeltas(bl, 'dae_traffic_bytes', 'dialer')
+  function perLabelDeltas(bl, name, labelKey) {
+    const perId = new Map();
+    for (const b of bl) {
+      for (const row of b.rows) {
+        for (let i = 0; i < b.schema.length; i++) {
+          const id = b.schema[i];
+          if (nameOf(id) !== name) continue;
+          const v = row[i + 1];
+          if (!Number.isFinite(v)) continue;
+          let arr = perId.get(id);
+          if (!arr) perId.set(id, arr = []);
+          arr.push({ t: row[0], v });
+        }
+      }
+    }
+    const out = new Map();
+    for (const [id, arr] of perId) {
+      arr.sort((a, b) => a.t - b.t);
+      const d = delta(arr);
+      if (!d) continue;
+      const label = labelOf(id, labelKey) || id;
+      const prev = out.get(label);
+      out.set(label, {
+        bytes: (prev ? prev.bytes : 0) + d,
+        group: prev ? prev.group : groupKey(id),
+      });
+    }
+    return out;
+  }
+
+  // ---------- 绘图 ----------
+
+  // 带纵横坐标的折线图. seriesList: [{points:[{t,v}], color}]
+  // opts: {fmtY, zeroBased, height}
+  function line(svg, seriesList, opts) {
+    const o = opts || {};
+    const h = o.height || DEFAULT_LINE_HEIGHT;
+    const fmtY = o.fmtY || fmtCount;
+    const zeroBased = !!o.zeroBased;
+    const width = Math.max(200, Math.round(
+      svg.clientWidth || (svg.parentElement && svg.parentElement.clientWidth) || 320));
+    svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h);
+    svg.innerHTML = '';
+
+    const pts = [];
+    for (const s of seriesList) for (const p of s.points) if (p.v != null) pts.push(p);
+    if (pts.length < 2) return false;
+
+    let t0 = Infinity, t1 = -Infinity, vMin = Infinity, vMax = -Infinity;
+    for (const p of pts) {
+      if (p.t < t0) t0 = p.t;
+      if (p.t > t1) t1 = p.t;
+      if (p.v < vMin) vMin = p.v;
+      if (p.v > vMax) vMax = p.v;
+    }
+    if (vMax === vMin) vMax = vMin + Math.abs(vMin || 1) * 0.1;
+    const span = vMax - vMin;
+    if (zeroBased) vMin = Math.min(0, vMin);
+    vMax += span * 0.12;
+    if (!zeroBased) vMin -= span * 0.12;
+
+    const padL = 2, padR = 46, padT = 6, padB = 14;
+    const plotW = width - padL - padR;
+    const plotH = h - padT - padB;
+    const x = t => padL + ((t - t0) / Math.max(1, t1 - t0)) * plotW;
+    const y = v => padT + plotH - ((v - vMin) / Math.max(1e-9, vMax - vMin)) * plotH;
+
+    // 3 条水平网格 + 右侧刻度
+    for (let i = 0; i <= 2; i++) {
+      const v = vMin + (vMax - vMin) * (i / 2);
+      const gy = y(v);
+      svg.appendChild(svgEl('line', {
+        x1: padL, x2: padL + plotW, y1: gy, y2: gy,
+        stroke: 'var(--divider-color)', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke',
+      }));
+      const label = svgEl('text', { x: width - 2, y: gy + 3, 'text-anchor': 'end', 'font-size': 9 });
+      label.style.fill = 'var(--grey)';
+      label.textContent = fmtY(v);
+      svg.appendChild(label);
+    }
+
+    // 底部时间轴: 起 / 中 / 止
+    [t0, Math.round((t0 + t1) / 2), t1].forEach((t, i) => {
+      const label = svgEl('text', {
+        x: x(t), y: h - 3,
+        'text-anchor': i === 0 ? 'start' : (i === 2 ? 'end' : 'middle'),
+        'font-size': 9,
+      });
+      label.style.fill = 'var(--muted)';
+      label.textContent = hhmm(t);
+      svg.appendChild(label);
+    });
+
+    for (const s of seriesList) {
+      const usable = s.points.filter(p => p.v != null);
+      if (usable.length < 2) continue;
+      const d = usable.map((p, i) => (i ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1)).join(' ');
+      if (!s.dash) {
+        svg.appendChild(svgEl('path', {
+          d: d + ' L' + x(usable[usable.length - 1].t).toFixed(1) + ' ' + (padT + plotH) +
+             ' L' + x(usable[0].t).toFixed(1) + ' ' + (padT + plotH) + ' Z',
+          fill: s.color, 'fill-opacity': 0.12,
+        }));
+      }
+      svg.appendChild(svgEl('path', {
+        d, fill: 'none', stroke: s.color, 'stroke-width': 1.5, 'vector-effect': 'non-scaling-stroke',
+      }));
+      const last = usable[usable.length - 1];
+      svg.appendChild(svgEl('circle', { cx: x(last.t), cy: y(last.v), r: 2, fill: s.color }));
+    }
+    return true;
+  }
+
+  // 环形图: slices [{name, bytes, color}], 中心写 total
+  function donut(svg, slices, total, opts) {
+    const o = opts || {};
+    svg.innerHTML = '';
+    const c = 70, r = 54, w = o.strokeWidth || 18, circ = 2 * Math.PI * r;
+    svg.appendChild(svgEl('circle', {
+      cx: c, cy: c, r, fill: 'none', stroke: 'var(--divider-color)', 'stroke-width': w,
+    }));
+    let offset = 0;
+    for (const s of slices) {
+      const len = s.bytes / total * circ;
+      svg.appendChild(svgEl('circle', {
+        cx: c, cy: c, r, fill: 'none', stroke: s.color, 'stroke-width': w,
+        'stroke-dasharray': len.toFixed(2) + ' ' + (circ - len).toFixed(2),
+        'stroke-dashoffset': (-offset).toFixed(2),
+        transform: 'rotate(-90 ' + c + ' ' + c + ')',
+      }));
+      offset += len;
+    }
+    const label = svgEl('text', {
+      x: c, y: c, 'text-anchor': 'middle', 'dominant-baseline': 'central',
+      'font-size': o.fontSize || 15, 'font-weight': 700,
+    });
+    label.style.fill = 'var(--text-color)';
+    label.textContent = (o.fmt || fmtBytes)(total);
+    svg.appendChild(label);
+  }
+
+  const pieColor = i => 'var(--chart-' + ((i % 8) + 1) + ')';
+
+  // 可切换图例: items [{name, label?, color, value?, off}]
+  // name 是切换用的 key, label 是显示文案 (缺省用 name)。
+  // opts: {title, fmt, onToggle(name, nextHidden)}
+  // 三个页面共用同一种"点图例显示/隐藏"交互, 样式由各页面的 .trend-legend 提供。
+  function legend(container, items, opts) {
+    const o = opts || {};
+    container.innerHTML = '';
+    for (const it of items) {
+      const span = document.createElement('span');
+      span.className = 'item' + (it.off ? ' off' : '');
+      if (o.title) span.title = o.title;
+      const hasValue = it.value !== undefined && it.value !== null;
+      span.innerHTML = '<span class="swatch"></span><span class="name"></span>' +
+        (hasValue ? '<span class="val"></span>' : '');
+      span.querySelector('.swatch').style.background = it.color;
+      span.querySelector('.name').textContent = it.label || it.name;
+      if (hasValue) span.querySelector('.val').textContent = (o.fmt || fmtBytes)(it.value);
+      if (o.onToggle) {
+        span.addEventListener('click', () => o.onToggle(it.name, !it.off));
+      }
+      container.appendChild(span);
+    }
+  }
+
+  // ---------- 页面级时间范围 ----------
+
+  // 一个页面一个控件: 状态存在 localStorage['dae.rangeWindow'], 默认 1h。
+  // init 之后调用 onChange 由页面自己取数。
+  const RANGE = {
+    windows: ['10m', '1h', '6h'],
+    current: null,
+    onChange: null,
+
+    init(segId, onChange) {
+      const saved = global.localStorage && global.localStorage.getItem('dae.rangeWindow');
+      this.current = this.windows.indexOf(saved) >= 0 ? saved : '1h';
+      this.onChange = onChange || null;
+      if (global.document) {
+        const buttons = global.document.querySelectorAll('#' + segId + ' button');
+        for (let i = 0; i < buttons.length; i++) {
+          buttons[i].addEventListener('click', () => {
+            this.current = buttons[i].dataset.window;
+            if (global.localStorage) global.localStorage.setItem('dae.rangeWindow', this.current);
+            this.sync(segId);
+            if (this.onChange) this.onChange(this.current);
+          });
+        }
+        this.sync(segId);
+      }
+      return this.current;
+    },
+
+    sync(segId) {
+      const buttons = global.document.querySelectorAll('#' + segId + ' button');
+      for (let i = 0; i < buttons.length; i++) {
+        buttons[i].classList.toggle('on', buttons[i].dataset.window === this.current);
+      }
+    },
+
+    // "最近 1 小时"; 页面自己拼到标题/副标题里
+    label() {
+      const t = global.t;
+      if (typeof t !== 'function') return this.current;
+      return t('range.label', { range: t('range.' + this.current) });
+    },
+  };
+
+  global.HIST = {
+    blocks, series, rate, delta, groupedSeries,
+    groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey,
+  };
+  global.CHART = { line, donut, legend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm };
+  global.RANGE = RANGE;
+})(window);

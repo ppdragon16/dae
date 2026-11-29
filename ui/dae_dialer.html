@@ -1,0 +1,590 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>拨号器 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="chart.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --chart-1: #0071e3;
+      --chart-2: #30b0c7;
+      --chart-3: #5e5ce6;
+      --chart-4: #af52de;
+      --chart-5: #ff9500;
+      --chart-6: #ffcc00;
+      --chart-7: #34c759;
+      --chart-8: #8e8e93;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --chart-1: #0a84ff;
+      --chart-2: #40c8e0;
+      --chart-3: #7d7aff;
+      --chart-4: #bf5af2;
+      --chart-5: #ff9f0a;
+      --chart-6: #ffd60a;
+      --chart-7: #30d158;
+      --chart-8: #98989d;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 860px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    .group-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .group-name { font-size: 16px; font-weight: 700; }
+    .group-meta { font-size: 11px; color: var(--grey); }
+
+    /* 当前选中: 每个 networkType 一枚徽标 */
+    .selected-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      background: var(--row-hover);
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .sel-item { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .sel-net { color: var(--grey); font-variant-numeric: tabular-nums; }
+    .sel-dialer { color: var(--primary-color); font-weight: 600; }
+    .sel-none { color: var(--grey); }
+
+    .scroll { overflow-x: auto; }
+
+    /* 固定列宽: 每个 group 是独立表格, 自动布局会让列宽随内容变化,
+       三个 group 的列就对不齐了。colgroup 百分比 + fixed 让它们完全一致。 */
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; table-layout: fixed; }
+    th, td {
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--divider-color);
+      text-align: left;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    th { color: var(--grey); font-weight: 600; }
+    th.num, td.num { text-align: right; }
+    tr:last-child td { border-bottom: none; }
+
+    /* 固定列宽下, 过长的 dialer 名换行而不是撑开列 */
+    td.dialer { white-space: normal; overflow-wrap: anywhere; }
+    .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; }
+    .dot.on { background: var(--green); }
+    .dot.off { background: var(--grey); }
+    tr.dead td { color: var(--grey); }
+
+    .star { color: var(--yellow); margin-left: 4px; }
+    .off-pos { color: var(--orange); }
+    .off-neg { color: var(--green); }
+    .lat-good { color: var(--green); }
+    .lat-mid { color: var(--orange); }
+    .lat-bad { color: var(--red); }
+    .mask { color: var(--grey); letter-spacing: 0.5px; }
+    .cond { color: var(--grey); font-size: 10.5px; display: block; }
+
+    .loading, .error { text-align: center; margin-top: 50px; }
+    .loading { color: var(--muted); }
+    .error { color: var(--red); }
+
+    /* 页面级时间范围 */
+    .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .range-bar .k { font-size: 11.5px; color: var(--grey); }
+    .seg {
+      display: inline-flex;
+      border: 1px solid var(--divider-color);
+      border-radius: 7px;
+      overflow: hidden;
+    }
+    .seg button {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border: none;
+      background: transparent;
+      color: var(--grey);
+      cursor: pointer;
+    }
+    .seg button + button { border-left: 1px solid var(--divider-color); }
+    .seg button.on { background: var(--primary-color); color: #fff; }
+
+    /* 时延趋势卡片 */
+    .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 2px; }
+    .hd .k { font-size: 12.5px; font-weight: 700; }
+    .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .meta { font-size: 11px; color: var(--grey); }
+    .chart { display: block; width: 100%; height: 150px; overflow: visible; }
+    .trend-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+      font-size: 11.5px;
+      color: var(--grey);
+      margin-top: 4px;
+    }
+    .trend-legend .item { display: inline-flex; align-items: center; gap: 5px; }
+    .trend-legend .swatch { width: 9px; height: 9px; border-radius: 50%; }
+
+    /* 被选中画图的 dialer 行 */
+    tr.picked { background: var(--chip-info-bg); }
+    tr.picked td { cursor: pointer; }
+    tbody tr { cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <div class="loading" data-i18n="dialer.loading">加载中...</div>
+  </div>
+
+  <script>
+    // 数据: /api/priorities (选中 / 当前优先级 / add_latency 偏移 / 支持掩码)
+    //     + /api/metrics   (check_latency = current, check_moving_latency = moving)
+    // connectivity check 稳态每个 dialer 只用一个 networkType, 且延迟指标把同一
+    // 个值写在四个 network 标签下, 所以延迟不按 network 拆列; network 列是支持
+    // 能力掩码 (t64u64, 顺序同 createCheckOptions), 不是延迟维度。
+    // createCheckOptions 的探测顺序: tcp6, tcp4, udp6, udp4 —— "当前选中" 也按它排
+    const NET_ORDER = ['tcp6', 'tcp4', 'udp6', 'udp4'];
+
+    const fmtMs = ms => (ms === undefined || ms === null) ? '—' : ms + 'ms';
+    const latClass = ms => ms < 100 ? 'lat-good' : (ms < 200 ? 'lat-mid' : 'lat-bad');
+    // 偏移在 moving 列里以 [..] 形式出现, 所以只显示带符号的毫秒值
+    const fmtOffset = ms => (ms > 0 ? '+' : '') + ms + 'ms';
+
+    // 只保留真正的代理组: direct/block 这类保留组, 以及只含 direct 的
+    // redirect 占位组(win10/fb 之类)对时延面板没有意义。
+    const RESERVED = new Set(['direct', 'block']);
+    const isRealGroup = g => {
+      const ds = g.dialers || [];
+      return ds.length > 0 && ds.some(d => !RESERVED.has(d.name));
+    };
+
+    // /api/metrics -> Map(dialer name -> {current, moving})。
+    // 延迟指标是 per-dialer 的(同一个值写在四个 network 标签下), 所以按名字
+    // 取一次即可; network 维度在面板里没有意义。
+    function parseLatencies(text) {
+      const current = new Map(), moving = new Map();
+      for (const line of text.split('\n')) {
+        let target = null;
+        if (line.startsWith('dae_check_latency{')) target = current;
+        else if (line.startsWith('dae_check_moving_latency{')) target = moving;
+        else continue;
+        const brace = line.indexOf('} ');
+        if (brace < 0) continue;
+        const labels = line.slice(line.indexOf('{') + 1, brace);
+        const value = parseInt(line.slice(brace + 2), 10);
+        if (!Number.isFinite(value)) continue;
+        const get = k => (labels.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
+        const name = get('dialer');
+        if (name && !target.has(name)) target.set(name, value);
+      }
+      return { current, moving };
+    }
+
+    // ---- 时延趋势: 点表格行选中 dialer, 画 moving(实线) + current(虚线) ----
+    const MAX_PICKED = 4;
+    const picked = new Set();
+    let trendBlocks = null;
+    let trendBusy = false;
+    let trendStarted = false;
+
+    function renderTrend() {
+      const svg = document.getElementById('trend-chart');
+      const hint = document.getElementById('trend-hint');
+      const legend = document.getElementById('trend-legend');
+      if (!svg || !hint || !legend) return;
+
+      legend.innerHTML = '';
+      if (!picked.size) {
+        svg.innerHTML = '';
+        hint.textContent = t('dialer.trendHint');
+        return;
+      }
+      hint.textContent = t('dialer.trendNote');
+
+      const blocks = trendBlocks || [];
+      const seriesList = [];
+      const legendItems = [];
+      let i = 0;
+      for (const name of picked) {
+        const color = CHART.pieColor(i++);
+        // 只画 current (最近一次探测的时延); moving 是选择依据, 曲线意义不大
+        seriesList.push({
+          points: HIST.series(blocks, 'dae_check_latency', { match: { dialer: name } }),
+          color,
+        });
+        legendItems.push({ name, color });
+      }
+      CHART.legend(legend, legendItems, {
+        title: t('dialer.trendRemove'),
+        onToggle: (name) => togglePicked(name), // 点图例 = 取消这条线 (与点行同效)
+      });
+      const drawn = CHART.line(svg, seriesList, {
+        fmtY: v => Math.round(v) + 'ms',
+        zeroBased: false,
+        height: 150,
+      });
+      if (!drawn) hint.textContent = t('dialer.trendNoData');
+    }
+
+    async function refreshTrend() {
+      if (trendBusy) return;
+      trendBusy = true;
+      try {
+        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
+          '&names=dae_check_latency');
+        trendBlocks = HIST.blocks(text);
+        renderTrend();
+      } catch (err) {
+        console.debug('dialer history unavailable:', err.message);
+      } finally {
+        trendBusy = false;
+      }
+    }
+
+    function startTrend() {
+      if (trendStarted) return;
+      trendStarted = true;
+      RANGE.init('rangeWindow', () => { renderTrend(); refreshTrend(); });
+      const el = document.getElementById('range-label');
+      if (el) el.textContent = RANGE.label();
+      refreshTrend();
+      // 时延指标的每个值在 4 个 network 标签下重复, 6h 窗口响应可达数百 KB,
+      // 所以 60s 一次足够
+      setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
+    }
+
+    function togglePicked(name) {
+      if (picked.has(name)) {
+        picked.delete(name);
+      } else {
+        if (picked.size >= MAX_PICKED) return; // 超过 4 条画不下
+        picked.add(name);
+      }
+      document.querySelectorAll('tr[data-dialer]').forEach(tr => {
+        tr.classList.toggle('picked', picked.has(tr.dataset.dialer));
+      });
+      renderTrend();
+    }
+
+    // ---- 布局: 趋势卡片只建一次, 5s 自动刷新只重建下面的表格 ----
+    let lastSig = '';
+    let pickedDefaulted = false;
+
+    function ensureLayout() {
+      const main = document.getElementById('main');
+      if (document.getElementById('groups')) return;
+      main.innerHTML = '';
+      const trendCard = document.createElement('div');
+      trendCard.className = 'card';
+      trendCard.innerHTML = `
+        <div class="range-bar">
+          <span class="k" data-i18n="range.title">时间范围</span>
+          <div class="seg" id="rangeWindow">
+            <button type="button" data-window="10m">10m</button>
+            <button type="button" data-window="1h" class="on">1h</button>
+            <button type="button" data-window="6h">6h</button>
+          </div>
+        </div>
+        <div class="hd"><span class="k" data-i18n="dialer.trendTitle">时延趋势</span><span class="now" id="range-label"></span></div>
+        <div class="meta" id="trend-hint"></div>
+        <svg id="trend-chart" class="chart"></svg>
+        <div class="trend-legend" id="trend-legend"></div>`;
+      main.appendChild(trendCard);
+      // 卡片是脚本里生成的, 插入后要再翻译一次 (DOMContentLoaded 时的 apply 早于它)
+      I18N.apply(trendCard);
+      const body = document.createElement('div');
+      body.id = 'groups';
+      main.appendChild(body);
+    }
+
+    function applyPickedClasses() {
+      document.querySelectorAll('tr[data-dialer]').forEach(tr => {
+        tr.classList.toggle('picked', picked.has(tr.dataset.dialer));
+      });
+    }
+
+    function render(data, latencyText) {
+      ensureLayout();
+      const body = document.getElementById('groups');
+      const { current: curLat, moving: movLat } = parseLatencies(latencyText || '');
+      const groups = (data || []).filter(isRealGroup);
+
+      if (!groups.length) {
+        body.innerHTML = '<div class="error">' + t('dialer.noData') + '</div>';
+        return;
+      }
+
+      // 摘要签名: 内容没变就不重建表格 (5s 轮询下避免闪烁和丢横向滚动位置)
+      const sig = JSON.stringify(groups.map(g => [
+        g.outbound, g.selected,
+        g.dialers.map(d => [d.name, d.current_priority, d.cond_priority, d.add_latency_ms,
+                            d.alive, d.networks, movLat.get(d.name) || 0, curLat.get(d.name) || 0]),
+      ]));
+      if (sig !== lastSig) {
+        lastSig = sig;
+        body.innerHTML = '';
+      groups.forEach(group => {
+        const card = document.createElement('div');
+        card.className = 'card';
+
+        // ---- 组头 + 当前选中 ----
+        const sel = group.selected || {};
+        const selItems = NET_ORDER.map(net => {
+          const name = sel[net];
+          return `<span class="sel-item"><span class="sel-net">${net}</span>` +
+            (name ? `<span class="sel-dialer">${name}</span>`
+                  : `<span class="sel-none">—</span>`) + '</span>';
+        }).join('');
+
+        // 被哪些 network 选中 —— 用于星标及其 tooltip
+        const selectedBy = new Map();
+        for (const net of NET_ORDER) {
+          const name = sel[net];
+          if (!name) continue;
+          if (!selectedBy.has(name)) selectedBy.set(name, []);
+          selectedBy.get(name).push(net);
+        }
+
+        const head = document.createElement('div');
+        head.innerHTML = `
+          <div class="group-head">
+            <span class="group-name">${group.outbound.toUpperCase()}</span>
+            <span class="group-meta">${group.dialers.length} dialers</span>
+          </div>
+          <div class="selected-row">${selItems}</div>`;
+        card.appendChild(head);
+
+        // ---- 表格 ----
+        const scroll = document.createElement('div');
+        scroll.className = 'scroll';
+        const table = document.createElement('table');
+        table.setAttribute('data-no-i18n', ''); // 内容全部由 t() 生成, 走查时跳过
+        table.innerHTML = `
+          <colgroup>
+            <col style="width:40%">
+            <col style="width:8%">
+            <col style="width:14%">
+            <col style="width:20%">
+            <col style="width:18%">
+          </colgroup>
+          <thead><tr>
+            <th>dialer</th>
+            <th class="num">pri</th>
+            <th class="num">current</th>
+            <th class="num">moving</th>
+            <th class="num">network</th>
+          </tr></thead>
+          <tbody></tbody>`;
+        const tbody = table.querySelector('tbody');
+
+        // 排列: pri 由大到小; pri 相同时按 (moving + off) 由小到大
+        const rows = [...group.dialers].sort((a, b) => {
+          if (a.current_priority !== b.current_priority) {
+            return b.current_priority - a.current_priority;
+          }
+          const la = (movLat.get(a.name) || 0) + a.add_latency_ms;
+          const lb = (movLat.get(b.name) || 0) + b.add_latency_ms;
+          return la - lb;
+        });
+
+        rows.forEach(d => {
+          const tr = document.createElement('tr');
+          if (!d.alive) tr.className = 'dead';
+
+          const cond = d.cond_priority
+            ? `<span class="cond" title="${t('dialer.condTitle', {p: d.cond_priority})}">${d.cond_priority}</span>`
+            : '';
+          const pickedBy = selectedBy.get(d.name);
+          const star = pickedBy
+            ? `<span class="star" title="${t('dialer.selectedTitle', {nets: pickedBy.join(', ')})}">★</span>`
+            : '';
+          // current = 最近一次检测, moving = 移动平均(选择依据); 无样本显示 —
+          const cur = curLat.get(d.name);
+          const mov = movLat.get(d.name);
+          const cell = v => (d.alive && v > 0)
+            ? `<span class="${latClass(v)}">${fmtMs(v)}</span>`
+            : '—';
+          // add_latency 偏移不单独占列: 非 0 时跟在 moving 后面, 如 "85ms [+50ms]"
+          const offCls = d.add_latency_ms > 0 ? 'off-pos' : (d.add_latency_ms < 0 ? 'off-neg' : '');
+          const off = d.add_latency_ms
+            ? ` <span class="${offCls}">[${fmtOffset(d.add_latency_ms)}]</span>`
+            : '';
+
+          tr.dataset.dialer = d.name;
+          if (picked.has(d.name)) tr.classList.add('picked');
+          tr.addEventListener('click', () => togglePicked(d.name));
+          tr.innerHTML = `
+            <td class="dialer"><span class="dot ${d.alive ? 'on' : 'off'}"></span>${d.name}${star}${cond}</td>
+            <td class="num">${d.current_priority}</td>
+            <td class="num">${cell(cur)}</td>
+            <td class="num">${cell(mov)}${off}</td>
+            <td class="mask num">${d.networks || '—'}</td>`;
+          tbody.appendChild(tr);
+        });
+
+        scroll.appendChild(table);
+        card.appendChild(scroll);
+        body.appendChild(card);
+      });
+
+
+        // 首次: 默认选中表格里的第一条, 让趋势图一进来就有内容
+        if (!picked.size && !pickedDefaulted) {
+          const first = body.querySelector('tr[data-dialer]');
+          if (first) picked.add(first.dataset.dialer);
+        }
+        pickedDefaulted = true;
+        applyPickedClasses();
+      }
+
+      renderTrend();
+      startTrend();
+    }
+
+    async function load() {
+      try {
+        const [priorities, metrics] = await Promise.all([
+          apiJSON('/api/priorities'),
+          apiText('/api/metrics'),
+        ]);
+        render(priorities, metrics);
+      } catch (err) {
+        // 出错时保留趋势卡片, 只把错误写进表格区
+        ensureLayout();
+        document.getElementById('groups').innerHTML =
+          '<div class="error">' + t('dialer.loadFailed', {msg: err.message}) + '</div>';
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);   // 静态文案先换
+      load();
+      // 5s 自动刷新 (与流量页一致); 范围控件与趋势卡片常驻, 不会被重建
+      setInterval(() => { if (!document.hidden) load(); }, 5000);
+    });
+  </script>
+</body>
+</html>

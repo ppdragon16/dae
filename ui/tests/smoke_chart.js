@@ -1,0 +1,179 @@
+// chart.js 单元测试: history 解析、序列、速率、增量、分组、环形、时间范围
+const path = require('path');
+const UI = path.join(__dirname, '..');
+
+const fs = require('fs');
+function el(tag) {
+  const n = {
+    tagName: tag, children: [], attrs: {}, style: {}, textContent: '', className: '', _html: '',
+    _width: 400, _height: 120,
+    setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    appendChild(c) { this.children.push(c); return c; },
+    get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
+    get parentElement() { return { clientWidth: this._width }; },
+    set innerHTML(v) { if (v === '') { this.children = []; } this._html = v; },
+    get innerHTML() { return this._html; },
+    querySelector() { return this._q || (this._q = el('span')); },
+    addEventListener(_, fn) { this._click = fn; },
+  };
+  return n;
+}
+const store = {};
+const buttons = ['10m', '1h', '6h'].map(w => {
+  const b = el('button');
+  b.dataset = { window: w };
+  b.classList = { _s: new Set(), toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); } };
+  b.addEventListener = (_, fn) => { b._click = fn; };
+  return b;
+});
+const document = {
+  createElement: el,
+  createElementNS: (_, tag) => el(tag),
+  querySelectorAll: sel => (sel === '#seg button' ? buttons : []),
+};
+const win = {
+  document,
+  localStorage: { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } },
+  t: (k, vars) => { let s = k; if (vars) for (const kk in vars) s = s.replaceAll('{' + kk + '}', vars[kk]); return s; },
+};
+win.window = win;
+new Function('window', 'document', fs.readFileSync(UI + '/chart.js', 'utf8'))(win, document);
+const { HIST, CHART, RANGE } = win;
+
+let fail = 0;
+const eq = (label, got, want) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (!ok) fail++;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
+};
+
+// ---- blocks ----
+const text = [
+  '#dae-metrics-history v1', '#schema 3',
+  'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  'dae_rss_kb',
+  'dae_check_latency{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  '#samples',
+  '1000 3 40000 55', '1030 5 41000 60',
+  '#dae-metrics-history v1', '#schema 2',
+  'dae_active_connections{outbound="mix",subtag="evo",dialer="d2",network="tcp4"}',
+  'dae_rss_kb',
+  '#samples', '1060 7 42000',
+].join('\n');
+const bl = HIST.blocks(text);
+eq('块数', bl.length, 2);
+eq('第二块行', bl[1].rows, [[1060, 7, 42000]]);
+
+// ---- series ----
+eq('单值指标', HIST.series(bl, 'dae_rss_kb'), [{ t: 1000, v: 40000 }, { t: 1030, v: 41000 }, { t: 1060, v: 42000 }]);
+eq('求和指标', HIST.series(bl, 'dae_active_connections', { sum: true }), [{ t: 1000, v: 3 }, { t: 1030, v: 5 }, { t: 1060, v: 7 }]);
+eq('按标签过滤', HIST.series(bl, 'dae_check_latency', { match: { dialer: 'd1' } }), [{ t: 1000, v: 55 }, { t: 1030, v: 60 }]);
+eq('不存在的标签为空', HIST.series(bl, 'dae_check_latency', { match: { dialer: 'nope' } }), []);
+
+// ---- rate / delta ----
+eq('速率', HIST.rate([{ t: 1000, v: 100 }, { t: 1030, v: 400 }, { t: 1060, v: 400 }]),
+   [{ t: 1030, v: 10 }, { t: 1060, v: 0 }]);
+eq('增量(正向)', HIST.delta([{ t: 1, v: 100 }, { t: 2, v: 300 }, { t: 3, v: 40 }, { t: 4, v: 90 }]), 250);
+
+// ---- groupDeltas / perLabelDeltas ----
+const traffic = [
+  '#schema 2',
+  'dae_traffic_bytes{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  'dae_traffic_bytes{outbound="mix",subtag="evo",dialer="d2",network="tcp4"}',
+  '#samples', '1000 100 50', '1030 300 250',
+].join('\n');
+const tBl = HIST.blocks(traffic);
+const g = HIST.groupDeltas(tBl, 'dae_traffic_bytes');
+eq('分组增量', [g.get('us|ddo'), g.get('mix|evo')], [200, 200]);
+// key 函数: 组合 outbound|subtag
+const byGroup = HIST.groupedSeries(tBl, 'dae_traffic_bytes', id => HIST.groupKey(id));
+eq('分组用 key 函数', [...byGroup.keys()].sort(), ['mix|evo', 'us|ddo']);
+const per = HIST.perLabelDeltas(tBl, 'dae_traffic_bytes', 'dialer');
+eq('按 dialer 增量', [per.get('d1').bytes, per.get('d1').group, per.get('d2').bytes], [200, 'us|ddo', 200]);
+
+// ---- 格式化 ----
+eq('fmtBytes 十进制', CHART.fmtBytes(1.9e12), '1.90 TB');
+eq('fmtBytes 二进制', CHART.fmtBytes(1073741824, { binary: true }), '1.00 GiB');
+eq('fmtBytes 小值', CHART.fmtBytes(900), '900 B');
+eq('fmtRate', CHART.fmtRate(2048, { binary: true }), '2.00 KiB/s');
+eq('fmtPct', [CHART.fmtPct(47.3), CHART.fmtPct(6.24)], ['47%', '6.2%']);
+
+// ---- line ----
+const svg = el('svg');
+eq('折线绘制', CHART.line(svg, [{ points: [{ t: 1000, v: 10 }, { t: 1030, v: 40 }], color: 'red' }], { height: 120 }), true);
+eq('viewBox 跟随宽度', svg.attrs.viewBox, '0 0 400 120');
+eq('网格 3 条', svg.children.filter(c => c.tagName === 'line').length, 3);
+eq('文字 6 个', svg.children.filter(c => c.tagName === 'text').length, 6);
+const svg2 = el('svg');
+CHART.line(svg2, [{ points: [{ t: 1, v: 1 }, { t: 2, v: 3 }], color: 'red' }], { height: 60 });
+eq('一条线 = 面积 + 描边', svg2.children.filter(c => c.tagName === 'path').length, 2);
+eq('单点不画', CHART.line(el('svg'), [{ points: [{ t: 1, v: 1 }], color: 'red' }], {}), false);
+
+// ---- donut ----
+const dsvg = el('svg');
+CHART.donut(dsvg, [{ name: 'a', bytes: 3, color: 'red' }, { name: 'b', bytes: 1, color: 'blue' }], 4);
+eq('环: 底色 + 2 段', dsvg.children.filter(c => c.tagName === 'circle').length, 3);
+const circ = 2 * Math.PI * 54;
+eq('首段占 3/4', Math.round(parseFloat(dsvg.children[1].attrs['stroke-dasharray'].split(' ')[0])), Math.round(circ * 0.75));
+eq('中心文字', dsvg.children.find(c => c.tagName === 'text').textContent, '4 B');
+
+// ---- RANGE ----
+eq('默认 1h', RANGE.init('seg', null), '1h');
+eq('高亮 1h', buttons.map(b => b.classList.contains('on')), [false, true, false]);
+let changed = null;
+RANGE.init('seg', w => { changed = w; });
+buttons[2]._click();
+eq('切到 6h', [RANGE.current, changed, store['dae.rangeWindow']], ['6h', '6h', '6h']);
+eq('高亮跟随', buttons.map(b => b.classList.contains('on')), [false, false, true]);
+eq('label()', RANGE.label(), 'range.label');
+
+// ---- groupedSeries / steps / medianInterval ----
+const multi = [
+  '#schema 3',
+  'dae_traffic_bytes{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  'dae_traffic_bytes{outbound="us",subtag="btf",dialer="d3",network="tcp6"}',
+  'dae_traffic_bytes{outbound="mix",subtag="evo",dialer="d2",network="tcp4"}',
+  '#samples',
+  '1000 100 200 50',
+  '1030 400 400 150',
+  '1060 400 900 150',
+].join('\n');
+const mbl = HIST.blocks(multi);
+const byOut = HIST.groupedSeries(mbl, 'dae_traffic_bytes', 'outbound');
+eq('按 outbound 分两条', [...byOut.keys()].sort(), ['mix', 'us']);
+// us = 100+200=300 -> 400+400=800 -> 400+900=1300
+eq('us 累计序列', byOut.get('us'), [{ t: 1000, v: 300 }, { t: 1030, v: 800 }, { t: 1060, v: 1300 }]);
+// 速率 = 增量 / 间隔秒数; us: +500/30s ≈ 16.67 B/s, +500/30s
+const usRate = HIST.rate(byOut.get('us'));
+eq('us 速率点的时间戳', usRate.map(p => p.t), [1030, 1060]);
+eq('us 速率值', usRate.map(p => Math.round(p.v * 100) / 100), [16.67, 16.67]);
+// 间隔不等时也按真实 dt 计算: 60s 间隔的增量要除以 60
+eq('不等间隔按 dt 折算',
+   HIST.rate([{ t: 1000, v: 0 }, { t: 1060, v: 600 }]).map(p => p.v), [10]);
+// 计数器回绕: 只记正向
+eq('回绕不算负',
+   HIST.rate([{ t: 1, v: 100 }, { t: 2, v: 300 }, { t: 3, v: 40 }]).map(p => p.v), [200, 0]);
+
+// ---- legend ----
+const container = el('div');
+let toggled = null;
+CHART.legend(container, [
+  { name: 'us', color: 'red', value: 1024 },
+  { name: 'mix', color: 'blue', off: true },
+], { title: 'tip', fmt: v => CHART.fmtBytes(v, { binary: true }), onToggle: (n, next) => { toggled = [n, next]; } });
+eq('图例 2 项', container.children.length, 2);
+eq('隐藏项带 off', /\boff\b/.test(container.children[1].className), true);
+eq('可见项无 off', /\boff\b/.test(container.children[0].className), false);
+eq('点击回调: 可见项 -> 隐藏', (container.children[0]._click(), toggled), ['us', true]);
+eq('点击回调: 隐藏项 -> 显示', (container.children[1]._click(), toggled), ['mix', false]);
+const withLabel = el('div');
+CHART.legend(withLabel, [{ name: '__all__', label: '全部', color: 'grey' }], {});
+eq('label 用于显示, name 用于 key', withLabel.children[0].querySelector('.name').textContent, '全部');
+eq('无 value 时不渲染 .val', (() => {
+  const c2 = el('div');
+  CHART.legend(c2, [{ name: 'x', color: 'red' }], {});
+  return /class="val"/.test(c2.children[0].innerHTML) || c2.children[0].children.length;
+})(), 0);
+
+console.log(fail ? 'FAIL' : 'ok   全部通过');
+process.exit(fail ? 1 : 0);

@@ -1,0 +1,69 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
+# Dashboard
+
+Static dashboard for the JSON control API. Plain HTML/CSS/JS: no build step, no
+package manager, no vendor bundle. Serve the directory with `api_ui_dir` and it is
+readable without a token under `/ui/` (the scripts then call `/api/*`, which needs
+the token/cookie).
+
+```
+api {
+    listen: '192.168.1.1:1112'
+    token: 'change-me'
+    ui_dir: '/etc/dae/ui'    # copy this directory there
+}
+```
+
+## Layout
+
+| File | Purpose |
+|---|---|
+| `index.html` | overview: live counters, 10m/1h/6h trends, outbound traffic pie, DNS cache trend |
+| `dae_log.html` | parsed log table (client-side search + pagination, follow toggle) |
+| `dae_log_raw.html` | whole raw log with regex find, filter and follow |
+| `dae_conn.html` | live connections (streamed deltas) + per-group connection trend |
+| `dae_traffic.html` | live rate canvas, per-outbound rate trend, traffic pie, dialer ranking |
+| `dae_dialer.html` | dialers per group with priority/latency, latency trend of selected rows |
+| `dae_buffer.html` | buffer pool statistics |
+| `dae_conf.html` | multi-file config editor (entry + include fragments) |
+| `dae_redir.html` | outbound redirect targets, optionally written back to the config |
+| `dae_static.html` | static DNS entries (create/edit/clear, optional config write-back) |
+| `dae_pri.html` | dialer priorities, one editor per shared `filter:` line |
+
+Shared scripts (loaded by every page):
+
+| File | Purpose |
+|---|---|
+| `api.js` | token/cookie session, `api()`/`apiText()`/`apiJSON()`, `apiStream()` for NDJSON |
+| `i18n.js` | zh (source) + en dictionary, `t()`, `I18N.apply()` |
+| `theme.js` | auto/light/dark, `?theme=` and localStorage |
+| `nav.js` | top navigation, language/theme switches, uptime in the status cluster |
+| `chart.js` | metrics-history parser, SVG line/donut, toggleable legend, `RANGE` control |
+
+Conventions worth keeping:
+
+- One `:root` token block per page (light) plus `:root[data-theme="dark"]`; a page
+  must define every variable it uses, including the `--chart-1..8` palette.
+- Text goes through `data-i18n*` attributes or `t()`. Markup that a script inserts
+  needs its own `I18N.apply(root)`.
+- Pages with a time range use `RANGE.init(segId, onChange)` and one
+  `range.label` line, so a single control drives every chart on the page.
+
+## Tests
+
+```
+make check-ui        # or: sh ui/tests/run.sh
+```
+
+Three kinds of checks, all dependency-free (Node + Python 3):
+
+- **audits**: dictionary parity and placeholders (`check_i18n`, `check_keys`), theme
+  token parity and contrast (`check_theme`), CSS variables each page uses
+  (`check_vars`), and dynamically inserted `data-i18n` markup (`check_dynamic_i18n`)
+- **smoke tests**: the page scripts run under small Node stubs, asserting behaviour
+  such as the language/theme switches, the metrics-history parsing, the pie
+  window selection, legend toggling, follow state persistence and the log stream
+  reader
+- `tests/palette.py` is the single source of the light/dark token table used by
+  `check_theme`

@@ -1,0 +1,571 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>原始日志 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    * { box-sizing: border-box; }
+    /* i18n 首屏: 语言解析完之前先不显示 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 1600px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    .meta { font-size: 12px; color: var(--grey); }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .toolbar .left { display: flex; align-items: baseline; gap: 10px; }
+    .toolbar .right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    input[type="text"] {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      width: 300px;
+      padding: 8px 10px;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--primary-color); }
+    input[type="text"].invalid { border-color: var(--red); }
+
+    button {
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--divider-color);
+      background: var(--card-bg);
+      color: var(--text-color);
+      cursor: pointer;
+    }
+    button:hover { background: var(--row-hover); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.primary { background: var(--primary-color); border-color: var(--primary-color); color: var(--card-bg); }
+    button.primary:hover { opacity: .88; }
+
+    /* filter 开关: 关 = 只高亮, 开 = 只显示匹配行 */
+    .switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      color: var(--text-color);
+      cursor: pointer;
+      user-select: none;
+    }
+    .switch input { display: none; }
+    .switch .track {
+      width: 38px; height: 22px;
+      border-radius: 11px;
+      background: var(--switch-track);
+      position: relative;
+      transition: background .15s ease;
+    }
+    .switch .track::after {
+      content: '';
+      position: absolute;
+      top: 3px; left: 3px;
+      width: 16px; height: 16px;
+      border-radius: 50%;
+      background: var(--card-bg);
+      box-shadow: var(--shadow);
+      transition: transform .15s ease;
+    }
+    .switch input:checked + .track { background: var(--green); }
+    .switch input:checked + .track::after { transform: translateX(16px); }
+
+    #findInfo { font-size: 12px; color: var(--grey); min-width: 90px; text-align: right; font-variant-numeric: tabular-nums; }
+    #findInfo.error { color: var(--red); }
+
+    /* 日志正文 */
+    #logView {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow: auto;
+      max-height: calc(100vh - 220px);
+      border-top: 1px solid var(--divider-color);
+      padding-top: 6px;
+    }
+    .line {
+      padding: 1px 8px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    /* 交替浅色背景 */
+    .line:nth-child(odd) { background: var(--row-zebra); }
+    .line:nth-child(even) { background: var(--card-bg); }
+
+    mark {
+      background: var(--mark-bg);
+      color: var(--mark-fg);
+      border-radius: 2px;
+      padding: 0 1px;
+    }
+    mark.current {
+      background: var(--mark-current);
+      color: #fff;
+    }
+
+    .state { text-align: center; padding: 30px 10px; color: var(--grey); font-size: 13px; }
+    .state .spinner {
+      display: inline-block;
+      width: 18px; height: 18px;
+      margin-right: 8px;
+      vertical-align: -3px;
+      border: 2px solid var(--divider-color);
+      border-top-color: var(--primary-color);
+      border-radius: 50%;
+      animation: spin .8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .error { color: var(--red); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <div class="card toolbar">
+      <div class="left">
+        <span class="meta" id="logMeta"></span>
+      </div>
+      <div class="right">
+        <input type="text" id="findInput" placeholder="find（支持正则）…" spellcheck="false" data-i18n-placeholder="raw.findPlaceholder">
+        <span id="findInfo"></span>
+        <button id="prevBtn" title="上一个 (Shift+Enter)" data-i18n="raw.prev" data-i18n-title="raw.prevTitle">上一个</button>
+        <button id="nextBtn" title="下一个 (Enter)" data-i18n="raw.next" data-i18n-title="raw.nextTitle">下一个</button>
+        <label class="switch" title="开：每 2 秒追加新行并滚到底部" data-i18n-title="raw.followTitle">
+          <input type="checkbox" id="followToggle" checked>
+          <span class="track"></span>
+          <span data-i18n="common.follow">跟随</span>
+        </label>
+        <label class="switch" title="开：只显示匹配行；关：高亮匹配文字" data-i18n-title="raw.filterTitle">
+          <input type="checkbox" id="filterToggle">
+          <span class="track"></span>
+          <span data-i18n="raw.filter">filter</span>
+        </label>
+        <button id="reloadBtn" class="primary" data-i18n="raw.reload">重新加载</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div id="loadingSection" class="state"><span class="spinner"></span><span data-i18n="raw.loading">正在加载日志…</span></div>
+      <div id="errorSection" class="state error hidden"></div>
+      <div id="logView" class="hidden"></div>
+    </div>
+  </div>
+
+  <script>
+    // 全量加载 raw log: 服务端按行返回纯文本 (text/plain), 这里一次性渲染。
+    // lines 取服务端上限, 让几十 MB 的历史也能一次看到。
+    const MAX_LINES = 200000;
+
+    const findInput = document.getElementById('findInput');
+    const findInfo = document.getElementById('findInfo');
+    const prevBtn = document.getElementById('prevBtn');
+    const nextBtn = document.getElementById('nextBtn');
+    const filterToggle = document.getElementById('filterToggle');
+    const followToggle = document.getElementById('followToggle');
+    const reloadBtn = document.getElementById('reloadBtn');
+    const logMeta = document.getElementById('logMeta');
+    const logView = document.getElementById('logView');
+    const loadingSection = document.getElementById('loadingSection');
+    const errorSection = document.getElementById('errorSection');
+
+    let rawLines = [];        // 原始行
+    let viewLines = [];       // 当前显示的行(过滤模式下是子集)
+    let currentMatch = -1;      // 当前选中的 mark 序号(全局)
+    let matchEls = [];          // 文档顺序的 mark 元素
+    let lastMatchedLines = 0;   // 命中行数(用于 find 状态行)
+
+    const escapeHtml = s => s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+    // 把用户输入编译成全局正则; 非法正则返回 null(输入框标红)
+    function compileFind(text) {
+      if (!text) return null;
+      try {
+        return new RegExp(text, 'g');
+      } catch (_) {
+        try {
+          // 尝试当成大小写不敏感的正则(常见需求)
+          return new RegExp(text, 'gi');
+        } catch (__) {
+          return null;
+        }
+      }
+    }
+
+    // 单行高亮: 直接在原文上切分, 每段单独转义, 避免转义后再匹配导致错位。
+    // 返回 { html, matched }, 由调用方决定是否写进 DOM。
+    function highlightLine(line, re) {
+      if (!re) return { html: escapeHtml(line), matched: false };
+      re.lastIndex = 0;
+      let out = '';
+      let last = 0;
+      let m;
+      let matched = false;
+      while ((m = re.exec(line)) !== null) {
+        if (m[0] === '') { re.lastIndex++; continue; } // 零宽匹配防死循环
+        matched = true;
+        out += escapeHtml(line.slice(last, m.index));
+        out += '<mark>' + escapeHtml(m[0]) + '</mark>';
+        last = m.index + m[0].length;
+      }
+      if (!matched) return { html: escapeHtml(line), matched: false };
+      out += escapeHtml(line.slice(last));
+      return { html: out, matched: true };
+    }
+
+    function render() {
+      const text = findInput.value;
+      const re = compileFind(text);
+      const filterOn = filterToggle.checked;
+
+      findInput.classList.toggle('invalid', text !== '' && re === null);
+
+      const rows = [];
+      let matchedLines = 0;
+      for (let i = 0; i < rawLines.length; i++) {
+        const { html, matched } = highlightLine(rawLines[i], re);
+        if (matched) matchedLines++;
+        if (filterOn && re && !matched) continue; // filter 开: 只留有匹配的行
+        rows.push({ i, html });
+      }
+
+      viewLines = rows.map(r => r.i);
+      lastMatchedLines = matchedLines;
+
+      // 一次性拼 HTML: 比 createElement 逐行快一个数量级(十万行级别)
+      let buf = '';
+      for (const r of rows) buf += '<div class="line">' + (r.html || '&nbsp;') + '</div>';
+      logView.innerHTML = buf;
+
+      matchEls = Array.from(logView.querySelectorAll('mark'));
+      currentMatch = matchEls.length ? 0 : -1;
+      applyCurrent();
+      updateFindInfo(re);
+
+      prevBtn.disabled = nextBtn.disabled = matchEls.length === 0;
+      logView.classList.remove('hidden');
+    }
+
+    // find 状态行: n/total 处 · m 行(命中行数, 过滤时等于可见行数)
+    function updateFindInfo(re) {
+      if (!findInput.value) {
+        findInfo.className = '';
+        findInfo.textContent = t('raw.lines', {n: rawLines.length});
+        return;
+      }
+      if (re === null) {
+        findInfo.className = 'error';
+        findInfo.textContent = t('raw.invalidRegex');
+        return;
+      }
+      findInfo.className = '';
+      const pos = matchEls.length ? (currentMatch + 1) : 0;
+      findInfo.textContent = t('raw.matches', {pos: pos, total: matchEls.length, lines: lastMatchedLines});
+    }
+
+    function applyCurrent() {
+      if (!matchEls.length) return;
+      if (currentMatch >= matchEls.length) currentMatch = 0;
+      if (currentMatch < 0) currentMatch = matchEls.length - 1;
+      matchEls.forEach((el, idx) => el.classList.toggle('current', idx === currentMatch));
+      const el = matchEls[currentMatch];
+      if (el) el.scrollIntoView({ block: 'center', behavior: 'auto' });
+    }
+
+    function stepMatch(delta) {
+      if (!matchEls.length) return;
+      currentMatch = (currentMatch + delta + matchEls.length) % matchEls.length;
+      applyCurrent();
+      updateFindInfo(compileFind(findInput.value));
+    }
+
+    async function loadRaw() {
+      loadingSection.classList.remove('hidden');
+      errorSection.classList.add('hidden');
+      logView.classList.add('hidden');
+
+      try {
+        const t0 = performance.now();
+        const resp = await api(`/api/log/raw?lines=${MAX_LINES}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const text = await resp.text();
+
+        rawLines = text.split('\n');
+        // 末尾换行会产生一个空元素, 去掉
+        if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
+
+        const sizeMb = (text.length / 1048576).toFixed(1);
+        const elapsed = Math.round(performance.now() - t0);
+        logMeta.textContent = `${rawLines.length} 行 · ${sizeMb} MB · ${elapsed} ms`;
+
+        render();
+      } catch (err) {
+        errorSection.textContent = t('raw.loadFailed', {msg: err.message});
+        errorSection.classList.remove('hidden');
+      } finally {
+        loadingSection.classList.add('hidden');
+      }
+    }
+
+    // ---- 自动跟随 (服务端长连接, 每秒推送新增行) ----
+    // 页面自己只做一次全量加载; 之后保持一条 NDJSON 连接, 服务端只发"追加的
+    // 完整行"。断线重连前先补一次尾部窗口, 避免断开期间的日志丢失。
+    const RESYNC_WINDOW = 200;
+    let followStream = null;
+
+    function followAllowed() {
+      return followToggle.checked && findInput.value === '' && !filterToggle.checked && !document.hidden;
+    }
+
+    // 返回合并后的数组; 没有任何重叠说明文件被轮转/截断, 返回 null
+    function mergeTail(existing, incoming) {
+      const max = Math.min(existing.length, incoming.length);
+      for (let k = max; k > 0; k--) {
+        let ok = true;
+        for (let i = 0; i < k; i++) {
+          if (existing[existing.length - k + i] !== incoming[i]) { ok = false; break; }
+        }
+        if (ok) return existing.concat(incoming.slice(k));
+      }
+      return null;
+    }
+
+    // #logView 自己是滚动容器 (overflow:auto + max-height), 不是 window
+    function atBottom() {
+      return logView.scrollTop + logView.clientHeight >= logView.scrollHeight - 40;
+    }
+
+    function scrollToBottom() {
+      logView.scrollTop = logView.scrollHeight;
+    }
+
+    // 把新行追加到内存和 DOM (不重排已渲染的十万行)
+    function appendLines(fresh) {
+      if (!fresh || !fresh.length) return;
+      if (rawLines.length + fresh.length > MAX_LINES) { loadRaw().then(syncFollow); return; }
+      // 只有原本就贴在底部时才自动跟随滚动; 用户往上翻看历史时不要抢滚动条
+      const stick = atBottom();
+      rawLines = rawLines.concat(fresh);
+      let buf = '';
+      for (const line of fresh) buf += '<div class="line">' + (escapeHtml(line) || '&nbsp;') + '</div>';
+      logView.insertAdjacentHTML('beforeend', buf);
+      logMeta.textContent = `${rawLines.length} 行 · +${fresh.length}`;
+      if (stick) scrollToBottom();
+    }
+
+    async function resyncTail() {
+      const resp = await api(`/api/log/raw?lines=${RESYNC_WINDOW}`);
+      if (!resp.ok) return;
+      const text = await resp.text();
+      const tail = text.split('\n');
+      if (tail.length && tail[tail.length - 1] === '') tail.pop();
+      const merged = mergeTail(rawLines, tail);
+      if (merged === null) { await loadRaw(); return; }
+      appendLines(merged.slice(rawLines.length));
+    }
+
+    function startFollow() {
+      if (followStream || !followAllowed()) return;
+      followStream = apiStream('/api/log/raw?stream=1', {
+        onMessage: (msg) => {
+          if (msg.type === 'append') { appendLines(msg.lines); return; }
+          if (msg.type === 'reset') {          // 轮转/截断: 整份重读后重连
+            stopFollow();
+            loadRaw().then(syncFollow);
+          }
+        },
+        onError: () => {                       // 断线: 3s 后补尾部并重连
+          stopFollow();
+          setTimeout(() => {
+            if (!followAllowed()) return;
+            resyncTail().catch(() => {}).then(syncFollow);
+          }, 3000);
+        },
+      });
+    }
+
+    function stopFollow() {
+      if (followStream) { followStream.close(); followStream = null; }
+    }
+
+    // 条件满足就开着, 不满足就关掉 (改 find 词、切 filter、页面隐藏都会走这里)
+    function syncFollow() {
+      if (followAllowed()) startFollow(); else stopFollow();
+    }
+
+    // 防抖: 输入时不要每敲一个字符就重排十万行
+    let findTimer = null;
+    findInput.addEventListener('input', () => {
+      if (findTimer) clearTimeout(findTimer);
+      findTimer = setTimeout(render, 180);
+      syncFollow();
+    });
+
+    findInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        stepMatch(e.shiftKey ? -1 : 1);
+      }
+    });
+
+    prevBtn.addEventListener('click', () => stepMatch(-1));
+    nextBtn.addEventListener('click', () => stepMatch(1));
+    filterToggle.addEventListener('change', () => { render(); syncFollow(); });
+    reloadBtn.addEventListener('click', loadRaw);
+
+    // 切语言会整页重载; 开关状态存在 localStorage, 在脚本执行时就恢复,
+    // 否则 markup 上的 checked 会把用户关掉的"跟随"又打开
+    if (localStorage.getItem('dae.follow') === '0') followToggle.checked = false;
+
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);   // 静态文案先换
+      loadRaw().then(() => {
+        if (followToggle.checked) scrollToBottom();
+        syncFollow();
+      });
+      followToggle.addEventListener('change', () => {
+        localStorage.setItem('dae.follow', followToggle.checked ? '1' : '0');
+        if (followToggle.checked) scrollToBottom();
+        syncFollow();
+      });
+      document.addEventListener('visibilitychange', syncFollow);
+    });
+  </script>
+</body>
+</html>

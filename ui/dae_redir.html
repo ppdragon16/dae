@@ -1,0 +1,332 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>映射 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    * { box-sizing: border-box; }
+    /* i18n 首屏: 语言解析完之前先不显示 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 560px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    .meta { font-size: 12px; color: var(--grey); }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--divider-color);
+    }
+    .row:last-child { border-bottom: none; }
+
+    .from {
+      flex: 0 0 96px;
+      font-weight: 600;
+      font-size: 12.5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .arrow { color: var(--muted); font-size: 12px; }
+
+    select {
+      flex: 1;
+      min-width: 0;
+      font-size: 12.5px;
+      padding: 7px 10px;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      outline: none;
+    }
+    select:focus { border-color: var(--primary-color); }
+
+    button {
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: none;
+      /* 与 dae_conf 的"保存"同色: 绿色 = 落盘写入 */
+      background: var(--green);
+      color: var(--card-bg);
+      cursor: pointer;
+    }
+    /* 刷新之类的非保存动作仍用主色 */
+    button.refresh { background: var(--primary-color); }
+    button:hover { opacity: .88; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .refresh {
+      align-self: flex-end;
+      padding: 8px 18px;
+      font-size: 13px;
+    }
+
+    .persist {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 11.5px; color: var(--grey); white-space: nowrap; cursor: pointer;
+    }
+    .persist input { margin: 0; }
+
+    .loading, .error { text-align: center; padding: 30px 10px; font-size: 13px; }
+    .loading { color: var(--grey); }
+    .error { color: var(--red); }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <div class="loading" data-i18n="common.loading">加载中...</div>
+  </div>
+
+  <script>
+    // /api/redirects -> [{outbound, redirect?}]
+    // redirect 为空表示它是别人的目标、本身没有被重定向, 不渲染成行。
+    function buildModel(entries) {
+      const fromMap = {};
+      const nameSet = new Set();
+      entries.forEach(({ outbound, redirect }) => {
+        fromMap[outbound] = redirect || '';
+        nameSet.add(outbound);
+      });
+      // 可选目标 = 没被重定向的出口(含自己就是目标的)
+      const toSet = new Set();
+      nameSet.forEach(name => {
+        if (!(name in fromMap) || fromMap[name] === '') toSet.add(name);
+      });
+      return { fromMap, toSet };
+    }
+
+    async function updateRedirect(from, target, persist, btn) {
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '...';
+      try {
+        const res = await apiJSON(`/api/redirects/${encodeURIComponent(from)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ target, persist })
+        });
+        if (res.persist_error) {
+          alert(t('redir.savedRuntimeOnly', {err: res.persist_error}));
+        } else if (res.persisted) {
+          alert(t('redir.savedPersisted', {file: res.persisted.file}));
+        } else {
+          alert(t('redir.saved'));
+        }
+      } catch (err) {
+        alert('❌ ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = original;
+      }
+    }
+
+    function render(entries) {
+      const main = document.getElementById('main');
+      main.innerHTML = '';
+
+      const { fromMap, toSet } = buildModel(entries);
+      const rows = Object.keys(fromMap).filter(from => fromMap[from]);
+
+      if (!rows.length) {
+        main.innerHTML = '<div class="error">' + t('redir.empty') + '</div>';
+        return;
+      }
+
+      const card = document.createElement('div');
+      card.className = 'card';
+
+      rows.forEach(from => {
+        const to = fromMap[from];
+        const row = document.createElement('div');
+        row.className = 'row';
+
+        const label = document.createElement('span');
+        label.className = 'from';
+        label.textContent = from;
+        label.title = from;
+        row.appendChild(label);
+
+        const arrow = document.createElement('span');
+        arrow.className = 'arrow';
+        arrow.textContent = '→';
+        row.appendChild(arrow);
+
+        const select = document.createElement('select');
+        toSet.forEach(opt => {
+          const option = document.createElement('option');
+          option.value = opt;
+          option.text = opt;
+          if (opt === to) option.selected = true;
+          select.appendChild(option);
+        });
+        row.appendChild(select);
+
+        const persistLabel = document.createElement('label');
+        persistLabel.className = 'persist';
+        const persistBox = document.createElement('input');
+        persistBox.type = 'checkbox';
+        persistBox.checked = true;
+        persistLabel.appendChild(persistBox);
+        persistLabel.appendChild(document.createTextNode(' ' + t('pri.persist')));
+        row.appendChild(persistLabel);
+
+        const btn = document.createElement('button');
+        btn.textContent = t('redir.save');
+        btn.onclick = () => updateRedirect(from, select.value, persistBox.checked, btn);
+        row.appendChild(btn);
+
+        card.appendChild(row);
+      });
+
+      main.appendChild(card);
+
+      const refresh = document.createElement('button');
+      refresh.className = 'refresh';
+      refresh.textContent = t('common.refresh');
+      refresh.onclick = load;
+      main.appendChild(refresh);
+    }
+
+    async function load() {
+      const main = document.getElementById('main');
+      try {
+        render(await apiJSON('/api/redirects'));
+      } catch (err) {
+        main.innerHTML = `<div class="error">${t('redir.loadFailed', {msg: err.message})}</div>`;
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);   // 静态文案先换
+      load();
+    });
+  </script>
+</body>
+</html>

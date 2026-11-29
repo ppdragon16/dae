@@ -56,7 +56,7 @@ endif
 
 BUILD_ARGS := $(TRIM_PATH_FLAG) -pgo=auto -ldflags "$(GO_LDFLAGS)" $(BUILD_ARGS)
 
-.PHONY: clean-ebpf ebpf dae submodule submodules
+.PHONY: clean-ebpf ebpf dae submodule submodules check-ui
 
 ## Begin Dae Build
 dae: export GOOS=linux
@@ -99,6 +99,12 @@ clean-ebpf:
 		rm -f control/kern/tests/bpftest_bpf*.o
 fmt:
 	go fmt ./...
+
+# Static dashboard under ui/ (plain HTML/JS, no build step). The checks need Node
+# and Python 3 but no packages: dictionary/theme/variable audits plus behaviour
+# tests that run the page scripts against small stubs.
+check-ui:
+	@sh ui/tests/run.sh
 
 # $BPF_CLANG is used in go:generate invocations.
 ebpf: export BPF_CLANG := $(CLANG)

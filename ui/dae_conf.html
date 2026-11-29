@@ -1,0 +1,437 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>配置 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    * { box-sizing: border-box; }
+    /* i18n 首屏: 语言解析完之前先不显示 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+      min-height: 100vh;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 1100px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    h2 { font-size: 15px; margin: 0; }
+
+
+    button {
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: none;
+      background: var(--primary-color);
+      color: var(--card-bg);
+      cursor: pointer;
+      transition: opacity .15s ease;
+    }
+    button:hover { opacity: .88; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    button.save { background: var(--green); }
+    button.danger { background: var(--red); }
+    button.ghost {
+      background: var(--card-bg);
+      color: var(--text-color);
+      border: 1px solid var(--divider-color);
+    }
+
+    /* 状态条: 取代旧面板的浮动提示, 固定高度避免布局跳动 */
+    #statusBar {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex: 0 1 auto;
+      min-width: 0;
+      padding: 4px 9px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      background: var(--info-bg);
+      color: var(--info-fg);
+    }
+    #statusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #statusBar.success { background: var(--ok-bg); color: var(--ok-fg); }
+    #statusBar.error   { background: var(--err-bg); color: var(--err-fg); }
+    #statusBar.warning { background: var(--warn-bg); color: var(--warn-fg); }
+    #statusBar .dot {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: currentColor; flex: 0 0 auto;
+    }
+
+    #contentArea {
+      font-family: var(--font-mono);
+      width: 100%;
+      min-height: 320px;
+      height: calc(100vh - 300px);
+      padding: 14px;
+      border: 1px solid var(--divider-color);
+      border-radius: 10px;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--text-color);
+      background: var(--editor-bg);
+      resize: vertical;
+      outline: none;
+      tab-size: 2;
+    }
+    #contentArea:focus { border-color: var(--primary-color); background: var(--card-bg); }
+
+    .editor-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: var(--grey);
+    }
+    /* 右侧一整排: 文件名 / 统计 / 快捷键 / 状态 / 保存 */
+    .editor-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+      justify-content: flex-end;
+    }
+    .editor-meta .warn { color: var(--orange); }
+    .hint { font-size: 11px; color: var(--muted); }
+
+    /* 文件列表: 每个文件一个可点击的条目 */
+    .file-list { display: flex; flex-direction: column; gap: 2px; }
+    .file-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      border: none;
+      background: transparent;
+      width: 100%;
+      text-align: left;
+      color: var(--text-color);
+    }
+    .file-item:hover { background: var(--bg-color); }
+    .file-item.active { background: var(--chip-info-bg); }
+    .file-item.active .name { color: var(--primary-color); font-weight: 600; }
+    .file-item .name {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .file-item .tag {
+      font-size: 10.5px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--chip-bg);
+      color: var(--chip-fg);
+      flex: 0 0 auto;
+    }
+    .file-item .tag.entry { background: var(--tag-entry-bg); color: var(--tag-entry-fg); }
+    .file-item .tag.unused { background: var(--warn-bg); color: var(--warn-fg); }
+    .file-item .meta { font-size: 11px; color: var(--muted); flex: 0 0 auto; }
+    .editing-name {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--primary-color);
+      margin-right: 8px;
+    }
+    kbd {
+            background: var(--chip-bg);
+      border: 1px solid var(--divider-color);
+      border-radius: 4px;
+      padding: 1px 5px;
+      font-size: 10.5px;
+    }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <!-- 文件列表: config.dae + include 进来的分片, 点击切换编辑目标 -->
+    <div class="card">
+      <div class="editor-meta" style="margin-bottom:8px">
+        <h2 data-i18n="conf.files">配置文件</h2>
+        <span class="hint" id="filesHint" data-i18n="common.loading">加载中…</span>
+      </div>
+      <div class="file-list" id="fileList"></div>
+    </div>
+
+    <!-- 编辑区 -->
+    <div class="card">
+      <div class="editor-meta">
+        <h2 data-i18n="conf.editor">编辑区域</h2>
+        <div class="editor-controls">
+          <span id="editingName" class="editing-name"></span>
+          <span id="statsText"></span>
+          <span class="hint">
+            <kbd>Ctrl</kbd>+<kbd>S</kbd> <span data-i18n="common.save">保存</span>
+          </span>
+          <div id="statusBar"><span class="dot"></span><span id="statusText" data-i18n="common.ready">准备就绪</span></div>
+          <button id="saveBtn" class="save" data-i18n="common.save">保存</button>
+        </div>
+      </div>
+      <textarea id="contentArea" spellcheck="false"
+        placeholder="在此输入或编辑 config.dae 内容..." data-i18n-placeholder="conf.placeholder"></textarea>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);   // 静态文案先换, 再渲染动态部分
+      const saveBtn = document.getElementById('saveBtn');
+      const contentArea = document.getElementById('contentArea');
+      const statusBar = document.getElementById('statusBar');
+      const statusText = document.getElementById('statusText');
+      const statsText = document.getElementById('statsText');
+      const fileList = document.getElementById('fileList');
+      const filesHint = document.getElementById('filesHint');
+      const editingName = document.getElementById('editingName');
+
+      let statusTimer = null;
+      let files = [];        // [{name, kind, included, size}]
+      let current = null;    // 当前编辑的文件名
+
+      function showStatus(message, type = 'info') {
+        statusText.textContent = message;
+        statusBar.className = '';
+        statusBar.classList.add(type);
+        if (statusTimer) clearTimeout(statusTimer);
+        if (type === 'success' || type === 'info') {
+          statusTimer = setTimeout(() => {
+            statusBar.className = '';
+            statusText.textContent = '准备就绪';
+          }, 3000);
+        }
+      }
+
+      function updateStats() {
+        const text = contentArea.value;
+        statsText.textContent = t('conf.stats', {
+          chars: text.length,
+          lines: text.split('\n').length
+        });
+      }
+
+      const fmtSize = n => n >= 1024 ? (n / 1024).toFixed(1) + ' KB' : n + ' B';
+
+      // 文件列表: 入口 config.dae 用蓝标签, include 进来的分片用灰标签,
+      // 存在于 include 目录但没被 include 的用橙色"未启用"标签。
+      function renderFiles() {
+        fileList.innerHTML = '';
+        files.forEach(f => {
+          const btn = document.createElement('button');
+          btn.className = 'file-item' + (f.name === current ? ' active' : '');
+          const tag = f.kind === 'entry' ? t('conf.tag.entry')
+            : (f.included ? 'include' : t('conf.tag.unused'));
+          const tagClass = f.kind === 'entry' ? 'entry' : (f.included ? '' : 'unused');
+          btn.innerHTML =
+            `<span class="name" title="${f.name}">${f.name}</span>` +
+            `<span class="tag ${tagClass}">${tag}</span>` +
+            `<span class="meta">${fmtSize(f.size)}</span>`;
+          btn.onclick = () => loadFile(f.name);
+          fileList.appendChild(btn);
+        });
+        const included = files.filter(f => f.included).length;
+        filesHint.textContent = t('conf.filesSummary', {files: files.length, included: included});
+      }
+
+      async function loadFiles() {
+        showStatus(t('conf.loadingFiles'), 'info');
+        try {
+          const data = await apiJSON('/api/config/files');
+          files = data.files || [];
+          renderFiles();
+          // 默认打开入口配置; 没有入口时退回第一个
+          const first = files.find(f => f.kind === 'entry') || files[0];
+          if (first) await loadFile(first.name);
+        } catch (err) {
+          showStatus(t('common.loadFailed') + ': ' + err.message, 'error');
+          filesHint.textContent = t('conf.loadFilesFailed');
+        }
+      }
+
+      async function loadFile(name) {
+        showStatus(t('conf.loadingFile', {name: name}), 'info');
+        try {
+          const data = await apiJSON('/api/config/file?name=' + encodeURIComponent(name));
+          current = name;
+          contentArea.value = data.content;
+          editingName.textContent = name;
+          renderFiles();
+          updateStats();
+          showStatus(t('conf.loaded', {name: name, chars: data.content.length, lines: data.content.split('\n').length}), 'success');
+        } catch (err) {
+          showStatus(t('conf.loadFileFailed', {name: name, msg: err.message}), 'error');
+        }
+      }
+
+      saveBtn.addEventListener('click', async () => {
+        if (!current) {
+          showStatus(t('conf.noFile'), 'warning');
+          return;
+        }
+        const content = contentArea.value.trim();
+        if (!content) {
+          showStatus(t('common.emptyContent'), 'warning');
+          return;
+        }
+        const original = saveBtn.textContent;
+        saveBtn.disabled = true;
+        saveBtn.textContent = '保存中...';
+        showStatus(t('conf.saving', {name: current}), 'info');
+        try {
+          await api('/api/config/file?name=' + encodeURIComponent(current), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content })
+          });
+          showStatus(t('conf.saved', {name: current}), 'success');
+        } catch (err) {
+          showStatus(t('conf.saveFailed', {msg: err.message}), 'error');
+        } finally {
+          saveBtn.disabled = false;
+          saveBtn.textContent = original;
+        }
+      });
+
+      contentArea.addEventListener('input', updateStats);
+
+      document.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 's') {
+          e.preventDefault();
+          saveBtn.click();
+        }
+      });
+
+      loadFiles();
+    });
+  </script>
+</body>
+</html>

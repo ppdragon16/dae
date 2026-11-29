@@ -1,0 +1,932 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>日志 · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    * { box-sizing: border-box; }
+    /* i18n 首屏: 语言解析完之前先不显示 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 1400px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    .meta { font-size: 12px; color: var(--grey); }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .toolbar .right { display: flex; align-items: center; gap: 10px; }
+
+    /* 自动跟随开关: 与 dae_log_raw 的 filter 开关同一套样式 */
+    .switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+    .switch .track {
+      width: 28px; height: 16px;
+      border-radius: 8px;
+      background: var(--switch-track);
+      position: relative;
+      transition: background .15s ease;
+      flex: none;
+    }
+    .switch .track::after {
+      content: '';
+      position: absolute;
+      top: 2px; left: 2px;
+      width: 12px; height: 12px;
+      border-radius: 50%;
+      background: var(--card-bg);
+      transition: transform .15s ease;
+    }
+    .switch input:checked + .track { background: var(--green); }
+    .switch input:checked + .track::after { transform: translateX(12px); }
+    .switch span:last-child { font-size: 11.5px; color: var(--grey); }
+
+    .btn-link {
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--divider-color);
+      background: var(--card-bg);
+      color: var(--text-color);
+      text-decoration: none;
+      white-space: nowrap;
+    }
+    .btn-link:hover { background: var(--row-hover); }
+
+    input[type="search"], select {
+      font-size: 13px;
+      padding: 8px 10px;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      outline: none;
+    }
+    input[type="search"] { width: 220px; }
+    input[type="search"]:focus, select:focus { border-color: var(--primary-color); }
+
+    /* 表格: 固定列宽 + 横向滚动, 与后几张面板的表格观感一致 */
+    .table-wrap { overflow: auto; max-height: calc(100vh - 260px); border-radius: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td {
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--divider-color);
+      text-align: left;
+      white-space: nowrap;
+      vertical-align: top;
+    }
+    thead th {
+      position: sticky;
+      top: 0;
+      background: var(--card-bg);
+      color: var(--grey);
+      font-weight: 600;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: .03em;
+      z-index: 1;
+    }
+    tbody tr:hover { background: var(--row-hover); }
+    tbody tr:last-child td { border-bottom: none; }
+    td.time { color: var(--grey); font-variant-numeric: tabular-nums; }
+    td.dst { color: var(--text-color); }
+    .lookup-cell {
+      background: var(--lookup-cell-bg);
+      cursor: pointer;
+      border-radius: 4px;
+    }
+    .lookup-cell:hover { background: var(--lookup-cell-hover); }
+
+    /* 分页 */
+    .pagination {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 12px;
+      font-size: 12px;
+      color: var(--grey);
+    }
+    .pagination .pages { display: flex; align-items: center; gap: 4px; }
+    .pagination button {
+      font-size: 12.5px;
+      min-width: 30px;
+      padding: 5px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--divider-color);
+      background: var(--card-bg);
+      color: var(--text-color);
+      cursor: pointer;
+    }
+    .pagination button:disabled { opacity: .45; cursor: not-allowed; }
+    .pagination button.active {
+      background: var(--primary-color);
+      border-color: var(--primary-color);
+      color: var(--card-bg);
+      font-weight: 600;
+    }
+    .pagination .ellipsis { color: var(--grey); padding: 0 4px; }
+
+    /* 加载 / 错误 / 空态 */
+    .state { text-align: center; padding: 26px 10px; color: var(--grey); font-size: 13px; }
+    .state .spinner {
+      display: inline-block;
+      width: 18px; height: 18px;
+      margin-right: 8px;
+      vertical-align: -3px;
+      border: 2px solid var(--divider-color);
+      border-top-color: var(--primary-color);
+      border-radius: 50%;
+      animation: spin .8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #error-section { color: var(--red); }
+    .hidden { display: none !important; }
+
+    /* lookup 气泡: 独立样式, 不依赖任何外部 CSS */
+    #lookup-bubble {
+      position: absolute;
+      z-index: 50;
+      background: var(--elevated-bg);
+      border: 1px solid var(--divider-color);
+      border-radius: 10px;
+      box-shadow: var(--shadow-pop);
+      padding: 10px;
+      font-size: 12px;
+      max-width: 24rem;
+      min-width: 14rem;
+    }
+    #lookup-bubble .close {
+      position: absolute;
+      top: 4px; right: 6px;
+      border: none;
+      background: transparent;
+      color: var(--grey);
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+    #lookup-bubble .close:hover { color: var(--text-color); }
+    #lookup-bubble .bubble-ip {
+            color: var(--grey);
+      font-size: 11px;
+      margin-bottom: 6px;
+      padding-right: 18px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #lookup-bubble .bubble-title {
+      font-weight: 600;
+      border-bottom: 1px solid var(--divider-color);
+      padding-bottom: 5px;
+      margin-bottom: 6px;
+      padding-right: 14px;
+    }
+    #lookup-bubble .bubble-list { max-height: 15rem; overflow-y: auto; }
+    #lookup-bubble .bubble-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 2px 0;
+    }
+    #lookup-bubble .bubble-item:hover { background: var(--row-hover); }
+    #lookup-bubble .bubble-domain {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #lookup-bubble .bubble-ttl {
+      flex: 0 0 auto;
+      font-size: 10.5px;
+      background: var(--chip-info-bg);
+      color: var(--chip-info-fg);
+      border-radius: 5px;
+      padding: 1px 6px;
+    }
+    #lookup-bubble .bubble-msg { padding-right: 14px; }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <!-- 工具栏: 标题 + 匹配数 + 搜索 + 每页条数 -->
+    <div class="card toolbar">
+      <div>
+        <div class="meta" id="log-meta"></div>
+      </div>
+      <div class="right">
+        <a href="dae_log_raw.html" class="btn-link" title="全量 raw log（支持正则 find）" data-i18n="log.rawLink" data-i18n-title="log.rawLinkTitle">raw 全量</a>
+        <label class="switch" title="开：每 5 秒取一次新日志，停在最新一页" data-i18n-title="log.followTitle">
+          <input type="checkbox" id="followToggle" checked>
+          <span class="track"></span>
+          <span data-i18n="common.follow">跟随</span>
+        </label>
+        <input type="search" id="search-input" placeholder="搜索 time / src / dst / dialer…" data-i18n-placeholder="log.searchPlaceholder">
+        <label class="meta"><span data-i18n="log.perPage">每页</span>
+          <select id="page-size">
+            <option value="100">100</option>
+            <option value="500">500</option>
+            <option value="1000">1000</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <!-- 数据区 -->
+    <div class="card">
+      <div id="loading-section" class="state"><span class="spinner"></span><span data-i18n="log.loading">正在加载数据…</span></div>
+      <div id="error-section" class="state hidden"></div>
+      <div id="table-section" class="hidden">
+        <div class="table-wrap">
+          <table>
+            <thead><tr id="table-header"></tr></thead>
+            <tbody id="table-body"></tbody>
+          </table>
+        </div>
+        <div class="pagination">
+          <span id="page-summary"></span>
+          <div class="pages">
+            <button id="prev-page" disabled>‹</button>
+            <span id="page-numbers" style="display:flex;gap:4px"></span>
+            <button id="next-page">›</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', function () {
+      I18N.apply(document);   // 静态文案先换
+      // --- Hash 参数辅助函数 (搜索词写进 URL, 刷新后保留) ---
+      const getHashParams = () => {
+        const hash = window.location.hash.substring(1);
+        if (!hash) return {};
+        return hash.split('&').reduce((acc, item) => {
+          const [key, value] = item.split('=');
+          if (key) acc[decodeURIComponent(key)] = decodeURIComponent(value || '');
+          return acc;
+        }, {});
+      };
+
+      const setHashParam = (key, value) => {
+        const params = getHashParams();
+        if (value) params[key] = value; else delete params[key];
+        const newHash = Object.keys(params)
+          .map(k => `${encodeURIComponent(k)}=${encodeURIComponent(params[k])}`)
+          .join('&');
+        window.history.replaceState(null, '', '#' + newHash);
+      };
+
+      // 元素引用
+      const loadingSection = document.getElementById('loading-section');
+      const errorSection = document.getElementById('error-section');
+      const tableSection = document.getElementById('table-section');
+      const tableHeader = document.getElementById('table-header');
+      const tableBody = document.getElementById('table-body');
+      const searchInput = document.getElementById('search-input');
+      const followToggle = document.getElementById('followToggle');
+      const pageSizeSelect = document.getElementById('page-size');
+      const logMetaSpan = document.getElementById('log-meta');
+      const prevPageButton = document.getElementById('prev-page');
+      const nextPageButton = document.getElementById('next-page');
+      const pageNumbers = document.getElementById('page-numbers');
+      const pageSummary = document.getElementById('page-summary');
+
+      // 数据和分页状态
+      let allData = [];
+      let filteredData = [];
+      let currentPage = 1;
+      let pageSize = parseInt(pageSizeSelect.value);
+      let currentBubble = null;
+
+      const initialParams = getHashParams();
+      if (initialParams.q) searchInput.value = initialParams.q;
+
+      searchInput.addEventListener('input', handleSearch);
+      pageSizeSelect.addEventListener('change', handlePageSizeChange);
+      prevPageButton.addEventListener('click', () => { goToPrevPage(); syncFollow(); });
+      nextPageButton.addEventListener('click', () => { goToNextPage(); syncFollow(); });
+      document.addEventListener('click', handleGlobalClick);
+      window.addEventListener('scroll', repositionBubble, true);
+      window.addEventListener('resize', repositionBubble);
+
+      // === Lookup ===
+      // src 列以 [DNS] 开头视为 DNS 行, 不做 lookup
+      function rowSrcIsDNS(row) {
+        return (row[1] || '').startsWith('[DNS');
+      }
+
+      function extractIPFromDST(text) {
+        if (!text) return null;
+        let m = text.match(/^\[([0-9a-fA-F:]+(?:\.[0-9a-fA-F:]+)?)\]/);
+        if (m) return m[1];
+        m = text.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/);
+        if (m) return m[1];
+        return null;
+      }
+
+      async function handleLookupClick(event, td, dstText) {
+        event.stopPropagation();
+        const ip = extractIPFromDST(dstText);
+        if (!ip) return;
+
+        if (currentBubble
+          && currentBubble.dataset.ip === ip
+          && currentBubble.dataset.tdId === td._lookupId) {
+          closeBubble();
+          return;
+        }
+
+        closeBubble();
+        showBubble(td, ip, { message: t('log.lookup.pending') });
+
+        try {
+          const results = (await apiJSON(`/api/lookup/${ip}`))
+            .map(r => ({ domain: r.qname, ttl: parseInt(r.ttl, 10) }));
+          if (results.length === 0) {
+            showBubble(td, ip, { message: t('log.lookup.notFound') });
+          } else {
+            showBubble(td, ip, { results });
+          }
+        } catch (err) {
+          showBubble(td, ip, { message: t('log.lookup.failed', {msg: err.message}) });
+        }
+      }
+
+      function showBubble(td, ip, payload) {
+        closeBubble();
+
+        const bubble = document.createElement('div');
+        bubble.id = 'lookup-bubble';
+        bubble.dataset.ip = ip || '';
+        bubble.dataset.tdId = td._lookupId || '';
+
+        const closeBtn = document.createElement('button');
+        closeBtn.className = 'close';
+        closeBtn.innerHTML = '&times;';
+        closeBtn.title = t('common.close');
+        closeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          closeBubble();
+        });
+        bubble.appendChild(closeBtn);
+
+        if (ip) {
+          const header = document.createElement('div');
+          header.className = 'bubble-ip';
+          header.textContent = ip;
+          header.title = ip;
+          bubble.appendChild(header);
+        }
+
+        if (payload.message) {
+          const msg = document.createElement('div');
+          msg.className = 'bubble-msg';
+          msg.textContent = payload.message;
+          bubble.appendChild(msg);
+        } else if (payload.results && payload.results.length > 0) {
+          const title = document.createElement('div');
+          title.className = 'bubble-title';
+          title.textContent = t('log.lookup.title', {n: payload.results.length});
+          bubble.appendChild(title);
+
+          const list = document.createElement('div');
+          list.className = 'bubble-list';
+          payload.results.forEach(r => {
+            const item = document.createElement('div');
+            item.className = 'bubble-item';
+
+            const domain = document.createElement('span');
+            domain.className = 'bubble-domain';
+            domain.textContent = r.domain;
+            domain.title = r.domain;
+
+            const ttl = document.createElement('span');
+            ttl.className = 'bubble-ttl';
+            ttl.textContent = `TTL: ${r.ttl}`;
+
+            item.appendChild(domain);
+            item.appendChild(ttl);
+            list.appendChild(item);
+          });
+          bubble.appendChild(list);
+        }
+
+        document.body.appendChild(bubble);
+        currentBubble = bubble;
+        positionBubble(bubble, td);
+      }
+
+      function positionBubble(bubble, td) {
+        if (!td) return;
+        const rect = td.getBoundingClientRect();
+        const bubbleRect = bubble.getBoundingClientRect();
+        const scrollX = window.pageXOffset || document.documentElement.scrollLeft;
+        const scrollY = window.pageYOffset || document.documentElement.scrollTop;
+
+        let left = rect.right + scrollX + 8;
+        let top = rect.top + scrollY;
+
+        if (left + bubbleRect.width > window.innerWidth + scrollX - 8) {
+          left = rect.left + scrollX - bubbleRect.width - 8;
+        }
+        if (left < scrollX + 8) {
+          left = rect.left + scrollX;
+          top = rect.bottom + scrollY + 8;
+        }
+        if (top + bubbleRect.height > window.innerHeight + scrollY - 8) {
+          top = Math.max(scrollY + 8, window.innerHeight + scrollY - bubbleRect.height - 8);
+        }
+
+        bubble.style.left = left + 'px';
+        bubble.style.top = top + 'px';
+      }
+
+      function repositionBubble() {
+        if (!currentBubble) return;
+        const tdId = currentBubble.dataset.tdId;
+        if (!tdId) return;
+        const td = tableBody.querySelector(`td[data-lookup-id="${tdId}"]`);
+        if (td) positionBubble(currentBubble, td);
+      }
+
+      function closeBubble() {
+        if (currentBubble && currentBubble.parentNode) {
+          currentBubble.parentNode.removeChild(currentBubble);
+        }
+        currentBubble = null;
+      }
+
+      function handleGlobalClick(event) {
+        if (!currentBubble) return;
+        if (currentBubble.contains(event.target)) return;
+        const td = event.target.closest('td.lookup-cell');
+        if (td) return;
+        closeBubble();
+      }
+
+      // 取数据: 服务端按 "<->" 过滤, 只回传匹配行; X-Total-Matched 是匹配总数。
+      // per_page 的服务端上限是 500, 而日志里常有几千条匹配, 所以从最后一页
+      // 往前翻, 累计到 MAX_ROWS 条为止(每页都只是一次顺序扫描, 1MB 的日志很快)。
+      const PER_PAGE = 500;
+      const MAX_ROWS = 5000;
+
+      async function fetchPage(page) {
+        const url = '/api/log/events?q=' + encodeURIComponent('<->') +
+          '&per_page=' + PER_PAGE + '&page=' + page;
+        const resp = await api(url);
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const total = parseInt(resp.headers.get('X-Total-Matched') || '0', 10);
+        const text = await resp.text();
+        return { total, lines: text.split('\n').filter(l => l.trim().length > 0) };
+      }
+
+      async function fetchAllMatched() {
+        const first = await fetchPage(1);
+        if (first.total <= PER_PAGE) {
+          return { total: first.total, lines: first.lines };
+        }
+        const lastPage = Math.ceil(first.total / PER_PAGE);
+        const pagesToRead = Math.min(lastPage, Math.ceil(MAX_ROWS / PER_PAGE));
+        const chunks = [];
+        let total = first.total;
+        for (let p = lastPage; p > lastPage - pagesToRead && p >= 1; p--) {
+          const r = p === 1 ? first : await fetchPage(p);
+          if (r.total) total = r.total;
+          chunks.push(r.lines);
+        }
+        chunks.reverse(); // 恢复成由旧到新, 与单页时一致
+        return { total, lines: chunks.flat() };
+      }
+
+      // ---- 自动跟随 (服务端长连接, 每秒推送新增行) ----
+      // 首屏仍然用 /api/log/events 拿"匹配行"的全量 (服务端过滤 <->);
+      // 之后挂一条 /api/log/raw?stream=1 的连接, 新行在这里解析成表格行追加。
+      let followStream = null;
+      let followRows = 0;
+
+      function followAllowed() {
+        return followToggle.checked &&
+          searchInput.value.trim() === '' &&
+          currentPage === 1 &&
+          !document.hidden &&
+          allData.length > 0;
+      }
+
+      function appendRows(lines) {
+        const fresh = lines
+          .map(l => l.trim())
+          .filter(Boolean)
+          .map(parseLogLine)
+          .filter(row => row !== null);
+        if (!fresh.length) return;
+        allData = allData.concat(fresh);
+        if (allData.length > MAX_ROWS) allData = allData.slice(-MAX_ROWS);
+        filteredData = [...allData];
+        followRows += fresh.length;
+        logMetaSpan.textContent = t('log.matched', {n: allData.length});
+        updateTable();
+        showTable();
+      }
+
+      function startFollow() {
+        if (followStream || !followAllowed()) return;
+        followRows = 0;
+        followStream = apiStream('/api/log/raw?stream=1', {
+          onMessage: (msg) => {
+            if (msg.type === 'append') { appendRows(msg.lines); return; }
+            if (msg.type === 'reset') {       // 日志轮转: 整份重读
+              stopFollow();
+              fetchData().then(syncFollow);
+            }
+          },
+          onError: () => {                    // 断线: 3s 后重连 (重连后整份补一次最稳)
+            stopFollow();
+            setTimeout(() => {
+              if (!followAllowed()) return;
+              fetchData().then(syncFollow);
+            }, 3000);
+          },
+        });
+      }
+
+      function stopFollow() {
+        if (followStream) { followStream.close(); followStream = null; }
+      }
+
+      function syncFollow() {
+        if (followAllowed()) startFollow(); else stopFollow();
+      }
+
+      async function fetchData() {
+        try {
+          showLoading(true);
+          hideError();
+          hideTable();
+
+          const { total, lines } = await fetchAllMatched();
+          logMetaSpan.textContent = total > lines.length
+            ? t('log.matchedLoaded', {total: total, loaded: lines.length})
+            : t('log.matched', {n: total});
+
+          processData(lines.join('\n'));
+        } catch (error) {
+          showError(t('log.fetchFailed', {msg: error.message}));
+        } finally {
+          showLoading(false);
+        }
+      }
+
+      // 把一条原始日志行拆成 5 列: time, src, dst, qname/network, dialer。
+      // 与旧 uwsgi show_logs 相同的语义: 没有 dialer 的行丢弃。
+      function parseLogLine(line) {
+        const time = (line.match(/time="([^"]+)"/) || [])[1] || '';
+        const msg = (line.match(/msg="([^"]+)"/) || [])[1] || '';
+        let dialer = (line.match(/dialer="([^"]+)"/) || [])[1];
+        if (dialer === undefined) dialer = (line.match(/dialer=([^ ]+)/) || [])[1];
+        if (dialer === undefined) return null;
+
+        const arrow = msg.match(/(.*) <-> (.*)/);
+        let src, dst, qnameOrNetwork;
+        if (arrow) {
+          src = arrow[1].trim();
+          dst = arrow[2].trim();
+          const qn = line.match(/qname=([^ ]+?)\.? /);
+          qnameOrNetwork = qn ? qn[1] : ((line.match(/network=([^ ]+)/) || [])[1] || '');
+        } else {
+          src = msg;
+          dst = '';
+          qnameOrNetwork = (line.match(/qname=([^ ]+?)\.? /) || [])[1] || '';
+        }
+        return [time, src, dst, qnameOrNetwork, dialer];
+      }
+
+      function processData(textData) {
+        try {
+          const lines = textData.split('\n')
+            .map(line => line.trim())
+            .filter(line => line.length > 0);
+
+          if (lines.length === 0) {
+            throw new Error(t('log.dataEmpty'));
+          }
+
+          allData = lines.map(parseLogLine).filter(row => row !== null);
+
+          const searchTerm = searchInput.value.toLowerCase().trim();
+          filteredData = searchTerm
+            ? allData.filter(row => row.some(cell => cell.toLowerCase().includes(searchTerm)))
+            : [...allData];
+
+          updateTable();
+          showTable();
+        } catch (error) {
+          showError(t('log.parseFailed', {msg: error.message}));
+        }
+      }
+
+      const HEADERS = ['time', 'src', 'dst', 'qname/network', 'dialer'];
+
+      function updateTable() {
+        if (filteredData.length === 0) {
+          renderEmptyTable();
+          updatePagination(0);
+          return;
+        }
+
+        const dataToDisplay = [...filteredData].reverse(); // 最新的在上面
+        const startIndex = (currentPage - 1) * pageSize;
+        const endIndex = Math.min(startIndex + pageSize, dataToDisplay.length);
+        const paginatedData = dataToDisplay.slice(startIndex, endIndex);
+
+        renderTableHeader();
+        renderTableBody(paginatedData);
+        updatePagination(dataToDisplay.length);
+        // 停在历史页时断开跟随, 回到第 1 页自动重连
+        if (typeof syncFollow === 'function') syncFollow();
+      }
+
+      function renderTableHeader() {
+        tableHeader.innerHTML = '';
+        HEADERS.forEach(h => {
+          const th = document.createElement('th');
+          th.textContent = h;
+          tableHeader.appendChild(th);
+        });
+      }
+
+      function renderTableBody(data) {
+        tableBody.innerHTML = '';
+        closeBubble(); // 重新渲染时关掉旧气泡, 避免指向失效的 td
+
+        let lookupIdCounter = 0;
+        data.forEach(row => {
+          const tr = document.createElement('tr');
+
+          row.forEach((cell, cellIndex) => {
+            const td = document.createElement('td');
+
+            if (cellIndex === 0) td.className = 'time';
+            if (cellIndex === 2) td.className = 'dst';
+
+            // DST 列: 非 DNS 行且以 IP 开头时高亮并可点击查询
+            if (cellIndex === 2 && !rowSrcIsDNS(row) && extractIPFromDST(cell)) {
+              td.classList.add('lookup-cell');
+              td.title = t('log.lookup.hint');
+              const id = `lookup-${lookupIdCounter++}`;
+              td._lookupId = id;
+              td.dataset.lookupId = id;
+              td.addEventListener('click', (e) => handleLookupClick(e, td, cell));
+            }
+
+            td.textContent = cell;
+            tr.appendChild(td);
+          });
+          tableBody.appendChild(tr);
+        });
+      }
+
+      function renderEmptyTable() {
+        tableHeader.innerHTML = '';
+        const th = document.createElement('th');
+        th.textContent = '信息';
+        tableHeader.appendChild(th);
+        tableBody.innerHTML = '<tr><td class="state">' + t('common.noData') + '</td></tr>';
+      }
+
+      function updatePagination(totalItems) {
+        const totalPages = Math.ceil(totalItems / pageSize);
+        const startIndex = totalItems > 0 ? (currentPage - 1) * pageSize + 1 : 0;
+        const endIndex = Math.min(startIndex + pageSize - 1, totalItems);
+
+        pageSummary.textContent =
+          t('log.showing', {from: startIndex, to: endIndex, total: totalItems});
+        prevPageButton.disabled = currentPage === 1;
+        nextPageButton.disabled = currentPage >= totalPages;
+
+        pageNumbers.innerHTML = '';
+
+        let startPage = Math.max(1, currentPage - 2);
+        let endPage = Math.min(totalPages, startPage + 4);
+        if (endPage - startPage < 4 && startPage > 1) startPage = Math.max(1, endPage - 4);
+
+        if (startPage > 1) {
+          addPageNumber(1);
+          if (startPage > 2) addEllipsis();
+        }
+        for (let i = startPage; i <= endPage; i++) addPageNumber(i);
+        if (endPage < totalPages) {
+          if (endPage < totalPages - 1) addEllipsis();
+          addPageNumber(totalPages);
+        }
+      }
+
+      function addPageNumber(page) {
+        const button = document.createElement('button');
+        if (page === currentPage) button.className = 'active';
+        button.textContent = page;
+        button.addEventListener('click', () => goToPage(page));
+        pageNumbers.appendChild(button);
+      }
+
+      function addEllipsis() {
+        const span = document.createElement('span');
+        span.className = 'ellipsis';
+        span.textContent = '…';
+        pageNumbers.appendChild(span);
+      }
+
+      function goToPage(page) {
+        const totalPages = Math.ceil(filteredData.length / pageSize);
+        if (page !== currentPage && page >= 1 && (page <= totalPages || totalPages === 0)) {
+          currentPage = page;
+          updateTable();
+          tableSection.scrollIntoView({ behavior: 'smooth' });
+        }
+      }
+
+      function goToPrevPage() { if (currentPage > 1) goToPage(currentPage - 1); }
+      function goToNextPage() {
+        const totalPages = Math.ceil(filteredData.length / pageSize);
+        if (currentPage < totalPages) goToPage(currentPage + 1);
+      }
+
+      function handleSearch() {
+        const searchTerm = searchInput.value.toLowerCase().trim();
+        setHashParam('q', searchTerm);
+
+        filteredData = searchTerm
+          ? allData.filter(row => row.some(cell => cell.toLowerCase().includes(searchTerm)))
+          : [...allData];
+
+        currentPage = 1;
+        updateTable();
+        syncFollow();
+      }
+
+      function handlePageSizeChange() {
+        pageSize = parseInt(pageSizeSelect.value);
+        currentPage = 1;
+        updateTable();
+      }
+
+      function showLoading(show) { loadingSection.classList.toggle('hidden', !show); }
+      function showError(message) {
+        errorSection.textContent = message;
+        errorSection.classList.remove('hidden');
+      }
+      function hideError() { errorSection.classList.add('hidden'); }
+      function showTable() { tableSection.classList.remove('hidden'); }
+      function hideTable() { tableSection.classList.add('hidden'); }
+
+      followToggle.addEventListener('change', () => {
+        localStorage.setItem('dae.follow', followToggle.checked ? '1' : '0');
+        syncFollow();
+      });
+      document.addEventListener('visibilitychange', syncFollow);
+
+      fetchData().then(syncFollow);
+    });
+
+    // 切语言会整页重载; 开关状态存在 localStorage, 脚本执行时立即恢复,
+    // 否则 markup 上的 checked 会把用户关掉的"跟随"又打开
+    (function restoreFollowToggle() {
+      const cb = document.getElementById('followToggle');
+      if (cb && localStorage.getItem('dae.follow') === '0') cb.checked = false;
+    })();
+  </script>
+</body>
+</html>

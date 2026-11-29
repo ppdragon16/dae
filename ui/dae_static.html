@@ -1,0 +1,477 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>静态 DNS · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="nav.js"></script>
+  <style>
+    /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 720px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+    }
+
+    .meta { font-size: 12px; color: var(--grey); }
+
+    /* 一个条目: 名称 + 保存/清空, 下面是 A/AAAA/TXT/TTL */
+    .entry-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .entry-name {
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 600;
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .entry-grid {
+      display: grid;
+      grid-template-columns: 54px minmax(0, 1fr);
+      gap: 8px 10px;
+      align-items: center;
+    }
+    .entry-grid label {
+      font-size: 12px;
+      color: var(--grey);
+      font-family: var(--font-mono);
+    }
+    .entry-grid input {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      padding: 7px 10px;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      outline: none;
+      min-width: 0;
+      width: 100%;
+    }
+    .entry-grid input:focus { border-color: var(--primary-color); }
+    .entry-grid input.ttl { width: 110px; }
+
+    button {
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: none;
+      background: var(--green);
+      color: #fff;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover { opacity: .88; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    button.ghost {
+      background: transparent;
+      color: var(--grey);
+      border: 1px solid var(--divider-color);
+    }
+    button.ghost:hover { color: var(--text-color); background: var(--row-hover); }
+    button.danger { background: var(--red); }
+    .refresh {
+      align-self: flex-end;
+      background: var(--primary-color);
+      padding: 8px 18px;
+      font-size: 13px;
+    }
+
+    .persist {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 11.5px; color: var(--grey); white-space: nowrap; cursor: pointer;
+    }
+    .persist input { margin: 0; }
+    .create-card { border: 1px dashed var(--divider-color); box-shadow: none; }
+    .create-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
+
+    .hint {
+      font-size: 11.5px;
+      color: var(--grey);
+      line-height: 1.6;
+    }
+    .loading, .error { text-align: center; padding: 30px 10px; font-size: 13px; }
+    .loading { color: var(--grey); }
+    .error { color: var(--red); }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <div class="loading" data-i18n="common.loading">加载中...</div>
+  </div>
+
+  <script>
+    // 静态 DNS 条目: /api/static 返回 { name: {a:[], aaaa:[], txt:[], ttl} }
+    // 只有配置 dns.static 里声明过的条目才能改 (PUT 对未知名字报错),
+    // 所以这里不提供"新增", 只做编辑与清空.
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);
+      load();
+    });
+
+    const main = () => document.getElementById('main');
+
+    async function load() {
+      try {
+        const data = await apiJSON('/api/static');
+        render(data || {});
+      } catch (err) {
+        main().innerHTML = `<div class="error">${t('static.loadFailed', {msg: err.message})}</div>`;
+      }
+    }
+
+    // 输入框: 逗号或空格分隔
+    const splitList = s => s.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+
+    // 统一的保存动作: 输入框 -> body; persist 决定是否同时写回配置
+    async function putEntry(name, fields, persist, btn) {
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '...';
+      try {
+        const res = await apiJSON('/api/static/' + encodeURIComponent(name), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            a: splitList(fields.a),
+            aaaa: splitList(fields.aaaa),
+            txt: splitList(fields.txt),
+            ttl: parseInt(fields.ttl, 10) || 0,
+            persist: persist
+          })
+        });
+        if (res.persist_error) {
+          alert(t('static.savedRuntimeOnly', {err: res.persist_error}));
+        } else if (res.created && res.dns_updated) {
+          alert(t('static.created', {name: name, file: res.persisted.file}));
+          load();
+        } else if (res.created) {
+          alert(t('static.createdNoDns', {name: name, err: res.dns_update_error || ''}));
+          load();
+        } else if (res.persisted) {
+          alert(t('static.savedPersisted', {name: name, file: res.persisted.file}));
+        } else {
+          alert(t('static.saved', {name: name}));
+        }
+      } catch (err) {
+        alert(t('static.saveFailed', {msg: err.message}));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = original;
+      }
+    }
+
+    function save(name, aInput, aaaaInput, txtInput, ttlInput, persist, btn) {
+      return putEntry(name, {
+        a: aInput.value, aaaa: aaaaInput.value, txt: txtInput.value, ttl: ttlInput.value
+      }, persist, btn);
+    }
+
+    async function clearEntry(name, persist, btn) {
+      if (!confirm(t('static.confirmClear', {name: name}))) return;
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '...';
+      try {
+        // DELETE 是"清空记录": 条目本身保留 (底层只是把三组记录置空)
+        const res = await apiJSON('/api/static/' + encodeURIComponent(name) +
+          (persist ? '?persist=true' : ''), {method: 'DELETE'});
+        if (res.persist_error) {
+          alert(t('static.savedRuntimeOnly', {err: res.persist_error}));
+        } else {
+          alert(t('static.cleared', {name: name}));
+        }
+        load();
+      } catch (err) {
+        alert(t('static.saveFailed', {msg: err.message}));
+        btn.disabled = false;
+        btn.textContent = original;
+      }
+    }
+
+    // 新建条目: 名字 + A/AAAA/TXT/TTL + 写回配置 (必须勾, 否则服务器拒绝创建)
+    function buildCreateCard() {
+      const card = document.createElement('div');
+      card.className = 'card create-card';
+
+      const head = document.createElement('div');
+      head.className = 'entry-head';
+      const title = document.createElement('span');
+      title.className = 'entry-name';
+      title.textContent = t('static.new');
+      head.appendChild(title);
+
+      const persistLabel = document.createElement('label');
+      persistLabel.className = 'persist';
+      const persistBox = document.createElement('input');
+      persistBox.type = 'checkbox';
+      persistBox.checked = true;
+      persistLabel.appendChild(persistBox);
+      persistLabel.appendChild(document.createTextNode(' ' + t('static.persist')));
+      head.appendChild(persistLabel);
+      card.appendChild(head);
+
+      const grid = document.createElement('div');
+      grid.className = 'entry-grid';
+      grid.setAttribute('data-no-i18n', '');
+
+      const field = (label, value, cls, placeholder) => {
+        const lab = document.createElement('label');
+        lab.textContent = label;
+        grid.appendChild(lab);
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = value;
+        input.spellcheck = false;
+        if (cls) input.className = cls;
+        if (placeholder) input.placeholder = placeholder;
+        grid.appendChild(input);
+        return input;
+      };
+
+      const nameInput = field(t('static.name'), '', '', 'nas');
+      const aInput = field('A', '');
+      const aaaaInput = field('AAAA', '');
+      const txtInput = field('TXT', '');
+      const ttlInput = field('TTL', '600', 'ttl');
+      card.appendChild(grid);
+
+      const actions = document.createElement('div');
+      actions.className = 'create-actions';
+      const btn = document.createElement('button');
+      btn.textContent = t('static.create');
+      btn.onclick = () => {
+        const name = nameInput.value.trim();
+        if (!name) { alert(t('static.needName')); nameInput.focus(); return; }
+        if (!persistBox.checked) { alert(t('static.needPersist')); return; }
+        putEntry(name, {
+          a: aInput.value, aaaa: aaaaInput.value, txt: txtInput.value, ttl: ttlInput.value
+        }, true, btn).then(() => {
+          nameInput.value = ''; aInput.value = ''; aaaaInput.value = '';
+          txtInput.value = ''; ttlInput.value = '600';
+        });
+      };
+      actions.appendChild(btn);
+      card.appendChild(actions);
+      return card;
+    }
+
+    function render(entries) {
+      const names = Object.keys(entries).sort();
+      const root = main();
+      root.innerHTML = '';
+
+      if (!names.length) {
+        root.innerHTML = '<div class="card"><div class="error">' + t('static.empty') + '</div></div>';
+        return;
+      }
+
+      // 新建条目: 只有服务器接受"写回配置"时才能创建 (运行时表在解析时建立)
+      root.appendChild(buildCreateCard());
+
+      names.forEach(name => {
+        const e = entries[name] || {};
+        const card = document.createElement('div');
+        card.className = 'card';
+
+        const head = document.createElement('div');
+        head.className = 'entry-head';
+
+        const title = document.createElement('span');
+        title.className = 'entry-name';
+        title.textContent = name;
+        title.title = name;
+        head.appendChild(title);
+
+        const persistLabel = document.createElement('label');
+        persistLabel.className = 'persist';
+        const persistBox = document.createElement('input');
+        persistBox.type = 'checkbox';
+        persistBox.checked = true;
+        persistLabel.appendChild(persistBox);
+        persistLabel.appendChild(document.createTextNode(' ' + t('static.persist')));
+        head.appendChild(persistLabel);
+
+        const btn = document.createElement('button');
+        btn.textContent = t('static.save');
+        head.appendChild(btn);
+
+        const clearBtn = document.createElement('button');
+        clearBtn.className = 'ghost';
+        clearBtn.textContent = t('static.clear');
+        clearBtn.onclick = () => clearEntry(name, persistBox.checked, clearBtn);
+        head.appendChild(clearBtn);
+
+        card.appendChild(head);
+
+        const grid = document.createElement('div');
+        grid.className = 'entry-grid';
+        grid.setAttribute('data-no-i18n', ''); // 内容是地址/值, 不翻译
+
+        const field = (label, value, cls) => {
+          const lab = document.createElement('label');
+          lab.textContent = label;
+          grid.appendChild(lab);
+          const input = document.createElement('input');
+          input.type = 'text';
+          input.value = value;
+          if (cls) input.className = cls;
+          input.spellcheck = false;
+          grid.appendChild(input);
+          return input;
+        };
+
+        const aInput = field('A', (e.a || []).join(', '));
+        const aaaaInput = field('AAAA', (e.aaaa || []).join(', '));
+        const txtInput = field('TXT', (e.txt || []).join(', '));
+        const ttlInput = field('TTL', String(e.ttl || 0), 'ttl');
+
+        btn.onclick = () => save(name, aInput, aaaaInput, txtInput, ttlInput, persistBox.checked, btn);
+
+        card.appendChild(grid);
+        root.appendChild(card);
+      });
+
+      const hint = document.createElement('div');
+      hint.className = 'card';
+      hint.setAttribute('data-no-i18n', '');
+      const p = document.createElement('div');
+      p.className = 'hint';
+      p.textContent = t('static.hint');
+      hint.appendChild(p);
+      root.appendChild(hint);
+
+      const refresh = document.createElement('button');
+      refresh.className = 'refresh';
+      refresh.textContent = t('common.refresh');
+      refresh.onclick = load;
+      root.appendChild(refresh);
+    }
+  </script>
+</body>
+</html>

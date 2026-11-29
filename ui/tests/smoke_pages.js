@@ -1,0 +1,140 @@
+// dae_traffic / dae_dialer 的历史视图: 渲染逻辑用真机结构的数据跑一遍
+const path = require('path');
+const UI = path.join(__dirname, '..');
+
+const fs = require('fs');
+function el(tag) {
+  const n = {
+    tagName: tag, children: [], attrs: {}, style: {}, textContent: '', _html: '', _width: 400, _height: 150,
+    dataset: {}, _class: new Set(),
+    setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    appendChild(c) { this.children.push(c); return c; },
+    insertBefore(c) { this.children.unshift(c); return c; },
+    removeChild(c) { this.children = this.children.filter(x => x !== c); },
+    get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
+    get parentElement() { return { clientWidth: this._width }; },
+    set innerHTML(v) { if (v === '') this.children = []; this._html = v; if (v) this._html = v; },
+    get innerHTML() { return this._html; },
+    querySelector(sel) { return this._q || (this._q = el(sel)); },
+    querySelectorAll() { return []; },
+    addEventListener(_, fn) { this._click = fn; },
+    classList: {
+      add(c) { n._class.add(c); }, remove(c) { n._class.delete(c); },
+      contains(c) { return n._class.has(c); }, toggle(c, on) { on ? n._class.add(c) : n._class.delete(c); },
+    },
+  };
+  return n;
+}
+const gid = {};
+function makeDoc() {
+  return {
+    hidden: false,
+    documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
+    getElementById: id => (gid[id] = gid[id] || el('div')),
+    createElement: el, createElementNS: (_, t) => el(t),
+    addEventListener() {}, body: el('body'),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+}
+
+const store = {};
+const localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+const doc = makeDoc();
+const win = {
+  document: doc, localStorage,
+  location: { pathname: '/ui/dae_traffic.html', search: '', href: '', reload() {} },
+  navigator: { languages: ['zh-CN'] },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  history: { replaceState() {} },
+  devicePixelRatio: 1,
+  URLSearchParams, URL,
+};
+win.window = win;
+for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
+  new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+    fs.readFileSync(UI + '/' + f, 'utf8'))(
+    win, doc, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
+}
+const t = (k, v) => win.I18N.t(k, v);
+
+// 三个采样点: 差值才能形成 >=2 个点, 线才画得出来
+const historyText = [
+  '#dae-metrics-history v1', '#schema 5',
+  'dae_traffic_up_bytes', 'dae_traffic_down_bytes',
+  'dae_traffic_bytes{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  'dae_traffic_bytes{outbound="mix",subtag="evo",dialer="d2",network="tcp4"}',
+  'dae_check_moving_latency{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  '#samples',
+  '1000 1000 5000 100 50 55',
+  '1030 4000 9000 300 250 60',
+  '1060 5000 12000 500 350 65',
+].join('\n') + '\n#schema 3\ndae_traffic_up_bytes\ndae_traffic_down_bytes\ndae_check_latency{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}\n#samples\n1090 5200 12000 70\n';
+
+let fail = 0;
+const eq = (label, got, want) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (!ok) fail++;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
+};
+
+const mod = (() => {
+  const src = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
+  const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
+  const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','apiText','apiJSON',
+    'getComputedStyle','setInterval','console', inline + `
+    return { renderRateChart, renderTrafficPie, renderDialerRank, renderHistoryLabels, HIST, CHART };`);
+  return fn(win, doc, t, win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME, async () => historyText,
+    async () => ({ upTotal: 0, downTotal: 0 }), () => ({ getPropertyValue: () => '#000' }), () => 0, console);
+})();
+const bl = win.HIST.blocks(historyText);
+mod.renderHistoryLabels();
+mod.renderRateChart(bl);
+eq('速率图有 SVG 内容', gid['rate-chart'].children.length > 6, true);
+// 每个 outbound 一条线: 数据层的序列数应与 outbound 数一致
+const byOut = win.HIST.groupedSeries(bl, 'dae_traffic_bytes', 'outbound');
+eq('按 outbound 的线数', [...byOut.keys()].sort(), ['mix', 'us']);
+// 每个点是速率: (300-100)/30 ≈ 6.67 B/s
+eq('us 首个速率值', Math.round(win.HIST.rate(byOut.get('us'))[0].v * 100) / 100, 6.67);
+eq('图例 2 条', gid['rate-legend'].children.length, 2);
+eq('当前值是速率格式', /\/s$/.test(gid['rate-now'].textContent), true);
+eq('提示说明了速率', /速率|rate/.test(gid['step-hint'].textContent), true);
+
+// 点图例隐藏一条线: 图例变灰, 画布只剩另一条, 纵轴按可见线重算
+const legendBefore = gid['rate-legend'].children.length;
+const pathsBefore = gid['rate-chart'].children.filter(c => c.tagName === 'path').length;
+const first = gid['rate-legend'].children[0];
+const firstName = first.textContent || '';
+first._click();                       // 该 item 的点击处理器
+// 重画会重建图例 DOM, 所以要读新的节点
+eq('图例项变灰', /\boff\b/.test(gid['rate-legend'].children[0].className), true);
+eq('图例条数不变', gid['rate-legend'].children.length, legendBefore);
+const pathsAfter = gid['rate-chart'].children.filter(c => c.tagName === 'path').length;
+eq('少画一条线(面积+描边=2 个 path)', pathsAfter, pathsBefore - 2);
+
+// 再点一次恢复
+gid['rate-legend'].children[0]._click();
+eq('恢复后线数回到原值', gid['rate-chart'].children.filter(c => c.tagName === 'path').length, pathsBefore);
+
+// 全部隐藏: 画布清空、右上角留空
+for (const item of [...gid['rate-legend'].children]) item._click();
+eq('全部隐藏后画布为空', gid['rate-chart'].children.length, 0);
+eq('全部隐藏后当前值为空', gid['rate-now'].textContent, '');
+eq('全部隐藏后图例仍在', gid['rate-legend'].children.length, legendBefore);
+// 逐个恢复(重启 handler 已重建, 用新的第一个)
+for (const item of [...gid['rate-legend'].children]) item._click();
+eq('全部恢复后有线条', gid['rate-chart'].children.filter(c => c.tagName === 'path').length, pathsBefore);
+
+mod.renderTrafficPie(bl);
+eq('饼图两段 + 底色', gid['pie'].children.filter(c => c.tagName === 'circle').length, 3);
+eq('图例 2 行', gid['pie-legend'].children.length, 2);
+
+mod.renderDialerRank(bl);
+eq('排行 2 行', gid['rank-body'].children.length, 2);
+// 行内容由 innerHTML 模板 + textContent 组成, 桩里无法逐格读取; 顺序在数据层验证
+const per = win.HIST.perLabelDeltas(bl, 'dae_traffic_bytes', 'dialer');
+const ordered = [...per.entries()].sort((a, b) => b[1].bytes - a[1].bytes).map(([k]) => k);
+eq('排行顺序(数据层)', ordered, ['d1', 'd2']);
+
+console.log(fail ? 'FAIL' : 'ok   全部通过');
+process.exit(fail ? 1 : 0);
