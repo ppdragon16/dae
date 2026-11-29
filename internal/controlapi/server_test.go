@@ -13,12 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/internal/metricshistory"
 )
 
 // stubPlane implements Plane for handler tests.
@@ -1328,5 +1330,65 @@ func TestStaticClearPersistsEmptyEntry(t *testing.T) {
 	}
 	if !strings.Contains(string(got), "    nas {\n      ttl: 600\n    }") {
 		t.Fatalf("entry block was dropped instead of emptied: %q", got)
+	}
+}
+
+// TestMetricsHistoryEndpoint covers the internal time-series endpoint: the 503
+// when the collector is off, the window filter, and the column filter for names.
+func TestMetricsHistoryEndpoint(t *testing.T) {
+	// No history configured: the endpoint says so instead of pretending to have
+	// an empty series.
+	s, _, _ := newTestServer(t, "k")
+	if rec := do(t, s, "GET", "/api/metrics/history", "k", ""); rec.Code != 503 {
+		t.Fatalf("without history: %d, want 503", rec.Code)
+	}
+
+	dir := t.TempDir()
+	old := time.Now().Add(-2 * time.Hour).Unix()
+	fresh := time.Now().Add(-time.Minute).Unix()
+	// A file in the on-disk format, named by its first sample's unix time.
+	content := "#dae-metrics-history v1\n" +
+		"#schema 2\n" +
+		"dae_active_connections{x=\"1\"}\n" +
+		"dae_rss_kb\n" +
+		"#samples\n" +
+		strconv.FormatInt(old, 10) + " 3 40000\n" +
+		strconv.FormatInt(fresh, 10) + " 4 41000\n"
+	if err := os.WriteFile(filepath.Join(dir, strconv.FormatInt(old, 10)+".mh"), []byte(content), 0640); err != nil {
+		t.Fatal(err)
+	}
+	rec := metricshistory.New(dir, 30*time.Second, 64, nil)
+	hs := New(Config{Listen: "127.0.0.1:0", Token: "k", History: rec}, nil, nil, nil)
+
+	// A one-hour window drops the two-hour-old sample.
+	resp := do(t, hs, "GET", "/api/metrics/history?window=1h", "k", "")
+	if resp.Code != 200 {
+		t.Fatalf("history: %d %s", resp.Code, resp.Body.String())
+	}
+	body := resp.Body.String()
+	if strings.Contains(body, strconv.FormatInt(old, 10)) {
+		t.Fatalf("old sample leaked into a 1h window:\n%s", body)
+	}
+	if !strings.Contains(body, strconv.FormatInt(fresh, 10)) {
+		t.Fatalf("fresh sample missing:\n%s", body)
+	}
+	if !strings.Contains(body, "#schema 2\ndae_active_connections{x=\"1\"}\ndae_rss_kb\n") {
+		t.Fatalf("unfiltered schema wrong:\n%s", body)
+	}
+
+	// names= keeps only the requested metric's columns.
+	resp = do(t, hs, "GET", "/api/metrics/history?window=24h&names=dae_rss_kb", "k", "")
+	body = resp.Body.String()
+	if !strings.Contains(body, "#schema 1\ndae_rss_kb\n") {
+		t.Fatalf("filtered schema wrong:\n%s", body)
+	}
+	if strings.Contains(body, "dae_active_connections") {
+		t.Fatalf("unrequested column leaked:\n%s", body)
+	}
+
+	for _, q := range []string{"window=abc", "window=-1h", "window=48h"} {
+		if rec := do(t, hs, "GET", "/api/metrics/history?"+q, "k", ""); rec.Code != 400 {
+			t.Fatalf("%s: %d, want 400", q, rec.Code)
+		}
 	}
 }

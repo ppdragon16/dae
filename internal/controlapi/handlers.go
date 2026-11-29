@@ -57,6 +57,8 @@ func (s *Server) register(mux *http.ServeMux) {
 	// Native same-origin Prometheus output: no separate listener and no port
 	// config, token-checked like every other /api route.
 	mux.HandleFunc("GET /api/metrics", s.handleMetrics)
+	// Metrics history: the internal time series, not Prometheus format.
+	mux.HandleFunc("GET /api/metrics/history", s.handleMetricsHistory)
 	mux.HandleFunc("GET /api/connections", s.guardPlane(s.handleConnections))
 	mux.HandleFunc("DELETE /api/connections", s.guardPlane(s.handleConnectionsDelete))
 	mux.HandleFunc("DELETE /api/connections/{id}", s.guardPlane(s.handleConnectionClose))
@@ -104,7 +106,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"/api/redirects",
 			"/api/priorities", "/api/log/raw", "/api/log/events", "/api/lookup/{ip}",
 			"/api/static", "/api/buffer", "/api/traffic", "/api/connections",
-			"/api/connections/{id}",
+			"/api/connections/{id}", "/api/metrics", "/api/metrics/history",
 		},
 	})
 }
@@ -545,12 +547,69 @@ func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
 // diffs read zero. Two atomic loads plus two gauge stores per scrape is nothing
 // next to formatting the exposition.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	// A scrape is the natural moment for a sample: pull it forward by up to a
+	// second so the history and this response describe the same instant. The
+	// ticker then finds the sample already taken and does nothing.
+	if s.cfg.History != nil {
+		s.cfg.History.MaybeSampleNow(time.Second)
+	}
 	if s.plane != nil {
 		sample := s.plane.TrafficSnapshot()
 		setGauge(common.Metrics.TrafficUpBytes, sample.UpTotal)
 		setGauge(common.Metrics.TrafficDownBytes, sample.DownTotal)
 	}
 	common.MetricsHandler(w, r)
+}
+
+// handleMetricsHistory streams the recorded samples in the dae-internal
+// column-oriented format. window is a duration (30m, 1h, 6h, 24h; default 1h)
+// and names narrows the columns by metric name.
+func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.History == nil {
+		writeErr(w, http.StatusServiceUnavailable, "history_unavailable",
+			"metrics history is not configured (api.metrics_history_dir is empty)")
+		return
+	}
+	window, err := parseHistoryWindow(r.URL.Query().Get("window"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_window", err.Error())
+		return
+	}
+	var names map[string]struct{}
+	if raw := r.URL.Query().Get("names"); raw != "" {
+		names = map[string]struct{}{}
+		for _, n := range strings.Split(raw, ",") {
+			if n = strings.TrimSpace(n); n != "" {
+				names[n] = struct{}{}
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	if err := s.cfg.History.Stream(w, time.Now().Add(-window), names); err != nil {
+		// Headers may already be out; the client sees a truncated body, which
+		// its parser handles as "stops at the last complete file".
+		return
+	}
+}
+
+// parseHistoryWindow accepts Go durations but caps them at 24h: the history is a
+// dashboard cache, and a longer window would stream the whole budget.
+func parseHistoryWindow(s string) (time.Duration, error) {
+	if s == "" {
+		return time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid window %q (use 30m, 1h, 6h or 24h)", s)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("window must be positive")
+	}
+	if d > 24*time.Hour {
+		return 0, fmt.Errorf("window is capped at 24h")
+	}
+	return d, nil
 }
 
 // setGauge tolerates an uninitialized registry (a bare test binary).

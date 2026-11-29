@@ -23,11 +23,16 @@ func TestExampleNextConfigParses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("example_next.dae does not parse: %v", err)
 	}
-	if conf.Global.ApiListen == "" || conf.Global.ApiToken == "" || conf.Global.ApiUIDir == "" {
-		t.Fatalf("example should document the control API keys, got %+v", conf.Global)
+	if conf.Api.Listen == "" || conf.Api.Token == "" || conf.Api.UIDir == "" {
+		t.Fatalf("example should document the control API keys, got %+v", conf.Api)
 	}
 	// The dashboard needs a token to exist at all.
-	if conf.Global.ApiToken == "" {
-		t.Fatal("api_token must be non-empty in the example")
+	if conf.Api.Token == "" {
+		t.Fatal("api.token must be non-empty in the example")
+	}
+	// The history keys must be documented too, otherwise nobody discovers them.
+	if conf.Api.MetricsHistoryDir == "" || conf.Api.MetricsHistoryStep == 0 ||
+		conf.Api.MetricsHistoryMaxSizeMB == 0 {
+		t.Fatalf("example should document the metrics history keys, got %+v", conf.Api)
 	}
 }

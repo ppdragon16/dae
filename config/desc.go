@@ -31,16 +31,24 @@ mac: Match source MAC address. It works on LAN mode.`,
 
 var SectionDescription = map[string]Desc{
 	"GlobalDesc": GlobalDesc,
+	"ApiDesc":    ApiDesc,
 	"DnsDesc":    DnsDesc,
 	"GroupDesc":  GroupDesc,
+}
+
+var ApiDesc = Desc{
+	"listen":                      "Address of the JSON control API, e.g. '127.0.0.1:1112'. Empty (default) keeps the API off; the whole section is optional.",
+	"token":                       "Bearer token for the JSON control API. Required whenever listen is set.",
+	"ui_dir":                      "Directory of static dashboard files served unauthenticated under /ui/. Empty keeps /ui off; paths may not escape the directory.",
+	"metrics_history_dir":         "Directory of the internal metrics time series behind GET /api/metrics/history. Empty (default) disables the collector. Put it on a tmpfs if you want to spare the flash: the history is a dashboard cache, not durable data.",
+	"metrics_history_step":        "Sampling interval, e.g. '30s'. One sample costs about 1 KiB (every series' value on one line).",
+	"metrics_history_max_size_mb": "Total size budget of the history directory in MB; the oldest files are dropped first.",
+	"metrics_history_names":       "Metrics to record, matched on the metric name (everything before '{'), so 'dae_active_connections' covers all of its label combinations. Empty records every metric.",
 }
 
 var GlobalDesc = Desc{
 	"tproxy_port":           "tproxy port to listen on. It is NOT a HTTP/SOCKS port, and is just used by eBPF program.\nIn normal case, you do not need to use it.",
 	"tproxy_port_protect":   "Set it true to protect tproxy port from unsolicited traffic. Set it false to allow users to use self-managed iptables tproxy rules.",
-	"api_listen":            "Listen address of the JSON control API, e.g. 127.0.0.1:18080. Empty (default) keeps it off. Binds loopback by recommendation; the api_token is required when enabled.",
-	"api_token":             "Bearer token for the JSON control API. Required when api_listen is set.",
-	"api_ui_dir":            "Directory of static dashboard files served unauthenticated under /ui/ (clash external-ui style). Empty (default) keeps /ui off. Paths may not escape the directory; the daemon refuses to start when api_ui_dir is set but missing.",
 	"so_mark_from_dae":      "If not zero, traffic sent from dae will be set SO_MARK. It is useful to avoid traffic loop with iptables tproxy rules.",
 	"log_level":             "Log level: error, warn, info, debug, trace.",
 	"tcp_check_url":         "Node connectivity check.\nHost of URL should have both IPv4 and IPv6 if you have double stack in local.\nConsidering traffic consumption, it is recommended to choose a site with anycast IP and less response.",

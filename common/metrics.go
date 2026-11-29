@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -244,6 +245,38 @@ func GatherAll(w io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// Snapshot returns every series' identifier ("name{labels}", without the value)
+// and its value, in identifier order. GatherAll streams the Prometheus format;
+// this is the column-oriented view the metrics history writes, where the
+// identifier is stored once and samples are just values.
+func Snapshot() (idents []string, values []int64) {
+	type pair struct {
+		id string
+		v  int64
+	}
+	registryMu.RLock()
+	pairs := make([]pair, 0, len(globalRegistry)*8)
+	for _, g := range globalRegistry {
+		g.series.Range(func(_, v any) bool {
+			s := v.(*Series)
+			pairs = append(pairs, pair{
+				id: strings.TrimSuffix(string(s.prefix), " "),
+				v:  s.value.Load(),
+			})
+			return true
+		})
+	}
+	registryMu.RUnlock()
+
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].id < pairs[j].id })
+	idents = make([]string, len(pairs))
+	values = make([]int64, len(pairs))
+	for i, p := range pairs {
+		idents[i], values[i] = p.id, p.v
+	}
+	return idents, values
 }
 
 func MetricsHandler(w http.ResponseWriter, r *http.Request) {

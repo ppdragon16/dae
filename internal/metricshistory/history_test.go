@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package metricshistory
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/daeuniverse/dae/common"
+)
+
+func TestMain(m *testing.M) {
+	common.InitMetrics()
+	os.Exit(m.Run())
+}
+
+// gauges returns two dedicated metrics so a test does not depend on what else
+// registered series in this process.
+func gauges(t *testing.T) (a, b *common.Gauge) {
+	t.Helper()
+	// NewGauge returns the existing gauge for a name, so repeated calls are safe.
+	return common.NewGauge("test_hist_a"), common.NewGauge("test_hist_b")
+}
+
+func historyFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), fileSuffix) {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// TestRecorderFormat pins the on-disk shape: one header, one schema block, one
+// line per sample with the values in schema order.
+func TestRecorderFormat(t *testing.T) {
+	a, b := gauges(t)
+	a.With0().Set(11)
+	b.With0().Set(22)
+
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64, []string{"test_hist_a", "test_hist_b"})
+	base := time.Unix(1795927744, 0)
+	// The first file is buffered until bufferSamples; drive it to a flush.
+	for i := 0; i < bufferSamples; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := historyFiles(t, dir)
+	if len(files) != 1 {
+		t.Fatalf("files = %v, want exactly one", files)
+	}
+	if got := files[0]; !strings.HasPrefix(got, "1795927744") {
+		t.Fatalf("file name = %q, want the first sample's unix time", got)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, files[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.HasPrefix(text, formatHeader+"\n") {
+		t.Fatalf("missing format header: %q", text[:min(len(text), 80)])
+	}
+	if !strings.Contains(text, schemaMarker+"2\n") {
+		t.Fatalf("want 2 columns: %q", text)
+	}
+	// Sorted schema: a before b.
+	if !strings.Contains(text, "#schema 2\ntest_hist_a\ntest_hist_b\n"+samplesMarker+"\n") {
+		t.Fatalf("schema block not as expected: %q", text)
+	}
+	rows := strings.Split(strings.TrimSpace(text[strings.Index(text, samplesMarker+"\n")+len(samplesMarker)+1:]), "\n")
+	if len(rows) != bufferSamples {
+		t.Fatalf("rows = %d, want %d", len(rows), bufferSamples)
+	}
+	if got, want := rows[0], "1795927744 11 22"; got != want {
+		t.Fatalf("first row = %q, want %q", got, want)
+	}
+}
+
+// TestRecorderSchemaChangeStartsNewFile pins the format contract a reader
+// relies on: a file never changes its schema, a new file appears instead.
+func TestRecorderSchemaChangeStartsNewFile(t *testing.T) {
+	a, b := gauges(t)
+	a.With0().Set(1)
+	b.With0().Set(2)
+
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64, nil) // record everything, so a new gauge shows up
+	base := time.Unix(1795927744, 0)
+	for i := 0; i < bufferSamples; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(historyFiles(t, dir)); n != 1 {
+		t.Fatalf("files after first flush = %d, want 1", n)
+	}
+
+	// A new series appears: it must land in a new file, not inside the old one.
+	common.NewGauge("test_hist_zzz").With0().Set(3)
+	// The change is detected on the next sample; the new file is buffered, so
+	// drive enough samples to flush it.
+	for i := bufferSamples; i < 2*bufferSamples+1; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := historyFiles(t, dir)
+	if len(files) != 2 {
+		t.Fatalf("files = %v, want 2 (one per schema)", files)
+	}
+	for _, name := range files {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(raw), schemaMarker); n != 1 {
+			t.Fatalf("%s has %d schema blocks, want 1", name, n)
+		}
+	}
+}
+
+// TestRecorderNamesFilter pins that only the configured metrics are recorded and
+// that a bare metric name covers every label combination.
+func TestRecorderNamesFilter(t *testing.T) {
+	keep := common.NewGauge("test_hist_keep", "x")
+	keep.With1("one").Set(7)
+	keep.With1("two").Set(9)
+	drop := common.NewGauge("test_hist_drop")
+	drop.With0().Set(100)
+
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64, []string{"test_hist_keep"})
+	base := time.Unix(1795927744, 0)
+	for i := 0; i < bufferSamples; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := historyFiles(t, dir)
+	if len(files) != 1 {
+		t.Fatalf("files = %v", files)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, files[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "test_hist_drop") {
+		t.Fatalf("filtered metric was recorded: %q", text)
+	}
+	if got := strings.Count(text, "test_hist_keep{"); got != 2 {
+		t.Fatalf("label combinations = %d, want 2: %q", got, text)
+	}
+}
+
+// TestStreamFiltersAndBlocks pins the reader contract: samples at or after the
+// window only, columns filtered by name, and one schema block per file.
+func TestStreamFiltersAndBlocks(t *testing.T) {
+	a, b := gauges(t)
+	a.With0().Set(5)
+	b.With0().Set(6)
+
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64, nil)
+	base := time.Unix(1795927744, 0)
+	for i := 0; i < bufferSamples; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	// Window starts in the middle: only later rows are kept.
+	if err := rec.Stream(&buf, base.Add(10*time.Second), map[string]struct{}{"test_hist_a": {}}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, schemaMarker+"1\ntest_hist_a\n") {
+		t.Fatalf("filtered schema wrong: %q", out)
+	}
+	if strings.Contains(out, "test_hist_b") {
+		t.Fatalf("unfiltered column leaked: %q", out)
+	}
+	rows := strings.Split(strings.TrimSpace(out[strings.Index(out, samplesMarker+"\n")+len(samplesMarker)+1:]), "\n")
+	if len(rows) != bufferSamples-10 {
+		t.Fatalf("rows = %d, want %d", len(rows), bufferSamples-10)
+	}
+	// One column after the timestamp.
+	for _, row := range rows {
+		if strings.Count(row, " ") != 1 {
+			t.Fatalf("row %q is not <ts> <v>", row)
+		}
+	}
+}
+
+// TestRetentionDropsOldest pins the byte budget: the oldest files go first.
+func TestRetentionDropsOldest(t *testing.T) {
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 1, nil) // 1 MiB budget
+	rec.maxBytes = 2500
+
+	for i := 0; i < 4; i++ {
+		name := filepath.Join(dir, strconv.Itoa(1000+i)+fileSuffix)
+		if err := os.WriteFile(name, bytes.Repeat([]byte("x"), 1000), filePerm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec.mu.Lock()
+	err := rec.enforceRetentionLocked()
+	rec.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := historyFiles(t, dir)
+	if len(files) != 2 {
+		t.Fatalf("kept %v, want the two newest", files)
+	}
+	for _, name := range files {
+		if strings.HasPrefix(name, "1000") || strings.HasPrefix(name, "1001") {
+			t.Fatalf("old file %q was kept", name)
+		}
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

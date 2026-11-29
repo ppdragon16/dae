@@ -22,16 +22,33 @@ global {
     udp_check_dns: 'one.one.one.one:53,1.1.1.1' # No ipv6 connectivity test
     enable_traffic_log: true # default: false, save traffic info to "traffic.log" file
 
-    # Control API: the only management surface.
+}
+
+# Control API: the only management surface. Optional as a whole; without this
+# section nothing listens and the metrics history is not collected.
+api {
     # The token is the only credential: every /api/* route needs it.
     #   - routes:   /api/{status,metrics,connections,traffic,logs,config,redirects,
     #               priorities,static,lookup,buffer}
     #   - Prometheus scrapes /api/metrics directly (same origin, token-checked),
     #     so no separate metrics port is needed.
-    api_listen: '127.0.0.1:1112'
-    api_token: 'change-me-at-least-16-random-bytes'
+    listen: '127.0.0.1:1112'
+    token: 'change-me-at-least-16-random-bytes'
     # Optional: serve static files from this directory without a token.
-    api_ui_dir: '/etc/dae/ui'
+    ui_dir: '/etc/dae/ui'
+
+    # Internal metrics time series behind GET /api/metrics/history: the
+    # dashboard's trend charts, not a Prometheus replacement. One sample costs
+    # about 1 KiB; samples live in plain-text files (one file per schema) under
+    # metrics_history_dir. Empty dir disables the collector.
+    # Put it on a tmpfs: this is a cache, not durable data.
+    metrics_history_dir: '/var/run/dae-metrics'
+    metrics_history_step: 30s
+    # Total budget of the directory in MB, oldest files dropped first.
+    metrics_history_max_size_mb: 64
+    # Record only these metrics; a name covers all of its label combinations.
+    # Empty records every metric.
+    # metrics_history_names: ['dae_rss_kb', 'dae_active_connections', 'dae_traffic_up_bytes', 'dae_traffic_down_bytes', 'dae_check_latency', 'dae_check_moving_latency']
 }
 
 subscription {
@@ -187,7 +204,7 @@ routing {
     fallback: fb
 }
 
-### Control API usage (token: see api_token above; X = api_listen address):
+### Control API usage (token: see api.token above; X = api.listen address):
 
 ## List all outbounds with their redirect targets (config declaration order)
 #  curl -H "Authorization: Bearer $TOKEN" http://X/api/redirects

@@ -14,12 +14,15 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
 	"github.com/daeuniverse/dae/internal/controlapi"
+	"github.com/daeuniverse/dae/internal/metricshistory"
 )
 
 // controlAPIServer is the process-wide API server.
@@ -29,20 +32,24 @@ var controlAPIServer *controlapi.Server
 // global config. No-op when api_listen is empty. token is required whenever
 // listen is set; a token-less listen is refused by the config patch so the
 // combination here is always valid.
-func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, apiListen, apiToken, logFile, apiUIDir string) error {
+func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, apiCfg config.Api, logFile string) error {
 	if controlAPIServer != nil {
 		controlAPIServer.Close()
 		controlAPIServer = nil
 	}
-	if apiListen == "" {
+	// History is process-wide (it outlives reloads) but pointless without the
+	// API to read it, so an absent api section disables both.
+	history := stopMetricsHistory()
+	if apiCfg.Listen == "" {
 		return nil
 	}
-	if apiToken == "" {
-		return fmt.Errorf("api_listen requires api_token")
+	if apiCfg.Token == "" {
+		return fmt.Errorf("api.listen requires api.token")
 	}
-	if err := controlapi.ValidateUIDir(apiUIDir); err != nil {
-		return fmt.Errorf("api_ui_dir: %w", err)
+	if err := controlapi.ValidateUIDir(apiCfg.UIDir); err != nil {
+		return fmt.Errorf("api.ui_dir: %w", err)
 	}
+	history = startMetricsHistory(apiCfg)
 	if logFile == "" {
 		logFile = "/var/log/dae/dae.log"
 	}
@@ -66,9 +73,10 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	// /api/metrics renders natively inside the API (common.MetricsHandler), so
 	// the dashboard and Prometheus need no separate metrics listener.
 	srv := controlapi.New(controlapi.Config{
-		Listen: apiListen,
-		Token:  apiToken,
-		UIDir:  apiUIDir,
+		Listen:  apiCfg.Listen,
+		Token:   apiCfg.Token,
+		UIDir:   apiCfg.UIDir,
+		History: history,
 	}, c, ops, files)
 	addr, err := srv.Start()
 	if err != nil {
@@ -189,4 +197,47 @@ func signalUpdateRouting(ctx context.Context) error {
 		return err
 	}
 	return syscall.Kill(pid, syscall.SIGHUP)
+}
+
+// metricsHistory is the process-wide recorder. The API server is rebuilt on
+// reload but the time series must keep running across reloads.
+var (
+	metricsHistory       *metricshistory.Recorder
+	metricsHistoryCancel context.CancelFunc
+	metricsHistoryMu     sync.Mutex
+)
+
+// startMetricsHistory (re)starts the recorder from the api section. A config
+// with an empty dir keeps it off.
+func startMetricsHistory(apiCfg config.Api) *metricshistory.Recorder {
+	if apiCfg.MetricsHistoryDir == "" {
+		return nil
+	}
+	rec := metricshistory.New(apiCfg.MetricsHistoryDir, apiCfg.MetricsHistoryStep,
+		apiCfg.MetricsHistoryMaxSizeMB, apiCfg.MetricsHistoryNames)
+	// The history sample must carry the same traffic totals a scrape would
+	// publish, otherwise the curve is flat between scrapes.
+	rec.SetBeforeSample(control.RefreshTrafficGauges)
+	ctx, cancel := context.WithCancel(context.Background())
+	go rec.Run(ctx)
+	metricsHistoryMu.Lock()
+	metricsHistory = rec
+	metricsHistoryCancel = cancel
+	metricsHistoryMu.Unlock()
+	return rec
+}
+
+// stopMetricsHistory closes the current recorder, if any.
+func stopMetricsHistory() *metricshistory.Recorder {
+	metricsHistoryMu.Lock()
+	defer metricsHistoryMu.Unlock()
+	if metricsHistoryCancel != nil {
+		metricsHistoryCancel()
+		metricsHistoryCancel = nil
+	}
+	if metricsHistory != nil {
+		_ = metricsHistory.Close()
+		metricsHistory = nil
+	}
+	return nil
 }

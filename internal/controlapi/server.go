@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/daeuniverse/dae/internal/metricshistory"
 )
 
 // Plane is the subset of *control.ControlPlane the API needs. Keeping it an
@@ -268,6 +270,9 @@ type Config struct {
 	// the way mihomo's external-ui does: the page loads first, then its scripts
 	// call /api with the token. Empty disables UI hosting.
 	UIDir string
+	// History is the metrics time series behind /api/metrics/history; nil
+	// disables both the endpoint and the pre-scrape sampling hook.
+	History *metricshistory.Recorder
 }
 
 // Server is the control API HTTP server.

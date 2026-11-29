@@ -55,9 +55,6 @@ type Global struct {
 	TlsFragmentLength      string        `mapstructure:"tls_fragment_length" default:"50-100"`
 	TlsFragmentInterval    string        `mapstructure:"tls_fragment_interval" default:"10-20"`
 	PprofPort              uint16        `mapstructure:"pprof_port" default:"0"`
-	ApiListen              string        `mapstructure:"api_listen" default:""`
-	ApiToken               string        `mapstructure:"api_token" default:""`
-	ApiUIDir               string        `mapstructure:"api_ui_dir" default:""`
 	Mptcp                  bool          `mapstructure:"mptcp" default:"false"`
 	FallbackResolver       string        `mapstructure:"fallback_resolver" default:"8.8.8.8:53"`
 	BandwidthMaxTx         string        `mapstructure:"bandwidth_max_tx" default:"0"`
@@ -166,8 +163,33 @@ type Routing struct {
 	Fallback FunctionOrString             `mapstructure:"fallback" default:"direct"`
 }
 
+// Api configures the JSON control API and the metrics history it serves.
+// The whole section is optional: without it the API stays off, and so does the
+// history collector (a history without an API to read it would be dead weight).
+type Api struct {
+	// Listen is the address of the JSON control API, e.g. "127.0.0.1:1112".
+	Listen string `mapstructure:"listen" default:""`
+	// Token is required whenever Listen is set; the daemon refuses a token-less
+	// listen.
+	Token string `mapstructure:"token" default:""`
+	// UIDir serves dashboard files statically under /ui/ without a token.
+	// Empty keeps /ui off. Paths may not escape the directory.
+	UIDir string `mapstructure:"ui_dir" default:""`
+
+	// Metrics history: an internal, plain-text time series behind
+	// GET /api/metrics/history, sampled every Step into Dir, keeping at most
+	// MaxSizeMB in total. Names limits which metrics are recorded (a name
+	// covers every label combination of that metric); empty records all of
+	// them. Dir empty disables the collector.
+	MetricsHistoryDir       string        `mapstructure:"metrics_history_dir" default:""`
+	MetricsHistoryStep      time.Duration `mapstructure:"metrics_history_step" default:"30s"`
+	MetricsHistoryMaxSizeMB int           `mapstructure:"metrics_history_max_size_mb" default:"64"`
+	MetricsHistoryNames     []string      `mapstructure:"metrics_history_names"`
+}
+
 type Config struct {
 	Global       Global          `mapstructure:"global" required:"" desc:"GlobalDesc"`
+	Api          Api             `mapstructure:"api" desc:"ApiDesc"`
 	Subscription []KeyableString `mapstructure:"subscription"`
 	Node         []KeyableString `mapstructure:"node"`
 	Group        []Group         `mapstructure:"group" desc:"GroupDesc"`

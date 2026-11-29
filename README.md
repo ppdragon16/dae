@@ -30,7 +30,7 @@ dae (daeuniverse/dae)          — Original project
 
 | Category | Additions |
 |---|---|
-| Control API | `api_listen` / `api_token` front a token-checked HTTP API (connections, traffic, metrics, logs, config, redirects, priorities, static DNS) |
+| Control API | `api { listen / token }` fronts a token-checked HTTP API (connections, traffic, metrics, logs, config, redirects, priorities, static DNS) |
 | `udp_sniff_ports` | Configurable UDP port list for traffic sniffing (default: `443`) |
 | DNS `dns_cache_tag` | Dialer-level DNS cache domain annotation (`-l`), allowing dialers on the same VPS/region to share DNS cache |
 | DNS `ecs` | EDNS0 Client Subnet control: global `dns.ecs` default (`strip`) plus per-dialer `[ecs: ...]` annotation (`strip`/`<cidr>`/`pass`) — stops client-subnet leaks and CDN region mismatch through proxies |
@@ -184,21 +184,36 @@ Hot-swaps the routing rule table. The command will fail if a routing rule refere
 
 ## Control API
 
-Every management action goes through one HTTP API. Set `api_listen` and
-`api_token` in the global section:
+Every management action goes through one HTTP API. Its settings live in a
+dedicated `api` section (a sibling of `global`, `dns`, ...), which may be omitted
+entirely: no section means nothing listens and the metrics history is not
+collected either.
 
 ```jsonc
-global {
-    api_listen: '192.168.1.1:1112'   # listen address
-    api_token: 'change-me'           # access token; the API is off when empty
-    api_ui_dir: '/etc/dae/ui'        # optional: serve static files here (no token)
+api {
+    listen: '192.168.1.1:1112'   # listen address
+    token: 'change-me'           # access token, required
+    ui_dir: '/etc/dae/ui'        # optional: serve static files here (no token)
+
+    # Internal gauge time series for the dashboard's trend charts (not a
+    # Prometheus replacement).
+    metrics_history_dir: '/var/run/dae-metrics'  # empty disables it
+    metrics_history_step: 30s
+    metrics_history_max_size_mb: 64              # total budget, oldest dropped first
+    # metrics_history_names: ['dae_rss_kb', 'dae_active_connections']  # empty = all
 }
 ```
 
-> `api_token` is the only credential: every `/api/*` route needs it, while files
-> under `api_ui_dir` are readable without one. There is no separate
-> `command_port` text server and no `metrics_port` listener any more -- both
-> folded into this API.
+> `token` is the only credential: every `/api/*` route needs it, while files
+> under `ui_dir` are readable without one. There is no separate `command_port`
+> text server and no `metrics_port` listener any more -- both folded into this
+> API.
+
+> `metrics_history_*` records the gauges `/api/metrics` publishes: one sample per
+> `metrics_history_step`, stored as compact column-oriented text under
+> `metrics_history_dir` and read back through
+> `/api/metrics/history?window=1h&names=...`. It is a dashboard cache -- put it on
+> a tmpfs; it does not survive a reboot.
 
 ### Authentication
 
@@ -250,6 +265,38 @@ Key series (all prefixed `dae_`):
 
 > Rates belong to Prometheus (`rate()`): dae exposes cumulative totals only, for
 > the reason the traffic endpoint explains below.
+
+#### Metrics history (dashboard trends)
+
+`GET /api/metrics/history?window=1h&names=dae_rss_kb,dae_active_connections`
+returns the samples recorded in-process, in a compact dae-internal format rather
+than the Prometheus exposition: the identifier of each series is stored once per
+file, and each sample is one line of values.
+
+```text
+#dae-metrics-history v1
+#schema 2
+dae_active_connections{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}
+dae_rss_kb
+#samples
+1795927744 3 52652
+1795927774 4 52652
+```
+
+- `window` accepts `30m`, `1h`, `6h`, `24h` (default `1h`, capped at `24h`).
+- `names` filters columns by metric name; a name covers all of its label
+  combinations. Omit it to get everything (about 1 KiB per sample with the full
+  registry).
+- The output may contain several `#schema` blocks: each file holds exactly one
+  schema, and a new file starts when the set of series changes. A reader applies
+  the latest block it has seen and keeps the previous rows as they are.
+- Files are created under `api.metrics_history_dir` every
+  `metrics_history_step`, each capped at 1 MiB, with the directory kept under
+  `metrics_history_max_size_mb` (oldest files dropped first). Samples are only
+  recorded while the API is enabled.
+
+`curl` and the dashboard use the same endpoint; Prometheus still scrapes
+`/api/metrics` when you want long-term storage.
 
 ### Connections
 

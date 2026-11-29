@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Package metricshistory keeps a short, compact time series of the gauges the
+// daemon already publishes, so the dashboard can draw trends without Prometheus.
+//
+// The on-disk format is dae-internal, not Prometheus: the exposition repeats
+// every label on every sample, which is wasteful when the identifier is the same
+// for millions of samples. Instead one file holds
+//
+//	#dae-metrics-history v1
+//	#schema 3
+//	dae_rss_kb
+//	dae_active_connections{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}
+//	dae_traffic_up_bytes
+//	#samples
+//	1795927744 52652 3 123456789
+//	1795927774 52652 4 123459001
+//
+// i.e. identifiers once, then one line per sample with the values in schema
+// order. Identifiers are sorted, so a file's schema is stable for its lifetime:
+// when the set of series changes (a dialer or network appears), a NEW file is
+// started rather than rewriting the header inside a file. A reader therefore
+// never has to remap columns within a file, and a response may carry several
+// #schema blocks, one per file.
+package metricshistory
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/daeuniverse/dae/common"
+	log "github.com/sirupsen/logrus"
+)
+
+const (
+	formatHeader  = "#dae-metrics-history v1"
+	schemaMarker  = "#schema "
+	samplesMarker = "#samples"
+	fileSuffix    = ".mh"
+
+	// fileLimitBytes caps one file. At ~1 KiB per sample this is about 8.7 h,
+	// so a one-hour window reads one or two files and a reader never has to
+	// scan a huge file to skip past the window.
+	fileLimitBytes = 1 << 20
+
+	// A schema change while the current file is still tiny must not leave a
+	// pile of one-sample files (right after boot, active-connection series
+	// appear as traffic reaches new dialers). Samples are buffered in memory
+	// until the file is worth writing, and a schema change remaps the buffer
+	// instead of starting a file.
+	bufferSamples = 32
+	bufferMaxAge  = 5 * time.Minute
+
+	// dirPerm/filePerm for the history directory and its files.
+	dirPerm  = 0o750
+	filePerm = 0o640
+)
+
+// Recorder samples the metric registry into one file per schema epoch.
+type Recorder struct {
+	dir          string
+	step         time.Duration
+	maxBytes     int64
+	names        map[string]struct{} // nil records every metric
+	beforeSample func()              // republishes scrape-time gauges
+
+	mu        sync.Mutex
+	schema    []string
+	pending   []sample
+	file      *os.File
+	fileBytes int64
+	fileStart int64
+	// schemaRotated marks a rotation caused by a schema change: the next file
+	// buffers first, so schema churn cannot create tiny files.
+	schemaRotated bool
+	everFlushed   bool
+	lastAt        time.Time
+	closed        bool
+	lastWarn      time.Time
+	buf           []byte
+}
+
+type sample struct {
+	ts   int64
+	vals []int64
+}
+
+// New builds a recorder. Empty dir (or a non-positive step) disables it, which
+// is how the config expresses "no history".
+func New(dir string, step time.Duration, maxSizeMB int, names []string) *Recorder {
+	r := &Recorder{dir: dir, step: step, maxBytes: int64(maxSizeMB) << 20}
+	if len(names) > 0 {
+		r.names = make(map[string]struct{}, len(names))
+		for _, n := range names {
+			if n = strings.TrimSpace(n); n != "" {
+				r.names[n] = struct{}{}
+			}
+		}
+	}
+	if r.maxBytes <= 0 {
+		r.maxBytes = 64 << 20
+	}
+	return r
+}
+
+// SetBeforeSample installs the hook run at the start of every sample, used to
+// republish gauges that are otherwise only refreshed on a Prometheus scrape
+// (the traffic totals). Without it a sample taken between scrapes would record
+// stale totals.
+func (r *Recorder) SetBeforeSample(fn func()) { r.beforeSample = fn }
+
+// Enabled reports whether the recorder was configured at all.
+func (r *Recorder) Enabled() bool {
+	return r != nil && r.dir != "" && r.step > 0
+}
+
+// Step returns the sampling interval.
+func (r *Recorder) Step() time.Duration {
+	if r == nil {
+		return 0
+	}
+	return r.step
+}
+
+// MaybeSampleNow records a sample when one is due, and does nothing otherwise.
+// lead lets a caller that is about to be scraped (the /api/metrics handler)
+// pull a sample forward by up to lead, so a scrape always sees a fresh one; the
+// ticker then finds nothing to do. Both paths share the same "due" rule, so the
+// interval stays regular and no sample is written twice.
+func (r *Recorder) MaybeSampleNow(lead time.Duration) {
+	if !r.Enabled() {
+		return
+	}
+	if lead < 0 {
+		lead = 0
+	}
+	now := time.Now()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	if !r.lastAt.IsZero() && now.Sub(r.lastAt) < r.step-lead {
+		return
+	}
+	r.lastAt = now
+	if err := r.sampleLocked(now); err != nil {
+		r.warnLocked(now, err)
+	}
+}
+
+// sampleNow records one sample immediately, bypassing the "due" check. Tests use
+// it to drive the recorder without waiting for wall-clock steps.
+func (r *Recorder) sampleNow(now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return errors.New("recorder is closed")
+	}
+	r.lastAt = now
+	return r.sampleLocked(now)
+}
+
+// Run samples on the configured step until ctx is cancelled.
+func (r *Recorder) Run(ctx context.Context) {
+	if !r.Enabled() {
+		return
+	}
+	// Tick more often than the step so MaybeSampleNow's "due" check sees a
+	// fresh clock; the check itself keeps the interval exact.
+	tick := r.step / 4
+	if tick < 100*time.Millisecond {
+		tick = 100 * time.Millisecond
+	}
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.MaybeSampleNow(0)
+		}
+	}
+}
+
+// Close stops the recorder and closes the open file.
+func (r *Recorder) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	return r.closeFileLocked()
+}
+
+// --- sampling ---
+
+func (r *Recorder) sampleLocked(now time.Time) error {
+	if r.beforeSample != nil {
+		r.beforeSample()
+	}
+	idents, values := common.Snapshot()
+	if r.names != nil {
+		idents, values = filterByName(idents, values, r.names)
+	}
+	if len(idents) == 0 {
+		return nil
+	}
+
+	switch {
+	case r.schema == nil:
+		r.schema = idents
+	case !equalStrings(r.schema, idents):
+		if r.file != nil {
+			if err := r.closeFileLocked(); err != nil {
+				return err
+			}
+			r.pending = nil
+			r.schemaRotated = true
+		} else if len(r.pending) > 0 {
+			r.pending = remapValues(r.schema, r.pending, idents)
+		}
+		r.schema = idents
+	}
+
+	s := sample{ts: now.Unix(), vals: values}
+	if r.file == nil && r.everFlushed && !r.schemaRotated {
+		// A size rotation, not a schema change: start the next file at once,
+		// there is nothing to gain by buffering.
+		if err := r.openFileLocked(s.ts); err != nil {
+			return err
+		}
+		return r.appendLocked(s)
+	}
+	// Buffering mode (the first file, or a file that just started because the
+	// schema changed): hold the sample until the file is worth writing, so a
+	// schema that keeps changing remaps memory instead of creating files.
+	r.pending = append(r.pending, s)
+	if len(r.pending) < bufferSamples && now.Sub(time.Unix(r.pending[0].ts, 0)) < bufferMaxAge {
+		return nil
+	}
+	return r.flushLocked()
+}
+
+func (r *Recorder) flushLocked() error {
+	if len(r.pending) == 0 {
+		return nil
+	}
+	if err := r.openFileLocked(r.pending[0].ts); err != nil {
+		return err
+	}
+	for _, s := range r.pending {
+		if err := r.appendLocked(s); err != nil {
+			return err
+		}
+	}
+	r.pending = nil
+	r.everFlushed = true
+	r.schemaRotated = false
+	return nil
+}
+
+func (r *Recorder) openFileLocked(start int64) error {
+	if err := os.MkdirAll(r.dir, dirPerm); err != nil {
+		return err
+	}
+	path := filepath.Join(r.dir, strconv.FormatInt(start, 10)+fileSuffix)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, filePerm)
+	for i := 1; errors.Is(err, os.ErrExist); i++ {
+		path = filepath.Join(r.dir, fmt.Sprintf("%d-%d%s", start, i, fileSuffix))
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, filePerm)
+	}
+	if err != nil {
+		return err
+	}
+
+	r.file, r.fileStart, r.fileBytes = f, start, 0
+	r.everFlushed = true
+	r.buf = r.buf[:0]
+	r.buf = append(r.buf, formatHeader+"\n"...)
+	r.buf = append(r.buf, schemaMarker...)
+	r.buf = strconv.AppendInt(r.buf, int64(len(r.schema)), 10)
+	r.buf = append(r.buf, '\n')
+	for _, id := range r.schema {
+		r.buf = append(r.buf, id...)
+		r.buf = append(r.buf, '\n')
+	}
+	r.buf = append(r.buf, samplesMarker+"\n"...)
+	if _, err := f.Write(r.buf); err != nil {
+		f.Close()
+		r.file = nil
+		return err
+	}
+	r.fileBytes = int64(len(r.buf))
+	return nil
+}
+
+func (r *Recorder) appendLocked(s sample) error {
+	if r.file == nil {
+		return fmt.Errorf("no history file open")
+	}
+	r.buf = r.buf[:0]
+	r.buf = strconv.AppendInt(r.buf, s.ts, 10)
+	for _, v := range s.vals {
+		r.buf = append(r.buf, ' ')
+		r.buf = strconv.AppendInt(r.buf, v, 10)
+	}
+	r.buf = append(r.buf, '\n')
+	if _, err := r.file.Write(r.buf); err != nil {
+		return err
+	}
+	r.fileBytes += int64(len(r.buf))
+	if r.fileBytes >= fileLimitBytes {
+		if err := r.closeFileLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// closeFileLocked closes the open file and enforces the size budget.
+func (r *Recorder) closeFileLocked() error {
+	if r.file == nil {
+		return nil
+	}
+	err := r.file.Close()
+	r.file = nil
+	if rErr := r.enforceRetentionLocked(); rErr != nil && err == nil {
+		err = rErr
+	}
+	return err
+}
+
+func (r *Recorder) enforceRetentionLocked() error {
+	entries, err := os.ReadDir(r.dir)
+	if err != nil {
+		return err
+	}
+	type file struct {
+		path string
+		ts   int64
+		size int64
+	}
+	files := make([]file, 0, len(entries))
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), fileSuffix) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		ts, err := strconv.ParseInt(strings.TrimSuffix(e.Name(), fileSuffix), 10, 64)
+		if err != nil {
+			// "1234-1.mh" variants from a same-second rotation.
+			if dash := strings.IndexByte(e.Name(), '-'); dash > 0 {
+				ts, err = strconv.ParseInt(e.Name()[:dash], 10, 64)
+			}
+			if err != nil {
+				continue
+			}
+		}
+		files = append(files, file{filepath.Join(r.dir, e.Name()), ts, info.Size()})
+		total += info.Size()
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].ts < files[j].ts })
+	for _, f := range files {
+		if total <= r.maxBytes {
+			break
+		}
+		if err := os.Remove(f.path); err != nil {
+			continue
+		}
+		total -= f.size
+	}
+	return nil
+}
+
+func (r *Recorder) warnLocked(now time.Time, err error) {
+	// A full or read-only directory must not spam the log every step.
+	if now.Sub(r.lastWarn) < time.Minute {
+		return
+	}
+	r.lastWarn = now
+	log.Warnf("metrics history: %v", err)
+}
+
+// --- reading ---
+
+// Stream writes the recorded samples with a timestamp at or after from, in the
+// dae-internal format, keeping only the series whose metric name is in names
+// (nil keeps every series). Each file contributes its own #schema block, so the
+// output may contain several.
+func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}) error {
+	if r == nil || r.dir == "" {
+		return errors.New("metrics history is not configured")
+	}
+	entries, err := os.ReadDir(r.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	type file struct {
+		path string
+		ts   int64
+	}
+	files := make([]file, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), fileSuffix) {
+			continue
+		}
+		name := strings.TrimSuffix(e.Name(), fileSuffix)
+		if dash := strings.IndexByte(name, '-'); dash > 0 {
+			name = name[:dash]
+		}
+		ts, err := strconv.ParseInt(name, 10, 64)
+		if err != nil {
+			continue
+		}
+		files = append(files, file{filepath.Join(r.dir, e.Name()), ts})
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].ts < files[j].ts })
+
+	// The file that started just before the window may still contain samples
+	// inside it; everything from that file on is a candidate.
+	fromUnix := from.Unix()
+	start := 0
+	for i, f := range files {
+		if f.ts <= fromUnix {
+			start = i
+			continue
+		}
+		break
+	}
+
+	bw := bufio.NewWriterSize(w, 64<<10)
+	defer bw.Flush()
+	for _, f := range files[start:] {
+		if err := streamFile(bw, f.path, fromUnix, names); err != nil {
+			return err
+		}
+	}
+	return bw.Flush()
+}
+
+func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]struct{}) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+
+	var (
+		schema  []string
+		keep    []int
+		writing bool
+		rowBuf  []byte
+	)
+	expectSchema := 0
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case expectSchema > 0:
+			schema = append(schema, line)
+			expectSchema--
+			if expectSchema > 0 {
+				continue
+			}
+			// Schema complete: decide which columns this window keeps.
+			keep = keep[:0]
+			for i, id := range schema {
+				if names == nil || hasName(id, names) {
+					keep = append(keep, i)
+				}
+			}
+			if len(keep) == 0 {
+				return nil // nothing from this file is wanted
+			}
+			writing = true
+			if _, err := w.WriteString(formatHeader + "\n"); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "%s%d\n", schemaMarker, len(keep)); err != nil {
+				return err
+			}
+			for _, i := range keep {
+				if _, err := w.WriteString(schema[i] + "\n"); err != nil {
+					return err
+				}
+			}
+			if _, err := w.WriteString(samplesMarker + "\n"); err != nil {
+				return err
+			}
+			continue
+		case line == samplesMarker:
+			continue
+		case strings.HasPrefix(line, schemaMarker):
+			n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, schemaMarker)))
+			if err != nil || n < 0 {
+				return fmt.Errorf("%s: bad schema header %q", path, line)
+			}
+			schema = schema[:0]
+			expectSchema = n
+			if n == 0 {
+				writing = false
+			}
+			continue
+		case strings.HasPrefix(line, "#"):
+			continue
+		}
+		if !writing || len(keep) == 0 {
+			continue
+		}
+		// Sample line: <unix> <v>...
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		ts, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		if ts < fromUnix {
+			continue
+		}
+		rowBuf = rowBuf[:0]
+		rowBuf = append(rowBuf, fields[0]...)
+		for _, i := range keep {
+			// fields[0] is the timestamp, so column i lives at i+1.
+			if i+1 < len(fields) {
+				rowBuf = append(rowBuf, ' ')
+				rowBuf = append(rowBuf, fields[i+1]...)
+			} else {
+				rowBuf = append(rowBuf, ' ', '0')
+			}
+		}
+		rowBuf = append(rowBuf, '\n')
+		if _, err := w.Write(rowBuf); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
+}
+
+func hasName(ident string, names map[string]struct{}) bool {
+	if i := strings.IndexByte(ident, '{'); i >= 0 {
+		ident = ident[:i]
+	}
+	_, ok := names[ident]
+	return ok
+}
+
+// --- helpers ---
+
+func filterByName(idents []string, values []int64, names map[string]struct{}) ([]string, []int64) {
+	outI := make([]string, 0, len(idents))
+	outV := make([]int64, 0, len(values))
+	for i, id := range idents {
+		if hasName(id, names) {
+			outI = append(outI, id)
+			outV = append(outV, values[i])
+		}
+	}
+	return outI, outV
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// remapValues rewrites buffered samples from one schema to another, filling
+// columns that did not exist yet with zero: a series only exists once its
+// first value has been observed, and every metric here starts at zero.
+func remapValues(old []string, rows []sample, next []string) []sample {
+	pos := make(map[string]int, len(old))
+	for i, id := range old {
+		pos[id] = i
+	}
+	out := make([]sample, len(rows))
+	for r, s := range rows {
+		vals := make([]int64, len(next))
+		for i, id := range next {
+			if j, ok := pos[id]; ok && j < len(s.vals) {
+				vals[i] = s.vals[j]
+			}
+		}
+		out[r] = sample{ts: s.ts, vals: vals}
+	}
+	return out
+}

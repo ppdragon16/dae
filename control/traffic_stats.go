@@ -5,6 +5,7 @@ package control
 import (
 	"sync/atomic"
 
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/internal/controlapi"
 )
 
@@ -46,4 +47,17 @@ func TrafficTotals() (up, down int64) {
 func TrafficSnapshot() controlapi.TrafficSample {
 	up, down := TrafficTotals()
 	return controlapi.TrafficSample{UpTotal: up, DownTotal: down}
+}
+
+// RefreshTrafficGauges publishes the cumulative byte totals into the metrics
+// registry. A scrape and the history sampler both call it, so a sample carries
+// the same traffic numbers no matter who triggered it (otherwise the history
+// would record a flat line whenever nobody scrapes).
+func RefreshTrafficGauges() {
+	if common.Metrics.TrafficUpBytes == nil {
+		return
+	}
+	sample := TrafficSnapshot()
+	common.Metrics.TrafficUpBytes.With0().Set(sample.UpTotal)
+	common.Metrics.TrafficDownBytes.With0().Set(sample.DownTotal)
 }

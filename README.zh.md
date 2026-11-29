@@ -30,7 +30,7 @@ dae (daeuniverse/dae)          — 原始项目
 
 | 类别 | 新增内容 |
 |---|---|
-| 控制 API | `api_listen` / `api_token` 提供带鉴权的 HTTP API（连接、流量、指标、日志、配置、redirect、priority、静态 DNS） |
+| 控制 API | `api { listen / token }` 提供带鉴权的 HTTP API（连接、流量、指标、日志、配置、redirect、priority、静态 DNS） |
 | `udp_sniff_ports` | 可配置的 UDP 流量嗅探端口列表（默认 `443`） |
 | DNS `dns_cache_tag` | 节点级 DNS 缓存域标注（`-l`），同 VPS/地区的节点可共享 DNS 缓存 |
 | DNS `ecs` | EDNS0 Client Subnet 控制：全局 `dns.ecs` 默认值（`strip`）+ 节点级 `[ecs: ...]` 标注（`strip`/`<cidr>`/`pass`）——防止客户端网段经代理泄漏与 CDN 区域错配 |
@@ -181,20 +181,31 @@ global {
 
 ## 控制 API
 
-所有管理操作都走同一个 HTTP API。在 global 段设置 `api_listen` 与
-`api_token` 即可：
+所有管理操作都走同一个 HTTP API。API 配置放在独立的 `api` 段（与 `global`、
+`dns` 等并列），整段可省略——省略时 API 不监听，指标历史也不采集：
 
 ```jsonc
-global {
-    api_listen: '192.168.1.1:1112'   # 监听地址
-    api_token: 'change-me'           # 访问令牌, 留空则 API 不启动
-    api_ui_dir: '/etc/dae/ui'        # 可选: 托管该目录下的静态文件（无需令牌）
+api {
+    listen: '192.168.1.1:1112'   # 监听地址
+    token: 'change-me'           # 访问令牌, 必填
+    ui_dir: '/etc/dae/ui'        # 可选: 托管该目录下的静态文件（无需令牌）
+
+    # daemon 内部的指标时序（仅供面板出趋势图，非 Prometheus 替代）
+    metrics_history_dir: '/var/run/dae-metrics'  # 空 = 不记录
+    metrics_history_step: 30s
+    metrics_history_max_size_mb: 64              # 目录总预算, 超了删最旧
+    # metrics_history_names: ['dae_rss_kb', 'dae_active_connections']  # 空 = 全部
 }
 ```
 
-> `api_token` 是唯一的鉴权凭据：所有 `/api/*` 都需要它，`api_ui_dir` 下的
+> `token` 是唯一的鉴权凭据：所有 `/api/*` 都需要它，`ui_dir` 下的
 > 静态文件则公开可读。dae 不再有独立的 `command_port` 文本命令口，也不再有
 > `metrics_port` 指标端口——两者都并入了这个 API。
+
+> `metrics_history_*` 记录的是 `/api/metrics` 里那些 gauge 的时序：每隔
+> `metrics_history_step` 采一条，列式明文写在 `metrics_history_dir` 下，
+> 通过 `/api/metrics/history?window=1h&names=...` 读取。它是面板的缓存，
+> 建议放 tmpfs；重启即失，不作为持久数据。
 
 ### 认证
 
@@ -245,6 +256,34 @@ scrape_configs:
 | `error_count` / `datapath_events` / `routing_tuples_entries` | 转发错误与数据面事件 |
 
 > 速率由 Prometheus 侧用 `rate()` 计算；dae 只 expose 累计值（见下文流量 API 的说明）。
+
+#### 指标时序（面板趋势图）
+
+`GET /api/metrics/history?window=1h&names=dae_rss_kb,dae_active_connections`
+返回进程内记录的采样点，用的是 dae 内部的紧凑格式而不是 Prometheus 文本：
+每个 series 的标识在每个文件里只写一次，每个采样点是一行数值。
+
+```text
+#dae-metrics-history v1
+#schema 2
+dae_active_connections{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}
+dae_rss_kb
+#samples
+1795927744 3 52652
+1795927774 4 52652
+```
+
+- `window` 支持 `30m`、`1h`、`6h`、`24h`（默认 `1h`，上限 `24h`）
+- `names` 按指标名筛选列；一个名字覆盖它的所有标签组合。不传则返回全部
+  （全量注册表下每样本约 1 KiB）
+- 输出里可能出现多个 `#schema` 块：每个文件只有一个 schema，series 集合变化时
+  会开始新文件。读取端以最近一次见到的块为准，之前的行保持原样
+- 文件写在 `api.metrics_history_dir` 下，每 `metrics_history_step` 采一次，
+  单文件上限 1 MiB，目录总量受 `metrics_history_max_size_mb` 约束（先删最旧）
+- 只有 API 启用时才会采集
+
+`curl` 和面板用的是同一个端点；需要长期存储时，Prometheus 仍然抓
+`/api/metrics`。
 
 ### 连接表
 
