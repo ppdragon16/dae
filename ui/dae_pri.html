@@ -241,54 +241,30 @@
 
     // 一个 unit = 配置里的一条 annotation (同一条 filter 行的 priority 定义);
     // 同 unit 的多个 dialer 共享一个输入框 / checkbox / 保存按钮.
-    // 写回配置前: 配置必须与面板加载时一致, 否则可能覆盖别处 (dae_conf / SSH /
-    // dae update) 的改动, 直接拒绝并提示刷新.
-    let configBaseline = null;   // 面板加载时的配置快照
-
-    async function persistAllowed() {
-      let res;
-      try {
-        res = await configUnchangedSince(configBaseline);
-      } catch (err) {
-        alert(t('persist.unavailable', {err: err.message}));
-        return false;
-      }
-      if (!res.same) {
-        alert(t('persist.stale'));
-        return false;
-      }
-      configBaseline = res.snapshot;
-      return true;
-    }
-
-    // 写回成功后刷新基线, 免得下一次保存又拿旧快照比对
-    async function refreshConfigBaseline() {
-      try { configBaseline = await configSnapshot(); } catch (_) { configBaseline = null; }
-    }
 
     async function savePriority(outbound, unit, inputPri, persistBox, btn) {
-      if (persistBox.checked && !(await persistAllowed())) return;
       const first = unit.dialers[0];
       const original = btn.textContent;
       btn.disabled = true;
       btn.textContent = '...';
       try {
         // priority 用配置格式 (如 "0,2(,300ms)"), 由 priority_spec 预填;
-        // persist=true 时服务端还会改写配置里那条 filter 行的注解.
+        // persist=true 时服务端会先校验配置里这条注解是否还是 unit.spec,
+        // 不是就拒绝 (409), 免得覆盖别处未应用的改动.
+        const persist = persistBox.checked;
+        const body = {
+          dialer: first.name,
+          subtag: first.subtag || '',
+          priority: inputPri.value.trim(),
+          persist: persist
+        };
+        if (persist) body.from = unit.set ? (unit.spec || '') : '';
         const res = await apiJSON(`/api/priorities/${encodeURIComponent(outbound)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            dialer: first.name,
-            subtag: first.subtag || '',
-            priority: inputPri.value.trim(),
-            persist: persistBox.checked
-          })
+          body: JSON.stringify(body)
         });
-        if (res.persist_error) {
-          alert(t('pri.savedRuntimeOnly', {err: res.persist_error}));
-        } else if (res.persisted) {
-          await refreshConfigBaseline();
+        if (res.persisted) {
           const p = res.persisted;
           alert(t('pri.savedPersisted', {
             file: p.file,
@@ -298,7 +274,7 @@
           alert(t('pri.saved'));
         }
       } catch (e) {
-        alert('❌ ' + e.message);
+        alert('❌ ' + t('persist.conflict', {msg: e.message}));
       } finally {
         btn.disabled = false;
         btn.textContent = original;
@@ -423,7 +399,6 @@
       const main = document.getElementById('main');
       try {
         render(await apiJSON('/api/priorities'));
-        try { configBaseline = await configSnapshot(); } catch (_) { configBaseline = null; }
       } catch (err) {
         main.innerHTML = `<div class="error">${t('pri.loadFailed', {msg: err.message})}</div>`;
       }

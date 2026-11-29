@@ -3,6 +3,7 @@
 package controlapi
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +41,7 @@ func TestPatchRedirectPreservesLayout(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		got, err := PatchRedirect(tc.in, "fb", "us")
+		got, err := PatchRedirect(tc.in, "fb", "us", nil)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -54,7 +55,7 @@ func TestPatchRedirectPreservesLayout(t *testing.T) {
 // touched, even when other groups look identical.
 func TestPatchRedirectLeavesOtherGroupsAlone(t *testing.T) {
 	in := "group {\n  fb {\n    redirect: mix\n  }\n  ai {\n    redirect: mix\n  }\n}\n"
-	got, err := PatchRedirect(in, "ai", "sg")
+	got, err := PatchRedirect(in, "ai", "sg", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +69,7 @@ func TestPatchRedirectLeavesOtherGroupsAlone(t *testing.T) {
 // not mistake them for block structure.
 func TestPatchRedirectSkipsBracesInCommentsAndQuotes(t *testing.T) {
 	in := "group {\n  # a comment with { braces }\n  fb {\n    filter: name(regex:'^a{2}$')\n    redirect: mix\n  }\n}\n"
-	got, err := PatchRedirect(in, "fb", "us")
+	got, err := PatchRedirect(in, "fb", "us", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestPatchPriorityRewritesAnnotation(t *testing.T) {
 		if tc.name == "second filter line" {
 			idx = 1
 		}
-		got, err := PatchPriority(tc.in, "hk", idx, tc.spec)
+		got, err := PatchPriority(tc.in, "hk", idx, tc.spec, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -129,16 +130,16 @@ func TestPatchPriorityRewritesAnnotation(t *testing.T) {
 // TestPatchPriorityRejectsBadInput keeps the API from writing nonsense.
 func TestPatchPriorityRejectsBadInput(t *testing.T) {
 	base := "group {\n  hk {\n    filter: subtag(sub1)\n  }\n}\n"
-	if _, err := PatchPriority(base, "hk", 5, "3"); err == nil {
+	if _, err := PatchPriority(base, "hk", 5, "3", nil); err == nil {
 		t.Fatal("out-of-range filter index must fail")
 	}
-	if _, err := PatchPriority(base, "nope", 0, "3"); err == nil {
+	if _, err := PatchPriority(base, "nope", 0, "3", nil); err == nil {
 		t.Fatal("unknown group must fail")
 	}
-	if _, err := PatchPriority(base, "hk", 0, "3\n}\n"); err == nil {
+	if _, err := PatchPriority(base, "hk", 0, "3\n}\n", nil); err == nil {
 		t.Fatal("newline in spec must fail")
 	}
-	if _, err := PatchRedirect(base, "hk", "a'b"); err == nil {
+	if _, err := PatchRedirect(base, "hk", "a'b", nil); err == nil {
 		t.Fatal("quote in target must fail")
 	}
 }
@@ -176,7 +177,7 @@ func TestPersistRedirectThroughFilesImpl(t *testing.T) {
 		t.Fatalf("group file = %q", name)
 	}
 	if err := f.PatchConfigFile(name, func(text string) (string, error) {
-		return PatchRedirect(text, "fb", "us")
+		return PatchRedirect(text, "fb", "us", nil)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +205,7 @@ func TestPersistPriorityPatchesOwningLine(t *testing.T) {
 
 	f := NewFilesImpl(cfg, log, func([]byte) error { return nil })
 	if err := f.PatchConfigFile("config.d/group.dae", func(text string) (string, error) {
-		return PatchPriority(text, "hk", 0, "3,2(,300ms)")
+		return PatchPriority(text, "hk", 0, "3,2(,300ms)", nil)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +236,7 @@ func TestPatchStaticEntry(t *testing.T) {
 	// Replace: only the entry's fields change.
 	got, err := PatchStaticEntry(base, "nas", StaticEntry{
 		A: []string{"192.168.16.43"}, TTL: 300,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +257,7 @@ func TestPatchStaticEntry(t *testing.T) {
 	}
 
 	// Insert a new entry: siblings and the upstream section stay byte-identical.
-	got, err = PatchStaticEntry(base, "op", StaticEntry{A: []string{"192.168.16.254"}, TTL: 600})
+	got, err = PatchStaticEntry(base, "op", StaticEntry{A: []string{"192.168.16.254"}, TTL: 600}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +273,7 @@ func TestPatchStaticEntry(t *testing.T) {
 
 	// A dns section without a static block gains one.
 	noStatic := "dns {\n  upstream {\n    local: 'udp://127.0.0.1:53'\n  }\n}\n"
-	got, err = PatchStaticEntry(noStatic, "nas", StaticEntry{A: []string{"1.2.3.4"}, TTL: 60})
+	got, err = PatchStaticEntry(noStatic, "nas", StaticEntry{A: []string{"1.2.3.4"}, TTL: 60}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +282,7 @@ func TestPatchStaticEntry(t *testing.T) {
 	}
 
 	// Clearing records keeps the block (dns.routing may reference it).
-	got, err = PatchStaticEntry(base, "nas", StaticEntry{TTL: 600})
+	got, err = PatchStaticEntry(base, "nas", StaticEntry{TTL: 600}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +291,7 @@ func TestPatchStaticEntry(t *testing.T) {
 	}
 
 	// A config without dns at all is refused.
-	if _, err := PatchStaticEntry("global {\n}\n", "nas", StaticEntry{A: []string{"1.1.1.1"}}); err == nil {
+	if _, err := PatchStaticEntry("global {\n}\n", "nas", StaticEntry{A: []string{"1.1.1.1"}}, nil); err == nil {
 		t.Fatal("missing dns section must fail")
 	}
 }
@@ -301,7 +302,7 @@ func TestPatchStaticEntryMultiValue(t *testing.T) {
 	const base = "dns {\n  static {\n  }\n}\n"
 	got, err := PatchStaticEntry(base, "multi", StaticEntry{
 		A: []string{"1.1.1.1", "2.2.2.2"}, AAAA: []string{"::1"}, TXT: []string{"hello"}, TTL: 30,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,5 +311,68 @@ func TestPatchStaticEntryMultiValue(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %q", want, got)
 		}
+	}
+}
+
+// TestPatchCompareAndSwap pins the precondition every write-back uses: the file
+// must still hold the value the caller expects, otherwise nothing is written.
+func TestPatchCompareAndSwap(t *testing.T) {
+	const cfg = "group {\n  fb {\n    redirect: mix\n  }\n  hk {\n    filter: subtag(x) && name(n) [priority: '1']\n  }\n}\n"
+	str := func(s string) *string { return &s }
+
+	// Match: the patch goes through.
+	if _, err := PatchRedirect(cfg, "fb", "us", str("mix")); err != nil {
+		t.Fatalf("matching from must pass: %v", err)
+	}
+	// Mismatch: refused, and the error says both values.
+	_, err := PatchRedirect(cfg, "fb", "us", str("v4"))
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("want ConflictError, got %v", err)
+	}
+	if conflict.Current != "mix" || conflict.Expected != "v4" {
+		t.Fatalf("conflict = %+v", conflict)
+	}
+	// A group without a redirect line expects "".
+	if _, err := PatchRedirect(cfg, "hk", "us", str("")); err != nil {
+		t.Fatalf("empty from on a group without redirect: %v", err)
+	}
+	if _, err := PatchRedirect(cfg, "hk", "us", str("mix")); err == nil {
+		t.Fatal("expected a conflict when the file has no redirect line")
+	}
+
+	// priority: same rules on the annotation.
+	if _, err := PatchPriority(cfg, "hk", 0, "2", str("1")); err != nil {
+		t.Fatalf("matching priority from must pass: %v", err)
+	}
+	if _, err := PatchPriority(cfg, "hk", 0, "2", str("9")); err == nil {
+		t.Fatal("expected a priority conflict")
+	}
+	if _, err := PatchPriority(cfg, "hk", 0, "2", str("")); err == nil {
+		t.Fatal("expected a conflict when the line carries an annotation")
+	}
+
+	// static: compare the entry the caller saw.
+	staticCfg := "dns {\n  static {\n    nas {\n      a: '1.1.1.1'\n      ttl: 60\n    }\n  }\n}\n"
+	seen := StaticEntry{A: []string{"1.1.1.1"}, TTL: 60}
+	if _, err := PatchStaticEntry(staticCfg, "nas", StaticEntry{A: []string{"2.2.2.2"}, TTL: 60}, &seen); err != nil {
+		t.Fatalf("matching static from must pass: %v", err)
+	}
+	stale := StaticEntry{A: []string{"9.9.9.9"}, TTL: 60}
+	if _, err := PatchStaticEntry(staticCfg, "nas", StaticEntry{A: []string{"2.2.2.2"}, TTL: 60}, &stale); err == nil {
+		t.Fatal("expected a static conflict")
+	}
+	// Absent entry: an empty expectation matches, a non-empty one does not.
+	empty := StaticEntry{}
+	if _, err := PatchStaticEntry(staticCfg, "op", StaticEntry{A: []string{"3.3.3.3"}}, &empty); err != nil {
+		t.Fatalf("creating with an empty from must pass: %v", err)
+	}
+	if _, err := PatchStaticEntry(staticCfg, "op", StaticEntry{A: []string{"3.3.3.3"}}, &seen); err == nil {
+		t.Fatal("expected a conflict when creating an entry the caller thought existed")
+	}
+
+	// nil from skips the check entirely (scripts that do not track the value).
+	if _, err := PatchRedirect(cfg, "fb", "us", nil); err != nil {
+		t.Fatalf("nil from must not check: %v", err)
 	}
 }

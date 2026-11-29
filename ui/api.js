@@ -100,24 +100,3 @@ function apiStream(path, handlers) {
     }
   };
 }
-
-// ---- 写回配置前的乐观检查 ----
-// 面板加载时取一份可编辑配置的快照; 点"保存"且勾了"写回配置"时再取一次比对,
-// 不一致说明配置在这期间被别处改过 (dae_conf 页面、SSH 编辑器、dae update),
-// 此时写回会覆盖那些改动, 所以拒绝并让用户刷新重来.
-async function configSnapshot() {
-  const list = await apiJSON('/api/config/files');
-  const names = (list.files || []).map(f => f.name).sort();
-  const parts = [];
-  for (const name of names) {
-    const text = await apiText('/api/config/file?name=' + encodeURIComponent(name));
-    parts.push(name + '\n' + text);
-  }
-  return parts.join('\n---\n');
-}
-
-// baseline 为 null 表示加载时没取到 (极少数情况), 放行以免把人锁死.
-async function configUnchangedSince(baseline) {
-  const now = await configSnapshot();
-  return { same: baseline === null || now === baseline, snapshot: now };
-}

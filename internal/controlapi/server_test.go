@@ -269,11 +269,11 @@ func TestRedirects(t *testing.T) {
 		t.Fatalf("target outbound must carry its redirect: %v", entries[0])
 	}
 
-	rec = do(t, s, "PUT", "/api/redirects/proxy", "k", `{"target":"us"}`)
+	rec = do(t, s, "PUT", "/api/redirects/proxy", "k", `{"to":"us"}`)
 	if rec.Code != 200 || plane.redirects["proxy"] != "us" {
 		t.Fatalf("put: %d %v", rec.Code, plane.redirects)
 	}
-	rec = do(t, s, "PUT", "/api/redirects/nope", "k", `{"target":"us"}`)
+	rec = do(t, s, "PUT", "/api/redirects/nope", "k", `{"to":"us"}`)
 	if rec.Code != 400 {
 		t.Fatalf("unknown outbound: %d, want 400", rec.Code)
 	}
@@ -1217,7 +1217,8 @@ func TestRedirectPersistWritesGroupLine(t *testing.T) {
 	_ = os.WriteFile(log, nil, 0640)
 
 	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, func([]byte) error { return nil }))
-	rec := do(t, s, "PUT", "/api/redirects/fb", "k", `{"target":"us","persist":true}`)
+	// from pins the value the panel saw, so an edit made elsewhere is refused.
+	rec := do(t, s, "PUT", "/api/redirects/fb", "k", `{"from":"mix","to":"us","persist":true}`)
 	if rec.Code != 200 {
 		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1516,5 +1517,45 @@ func readStreamMessage(t *testing.T, dec *json.Decoder, timeout time.Duration) m
 	case <-time.After(timeout):
 		t.Fatalf("timeout waiting for a stream message")
 		return nil
+	}
+}
+
+// TestPersistConflictRejectsWithoutWriting pins the behaviour the panels rely on:
+// a stale `from` produces 409, and neither the file nor the runtime is touched.
+func TestPersistConflictRejectsWithoutWriting(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	orig := "group {\n  fb {\n    redirect: mix\n  }\n}\nglobal {\n  log_level: info\n}\n"
+	_ = os.WriteFile(cfg, []byte(orig), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+
+	s, plane, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, func([]byte) error { return nil }))
+	rec := do(t, s, "PUT", "/api/redirects/fb", "k", `{"from":"v4","to":"us","persist":true}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 (body %s)", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body["error"] != "config_conflict" || body["current"] != "mix" || body["expected"] != "v4" {
+		t.Fatalf("conflict body = %v", body)
+	}
+	if got, _ := os.ReadFile(cfg); string(got) != orig {
+		t.Fatalf("file changed on conflict: %q", got)
+	}
+	if plane.redirects["fb"] != "" {
+		t.Fatalf("runtime changed on conflict: %v", plane.redirects)
+	}
+
+	// The matching precondition goes through and updates both sides.
+	rec = do(t, s, "PUT", "/api/redirects/fb", "k", `{"from":"mix","to":"us","persist":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("matching from: %d %s", rec.Code, rec.Body.String())
+	}
+	if got, _ := os.ReadFile(cfg); !strings.Contains(string(got), "redirect: us") {
+		t.Fatalf("file not written: %q", got)
+	}
+	if plane.redirects["fb"] != "us" {
+		t.Fatalf("runtime not updated: %v", plane.redirects)
 	}
 }

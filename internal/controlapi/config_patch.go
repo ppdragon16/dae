@@ -4,6 +4,7 @@ package controlapi
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -297,6 +298,36 @@ func quoteLike(old, newVal string) string {
 	return newVal
 }
 
+// ConflictError reports that the value in the file is not what the caller
+// expected: somebody edited the config after the panel read it. Handlers map it to
+// 409 so the panel can tell the user to reload instead of silently overwriting.
+type ConflictError struct {
+	Area     string
+	Current  string
+	Expected string
+}
+
+func (e *ConflictError) Error() string {
+	return fmt.Sprintf("%s conflict: config says %q, request expected %q", e.Area, e.Current, e.Expected)
+}
+
+// derefExpect renders the expected value for error messages.
+func derefExpect(expect *string) string {
+	if expect == nil {
+		return ""
+	}
+	return *expect
+}
+
+// expectOK reports whether a compare-and-swap precondition holds. A nil expect
+// means "do not check" (scripts that do not track the old value).
+func expectOK(expect *string, current string) error {
+	if expect == nil || *expect == current {
+		return nil
+	}
+	return &ConflictError{Area: "config", Current: current, Expected: *expect}
+}
+
 // RedirectTarget reads (without editing) the raw `redirect:` value of a group,
 // or "" when the group has none.
 func RedirectTarget(text, group string) (string, error) {
@@ -315,7 +346,7 @@ func RedirectTarget(text, group string) (string, error) {
 
 // PatchRedirect rewrites (or inserts) the `redirect:` value of a group,
 // preserving everything else in the file byte for byte.
-func PatchRedirect(text, group, target string) (string, error) {
+func PatchRedirect(text, group, target string, expect *string) (string, error) {
 	if strings.ContainsAny(target, "\n\r'\"#{}") {
 		return "", syntaxErrorf("invalid redirect target %q", target)
 	}
@@ -330,8 +361,14 @@ func PatchRedirect(text, group, target string) (string, error) {
 			continue
 		}
 		old := body[p.valStart:p.valEnd]
+		if err := expectOK(expect, bareValue(old)); err != nil {
+			return "", &ConflictError{Area: "redirect", Current: bareValue(old), Expected: derefExpect(expect)}
+		}
 		patched := body[:p.valStart] + quoteLike(old, target) + body[p.valEnd:]
 		return text[:start] + patched + text[end:], nil
+	}
+	if err := expectOK(expect, ""); err != nil {
+		return "", &ConflictError{Area: "redirect", Current: "", Expected: derefExpect(expect)}
 	}
 	// No redirect param yet: insert one as the first line of the block, using
 	// the indentation of the block's existing content.
@@ -399,7 +436,7 @@ func annotationSpans(val string) [][2]int {
 
 // PatchPriority rewrites the `[priority: ...]` annotation of the lineIndex-th
 // `filter:` line of a group, appending the annotation when the line has none.
-func PatchPriority(text, group string, lineIndex int, spec string) (string, error) {
+func PatchPriority(text, group string, lineIndex int, spec string, expect *string) (string, error) {
 	if strings.ContainsAny(spec, "\n\r'\"#{}[]") {
 		return "", syntaxErrorf("invalid priority spec %q", spec)
 	}
@@ -461,6 +498,9 @@ func PatchPriority(text, group string, lineIndex int, spec string) (string, erro
 				}
 			}
 			old := inner[vStart:vEnd]
+			if err := expectOK(expect, bareValue(old)); err != nil {
+				return "", &ConflictError{Area: "priority", Current: bareValue(old), Expected: derefExpect(expect)}
+			}
 			newInner := inner[:vStart] + quoteLike(old, spec) + inner[vEnd:]
 			newVal := val[:span[0]] + newInner + val[span[1]:]
 			patched := body[:f.valStart] + newVal + body[f.valEnd:]
@@ -468,6 +508,9 @@ func PatchPriority(text, group string, lineIndex int, spec string) (string, erro
 		}
 	}
 
+	if err := expectOK(expect, ""); err != nil {
+		return "", &ConflictError{Area: "priority", Current: "", Expected: derefExpect(expect)}
+	}
 	// No priority annotation: append one at the end of the filter value.
 	spans := annotationSpans(val)
 	insertAt := len(val)
@@ -551,7 +594,7 @@ func indentOf(body, fallback string) string {
 // section: it replaces the entry's fields when it exists and inserts a whole
 // block when it does not, leaving every other byte of the file alone. Creating
 // the `static { }` block itself is supported when the dns section has none.
-func PatchStaticEntry(text, name string, entry StaticEntry) (string, error) {
+func PatchStaticEntry(text, name string, entry StaticEntry, expect *StaticEntry) (string, error) {
 	if name == "" || strings.ContainsAny(name, " \t\n\r{}#\"'") {
 		return "", syntaxErrorf("invalid static entry name %q", name)
 	}
@@ -581,6 +624,14 @@ func PatchStaticEntry(text, name string, entry StaticEntry) (string, error) {
 
 	entryStart, entryEnd, err := findChildBlock(staticBody, name)
 	if err == nil {
+		cur := parseStaticEntry(staticBody[entryStart:entryEnd])
+		if expect != nil && !sameStaticEntry(cur, *expect) {
+			return "", &ConflictError{
+				Area:     "static",
+				Current:  staticEntrySignature(cur),
+				Expected: staticEntrySignature(*expect),
+			}
+		}
 		// Replace the entry's fields in place, keeping its braces and position.
 		fieldIndent := indentOf(staticBody[entryStart:entryEnd], entryIndent+"  ")
 		body := "\n" + staticEntryLines(entry, fieldIndent) + entryIndent
@@ -588,6 +639,13 @@ func PatchStaticEntry(text, name string, entry StaticEntry) (string, error) {
 		return text[:dnsStart] + dnsBody[:staticStart] + patched + dnsBody[staticEnd:] + text[dnsEnd:], nil
 	}
 
+	if expect != nil && !sameStaticEntry(StaticEntry{}, *expect) {
+		return "", &ConflictError{
+			Area:     "static",
+			Current:  "(absent)",
+			Expected: staticEntrySignature(*expect),
+		}
+	}
 	// Append a new entry block at the end of the static body: keep the trailing
 	// whitespace (it is the closing brace's indentation) and add exactly one line.
 	fieldIndent := entryIndent + "  "
@@ -597,4 +655,55 @@ func PatchStaticEntry(text, name string, entry StaticEntry) (string, error) {
 	insertAt := len(strings.TrimRight(staticBody, " \t\r\n"))
 	patched := staticBody[:insertAt] + "\n" + block + staticBody[insertAt:]
 	return text[:dnsStart] + dnsBody[:staticStart] + patched + dnsBody[staticEnd:] + text[dnsEnd:], nil
+}
+
+// parseStaticEntry reads the fields of one `static { name { ... } }` block, so a
+// compare-and-swap can check what the file currently says.
+func parseStaticEntry(block string) StaticEntry {
+	var out StaticEntry
+	for _, p := range bodyParams(block) {
+		val := bareValue(block[p.valStart:p.valEnd])
+		switch p.key {
+		case "a":
+			out.A = splitCSV(val)
+		case "aaaa":
+			out.AAAA = splitCSV(val)
+		case "txt":
+			out.TXT = splitCSV(val)
+		case "ttl":
+			if n, err := strconv.ParseUint(val, 10, 32); err == nil {
+				out.TTL = uint32(n)
+			}
+		}
+	}
+	return out
+}
+
+// splitCSV mirrors how the config parser reads a []string field: one comma
+// separated value, split without trimming.
+func splitCSV(v string) []string {
+	if v == "" {
+		return nil
+	}
+	return strings.Split(v, ",")
+}
+
+// sameStaticEntry compares two entries order-insensitively (the parser keeps the
+// order the file lists, which is not meaningful for the panel).
+func sameStaticEntry(a, b StaticEntry) bool {
+	return staticEntrySignature(a) == staticEntrySignature(b)
+}
+
+// staticEntrySignature is the canonical, comparable rendering used in messages.
+func staticEntrySignature(e StaticEntry) string {
+	sorted := func(in []string) string {
+		if len(in) == 0 {
+			return ""
+		}
+		cp := append([]string(nil), in...)
+		sort.Strings(cp)
+		return strings.Join(cp, ",")
+	}
+	return fmt.Sprintf("a=%s aaaa=%s txt=%s ttl=%d",
+		sorted(e.A), sorted(e.AAAA), sorted(e.TXT), e.TTL)
 }

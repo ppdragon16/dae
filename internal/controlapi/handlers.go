@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -122,7 +123,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 // ---- config & lifecycle ----
 
 // persistStaticEntry writes one entry into dns.static of the config file.
-func (s *Server) persistStaticEntry(name string, entry StaticEntry) (*PersistResult, error) {
+func (s *Server) persistStaticEntry(name string, entry StaticEntry, expect *StaticEntry) (*PersistResult, error) {
 	if s.files == nil {
 		return nil, fmt.Errorf("config files are not available")
 	}
@@ -131,7 +132,7 @@ func (s *Server) persistStaticEntry(name string, entry StaticEntry) (*PersistRes
 		return nil, err
 	}
 	if err := s.files.PatchConfigFile(fileName, func(text string) (string, error) {
-		return PatchStaticEntry(text, name, entry)
+		return PatchStaticEntry(text, name, entry, expect)
 	}); err != nil {
 		return nil, err
 	}
@@ -149,7 +150,7 @@ type PersistResult struct {
 // persistRedirect rewrites the group's `redirect:` value in its config file.
 // The file is located among the editable ones (entry + include fragments) and
 // validated as a whole before it is replaced.
-func (s *Server) persistRedirect(outbound, target string) (*PersistResult, error) {
+func (s *Server) persistRedirect(outbound, target string, expect *string) (*PersistResult, error) {
 	if s.files == nil {
 		return nil, fmt.Errorf("config files are not available")
 	}
@@ -158,7 +159,7 @@ func (s *Server) persistRedirect(outbound, target string) (*PersistResult, error
 		return nil, err
 	}
 	err = s.files.PatchConfigFile(name, func(text string) (string, error) {
-		return PatchRedirect(text, outbound, target)
+		return PatchRedirect(text, outbound, target, expect)
 	})
 	if err != nil {
 		return nil, err
@@ -169,7 +170,7 @@ func (s *Server) persistRedirect(outbound, target string) (*PersistResult, error
 // persistPriority rewrites the [priority: ...] annotation of the filter line
 // that owns the dialer. One line can cover several dialers; the result reports
 // how many, so the panel can say so.
-func (s *Server) persistPriority(outbound, dialerName, subtag, spec string) (*PersistResult, error) {
+func (s *Server) persistPriority(outbound, dialerName, subtag, spec string, expect *string) (*PersistResult, error) {
 	if s.files == nil {
 		return nil, fmt.Errorf("config files are not available")
 	}
@@ -185,11 +186,28 @@ func (s *Server) persistPriority(outbound, dialerName, subtag, spec string) (*Pe
 		return nil, fmt.Errorf("config now has %d filter lines for %q; refusing to patch line %d (reload and retry)", n, outbound, lineIndex)
 	}
 	if err := s.files.PatchConfigFile(name, func(text string) (string, error) {
-		return PatchPriority(text, outbound, lineIndex, spec)
+		return PatchPriority(text, outbound, lineIndex, spec, expect)
 	}); err != nil {
 		return nil, err
 	}
 	return &PersistResult{File: name, Line: lineIndex, DialersOnLine: onLine}, nil
+}
+
+// writePersistErr maps a write-back failure onto a response: a compare-and-swap
+// conflict is 409 (the caller's view is stale), anything else is a plain error.
+func writePersistErr(w http.ResponseWriter, err error) {
+	var conflict *ConflictError
+	if errors.As(err, &conflict) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":    "config_conflict",
+			"message":  conflict.Error(),
+			"area":     conflict.Area,
+			"current":  conflict.Current,
+			"expected": conflict.Expected,
+		})
+		return
+	}
+	writeErr(w, http.StatusBadRequest, "persist_failed", err.Error())
 }
 
 // handleConfigFiles lists the entry config and the split-config fragments the
@@ -313,7 +331,13 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Target string `json:"target"` // "" clears the redirect
+		// To is the new target; "" clears the redirect.
+		To string `json:"to"`
+		// From is the value the caller believes the config file holds. The write
+		// back is refused when the file says something else, so an edit made
+		// elsewhere (and not applied yet) is never silently overwritten. Omit it
+		// to skip the check.
+		From *string `json:"from"`
 		// Persist also rewrites the group's `redirect:` line in its config file,
 		// so `dae update sub` cannot resurrect the old target.
 		Persist bool `json:"persist"`
@@ -322,20 +346,24 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 		errAdapter(http.StatusBadRequest)(w, err)
 		return
 	}
-	if err := s.plane.SetRedirect(outbound, body.Target); err != nil {
+
+	// Persist first: a conflict must leave both the file and the runtime alone.
+	var persisted *PersistResult
+	if body.Persist {
+		var err error
+		persisted, err = s.persistRedirect(outbound, body.To, body.From)
+		if err != nil {
+			writePersistErr(w, err)
+			return
+		}
+	}
+	if err := s.plane.SetRedirect(outbound, body.To); err != nil {
 		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 		return
 	}
-	resp := map[string]any{"status": "ok", "target": body.Target}
-	if body.Persist {
-		persisted, err := s.persistRedirect(outbound, body.Target)
-		if err != nil {
-			// The runtime change already happened; report the persistence failure
-			// instead of pretending nothing changed.
-			resp["persist_error"] = err.Error()
-		} else {
-			resp["persisted"] = persisted
-		}
+	resp := map[string]any{"status": "ok", "to": body.To}
+	if persisted != nil {
+		resp["persisted"] = persisted
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -352,6 +380,9 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 		Dialer   string `json:"dialer"`   // substring match, as the text API
 		Subtag   string `json:"subtag"`   // exact match, as the text API
 		Priority string `json:"priority"` // config syntax: "5" or "0,2(,300ms)"
+		// From is the priority spec the caller believes the config file holds
+		// ("" = the line carries no annotation). Omit to skip the check.
+		From *string `json:"from"`
 		// Persist also rewrites the [priority: ...] annotation of the config
 		// filter line that owns this dialer, so `dae update sub` keeps the edit.
 		Persist bool `json:"persist"`
@@ -364,19 +395,25 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad_request", "dialer and subtag cannot be both empty")
 		return
 	}
+
+	// Persist first: a conflict must leave both the file and the runtime alone.
+	var persisted *PersistResult
+	if body.Persist {
+		var err error
+		persisted, err = s.persistPriority(outbound, body.Dialer, body.Subtag, body.Priority, body.From)
+		if err != nil {
+			writePersistErr(w, err)
+			return
+		}
+	}
 	n, err := s.plane.SetPriority(outbound, body.Dialer, body.Subtag, body.Priority)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "set_failed", err.Error())
 		return
 	}
 	resp := map[string]any{"status": "ok", "matched": n}
-	if body.Persist {
-		persisted, err := s.persistPriority(outbound, body.Dialer, body.Subtag, body.Priority)
-		if err != nil {
-			resp["persist_error"] = err.Error()
-		} else {
-			resp["persisted"] = persisted
-		}
+	if persisted != nil {
+		resp["persisted"] = persisted
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -572,6 +609,9 @@ func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	var body struct {
 		StaticEntry
+		// From is the entry the caller believes the config file holds (all-empty
+		// for "not declared"). Omit to skip the check.
+		From *StaticEntry `json:"from"`
 		// Persist writes the entry into dns.static of the config file. It is the
 		// only way to create a new entry: the runtime table is built at parse
 		// time, so a name the config does not know cannot be registered without
@@ -597,27 +637,33 @@ func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("static entry %q does not exist; declare it in the config (persist=true writes it and reloads dns)", name))
 		return
 	}
+
+	// Persist first: a conflict must leave both the file and the runtime alone.
+	var persisted *PersistResult
+	if body.Persist {
+		var err error
+		persisted, err = s.persistStaticEntry(name, entry, body.From)
+		if err != nil {
+			writePersistErr(w, err)
+			return
+		}
+	}
+
+	resp := map[string]any{"status": "ok", "created": !exists}
 	if exists {
 		if err := s.plane.PutStaticEntry(name, entry); err != nil {
 			writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 			return
 		}
 	}
-
-	resp := map[string]any{"status": "ok", "created": !exists}
-	if body.Persist {
-		persisted, err := s.persistStaticEntry(name, entry)
-		if err != nil {
-			resp["persist_error"] = err.Error()
-		} else {
-			resp["persisted"] = persisted
-			// A new entry only becomes usable after the dns section is re-applied.
-			if !exists && s.ops != nil {
-				if err := s.ops.UpdateDns(r.Context()); err != nil {
-					resp["dns_update_error"] = err.Error()
-				} else {
-					resp["dns_updated"] = true
-				}
+	if persisted != nil {
+		resp["persisted"] = persisted
+		// A new entry only becomes usable after the dns section is re-applied.
+		if !exists && s.ops != nil {
+			if err := s.ops.UpdateDns(r.Context()); err != nil {
+				resp["dns_update_error"] = err.Error()
+			} else {
+				resp["dns_updated"] = true
 			}
 		}
 	}
@@ -633,18 +679,35 @@ func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
 	if cur, ok := s.plane.StaticEntry(name); ok {
 		ttl = cur.TTL
 	}
+	persist := r.URL.Query().Get("persist") == "true"
+	// ?from= carries the records the caller expects (JSON, same shape as the
+	// payload); DELETE has no body, so the precondition travels in the query.
+	var expect *StaticEntry
+	if raw := r.URL.Query().Get("from"); raw != "" {
+		var from StaticEntry
+		if err := json.Unmarshal([]byte(raw), &from); err != nil {
+			writeErr(w, http.StatusBadRequest, "bad_request", "invalid from: "+err.Error())
+			return
+		}
+		expect = &from
+	}
+
+	var persisted *PersistResult
+	if persist {
+		var err error
+		persisted, err = s.persistStaticEntry(name, StaticEntry{TTL: ttl}, expect)
+		if err != nil {
+			writePersistErr(w, err)
+			return
+		}
+	}
 	if err := s.plane.PutStaticEntry(name, StaticEntry{}); err != nil {
 		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 		return
 	}
 	resp := map[string]any{"status": "cleared"}
-	if r.URL.Query().Get("persist") == "true" {
-		persisted, err := s.persistStaticEntry(name, StaticEntry{TTL: ttl})
-		if err != nil {
-			resp["persist_error"] = err.Error()
-		} else {
-			resp["persisted"] = persisted
-		}
+	if persisted != nil {
+		resp["persisted"] = persisted
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

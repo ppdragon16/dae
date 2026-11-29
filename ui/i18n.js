@@ -201,12 +201,10 @@
     // ---- 优先级页 ----
     'pri.saved': '✅ 已保存',
     'pri.savedPersisted': '✅ 已保存，并写回配置文件 {file}（该行覆盖 {n} 个 dialer）',
-    'pri.savedRuntimeOnly': '⚠️ 运行时已更新，但写回配置失败: {err}',
     'pri.persist': '写回配置',
     'pri.specHint': '配置格式，如 0 或 0,2(,300ms)',
     'pri.unsetPlaceholder': '未设置（默认 0）',
-    'persist.stale': '配置文件在面板打开后已被修改，已取消写回（只改运行时请取消勾选“写回配置”）。刷新页面可重新载入最新配置。',
-    'persist.unavailable': '无法读取配置快照，已取消写回（{err}）。只改运行时请取消勾选“写回配置”。',
+    'persist.conflict': '写回被拒绝：{msg}',
     'pri.currentTitle': '当前生效优先级（按条件规则与延迟解算）',
     'pri.save': '保存',
     'pri.noGroup': '没有可编辑的出口组',
@@ -215,7 +213,6 @@
     // ---- 重定向页 ----
     'redir.saved': '✅ 已保存',
     'redir.savedPersisted': '✅ 已保存，并写回配置文件 {file}',
-    'redir.savedRuntimeOnly': '⚠️ 运行时已更新，但写回配置失败: {err}',
     'redir.empty': '当前没有任何 outbound 重定向',
     'redir.save': '保存',
 
@@ -229,7 +226,6 @@
     'static.created': '✅ 已新增 {name} 并写回 {file}，dns 已重新加载',
     'static.createdNoDns': '⚠️ 已写回 {file}，但 dns 重载失败: {err}',
     'static.savedPersisted': '✅ 已保存 {name} 并写回 {file}',
-    'static.savedRuntimeOnly': '⚠️ 运行时已更新，但写回配置失败: {err}',
     'static.clear': '清空记录',
     'static.saved': '✅ 已保存 {name}',
     'static.cleared': '已清空 {name} 的记录（条目保留）',
@@ -415,12 +411,10 @@
 
     'pri.saved': '✅ Saved',
     'pri.savedPersisted': '✅ Saved and written back to {file} (that line covers {n} dialers)',
-    'pri.savedRuntimeOnly': '⚠️ Applied at runtime, but writing the config failed: {err}',
     'pri.persist': 'write config',
     'pri.specHint': 'Config syntax, e.g. 0 or 0,2(,300ms)',
     'pri.unsetPlaceholder': 'not set (default 0)',
-    'persist.stale': 'The config changed since this panel was opened, so write-back was cancelled (uncheck "write config" to change only the runtime). Reload the page to pick up the new config.',
-    'persist.unavailable': 'Could not read the config snapshot, so write-back was cancelled ({err}). Uncheck "write config" to change only the runtime.',
+    'persist.conflict': 'Write-back refused: {msg}',
     'pri.currentTitle': 'Effective priority after conditional rules and latency',
     'pri.save': 'Save',
     'pri.noGroup': 'No editable outbound groups',
@@ -428,7 +422,6 @@
 
     'redir.saved': '✅ Saved',
     'redir.savedPersisted': '✅ Saved and written back to {file}',
-    'redir.savedRuntimeOnly': '⚠️ Applied at runtime, but writing the config failed: {err}',
     'redir.empty': 'No outbound redirects configured',
     'redir.save': 'Save',
 
@@ -442,7 +435,6 @@
     'static.created': '✅ Added {name} and wrote {file}; dns reloaded',
     'static.createdNoDns': '⚠️ Wrote {file}, but the dns reload failed: {err}',
     'static.savedPersisted': '✅ Saved {name} and wrote {file}',
-    'static.savedRuntimeOnly': '⚠️ Applied at runtime, but writing the config failed: {err}',
     'static.clear': 'Clear records',
     'static.saved': '✅ Saved {name}',
     'static.cleared': 'Cleared the records of {name} (the entry stays)',

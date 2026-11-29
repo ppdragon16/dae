@@ -240,7 +240,6 @@
       try {
         const data = await apiJSON('/api/static');
         render(data || {});
-        try { configBaseline = await configSnapshot(); } catch (_) { configBaseline = null; }
       } catch (err) {
         main().innerHTML = `<div class="error">${t('static.loadFailed', {msg: err.message})}</div>`;
       }
@@ -250,33 +249,10 @@
     const splitList = s => s.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
 
     // 统一的保存动作: 输入框 -> body; persist 决定是否同时写回配置
-    // 写回配置前: 配置必须与面板加载时一致, 否则可能覆盖别处 (dae_conf / SSH /
-    // dae update) 的改动, 直接拒绝并提示刷新.
-    let configBaseline = null;   // 面板加载时的配置快照
 
-    async function persistAllowed() {
-      let res;
-      try {
-        res = await configUnchangedSince(configBaseline);
-      } catch (err) {
-        alert(t('persist.unavailable', {err: err.message}));
-        return false;
-      }
-      if (!res.same) {
-        alert(t('persist.stale'));
-        return false;
-      }
-      configBaseline = res.snapshot;
-      return true;
-    }
-
-    // 写回成功后刷新基线, 免得下一次保存又拿旧快照比对
-    async function refreshConfigBaseline() {
-      try { configBaseline = await configSnapshot(); } catch (_) { configBaseline = null; }
-    }
-
-    async function putEntry(name, fields, persist, btn) {
-      if (persist && !(await persistAllowed())) return;
+    // from = 该条目在配置里的当前记录（面板加载时看到的）; 服务端写回前校验，
+    // 不一致就拒绝，避免覆盖别处未应用的改动。
+    async function putEntry(name, from, fields, persist, btn) {
       const original = btn.textContent;
       btn.disabled = true;
       btn.textContent = '...';
@@ -289,20 +265,17 @@
             aaaa: splitList(fields.aaaa),
             txt: splitList(fields.txt),
             ttl: parseInt(fields.ttl, 10) || 0,
-            persist: persist
+            persist: persist,
+            from: persist ? (from || {}) : undefined
           })
         });
-        if (res.persist_error) {
-          alert(t('static.savedRuntimeOnly', {err: res.persist_error}));
-        } else if (res.created && res.dns_updated) {
-          if (res.persisted) await refreshConfigBaseline();
+        if (res.created && res.dns_updated) {
           alert(t('static.created', {name: name, file: res.persisted.file}));
           load();
         } else if (res.created) {
           alert(t('static.createdNoDns', {name: name, err: res.dns_update_error || ''}));
           load();
         } else if (res.persisted) {
-          await refreshConfigBaseline();
           alert(t('static.savedPersisted', {name: name, file: res.persisted.file}));
         } else {
           alert(t('static.saved', {name: name}));
@@ -315,28 +288,25 @@
       }
     }
 
-    function save(name, aInput, aaaaInput, txtInput, ttlInput, persist, btn) {
-      return putEntry(name, {
+    function save(name, from, aInput, aaaaInput, txtInput, ttlInput, persist, btn) {
+      return putEntry(name, from, {
         a: aInput.value, aaaa: aaaaInput.value, txt: txtInput.value, ttl: ttlInput.value
       }, persist, btn);
     }
 
-    async function clearEntry(name, persist, btn) {
-      if (persist && !(await persistAllowed())) return;
+    async function clearEntry(name, from, persist, btn) {
       if (!confirm(t('static.confirmClear', {name: name}))) return;
       const original = btn.textContent;
       btn.disabled = true;
       btn.textContent = '...';
       try {
         // DELETE 是"清空记录": 条目本身保留 (底层只是把三组记录置空)
-        const res = await apiJSON('/api/static/' + encodeURIComponent(name) +
-          (persist ? '?persist=true' : ''), {method: 'DELETE'});
-        if (res.persist_error) {
-          alert(t('static.savedRuntimeOnly', {err: res.persist_error}));
-        } else {
-          if (persist) await refreshConfigBaseline();
-          alert(t('static.cleared', {name: name}));
+        let url = '/api/static/' + encodeURIComponent(name);
+        if (persist) {
+          url += '?persist=true&from=' + encodeURIComponent(JSON.stringify(from || {}));
         }
+        await apiJSON(url, {method: 'DELETE'});
+        alert(t('static.cleared', {name: name}));
         load();
       } catch (err) {
         alert(t('static.saveFailed', {msg: err.message}));
@@ -400,7 +370,8 @@
         const name = nameInput.value.trim();
         if (!name) { alert(t('static.needName')); nameInput.focus(); return; }
         if (!persistBox.checked) { alert(t('static.needPersist')); return; }
-        putEntry(name, {
+        // 新建条目: 期望"配置里还没有它" = 空记录
+        putEntry(name, {}, {
           a: aInput.value, aaaa: aaaaInput.value, txt: txtInput.value, ttl: ttlInput.value
         }, true, btn).then(() => {
           nameInput.value = ''; aInput.value = ''; aaaaInput.value = '';
@@ -455,7 +426,7 @@
         const clearBtn = document.createElement('button');
         clearBtn.className = 'ghost';
         clearBtn.textContent = t('static.clear');
-        clearBtn.onclick = () => clearEntry(name, persistBox.checked, clearBtn);
+        clearBtn.onclick = () => clearEntry(name, e, persistBox.checked, clearBtn);
         head.appendChild(clearBtn);
 
         card.appendChild(head);
@@ -482,7 +453,8 @@
         const txtInput = field('TXT', (e.txt || []).join(', '));
         const ttlInput = field('TTL', String(e.ttl || 0), 'ttl');
 
-        btn.onclick = () => save(name, aInput, aaaaInput, txtInput, ttlInput, persistBox.checked, btn);
+        // e 是 /api/static 里该条目的记录, 写回时作为 CAS 的期望值
+        btn.onclick = () => save(name, e, aInput, aaaaInput, txtInput, ttlInput, persistBox.checked, btn);
 
         card.appendChild(grid);
         root.appendChild(card);

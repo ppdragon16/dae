@@ -222,52 +222,29 @@
       return { fromMap, toSet };
     }
 
-    // 写回配置前: 配置必须与面板加载时一致, 否则可能覆盖别处 (dae_conf / SSH /
-    // dae update) 的改动, 直接拒绝并提示刷新.
-    let configBaseline = null;   // 面板加载时的配置快照
 
-    async function persistAllowed() {
-      let res;
-      try {
-        res = await configUnchangedSince(configBaseline);
-      } catch (err) {
-        alert(t('persist.unavailable', {err: err.message}));
-        return false;
-      }
-      if (!res.same) {
-        alert(t('persist.stale'));
-        return false;
-      }
-      configBaseline = res.snapshot;
-      return true;
-    }
-
-    // 写回成功后刷新基线, 免得下一次保存又拿旧快照比对
-    async function refreshConfigBaseline() {
-      try { configBaseline = await configSnapshot(); } catch (_) { configBaseline = null; }
-    }
-
-    async function updateRedirect(from, target, persist, btn) {
-      if (persist && !(await persistAllowed())) return;
+    // from = 配置文件里当前的值（面板加载时看到的），to = 新目标。
+    // 服务端会先校验"文件里还是不是 from"，不是就拒绝（409），
+    // 所以我们不会把别处未应用的改动覆盖掉。
+    async function updateRedirect(group, from, to, persist, btn) {
       const original = btn.textContent;
       btn.disabled = true;
       btn.textContent = '...';
       try {
-        const res = await apiJSON(`/api/redirects/${encodeURIComponent(from)}`, {
+        const body = { to: to, persist: persist };
+        if (persist) body.from = from;
+        const res = await apiJSON(`/api/redirects/${encodeURIComponent(group)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target, persist })
+          body: JSON.stringify(body)
         });
-        if (res.persist_error) {
-          alert(t('redir.savedRuntimeOnly', {err: res.persist_error}));
-        } else if (res.persisted) {
-          await refreshConfigBaseline();
+        if (res.persisted) {
           alert(t('redir.savedPersisted', {file: res.persisted.file}));
         } else {
           alert(t('redir.saved'));
         }
       } catch (err) {
-        alert('❌ ' + err.message);
+        alert('❌ ' + t('persist.conflict', {msg: err.message}));
       } finally {
         btn.disabled = false;
         btn.textContent = original;
@@ -326,7 +303,8 @@
 
         const btn = document.createElement('button');
         btn.textContent = t('redir.save');
-        btn.onclick = () => updateRedirect(from, select.value, persistBox.checked, btn);
+        // fromMap[from] 是配置/运行时里当前的目标；写回时作为 CAS 的期望值
+        btn.onclick = () => updateRedirect(from, fromMap[from] || '', select.value, persistBox.checked, btn);
         row.appendChild(btn);
 
         card.appendChild(row);
@@ -346,7 +324,6 @@
       try {
         const entries = await apiJSON('/api/redirects');
         render(entries);
-        try { configBaseline = await configSnapshot(); } catch (_) { configBaseline = null; }
       } catch (err) {
         main.innerHTML = `<div class="error">${t('redir.loadFailed', {msg: err.message})}</div>`;
       }
