@@ -24,16 +24,31 @@ const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
 const gid = {};
 const document = {
   hidden: false,
+  documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
   getElementById: id => (gid[id] = gid[id] || el('div')),
   createElement: el, createElementNS: (_, tag) => el(tag),
-  addEventListener() {}, body: el('body'), querySelectorAll: () => [],
+  addEventListener() {}, body: el('body'),
+  querySelector: () => null, querySelectorAll: () => [],
 };
 const noop = () => {};
-const localStorage = { getItem: () => null, setItem() {} };
-const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage', inline + `
-  return { parseMetrics, parseHistoryBlocks, trafficDeltas, renderPie, fmtBytes, fmtPct, sig: () => pieSignature };`);
-const mod = fn(document, { document, addEventListener() {}, location: {} }, k => k,
-  { apply() {}, withLang: x => x }, async () => '', async () => ({}), () => 0, noop, console, noop, noop, localStorage);
+const store = {};
+const localStorage = { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
+const win = {
+  document, localStorage, location: { pathname: '/ui/index.html', search: '', href: '' },
+  navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+  history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
+};
+win.window = win;
+for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
+  new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+    fs.readFileSync(UI + '/' + f, 'utf8'))(
+    win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
+}
+const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
+  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
+  return { renderPie, sig: () => pieSignature };`);
+const mod = fn(document, win, win.t, win.I18N, async () => '', async () => ({}), () => 0, noop, console,
+  noop, noop, localStorage, win.HIST, win.CHART, win.RANGE);
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -57,7 +72,7 @@ const text = [
   '1090 500 350 1000', '1120 500 350 3000',
 ].join('\n');
 
-const deltas = mod.trafficDeltas(mod.parseHistoryBlocks(text));
+const deltas = win.HIST.groupDeltas(win.HIST.blocks(text), 'dae_traffic_bytes');
 eq('分组数', deltas.size, 2);
 // us|ddo: tcp4 100→500 (+400), tcp6 50→350 (+300) = 700
 eq('us|ddo 增量', deltas.get('us|ddo'), 700);
@@ -65,17 +80,17 @@ eq('us|ddo 增量', deltas.get('us|ddo'), 700);
 eq('mix|evo 增量', deltas.get('mix|evo'), 2000);
 
 // 计数器回绕（dae 重启）: 300 → 40 视为一次重置换, 增量只算正向
-const reset = mod.trafficDeltas(mod.parseHistoryBlocks([
+const reset = win.HIST.groupDeltas(win.HIST.blocks([
   '#schema 1', 'dae_traffic_bytes{outbound="us",subtag="ddo",dialer="d",network="tcp4"}', '#samples',
   '2000 100', '2030 300', '2060 40', '2090 90',
-].join('\n')));
+].join('\n')), 'dae_traffic_bytes');
 eq('重启后不出现负增量', reset.get('us|ddo'), 200 + 50);
 
 // 渲染
 mod.renderPie(deltas);
 const svg = gid['pie'];
 eq('环底色 1 + 扇形 2', svg.children.filter(c => c.tagName === 'circle').length, 3);
-eq('中心是总量', svg.children.filter(c => c.tagName === 'text').pop().textContent, '3 KB');
+eq('中心是总量', svg.children.filter(c => c.tagName === 'text').pop().textContent, '2.64 KiB');
 eq('图例 2 行', gid['pieLegend'].children.length, 2);
 const sigKeys = mod.sig().split(',').map(s => s.split(':')[0]);
 // 签名第一段是窗口名: 1h|mix|evo:2000 -> 去掉前缀窗口
@@ -89,13 +104,14 @@ eq('重复渲染跳过', svg.children.length, before);
 
 // 全 0 时的空态
 mod.renderPie(new Map());
-eq('空态提示', /pie.empty/.test(gid['pieLegend'].innerHTML), true);
+// 空态: 环形图清空, 图例换成"还没有流量" (CHART.pieLegend 建 .empty)
+eq('空态提示', gid['pieLegend'].children[0].textContent, win.t('pie.empty'));
 eq('空态清空环形', gid['pie'].children.length, 0);
 
-// 格式
-eq('fmtBytes TB', mod.fmtBytes(1.9e12), '1.9 TB');
-eq('fmtBytes GB', mod.fmtBytes(879e9), '879 GB');
-eq('fmtPct 6.24', mod.fmtPct(6.24), '6.2%');
+// 格式 (来自 chart.js)
+eq('fmtBytes TB', win.CHART.fmtBytes(1.9e12), '1.90 TB');
+eq('fmtBytes GB', win.CHART.fmtBytes(879e9), '879 GB');
+eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

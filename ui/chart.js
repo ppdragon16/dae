@@ -345,6 +345,45 @@
 
   const pieColor = i => 'var(--chart-' + ((i % 8) + 1) + ')';
 
+  // 饼图图例: 色块 / 名称 / 数值 / 占比 四列。样式由各页面的 .pie-legend 提供,
+  // 这里只建 DOM, 免得每个页面各写一遍同样的行结构。
+  // items: [{name, bytes, color}]; opts: {total, fmt, empty}
+  function pieLegend(container, items, opts) {
+    const o = opts || {};
+    const total = o.total || items.reduce((s, it) => s + it.bytes, 0);
+    const fmt = o.fmt || fmtBytes;
+    container.innerHTML = '';
+    if (!items.length || !total) {
+      const empty = document.createElement('span');
+      empty.className = 'empty';
+      empty.textContent = o.empty || '';
+      container.appendChild(empty);
+      return;
+    }
+    for (const it of items) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const swatch = document.createElement('span');
+      swatch.className = 'swatch';
+      swatch.style.background = it.color;
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = it.name;
+      name.title = it.name;
+      const val = document.createElement('span');
+      val.className = 'val';
+      val.textContent = fmt(it.bytes);
+      const pct = document.createElement('span');
+      pct.className = 'pct';
+      pct.textContent = fmtPct(it.bytes / total * 100);
+      row.appendChild(swatch);
+      row.appendChild(name);
+      row.appendChild(val);
+      row.appendChild(pct);
+      container.appendChild(row);
+    }
+  }
+
   // 可切换图例: items [{name, label?, color, value?, off}]
   // name 是切换用的 key, label 是显示文案 (缺省用 name)。
   // opts: {title, fmt, onToggle(name, nextHidden)}
@@ -416,6 +455,6 @@
     blocks, series, rate, delta, groupedSeries,
     groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey,
   };
-  global.CHART = { line, donut, legend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm };
+  global.CHART = { line, donut, legend, pieLegend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm };
   global.RANGE = RANGE;
 })(window);

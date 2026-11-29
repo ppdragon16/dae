@@ -546,166 +546,40 @@
     const TREND_POLL_MS = 10000;
     // 时间窗口记在 localStorage, 刷新后保持; 后端支持 30m/1h/6h/24h
     // 页面级时间范围: 趋势图 / 出站流量 / DNS 缓存共用同一个窗口
-    const RANGE_WINDOWS = ['10m', '1h', '6h'];
-    let rangeWindow = localStorage.getItem('dae.rangeWindow');
-    if (!RANGE_WINDOWS.includes(rangeWindow)) rangeWindow = '1h';
     let trendTimer = null;
     let trendBusy = false;
 
-    // 把响应切成 [{schema:[标识], rows:[[ts, ...值]]}]
-    function parseHistoryBlocks(text) {
-      const blocks = [];
-      let block = null;
-      let need = 0;
-      for (const line of text.split('\n')) {
-        if (!line) continue;
-        if (line.startsWith('#schema ')) {
-          need = parseInt(line.slice(8), 10) || 0;
-          block = { schema: [], rows: [] };
-          blocks.push(block);
-          continue;
-        }
-        if (line === '#samples') continue;
-        if (!block) continue;
-        if (block.schema.length < need) { block.schema.push(line); continue; }
-        const f = line.split(' ');
-        const ts = parseInt(f[0], 10);
-        if (!Number.isFinite(ts)) continue;
-        const row = [ts];
-        for (let i = 1; i < f.length; i++) row.push(parseInt(f[i], 10));
-        block.rows.push(row);
-      }
-      return blocks;
-    }
-
-    // 按时间戳聚合: rss / conn(求和) / up / down
-    function aggregateHistory(blocks) {
+    // metrics history -> 按时间戳对齐的行 {t, rss, conn, up, down}。
+    // 解析、按标签聚合、差分都来自 chart.js 的 HIST, 这里只负责"多条序列按
+    // 时间戳合并成一行", 供三张迷你图共用。
+    function rowsFromHistory(blocks) {
       const byTs = new Map();
-      for (const b of blocks) {
-        const names = b.schema.map(id => id.split('{')[0]);
-        for (const row of b.rows) {
-          const ts = row[0];
-          let acc = byTs.get(ts);
-          if (!acc) byTs.set(ts, acc = { t: ts, rss: null, conn: null, up: null, down: null, dns: null });
-          for (let i = 0; i < names.length; i++) {
-            const v = row[i + 1];
-            if (!Number.isFinite(v)) continue;
-            switch (names[i]) {
-              // rss 为 0 表示该 series 当时还不存在（内存采样器还没发布），不是真值
-              case 'dae_rss_kb': if (v > 0) acc.rss = v; break;
-              case 'dae_active_connections': acc.conn = (acc.conn ?? 0) + v; break;
-              case 'dae_traffic_up_bytes': acc.up = v; break;
-              case 'dae_traffic_down_bytes': acc.down = v; break;
-              case 'dae_dns_cache_size': acc.dns = v; break;
-            }
-          }
+      const put = (points, key, opts) => {
+        const o = opts || {};
+        for (const p of points) {
+          if (o.positive && !(p.v > 0)) continue;
+          let row = byTs.get(p.t);
+          if (!row) byTs.set(p.t, row = { t: p.t, rss: null, conn: null, up: null, down: null });
+          row[key] = o.sum ? (row[key] || 0) + p.v : p.v;
         }
-      }
+      };
+      // rss 为 0 表示该 series 当时还不存在, 不是真值
+      put(HIST.series(blocks, 'dae_rss_kb'), 'rss', { positive: true });
+      put(HIST.series(blocks, 'dae_active_connections', { sum: true }), 'conn');
+      put(HIST.series(blocks, 'dae_traffic_up_bytes', { sum: true }), 'up');
+      put(HIST.series(blocks, 'dae_traffic_down_bytes', { sum: true }), 'down');
       return [...byTs.values()].sort((a, b) => a.t - b.t);
     }
 
-    // 累计值 -> 速率（相邻点差分 / 实际间隔）
-    function rateSeries(rows, key) {
-      const out = [];
-      for (let i = 1; i < rows.length; i++) {
-        const a = rows[i - 1], b = rows[i];
-        if (a[key] == null || b[key] == null) continue;
-        const dt = b.t - a.t;
-        if (dt <= 0) continue;
-        out.push({ t: b.t, v: Math.max(0, (b[key] - a[key]) / dt) });
-      }
-      return out;
+    // 一组行里某个键 -> 速率序列
+    function rowRate(rows, key) {
+      const points = rows.map(r => ({ t: r.t, v: r[key] })).filter(p => p.v != null);
+      return HIST.rate(points);
     }
 
-    const TREND_H = 120; // 与 CSS 中 .trend svg 的高度一致
-
-    function svgEl(name, attrs) {
-      const e = document.createElementNS('http://www.w3.org/2000/svg', name);
-      for (const k in attrs) e.setAttribute(k, attrs[k]);
-      return e;
-    }
-    function hhmm(unixSec) {
-      const d = new Date(unixSec * 1000);
-      return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-    }
+    // 内存的纵轴刻度: KB -> "45 MB"
     function fmtMemKb(kb) {
       return kb >= 1024 ? (kb / 1024).toFixed(0) + ' MB' : Math.round(kb) + ' KB';
-    }
-    function fmtRate(bps) { return fmtShort(Math.round(bps)) + '/s'; }
-    const fmtCount = v => String(Math.round(v));
-
-    // 带纵横坐标的折线图。series: [{points:[{t,v}], color}]
-    // zeroBased=false 时纵轴围绕数据范围（内存这类远离 0 的指标），刻度写真实值。
-    function drawChart(svg, series, fmtY, zeroBased, height) {
-      const h = height || TREND_H;
-      const width = Math.max(200, Math.round(svg.clientWidth || (svg.parentElement && svg.parentElement.clientWidth) || 320));
-      svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h);
-      svg.innerHTML = '';
-
-      const points = series.flatMap(s => s.points).filter(p => p.v != null);
-      if (points.length < 2) return false;
-
-      const t0 = Math.min(...points.map(p => p.t));
-      const t1 = Math.max(...points.map(p => p.t));
-      let vMin = Math.min(...points.map(p => p.v));
-      let vMax = Math.max(...points.map(p => p.v));
-      if (vMax === vMin) vMax = vMin + Math.abs(vMin || 1) * 0.1;
-      const span = vMax - vMin;
-      if (zeroBased) vMin = Math.min(0, vMin);
-      vMax += span * 0.12;
-      if (!zeroBased) vMin -= span * 0.12;
-
-      const padL = 2, padR = 46, padT = 6, padB = 14;
-      const plotW = width - padL - padR;
-      const plotH = h - padT - padB;
-      const x = t => padL + ((t - t0) / Math.max(1, t1 - t0)) * plotW;
-      const y = v => padT + plotH - ((v - vMin) / Math.max(1e-9, vMax - vMin)) * plotH;
-
-      // 3 条水平网格 + 右侧刻度值
-      for (let i = 0; i <= 2; i++) {
-        const v = vMin + (vMax - vMin) * (i / 2);
-        const gy = y(v);
-        svg.appendChild(svgEl('line', {
-          x1: padL, x2: padL + plotW, y1: gy, y2: gy,
-          stroke: 'var(--divider-color)', 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke',
-        }));
-        const label = svgEl('text', {
-          x: width - 2, y: gy + 3, 'text-anchor': 'end', 'font-size': 9,
-        });
-        label.style.fill = 'var(--grey)';
-        label.textContent = fmtY(v);
-        svg.appendChild(label);
-      }
-
-      // 底部时间轴: 起 / 中 / 止 三个刻度
-      [t0, Math.round((t0 + t1) / 2), t1].forEach((t, i) => {
-        const label = svgEl('text', {
-          x: x(t), y: h - 3,
-          'text-anchor': i === 0 ? 'start' : (i === 2 ? 'end' : 'middle'),
-          'font-size': 9,
-        });
-        label.style.fill = 'var(--muted)';
-        label.textContent = hhmm(t);
-        svg.appendChild(label);
-      });
-
-      // 数据线（两系列时共用同一纵轴）
-      for (const s of series) {
-        const pts = s.points.filter(p => p.v != null);
-        if (pts.length < 2) continue;
-        const line = pts.map((p, i) => (i ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1)).join(' ');
-        svg.appendChild(svgEl('path', {
-          d: line + ' L' + x(pts[pts.length - 1].t).toFixed(1) + ' ' + (padT + plotH) +
-             ' L' + x(pts[0].t).toFixed(1) + ' ' + (padT + plotH) + ' Z',
-          fill: s.color, 'fill-opacity': 0.12,
-        }));
-        svg.appendChild(svgEl('path', {
-          d: line, fill: 'none', stroke: s.color, 'stroke-width': 1.5, 'vector-effect': 'non-scaling-stroke',
-        }));
-        const last = pts[pts.length - 1];
-        svg.appendChild(svgEl('circle', { cx: x(last.t), cy: y(last.v), r: 2, fill: s.color }));
-      }
-      return true;
     }
 
     // 画三张图; rows 变化或窗口尺寸变化都走这里
@@ -720,11 +594,15 @@
 
       const memPts = rows.map(r => ({ t: r.t, v: r.rss })).filter(p => p.v != null);
       const connPts = rows.map(r => ({ t: r.t, v: r.conn })).filter(p => p.v != null);
-      const upPts = rateSeries(rows, 'up');
-      const downPts = rateSeries(rows, 'down');
+      const upPts = rowRate(rows, 'up');
+      const downPts = rowRate(rows, 'down');
 
-      drawChart(document.getElementById('spark-mem'), [{ points: memPts, color: 'var(--primary-color)' }], fmtMemKb, false);
-      drawChart(document.getElementById('spark-conn'), [{ points: connPts, color: 'var(--primary-color)' }], fmtCount, true);
+      CHART.line(document.getElementById('spark-mem'),
+        [{ points: memPts, color: 'var(--primary-color)' }],
+        { fmtY: fmtMemKb, zeroBased: false });
+      CHART.line(document.getElementById('spark-conn'),
+        [{ points: connPts, color: 'var(--primary-color)' }],
+        { fmtY: CHART.fmtCount, zeroBased: true });
 
       // 流量是两条线: 点图例可以单独隐藏上行/下行, 纵轴按剩下的线重算
       const upColor = 'var(--primary-color)';
@@ -732,7 +610,8 @@
       const trafficSeries = [];
       if (!trendHidden.up) trafficSeries.push({ points: upPts, color: upColor });
       if (!trendHidden.down) trafficSeries.push({ points: downPts, color: downColor });
-      drawChart(document.getElementById('spark-traffic'), trafficSeries, fmtRate, true);
+      CHART.line(document.getElementById('spark-traffic'), trafficSeries,
+        { fmtY: CHART.fmtRate, zeroBased: true });
       CHART.legend(document.getElementById('legend-traffic'), [
         { name: t('traffic.up'), color: upColor, off: trendHidden.up },
         { name: t('traffic.down'), color: downColor, off: trendHidden.down },
@@ -752,8 +631,8 @@
       fmt('now-mem', last.rss ? fmtMemKb(last.rss) : '');
       fmt('now-conn', last.conn != null ? String(last.conn) : '');
       const parts = [];
-      if (!trendHidden.up) parts.push('↑' + fmtRate(lastOf(upPts)));
-      if (!trendHidden.down) parts.push('↓' + fmtRate(lastOf(downPts)));
+      if (!trendHidden.up) parts.push('↑' + CHART.fmtRate(lastOf(upPts)));
+      if (!trendHidden.down) parts.push('↓' + CHART.fmtRate(lastOf(downPts)));
       fmt('now-traffic', parts.join(' '));
     }
 
@@ -763,12 +642,13 @@
     let trendResizeTimer = null;
 
     async function pollTrends() {
+      ensureRange();
       if (trendBusy) return;
       trendBusy = true;
       try {
-        const text = await apiText('/api/metrics/history?window=' + rangeWindow +
+        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
           '&names=dae_rss_kb,dae_active_connections,dae_traffic_up_bytes,dae_traffic_down_bytes');
-        trendRows = aggregateHistory(parseHistoryBlocks(text));
+        trendRows = rowsFromHistory(HIST.blocks(text));
         renderTrends(trendRows);
       } catch (err) {
         // 历史没配置时后端返回 503: 隐藏趋势行, 数字部分照常工作
@@ -807,93 +687,6 @@
     let pieBusy = false;
     let pieSignature = '';     // 数据没变就不重建 DOM
 
-    const pieColor = i => 'var(--chart-' + ((i % 8) + 1) + ')';
-
-    function fmtBytes(b) {
-      if (b >= 1e12) return (b / 1e12).toFixed(1) + ' TB';
-      if (b >= 1e9) return (b / 1e9).toFixed(0) + ' GB';
-      if (b >= 1e6) return (b / 1e6).toFixed(0) + ' MB';
-      if (b >= 1e3) return (b / 1e3).toFixed(0) + ' KB';
-      return Math.round(b) + ' B';
-    }
-    const fmtPct = p => (p >= 10 ? p.toFixed(0) : p.toFixed(1)) + '%';
-
-    // id -> [{t,v}]，再按 series 求窗口内增量
-    function seriesPoints(blocks) {
-      const byId = new Map();
-      for (const b of blocks) {
-        const ids = b.schema;
-        for (const row of b.rows) {
-          for (let i = 0; i < ids.length; i++) {
-            const v = row[i + 1];
-            if (!Number.isFinite(v)) continue;
-            let arr = byId.get(ids[i]);
-            if (!arr) byId.set(ids[i], arr = []);
-            arr.push([row[0], v]);
-          }
-        }
-      }
-      for (const arr of byId.values()) arr.sort((a, b) => a[0] - b[0]);
-      return byId;
-    }
-
-    // 只累加正向增量: dae 重启后计数器归零, 简单做 last-first 会得到负数
-    function seriesDelta(points) {
-      let d = 0;
-      for (let i = 1; i < points.length; i++) {
-        const step = points[i][1] - points[i - 1][1];
-        if (step > 0) d += step;
-      }
-      return d;
-    }
-
-    function groupKey(id) {
-      const ob = /outbound="([^"]*)"/.exec(id);
-      const st = /subtag="([^"]*)"/.exec(id);
-      if (!ob) return id;
-      return st && st[1] ? ob[1] + '|' + st[1] : ob[1];
-    }
-
-    // 分组增量: Map<key, bytes>
-    function trafficDeltas(blocks) {
-      const groups = new Map();
-      for (const [id, points] of seriesPoints(blocks)) {
-        if (!id.startsWith('dae_traffic_bytes')) continue;
-        const delta = seriesDelta(points);
-        if (!delta) continue;
-        const key = groupKey(id);
-        groups.set(key, (groups.get(key) || 0) + delta);
-      }
-      return groups;
-    }
-
-    function drawDonut(slices, total) {
-      const svg = document.getElementById('pie');
-      svg.innerHTML = '';
-      const c = 70, r = 54, w = 18, circ = 2 * Math.PI * r;
-      svg.appendChild(svgEl('circle', {
-        cx: c, cy: c, r, fill: 'none', stroke: 'var(--divider-color)', 'stroke-width': w,
-      }));
-      let offset = 0;
-      for (const s of slices) {
-        const len = s.bytes / total * circ;
-        svg.appendChild(svgEl('circle', {
-          cx: c, cy: c, r, fill: 'none', stroke: s.color, 'stroke-width': w,
-          'stroke-dasharray': len.toFixed(2) + ' ' + (circ - len).toFixed(2),
-          'stroke-dashoffset': (-offset).toFixed(2),
-          transform: 'rotate(-90 ' + c + ' ' + c + ')',
-        }));
-        offset += len;
-      }
-      const label = svgEl('text', {
-        x: c, y: c, 'text-anchor': 'middle', 'dominant-baseline': 'central',
-        'font-size': 15, 'font-weight': 700,
-      });
-      label.style.fill = 'var(--text-color)';
-      label.textContent = fmtBytes(total);
-      svg.appendChild(label);
-    }
-
     function renderPie(groups) {
       const legend = document.getElementById('pieLegend');
       const rows = [...groups.entries()]
@@ -902,49 +695,41 @@
         .sort((a, b) => b.bytes - a.bytes);
       const total = rows.reduce((s, g) => s + g.bytes, 0);
 
-      const sig = rangeWindow + '|' + rows.map(g => g.key + ':' + g.bytes).join(',');
+      const sig = RANGE.current + '|' + rows.map(g => g.key + ':' + g.bytes).join(',');
       if (sig === pieSignature) return;
       pieSignature = sig;
 
       if (!total) {
         document.getElementById('pie').innerHTML = '';
-        legend.innerHTML = '<span class="empty">' + t('pie.empty') + '</span>';
+        CHART.pieLegend(legend, [], { empty: t('pie.empty') });
         return;
       }
 
-      const slices = rows.slice(0, 6).map((g, i) => ({ name: g.key, bytes: g.bytes, color: pieColor(i) }));
+      const slices = rows.slice(0, 6).map((g, i) => ({ name: g.key, bytes: g.bytes, color: CHART.pieColor(i) }));
       const rest = rows.slice(6).reduce((s, g) => s + g.bytes, 0);
-      if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: pieColor(slices.length) });
+      if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: CHART.pieColor(slices.length) });
 
-      drawDonut(slices, total);
-
-      legend.innerHTML = '';
-      for (const s of slices) {
-        const row = document.createElement('div');
-        row.className = 'row';
-        row.innerHTML = '<span class="swatch"></span><span class="name"></span>' +
-          '<span class="val"></span><span class="pct"></span>';
-        row.querySelector('.swatch').style.background = s.color;
-        const name = row.querySelector('.name');
-        name.textContent = s.name;
-        name.title = s.name;
-        row.querySelector('.val').textContent = fmtBytes(s.bytes);
-        row.querySelector('.pct').textContent = fmtPct(s.bytes / total * 100);
-        legend.appendChild(row);
-      }
+      // 与流量面板同一套单位 (binary) 和同一套图例行, 两页看起来一致
+      CHART.donut(document.getElementById('pie'), slices, total,
+        { fmt: v => CHART.fmtBytes(v, { binary: true }) });
+      CHART.pieLegend(document.getElementById('pieLegend'), slices, {
+        total: total,
+        empty: t('pie.empty'),
+        fmt: v => CHART.fmtBytes(v, { binary: true }),
+      });
     }
 
     // ---- DNS 缓存条数趋势: 与饼图共用同一时间窗口 ----
     let dnsBusy = false;
 
     async function pollDnsCache() {
+      ensureRange();
       if (dnsBusy) return;
       dnsBusy = true;
       try {
-        const text = await apiText('/api/metrics/history?window=' + rangeWindow +
+        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
           '&names=dae_dns_cache_size');
-        const rows = aggregateHistory(parseHistoryBlocks(text));
-        const pts = rows.map(r => ({ t: r.t, v: r.dns })).filter(p => p.v != null);
+        const pts = HIST.series(HIST.blocks(text), 'dae_dns_cache_size', { sum: true });
         const svg = document.getElementById('spark-dns');
         const now = document.getElementById('dnsNow');
         if (pts.length < 2) {
@@ -954,7 +739,8 @@
         }
         // 卡片里的图比趋势图高, 宽度也随卡片变化
         const height = Math.max(110, svg.clientHeight || 150);
-        drawChart(svg, [{ points: pts, color: 'var(--primary-color)' }], fmtCount, true, height);
+        CHART.line(svg, [{ points: pts, color: 'var(--primary-color)' }],
+          { fmtY: CHART.fmtCount, zeroBased: true, height: height });
         now.textContent = String(pts[pts.length - 1].v);
       } catch (err) {
         console.debug('dns cache history unavailable:', err.message);
@@ -963,25 +749,22 @@
       }
     }
 
-    // 页面级窗口: 一处状态, 三处标签 + 控件高亮
-    function syncRange() {
-      const range = t('range.' + rangeWindow);
-      document.getElementById('pieRange').textContent =
-        t('range.label', { range }) + ' · ' + t('pie.total');
-      document.getElementById('dnsRange').textContent = t('range.label', { range });
-      document.getElementById('trendRange').textContent = t('range.label', { range });
-      document.querySelectorAll('#rangeWindow button').forEach(b => {
-        b.classList.toggle('on', b.dataset.window === rangeWindow);
-      });
+    // 三处副标题跟着窗口走 (控件本身由 chart.js 的 RANGE 管理)
+    function syncRangeLabels() {
+      const label = RANGE.label();
+      document.getElementById('pieRange').textContent = label + ' · ' + t('pie.total');
+      document.getElementById('dnsRange').textContent = label;
+      document.getElementById('trendRange').textContent = label;
     }
 
     async function pollPie() {
+      ensureRange();
       if (pieBusy) return;
       pieBusy = true;
       try {
-        const text = await apiText('/api/metrics/history?window=' + rangeWindow +
+        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
           '&names=dae_traffic_bytes');
-        renderPie(trafficDeltas(parseHistoryBlocks(text)));
+        renderPie(HIST.groupDeltas(HIST.blocks(text), 'dae_traffic_bytes'));
       } catch (err) {
         console.debug('pie history unavailable:', err.message);
       } finally {
@@ -989,21 +772,23 @@
       }
     }
 
+    // 窗口控件只绑一次; 谁先取数谁负责初始化 —— 否则 RANGE.current 还是 null,
+    // 请求会带上 window=null (服务端返回 bad_window)。
+    function ensureRange() {
+      if (RANGE.current) return;
+      RANGE.init('rangeWindow', () => {
+        pieSignature = '';
+        syncRangeLabels();
+        pollTrends();
+        pollPie();
+        pollDnsCache();
+      });
+      syncRangeLabels();
+    }
+
     function startPie() {
       if (pieTimer) return;
-      syncRange();
-      // 唯一的窗口控件: 切换后三组图一起重取
-      document.querySelectorAll('#rangeWindow button').forEach(btn => {
-        btn.addEventListener('click', () => {
-          rangeWindow = btn.dataset.window;
-          localStorage.setItem('dae.rangeWindow', rangeWindow);
-          pieSignature = '';
-          syncRange();
-          pollTrends();
-          pollPie();
-          pollDnsCache();
-        });
-      });
+      ensureRange();
       pollPie();
       pollDnsCache();
       pieTimer = setInterval(() => {
@@ -1096,6 +881,7 @@
 
     function startLive() {
       if (liveTimer) return;
+      ensureRange();   // 先定好窗口, 再让取数函数去取
       pollLive();
       startTrends();
       startPie();

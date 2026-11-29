@@ -491,7 +491,7 @@
 
       if (!total) {
         document.getElementById('pie').innerHTML = '';
-        legend.innerHTML = '<span class="empty">' + t('pie.empty') + '</span>';
+        CHART.pieLegend(legend, [], { empty: t('pie.empty') });
         return;
       }
       // 图例最多 6 项, 其余合并成"其他"
@@ -502,21 +502,11 @@
       if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: CHART.pieColor(slices.length) });
 
       CHART.donut(document.getElementById('pie'), slices, total, { fmt: v => CHART.fmtBytes(v, { binary: true }) });
-
-      legend.innerHTML = '';
-      for (const s of slices) {
-        const row = document.createElement('div');
-        row.className = 'row';
-        row.innerHTML = '<span class="swatch"></span><span class="name"></span>' +
-          '<span class="val"></span><span class="pct"></span>';
-        row.querySelector('.swatch').style.background = s.color;
-        const name = row.querySelector('.name');
-        name.textContent = s.name;
-        name.title = s.name;
-        row.querySelector('.val').textContent = CHART.fmtBytes(s.bytes, { binary: true });
-        row.querySelector('.pct').textContent = CHART.fmtPct(s.bytes / total * 100);
-        legend.appendChild(row);
-      }
+      CHART.pieLegend(legend, slices, {
+        total: total,
+        empty: t('pie.empty'),
+        fmt: v => CHART.fmtBytes(v, { binary: true }),
+      });
     }
 
     function renderDialerRank(blocks) {

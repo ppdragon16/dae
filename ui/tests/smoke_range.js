@@ -48,19 +48,21 @@ const winForI18n = {
   matchMedia: () => ({ matches: false, addEventListener() {} }),
   history: { replaceState() {} },
   URLSearchParams, URL,
+  addEventListener() {},   // startTrends 绑 resize
 };
 winForI18n.window = winForI18n;
-for (const f of ['theme.js', 'i18n.js']) {
+for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
   const code = fs.readFileSync(UI + '/' + f, 'utf8');
   new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia', code)(
     winForI18n, document, winForI18n.navigator, localStorage, winForI18n.location,
     winForI18n.history, URL, URLSearchParams, winForI18n.matchMedia);
 }
 const realT = (k, vars) => winForI18n.I18N.t(k, vars);
-const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage', inline + `
-  return { startPie, startTrends, syncRange, current: () => rangeWindow };`);
-const mod = fn(document, { document, addEventListener() {}, location: {} }, realT,
-  winForI18n.I18N, apiText, async () => ({}), () => 0, noop, console, noop, noop, localStorage);
+const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
+  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
+  return { startPie, startTrends, RANGE, current: () => RANGE.current };`);
+const mod = fn(document, winForI18n, realT, winForI18n.I18N, apiText, async () => ({}), () => 0, noop, console,
+  noop, noop, localStorage, winForI18n.HIST, winForI18n.CHART, winForI18n.RANGE);
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -70,11 +72,13 @@ const eq = (label, got, want) => {
 };
 
 (async () => {
-  mod.startPie();
+  // 先开趋势(它会立刻取数), 再开饼图 —— 正是线上出现 window=null 的顺序
   mod.startTrends();
+  mod.startPie();
   await new Promise(r => setTimeout(r, 0));
 
   eq('默认窗口 1h', mod.current(), '1h');
+  eq('先取数也不会发出 window=null', urls.some(u => /window=null/.test(u)), false);
   eq('三个请求都用 1h', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['1h', '1h', '1h']);
   eq('饼图标题范围', gid['pieRange'].textContent, '最近 1 小时 · 上下行合计');
   eq('DNS 范围', gid['dnsRange'].textContent, '最近 1 小时');

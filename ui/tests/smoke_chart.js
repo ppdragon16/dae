@@ -175,5 +175,25 @@ eq('无 value 时不渲染 .val', (() => {
   return /class="val"/.test(c2.children[0].innerHTML) || c2.children[0].children.length;
 })(), 0);
 
+// pieLegend: 四列行 (色块/名称/数值/占比), 空态一个 .empty
+(function () {
+  const box = el('div');
+  CHART.pieLegend(box, [
+    { name: 'a', bytes: 300, color: 'red' },
+    { name: 'b', bytes: 100, color: 'green' },
+  ], { total: 400, empty: 'none' });
+  eq('pieLegend 行数', box.children.length, 2);
+  const row = box.children[0];
+  eq('行内四列', row.children.length, 4);
+  eq('名称', row.children[1].textContent, 'a');
+  eq('数值', row.children[2].textContent, '300 B');
+  eq('占比', row.children[3].textContent, '75%');
+
+  const empty = el('div');
+  CHART.pieLegend(empty, [], { empty: '还没有流量' });
+  eq('空态类名', empty.children[0].className, 'empty');
+  eq('空态文案', empty.children[0].textContent, '还没有流量');
+})();
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

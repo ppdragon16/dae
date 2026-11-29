@@ -25,18 +25,32 @@ const gid = {};
 let fetchText = '';
 const document = {
   hidden: false,
+  documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
   getElementById: id => (gid[id] = gid[id] || el('div')),
   createElement: el, createElementNS: (_, tag) => el(tag),
-  addEventListener() {}, body: el('body'), querySelectorAll: () => [],
+  addEventListener() {}, body: el('body'),
+  querySelector: () => null, querySelectorAll: () => [],
 };
 const noop = () => {};
-const localStorage = { getItem: () => null, setItem() {} };
-const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage', inline + `
-  return { pollDnsCache, drawChart, aggregateHistory, parseHistoryBlocks, syncRange, setApiText: (s) => { apiTextImpl = s; } };`);
-// apiText 由外部闭包提供, 用可变引用
+const store = {};
+const localStorage = { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
+// 页面现在用的是 chart.js 的 HIST/CHART/RANGE: 先把共享脚本装进同一个 window
+const win = {
+  document, localStorage, location: { pathname: '/ui/index.html', search: '', href: '' },
+  navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+  history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
+};
+win.window = win;
+for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
+  new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+    fs.readFileSync(UI + '/' + f, 'utf8'))(
+    win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
+}
+const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
+  return { pollDnsCache, syncRangeLabels, RANGE };`);
 const apiText = async () => fetchText;
-const mod = fn(document, { document, addEventListener() {}, location: {} }, k => k,
-  { apply() {}, withLang: x => x }, apiText, async () => ({}), () => 0, noop, console, noop, noop, localStorage);
+const mod = fn(document, win, win.t, win.I18N, apiText, async () => ({}), () => 0, noop, console, noop, noop,
+  localStorage, win.HIST, win.CHART, win.RANGE);
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -68,8 +82,9 @@ const eq = (label, got, want) => {
   await mod.pollDnsCache();
   eq('无数据显示占位', gid['dnsNow'].textContent, '—');
 
-  // 窗口标签
-  mod.syncRange();
+  // 窗口标签 (控件与文案由 chart.js 的 RANGE 提供)
+  mod.RANGE.current = '1h';
+  mod.syncRangeLabels();
   eq('范围文字已填', /最近|last/.test(gid['dnsRange'].textContent) || gid['dnsRange'].textContent.length > 0, true);
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
