@@ -34,6 +34,9 @@ type Plane interface {
 	// Priorities
 	PrioritiesSnapshot() []OutboundPriorities
 	SetPriority(outbound, dialerName, subtag, priority string) (int, error)
+	// FilterLineText returns the canonical text of a config filter line as the
+	// daemon parsed it, so a write-back can verify the line has not moved.
+	FilterLineText(outbound string, line int) (string, bool)
 	// ResolvePriorityOwner reports which config filter line owns a dialer's
 	// priority, how many dialers that line covers, and the spec to write back.
 	ResolvePriorityOwner(outbound, dialerName, subtag string) (lineIndex, dialersOnLine int, spec string, err error)

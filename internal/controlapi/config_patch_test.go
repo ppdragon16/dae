@@ -431,3 +431,36 @@ func TestPatchPriorityRemove(t *testing.T) {
 		t.Fatalf("nothing to remove must be a no-op, got %q", out)
 	}
 }
+
+// TestFilterLineGuard pins the check that keeps a priority write-back on the line
+// it was meant for: the file's line must still render the expression the daemon
+// parsed.
+func TestFilterLineGuard(t *testing.T) {
+	const cfg = `group {
+    g {
+        filter: subtag(x) && name(regex:'a b') [priority: '1']
+        filter: subtag(y)
+    }
+}
+`
+	got, err := FilterLineValue(cfg, "g", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "subtag(x) && name(regex:'a b')" {
+		t.Fatalf("value = %q", got)
+	}
+	// The canonical form the daemon stores has no quotes and no annotation.
+	// The daemon's canonical form quotes values, so compare against a quoted form.
+	if NormalizeFilterLine(got) != NormalizeFilterLine(`subtag(x) && name(regex:"a b")`) {
+		t.Fatalf("normalize mismatch: %q", NormalizeFilterLine(got))
+	}
+	// A changed param value no longer matches.
+	if NormalizeFilterLine(got) == NormalizeFilterLine("subtag(x) && name(regex:c d)") {
+		t.Fatal("different expressions must not normalize equal")
+	}
+	// Out of range lines are reported, not silently patched.
+	if _, err := FilterLineValue(cfg, "g", 5); err == nil {
+		t.Fatal("expected an error for a missing filter line")
+	}
+}

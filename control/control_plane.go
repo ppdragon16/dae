@@ -369,6 +369,7 @@ func NewControlPlane(
 		dialerGroup := outbound.NewDialerGroup(finalOption, group.Name, dialers, annos, *policy,
 			core.outboundAliveChangeCallback(id, group.Name, global.NoConnectivityTrySniff, noConnectivityOutbound))
 		dialerGroup.SetAnnotationLines(ownerLine)
+		dialerGroup.SetFilterLines(filterLineTexts(group))
 		outbounds = append(outbounds, dialerGroup)
 	}
 	for fromName, toName := range groupNameRedirects {
@@ -1658,6 +1659,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		// the new ones left every recycled dialer without an owner, and the panel
 		// then showed one editor row per dialer instead of one per config line.
 		group.SetAnnotationLines(annotationLinesFor(newDialers, newAnnoLines, group.Dialers))
+		group.SetFilterLines(filterLineTexts(groupCfg))
 	}
 
 	// Phase 4: Cleanup.
@@ -2158,4 +2160,34 @@ func wipeDomainMaps(maps ...*ebpf.Map) (failed int, firstErr error) {
 		}
 	}
 	return failed, firstErr
+}
+
+// filterLineTexts renders each `filter:` line of a config group in a canonical,
+// quote-free form. The control API compares it with the text currently in the file
+// before writing a priority back, so an edit that moved or changed the line cannot
+// make the annotation land on a different dialer.
+func filterLineTexts(g config.Group) []string {
+	out := make([]string, len(g.Filter))
+	for i, fn := range g.Filter {
+		parts := make([]string, 0, len(fn))
+		for _, f := range fn {
+			// quoteVal keeps values with spaces intact; NormalizeFilterLine on the
+			// API side strips the quotes back off on both sides.
+			parts = append(parts, f.MarshalString(false, true, true))
+		}
+		out[i] = strings.Join(parts, " && ")
+	}
+	return out
+}
+
+// FilterLineText reports the canonical text of the filter line that owns a line
+// index in a group, and whether the group knows its filter lines.
+func (c *ControlPlane) FilterLineText(outboundName string, line int) (string, bool) {
+	for _, dg := range c.outbounds {
+		if dg.Name != outboundName {
+			continue
+		}
+		return dg.FilterLineText(line)
+	}
+	return "", false
 }

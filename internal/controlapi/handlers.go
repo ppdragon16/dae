@@ -185,6 +185,18 @@ func (s *Server) persistPriority(outbound, dialerName, subtag, spec string, expe
 	if n, err := FilterLineCount(string(content), outbound); err == nil && lineIndex >= n {
 		return nil, fmt.Errorf("config now has %d filter lines for %q; refusing to patch line %d (reload and retry)", n, outbound, lineIndex)
 	}
+	// The index is only meaningful if the line still holds what the daemon
+	// parsed: an edit that inserted or rewrote a filter line would otherwise
+	// receive the annotation that belongs to another dialer.
+	if expected, ok := s.plane.FilterLineText(outbound, lineIndex); ok {
+		actual, err := FilterLineValue(string(content), outbound, lineIndex)
+		if err != nil {
+			return nil, err
+		}
+		if NormalizeFilterLine(actual) != NormalizeFilterLine(expected) {
+			return nil, &ConflictError{Area: "filter line", Current: actual, Expected: expected}
+		}
+	}
 	if err := s.files.PatchConfigFile(name, func(text string) (string, error) {
 		return PatchPriority(text, outbound, lineIndex, spec, expect)
 	}); err != nil {
@@ -377,8 +389,8 @@ func (s *Server) handlePrioritiesGet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 	outbound := r.PathValue("outbound")
 	var body struct {
-		Dialer   string `json:"dialer"`   // substring match, as the text API
-		Subtag   string `json:"subtag"`   // exact match, as the text API
+		Dialer string `json:"dialer"` // substring match, as the text API
+		Subtag string `json:"subtag"` // exact match, as the text API
 		// Priority is the config syntax ("5" or "0,2(,300ms)"); "" removes the
 		// annotation, i.e. the line goes back to the default (0).
 		Priority string `json:"priority"`

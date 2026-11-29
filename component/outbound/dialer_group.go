@@ -175,6 +175,34 @@ func (g *DialerGroup) SetAnnotationLines(lines map[*dialer.Dialer]int) {
 	g.mu.Unlock()
 }
 
+// filterLineTextsByGroup keeps each group's canonical `filter:` line text out of
+// the struct itself: the control API only needs it to verify a write-back target,
+// and keeping DialerGroup's layout untouched avoids perturbing hot paths that were
+// tuned against it.
+var filterLineTextsByGroup sync.Map // map[*DialerGroup][]string
+
+// SetFilterLines records the canonical text of the group's config filter lines.
+func (g *DialerGroup) SetFilterLines(lines []string) {
+	if len(lines) == 0 {
+		filterLineTextsByGroup.Delete(g)
+		return
+	}
+	filterLineTextsByGroup.Store(g, lines)
+}
+
+// FilterLineText returns the canonical text of one filter line.
+func (g *DialerGroup) FilterLineText(i int) (string, bool) {
+	v, ok := filterLineTextsByGroup.Load(g)
+	if !ok {
+		return "", false
+	}
+	lines, _ := v.([]string)
+	if i < 0 || i >= len(lines) {
+		return "", false
+	}
+	return lines[i], true
+}
+
 // AnnotationLine reports which config filter line owns this dialer's
 // annotation, and whether that information is available.
 func (g *DialerGroup) AnnotationLine(d *dialer.Dialer) (int, bool) {

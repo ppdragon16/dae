@@ -37,6 +37,16 @@ type stubPlane struct {
 	prioOwnerDialers int
 	prioOwnerSpec    string
 	prioOwnerErr     error
+	// filterLine is what FilterLineText reports; "" means "unknown, skip".
+	filterLine string
+}
+
+// FilterLineText reports the canned filter line; "" means "do not check".
+func (p *stubPlane) FilterLineText(outbound string, line int) (string, bool) {
+	if p.filterLine == "" {
+		return "", false
+	}
+	return p.filterLine, true
 }
 
 func (p *stubPlane) Redirects() []RedirectEntry {
@@ -1184,6 +1194,8 @@ func TestPriorityPersistWritesOwningAnnotationLine(t *testing.T) {
 	plane.prioOwnerLine = 0
 	plane.prioOwnerDialers = 3
 	plane.prioOwnerSpec = "0"
+	// What the daemon parsed for line 0; the file must still say the same.
+	plane.filterLine = "subtag(sub1)"
 
 	rec := do(t, s, "PUT", "/api/priorities/hk", "k",
 		`{"dialer":"n1","subtag":"lxy","priority":"5,2(,300ms)","persist":true}`)
@@ -1557,5 +1569,51 @@ func TestPersistConflictRejectsWithoutWriting(t *testing.T) {
 	}
 	if plane.redirects["fb"] != "us" {
 		t.Fatalf("runtime not updated: %v", plane.redirects)
+	}
+}
+
+// TestPriorityPersistRefusesMovedLine pins the guard that the line index alone
+// cannot give: if the filter line now holds a different expression, the annotation
+// would land on another dialer's line, so the write-back is refused.
+func TestPriorityPersistRefusesMovedLine(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("global {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+	if err := os.MkdirAll(filepath.Join(dir, "config.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	groupPath := filepath.Join(dir, "config.d", "group.dae")
+	orig := "group {\n  us {\n    filter: subtag(other)\n  }\n}\n"
+	_ = os.WriteFile(groupPath, []byte(orig), 0640)
+
+	s, plane, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, func([]byte) error { return nil }))
+	plane.prioOwnerLine = 0
+	plane.prioOwnerDialers = 1
+	plane.prioOwnerSpec = ""
+	// The daemon still believes line 0 is "subtag(btf)".
+	plane.filterLine = "subtag(btf)"
+
+	rec := do(t, s, "PUT", "/api/priorities/us", "k",
+		`{"dialer":"btf","subtag":"","priority":"1","persist":true,"from":""}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 (%s)", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body["area"] != "filter line" {
+		t.Fatalf("conflict area = %v", body["area"])
+	}
+	if got, _ := os.ReadFile(groupPath); string(got) != orig {
+		t.Fatalf("file changed despite the conflict: %q", got)
+	}
+
+	// With the line intact the same request goes through.
+	_ = os.WriteFile(groupPath, []byte("group {\n  us {\n    filter: subtag(btf)\n  }\n}\n"), 0640)
+	rec = do(t, s, "PUT", "/api/priorities/us", "k",
+		`{"dialer":"btf","subtag":"","priority":"1","persist":true,"from":""}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("matching line: %d %s", rec.Code, rec.Body.String())
 	}
 }

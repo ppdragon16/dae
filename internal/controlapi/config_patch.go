@@ -593,6 +593,61 @@ func trimPriorityKey(inner string, keyStart, valueEnd int) string {
 	return inner[:keyStart] + inner[valueEnd:]
 }
 
+// FilterLineValue returns the raw text of the lineIndex-th `filter:` value of a
+// group, or an error when the group has no such line.
+func FilterLineValue(text, group string, lineIndex int) (string, error) {
+	start, end, err := groupBody(text, group)
+	if err != nil {
+		return "", err
+	}
+	body := text[start:end]
+	n := 0
+	for _, p := range bodyParams(body) {
+		if p.key != "filter" {
+			continue
+		}
+		if n == lineIndex {
+			val := body[p.valStart:p.valEnd]
+			// The annotation is not part of the expression: the daemon parses it
+			// separately, so comparing it here would only add noise.
+			if spans := annotationSpans(val); len(spans) > 0 {
+				val = val[:spans[0][0]]
+			}
+			return strings.TrimSpace(val), nil
+		}
+		n++
+	}
+	return "", syntaxErrorf("group %q has %d filter lines, index %d requested", group, n, lineIndex)
+}
+
+// NormalizeFilterLine makes two renderings of the same filter expression
+// comparable: whitespace outside quotes and the quote characters themselves are
+// dropped, so `name(regex:'x') && subtag(s)` equals `name(regex:x)&&subtag(s)`.
+func NormalizeFilterLine(s string) string {
+	var b strings.Builder
+	quote := byte(0)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			b.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case ' ', '\t', '\n', '\r':
+			// skip
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 // HasGroup reports whether text defines a group with this name.
 func HasGroup(text, group string) bool {
 	_, _, err := groupBody(text, group)

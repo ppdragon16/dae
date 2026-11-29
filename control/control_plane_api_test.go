@@ -13,6 +13,8 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 	D "github.com/daeuniverse/outbound/dialer"
 )
 
@@ -159,5 +161,40 @@ func TestSetPriorityClear(t *testing.T) {
 	}
 	if got.Priority != 0 || got.PrioritySpec != "0" {
 		t.Fatalf("cleared line should default to 0, got %+v", got)
+	}
+}
+
+// TestFilterLineTexts pins the canonical rendering the write-back guard compares
+// against: quotes are kept so values with spaces survive, and the annotation is not
+// part of it.
+func TestFilterLineTexts(t *testing.T) {
+	sections, err := config_parser.Parse(`global {
+    wan_interface: auto
+}
+routing {
+    pname(NetworkManager) -> direct
+}
+group {
+    g {
+        policy: fixed(0)
+        filter: subtag(x) && name(regex:'a b') [priority: '1']
+    }
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := config.New(sections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	texts := filterLineTexts(conf.Group[0])
+	if len(texts) != 1 {
+		t.Fatalf("texts = %v", texts)
+	}
+	// Values keep their quotes (so spaces survive) and params use ", " / ": ".
+	// The API normalizes both sides before comparing, so spacing is free.
+	if texts[0] != `subtag("x") && name(regex: "a b")` {
+		t.Fatalf("canonical text = %q", texts[0])
 	}
 }
