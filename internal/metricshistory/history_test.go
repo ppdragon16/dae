@@ -315,3 +315,51 @@ func TestStreamIncludesBufferedSamples(t *testing.T) {
 		t.Fatalf("first row = %q, want %q", got, want)
 	}
 }
+
+// TestBufferRemapKeepsValuesAligned pins the remap direction: rows buffered under
+// a smaller schema must keep their values in their own columns when the schema
+// grows, and new columns start at zero. Remapping against the new schema instead
+// shifted every value one column over -- the API then reported a plausible but
+// wrong series for every early sample.
+func TestBufferRemapKeepsValuesAligned(t *testing.T) {
+	first := common.NewGauge("test_hist_first")
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64, []string{"test_hist_first", "test_hist_second"})
+	base := time.Unix(1795927744, 0)
+
+	first.With0().Set(11)
+	for i := 0; i < 2; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A second series appears; its identifier sorts AFTER the first one.
+	common.NewGauge("test_hist_second").With0().Set(22)
+	for i := 2; i < bufferSamples; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := rec.Stream(&buf, base.Add(-time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	var rows []string
+	for _, line := range strings.Split(out, "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") && !strings.HasPrefix(line, "test_hist_") {
+			rows = append(rows, line)
+		}
+	}
+	if len(rows) != bufferSamples {
+		t.Fatalf("rows = %d, want %d: %q", len(rows), bufferSamples, out)
+	}
+	if got, want := rows[0], strconv.FormatInt(base.Unix(), 10)+" 11 0"; got != want {
+		t.Fatalf("first row = %q, want %q (old column keeps 11, new column 0)", got, want)
+	}
+	last := base.Add(time.Duration(bufferSamples-1) * time.Second)
+	if got, want := rows[len(rows)-1], strconv.FormatInt(last.Unix(), 10)+" 11 22"; got != want {
+		t.Fatalf("last row = %q, want %q", got, want)
+	}
+}

@@ -229,6 +229,10 @@ func (r *Recorder) sampleLocked(now time.Time) error {
 	case r.schema == nil:
 		r.schema = idents
 	case !equalStrings(r.schema, idents):
+		// Keep the old schema for the remap: the buffered rows are aligned to it,
+		// and reading them with the new one would shift every value to the wrong
+		// column.
+		old := r.schema
 		r.schema = idents
 		switch {
 		case r.file != nil:
@@ -238,7 +242,7 @@ func (r *Recorder) sampleLocked(now time.Time) error {
 			}
 		case len(r.pending) > 0:
 			// Still on the first (buffered) file: remap instead of rotating.
-			r.pending = remapValues(r.schema, r.pending, idents)
+			r.pending = remapValues(old, r.pending, idents)
 		}
 	}
 
