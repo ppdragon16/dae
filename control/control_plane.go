@@ -1721,13 +1721,13 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 // reparseDynamicSections re-reads the config file and extracts group, node,
 // and subscription sections — the parts that change between subscription updates.
 func (c *ControlPlane) reparseDynamicSections() (groups []config.Group, nodes, subs []config.KeyableString, err error) {
-	data, err := os.ReadFile(c.cfgFile)
+	// Merge like every other hot-update path: the split-config layout keeps
+	// group/subscription in included files, so a bare read of the main file
+	// would miss them entirely (reparseDnsSection already merges this way).
+	merger := config.NewMerger(c.cfgFile)
+	sections, _, err := merger.Merge()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to read config file: %w", err)
-	}
-	sections, err := config_parser.Parse(string(data))
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to parse config file: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to merge config: %w", err)
 	}
 	for _, sec := range sections {
 		switch sec.Name {
