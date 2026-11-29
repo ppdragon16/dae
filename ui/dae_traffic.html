@@ -249,17 +249,10 @@
   </div>
 
   <script>
-    // 同步除法与单位 (dae_buffer 页曾因标签滞后一位把 KiB 标成 MiB)。
-    const fmtBytes = n => {
-      if (n === undefined || n === null) return '-';
-      let v = n;
-      for (const u of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
-        if (v < 1024) return v.toFixed(v < 10 && u !== 'B' ? 2 : 0) + ' ' + u;
-        v /= 1024;
-      }
-      return v.toFixed(0) + ' PiB';
-    };
-    const fmtRate = n => fmtBytes(n) + '/s';
+    // 字节/速率的格式化统一用 chart.js 的 (binary = KiB/MiB, 与饼图/趋势同一口径)。
+    // 单位曾因标签滞后一位把 KiB 标成 MiB, 所以只留一个实现。
+    const fmtBytes = n => CHART.fmtBytes(n, { binary: true });
+    const fmtRate = n => CHART.fmtRate(n, { binary: true });
     const MAX_POINTS = 120; // 2 分钟的 1s 采样
 
     const history = { up: [], down: [] };

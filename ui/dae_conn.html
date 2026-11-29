@@ -261,16 +261,8 @@
   </div>
 
   <script>
-    // 同步除法与单位 (其它页曾因标签滞后一位把 KiB 标成 MiB)。
-    const fmtBytes = n => {
-      if (n === undefined || n === null) return '-';
-      let v = n;
-      for (const u of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
-        if (v < 1024) return v.toFixed(v < 10 && u !== 'B' ? 1 : 0) + ' ' + u;
-        v /= 1024;
-      }
-      return v.toFixed(0) + ' PiB';
-    };
+    // 字节数用 chart.js 的格式化 (binary = KiB/MiB, 与饼图/趋势同一口径);
+    // 单位曾因标签滞后一位把 KiB 标成 MiB, 所以只留一个实现。
     const fmtDur = ms => {
       const s = Math.floor(ms / 1000);
       if (s < 60) return s + 's';
@@ -331,8 +323,8 @@
           <td class="dst" title="${c.dst}">${(c.domain || dst.host) + (dst.port ? ':' + dst.port : '')}</td>
           <td class="out">${c.outbound || ''}</td>
           <td>${c.dialer || ''}</td>
-          <td class="num">${fmtBytes(c.up)}</td>
-          <td class="num">${fmtBytes(c.down)}</td>
+          <td class="num">${CHART.fmtBytes(c.up, { binary: true })}</td>
+          <td class="num">${CHART.fmtBytes(c.down, { binary: true })}</td>
           <td>${dur}</td>`;
         tbody.appendChild(tr);
       });
