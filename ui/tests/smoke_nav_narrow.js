@@ -1,0 +1,146 @@
+// nav.js 窄屏布局: 视口宽度决定顶栏是否拆两行; 两行时导航项图标/文字上下排列
+const path = require('path');
+const fs = require('fs');
+const UI = path.join(__dirname, '..');
+
+function makeEnv(width) {
+  function node(tag) {
+    const n = {
+      tagName: tag, children: [], attrs: {}, _text: '', className: '', id: '', hidden: false,
+      style: {}, offsetHeight: 0, _scroll: [],
+      setAttribute(k, v) { this.attrs[k] = v; },
+      getAttribute(k) { return this.attrs[k]; },
+      appendChild(c) { this.children.push(c); return c; },
+      insertBefore(c) { this.children.unshift(c); return c; },
+      set textContent(v) { this._text = v; }, get textContent() { return this._text; },
+      scrollIntoView(o) { this._scroll.push(o || {}); },
+      classList: {
+        _s: new Set(),
+        add(c) { this._s.add(c); },
+        remove(c) { this._s.delete(c); },
+        contains(c) { return this._s.has(c); },
+        toggle(c, on) { const v = on === undefined ? !this._s.has(c) : !!on; v ? this._s.add(c) : this._s.delete(c); return v; },
+      },
+      addEventListener(_, fn) { this._click = fn; },
+      querySelector(sel) {
+        // 递归查找: 导航项在 .nav-items 里, 而 onResize 是从 nav 上查的
+        const walk = (n) => {
+          if (sel === '[aria-current="page"]' && n.attrs && n.attrs['aria-current'] === 'page') return n;
+          for (const c of n.children || []) {
+            const hit = walk(c);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(this);
+      },
+      querySelectorAll: () => [],
+    };
+    return n;
+  }
+  const head = node('head');
+  const body = node('body');
+  const document = {
+    title: '', head, body,
+    documentElement: { style: {}, clientWidth: width, setAttribute() {}, classList: { add() {} } },
+    createElement: node,
+    getElementById: () => null,
+    querySelector: (sel) => (sel === '.topnav' ? (body.children.find(c => c.className === 'topnav') || null) : null),
+    querySelectorAll: () => [],
+    addEventListener: (_, fn) => { document._ready = fn; },
+  };
+  const win = {
+    innerWidth: width,
+    document,
+    location: { pathname: '/ui/dae_log.html', search: '', href: 'http://x/ui/dae_log.html' },
+    navigator: { languages: ['zh-CN'] },
+    localStorage: { getItem: () => null, setItem() {} },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener: (ev, fn) => { win._handlers = win._handlers || {}; win._handlers[ev] = fn; },
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    setTimeout,
+    URLSearchParams, URL,
+  };
+  win.window = win;
+  return { win, document, node };
+}
+
+function run(width, height) {
+  const env = makeEnv(width);
+  for (const f of ['theme.js', 'i18n.js', 'nav.js']) {
+    new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia','setInterval','clearInterval',
+      fs.readFileSync(UI + '/' + f, 'utf8'))(
+      env.win, env.document, env.win.navigator, env.win.localStorage, env.win.location,
+      env.win.history, URL, URLSearchParams, env.win.matchMedia, setInterval, clearInterval);
+  }
+  env.document._ready();
+  const nav = env.win.NAV.nav();
+  nav.offsetHeight = height;   // 桩: 量不到真实布局, 给它一个两行高度
+  env.win.NAV.applyNarrow();
+  return { env, nav };
+}
+
+let fail = 0;
+const eq = (label, got, want) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (!ok) fail++;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
+};
+
+// 桌面: 单行, 不加窄屏类
+{
+  const { env, nav } = run(1200, 44);
+  eq('桌面不加 nav-narrow', nav.classList.contains('nav-narrow'), false);
+  eq('桌面 body padding 按单行高度', env.document.body.style.paddingTop, '56px');
+}
+
+// 手机: 两行
+{
+  const { env, nav } = run(390, 84);
+  eq('手机加 nav-narrow', nav.classList.contains('nav-narrow'), true);
+  eq('两行时 body padding 用实测高度', env.document.body.style.paddingTop, '96px');
+  eq('阈值边界内 619 也算窄屏', run(619, 84).nav.classList.contains('nav-narrow'), true);
+  eq('阈值 620 不算窄屏', run(620, 44).nav.classList.contains('nav-narrow'), false);
+}
+
+// 转屏/拖窗口: resize 后重新判定
+{
+  const { env, nav } = run(1200, 44);
+  env.win.innerWidth = 390;
+  nav.offsetHeight = 84;
+  env.win._handlers['resize']();
+  eq('缩小后切两行', nav.classList.contains('nav-narrow'), true);
+  env.win.innerWidth = 1280;
+  nav.offsetHeight = 44;
+  env.win._handlers['resize']();
+  eq('放大后回单行', nav.classList.contains('nav-narrow'), false);
+  env.win.innerWidth = 390;
+  nav.offsetHeight = 84;
+  env.win._handlers['orientationchange']();
+  eq('转屏同样重新判定', nav.classList.contains('nav-narrow'), true);
+}
+
+// 结构: 两行模式下 CSS 关键规则存在 (控件 order -1 排第一行, 导航项纵向排列)
+{
+  const { env } = run(390, 84);
+  const css = env.document.head.children.map(c => c.textContent || '').join('');
+  eq('控件排到第一行 (order:-1)', /\.topnav\.nav-narrow \.nav-controls\s*\{[^}]*order:\s*-1/.test(css), true);
+  eq('顶栏改纵向排列', /\.topnav\.nav-narrow\s*\{[^}]*flex-direction:\s*column/.test(css), true);
+  eq('导航项图标/文字纵向', /\.topnav\.nav-narrow \.nav-items a\s*\{[^}]*flex-direction:\s*column/.test(css), true);
+  eq('两行时高度自适应', /\.topnav\.nav-narrow\s*\{[^}]*height:\s*auto/.test(css), true);
+}
+
+// 当前项在两行模式下仍会滚入视野
+{
+  const { env, nav } = run(1200, 44);
+  env.win.innerWidth = 390;
+  nav.offsetHeight = 84;
+  const cur = nav.children[0].children.find(c => c.attrs && c.attrs['aria-current'] === 'page');
+  cur._scroll.length = 0;
+  env.win._handlers['resize']();
+  eq('resize 后当前项滚入视野', cur._scroll.length > 0, true);
+}
+
+console.log(fail ? 'FAIL' : 'ok   全部通过');
+process.exit(fail ? 1 : 0);

@@ -30,6 +30,10 @@
   ];
 
   var HEIGHT = 44;
+  // 窄屏阈值: 手机竖屏的 CSS 宽度多在 360~430, 620 以下顶栏分两行
+  // (11 个导航项单行至少要 700px 才不滚动)。
+  var NARROW_MAX = 620;
+  var navEl = null;
 
   function t(key, vars) {
     // 转发 vars: '启动于 {time}' 这类带占位符的文案靠它替换
@@ -81,6 +85,26 @@
     if (global.THEME && global.THEME.withTheme) out = global.THEME.withTheme(out);
     if (global.I18N && global.I18N.withLang) out = global.I18N.withLang(out);
     return out;
+  }
+
+  // 视口宽度: 运行时判断而不是纯 CSS 媒体查询, 因为导航是 JS 注入的,
+  // 且两行模式需要同步调整给导航让位的 body padding。
+  function isNarrow() {
+    var w = (global.innerWidth || 0) ||
+      (document.documentElement && document.documentElement.clientWidth) || 0;
+    return w > 0 && w < NARROW_MAX;
+  }
+
+  // 应用窄屏布局; 返回是否处于窄屏。
+  function applyNarrow() {
+    if (!navEl) return false;
+    var narrow = isNarrow();
+    navEl.classList.toggle('nav-narrow', narrow);
+    // 固定定位的导航不参与页面流: 用内联 padding 让位。两行时高度变了,
+    // 所以按实际高度算 (取不到时退回常量)。
+    var h = navEl.offsetHeight || (narrow ? HEIGHT * 2 : HEIGHT);
+    document.body.style.paddingTop = (h + 12) + 'px';
+    return narrow;
   }
 
   function injectStyle() {
@@ -135,7 +159,22 @@
       + '  padding: 3px 7px; border: none; background: var(--card-bg); color: var(--grey); cursor: pointer;'
       + '}'
       + '.topnav .theme-switch button:hover { color: var(--text-color); }'
-      + '.topnav .theme-switch button.on { background: var(--primary-color); color: #fff; }';
+      + '.topnav .theme-switch button.on { background: var(--primary-color); color: #fff; }'
+      // 窄屏: 顶栏拆两行 —— 第一行是右侧控件 (状态/主题/语言), 第二行是导航,
+      // 导航项的图标在上、文字在下, 这样每项只要 ~46px 宽, 一屏能放下六七个。
+      + '.topnav.nav-narrow {'
+      + '  height: auto; padding: 4px 8px 2px; gap: 4px;'
+      + '  flex-direction: column; align-items: stretch;'
+      + '}'
+      + '.topnav.nav-narrow .nav-controls {'
+      + '  order: -1; justify-content: flex-end; width: 100%;'
+      + '}'
+      + '.topnav.nav-narrow .nav-items { width: 100%; gap: 0; padding-bottom: 2px; }'
+      + '.topnav.nav-narrow .nav-items a {'
+      + '  flex-direction: column; gap: 1px; padding: 3px 7px;'
+      + '  font-size: 10.5px; line-height: 1.2; text-align: center;'
+      + '}'
+      + '.topnav.nav-narrow .nav-icon { font-size: 15px; }';
     var style = document.createElement('style');
     style.id = 'topnav-style';
     style.textContent = css;
@@ -237,7 +276,9 @@
 
     hideEmptyRedirectEntry(items);
 
+    navEl = nav;
     document.body.insertBefore(nav, document.body.firstChild);
+    applyNarrow();
 
     // 视觉上没有页面标题 (顶栏已经标出当前页), 但保留一个读屏可见的 h1.
     var currentItem = NAV.filter(function (it) { return it.href === current; })[0];
@@ -253,7 +294,7 @@
       document.title = t(currentItem.nameKey) + ' · dae';
     }
     // 固定定位的导航条不参与页面流, 用内联 padding 给内容让位
-    document.body.style.paddingTop = (HEIGHT + 12) + 'px';
+    // (两行模式的真实高度由 applyNarrow 量出来)
 
     // 窄屏: 把当前项滚到可见区域中央
     if (currentLink && currentLink.scrollIntoView) {
@@ -265,10 +306,33 @@
     }
   }
 
+  var resizeQueued = false;
+
+  function onResize() {
+    // 拖窗口会连续触发, 一帧内只处理一次 (量高度会触发布局)
+    if (resizeQueued) return;
+    resizeQueued = true;
+    var run = function () {
+      resizeQueued = false;
+      applyNarrow();
+      // 两行模式下重新把当前项滚进视野: 行高变了, 滚动位置可能偏了
+      if (navEl && navEl.classList.contains('nav-narrow')) {
+        var cur = navEl.querySelector('[aria-current="page"]');
+        if (cur && cur.scrollIntoView) {
+          try { cur.scrollIntoView({ inline: 'center', block: 'nearest' }); } catch (_) {}
+        }
+      }
+    };
+    if (global.requestAnimationFrame) global.requestAnimationFrame(run);
+    else setTimeout(run, 16);
+  }
+
   function init() {
     if (document.querySelector('.topnav')) return;
     injectStyle();
     build();
+    if (global.addEventListener) global.addEventListener('resize', onResize);
+    if (global.addEventListener) global.addEventListener('orientationchange', onResize);
   }
 
   // 运行时长: 页面把 /api/status 的 started_at 交进来, 这里本地按 30s 推进,
@@ -310,5 +374,10 @@
   // nav.js 在 <head> 里引入, 监听器先于页面脚本注册, 所以导航会在页面的
   // I18N.apply() 之前进入 DOM, 由页面的 applyI18n 一并完成翻译.
   document.addEventListener('DOMContentLoaded', init);
-  global.NAV = { items: NAV, currentHref: currentHref, setStartedAt: setStartedAt, fmtUptime: fmtUptime };
+  global.NAV = {
+    items: NAV, currentHref: currentHref, setStartedAt: setStartedAt, fmtUptime: fmtUptime,
+    // 窄屏布局: applyNarrow 供窗口尺寸变化与测试调用
+    NARROW_MAX: NARROW_MAX, applyNarrow: applyNarrow, isNarrow: isNarrow,
+    nav: function () { return navEl; }
+  };
 })(window);
