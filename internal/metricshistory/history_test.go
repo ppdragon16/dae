@@ -110,12 +110,14 @@ func TestRecorderSchemaChangeStartsNewFile(t *testing.T) {
 
 	// A new series appears: it must land in a new file, not inside the old one.
 	common.NewGauge("test_hist_zzz").With0().Set(3)
-	// The change is detected on the next sample; the new file is buffered, so
-	// drive enough samples to flush it.
-	for i := bufferSamples; i < 2*bufferSamples+1; i++ {
-		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
-			t.Fatal(err)
-		}
+	// Past the first flush a schema change rotates immediately, so one sample is
+	// enough to create the new file -- the history must not go silent while it
+	// waits for a buffer to fill.
+	if err := rec.sampleNow(base.Add(time.Duration(bufferSamples) * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.sampleNow(base.Add(time.Duration(bufferSamples+1) * time.Second)); err != nil {
+		t.Fatal(err)
 	}
 	files := historyFiles(t, dir)
 	if len(files) != 2 {
@@ -176,7 +178,9 @@ func TestStreamFiltersAndBlocks(t *testing.T) {
 	dir := t.TempDir()
 	rec := New(dir, time.Second, 64, nil)
 	base := time.Unix(1795927744, 0)
-	for i := 0; i < bufferSamples; i++ {
+	// Enough samples to flush the first file and then append a few more.
+	total := 2 * bufferSamples
+	for i := 0; i < total; i++ {
 		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
 			t.Fatal(err)
 		}
@@ -187,7 +191,7 @@ func TestStreamFiltersAndBlocks(t *testing.T) {
 
 	var buf bytes.Buffer
 	// Window starts in the middle: only later rows are kept.
-	if err := rec.Stream(&buf, base.Add(10*time.Second), map[string]struct{}{"test_hist_a": {}}); err != nil {
+	if err := rec.Stream(&buf, base.Add(5*time.Second), map[string]struct{}{"test_hist_a": {}}); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -198,8 +202,8 @@ func TestStreamFiltersAndBlocks(t *testing.T) {
 		t.Fatalf("unfiltered column leaked: %q", out)
 	}
 	rows := strings.Split(strings.TrimSpace(out[strings.Index(out, samplesMarker+"\n")+len(samplesMarker)+1:]), "\n")
-	if len(rows) != bufferSamples-10 {
-		t.Fatalf("rows = %d, want %d", len(rows), bufferSamples-10)
+	if len(rows) != total-5 {
+		t.Fatalf("rows = %d, want %d", len(rows), total-5)
 	}
 	// One column after the timestamp.
 	for _, row := range rows {

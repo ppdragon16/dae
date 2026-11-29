@@ -58,8 +58,8 @@ const (
 	// appear as traffic reaches new dialers). Samples are buffered in memory
 	// until the file is worth writing, and a schema change remaps the buffer
 	// instead of starting a file.
-	bufferSamples = 32
-	bufferMaxAge  = 5 * time.Minute
+	bufferSamples = 8
+	bufferMaxAge  = 2 * time.Minute
 
 	// dirPerm/filePerm for the history directory and its files.
 	dirPerm  = 0o750
@@ -80,14 +80,16 @@ type Recorder struct {
 	file      *os.File
 	fileBytes int64
 	fileStart int64
-	// schemaRotated marks a rotation caused by a schema change: the next file
-	// buffers first, so schema churn cannot create tiny files.
-	schemaRotated bool
-	everFlushed   bool
-	lastAt        time.Time
-	closed        bool
-	lastWarn      time.Time
-	buf           []byte
+	// everFlushed reports whether a file was ever written. Only the first file
+	// is buffered: at startup series appear one by one as traffic reaches new
+	// dialers, and remapping a memory buffer beats creating a pile of tiny
+	// files. Later schema changes rotate immediately, so the history never goes
+	// silent while it waits for a flush.
+	everFlushed bool
+	lastAt      time.Time
+	closed      bool
+	lastWarn    time.Time
+	buf         []byte
 }
 
 type sample struct {
@@ -227,30 +229,32 @@ func (r *Recorder) sampleLocked(now time.Time) error {
 	case r.schema == nil:
 		r.schema = idents
 	case !equalStrings(r.schema, idents):
-		if r.file != nil {
+		r.schema = idents
+		switch {
+		case r.file != nil:
+			// One schema per file: close and let the next sample start a new one.
 			if err := r.closeFileLocked(); err != nil {
 				return err
 			}
-			r.pending = nil
-			r.schemaRotated = true
-		} else if len(r.pending) > 0 {
+		case len(r.pending) > 0:
+			// Still on the first (buffered) file: remap instead of rotating.
 			r.pending = remapValues(r.schema, r.pending, idents)
 		}
-		r.schema = idents
 	}
 
 	s := sample{ts: now.Unix(), vals: values}
-	if r.file == nil && r.everFlushed && !r.schemaRotated {
-		// A size rotation, not a schema change: start the next file at once,
-		// there is nothing to gain by buffering.
+	if r.file != nil {
+		return r.appendLocked(s)
+	}
+	if r.everFlushed {
+		// A rotation (size or schema change): start the next file at once.
 		if err := r.openFileLocked(s.ts); err != nil {
 			return err
 		}
 		return r.appendLocked(s)
 	}
-	// Buffering mode (the first file, or a file that just started because the
-	// schema changed): hold the sample until the file is worth writing, so a
-	// schema that keeps changing remaps memory instead of creating files.
+	// First file: buffer it, so startup schema churn remaps memory instead of
+	// creating one tiny file per newly used dialer.
 	r.pending = append(r.pending, s)
 	if len(r.pending) < bufferSamples && now.Sub(time.Unix(r.pending[0].ts, 0)) < bufferMaxAge {
 		return nil
@@ -262,8 +266,10 @@ func (r *Recorder) flushLocked() error {
 	if len(r.pending) == 0 {
 		return nil
 	}
-	if err := r.openFileLocked(r.pending[0].ts); err != nil {
-		return err
+	if r.file == nil {
+		if err := r.openFileLocked(r.pending[0].ts); err != nil {
+			return err
+		}
 	}
 	for _, s := range r.pending {
 		if err := r.appendLocked(s); err != nil {
@@ -271,8 +277,6 @@ func (r *Recorder) flushLocked() error {
 		}
 	}
 	r.pending = nil
-	r.everFlushed = true
-	r.schemaRotated = false
 	return nil
 }
 
