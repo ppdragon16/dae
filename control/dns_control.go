@@ -94,6 +94,10 @@ type DnsController struct {
 	enableCache      bool
 	dnsCache         *commonDnsCache
 	dnsCacheHashSeed maphash.Seed
+	// dnsCacheShared is set when the response cache was handed to a successor
+	// controller (update-dns). The old controller keeps the pointer so its
+	// in-flight refresh goroutines still work, but must not close it.
+	dnsCacheShared bool
 	// dnsForwardersClosed is set before Close sweeps the forwarder cache.
 	// getOrCreate re-checks it after a store so an in-flight query that
 	// outlived the close handle-gate cannot repopulate a forwarder that
@@ -1715,14 +1719,38 @@ func (c *DnsController) TransferDomainState(dst *DnsController) {
 	c.coreIpDomainCache.Close()
 }
 
+// TransferResponseCache hands the DNS response cache over to a successor
+// controller, so an update-dns does not throw away every cached answer (the
+// upstream set and routing rules are what changed, not the answers).
+//
+// The cache keys are mixed with a per-controller maphash seed, so the seed has to
+// move with the cache: without it every transferred entry would be unreachable
+// and the new controller would silently start from an empty cache anyway.
+//
+// The receiver keeps the pointer but marks it shared, so Close does not close a
+// cache another controller still owns. In-flight background refreshes on the old
+// controller keep working against the same cache until they finish.
+func (c *DnsController) TransferResponseCache(dst *DnsController) {
+	if c == nil || dst == nil || c.dnsCache == nil {
+		return
+	}
+	dst.dnsCache = c.dnsCache
+	dst.dnsCacheHashSeed = c.dnsCacheHashSeed
+	c.dnsCacheShared = true
+}
+
 func (c *DnsController) Close() error {
 	// Release interned domain-matcher structures shared with other matchers.
 	if c.routing != nil {
 		c.routing.Release()
 	}
 
-	c.requestSelectCache.Close()
-	c.dnsCache.Close()
+	if c.requestSelectCache != nil {
+		c.requestSelectCache.Close()
+	}
+	if c.dnsCache != nil && !c.dnsCacheShared {
+		c.dnsCache.Close()
+	}
 
 	// Clean up cache & deadline timers.
 	if c.coreIpDomainCache != nil {

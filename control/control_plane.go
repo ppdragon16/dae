@@ -1924,10 +1924,17 @@ func (c *ControlPlane) UpdateDns() error {
 	oldController := c.dnsController
 	c.dnsController = newController
 
-	// Phase 5: Transfer domain state so BPF entries remain managed,
-	// then close old controller (forwarders, request cache).
+	// Phase 5: Transfer state, then close the old controller (forwarders,
+	// request cache). Both transfers matter:
+	//   - TransferDomainState keeps the ip->domain bitmap entries the BPF maps
+	//     still reference (they are keyed by ip, not by qname).
+	//   - TransferResponseCache keeps the answered queries: an update-dns changes
+	//     upstreams and routing rules, not the answers, so flushing here made the
+	//     next minutes pay for every name again. The cache keys are mixed with a
+	//     per-controller hash seed, which is why the seed moves along with it.
 	if oldController != nil {
 		oldController.TransferDomainState(newController)
+		oldController.TransferResponseCache(newController)
 		oldController.Close()
 		oldController = nil
 	}

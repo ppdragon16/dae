@@ -6,6 +6,7 @@
 package control
 
 import (
+	"hash/maphash"
 	"testing"
 	"time"
 
@@ -82,5 +83,65 @@ func TestDnsCacheRefreshBackoff(t *testing.T) {
 	// Unknown keys are never delayed.
 	if c.RefreshDelayed(HashKey(999), time.Now()) {
 		t.Fatalf("unknown key must not be delayed")
+	}
+}
+
+// TestTransferResponseCacheKeepsAnswers pins what update-dns relies on: the
+// response cache (and the hash seed its keys are built with) moves to the new
+// controller, and closing the old controller must not close the shared cache.
+func TestTransferResponseCacheKeepsAnswers(t *testing.T) {
+	common.InitMetrics()
+
+	oldC := &DnsController{
+		dnsCache:         NewCommonDnsCache(),
+		dnsCacheHashSeed: maphash.MakeSeed(),
+	}
+	next := &DnsController{
+		dnsCache:         NewCommonDnsCache(),
+		dnsCacheHashSeed: maphash.MakeSeed(),
+	}
+	key := HashKey(42)
+	oldC.dnsCache.Save(key, buildCacheableResponse(t), 0, false)
+	oldSeed := oldC.dnsCacheHashSeed
+
+	oldC.TransferResponseCache(next)
+
+	if next.dnsCache != oldC.dnsCache {
+		t.Fatal("cache object was not handed over")
+	}
+	if next.dnsCacheHashSeed != oldSeed {
+		t.Fatal("hash seed must move with the cache, otherwise every key misses")
+	}
+	if !oldC.dnsCacheShared {
+		t.Fatal("source controller should mark the cache as shared")
+	}
+
+	// Closing the source must leave the shared cache usable for the successor.
+	if err := oldC.Close(); err != nil {
+		t.Fatalf("close source: %v", err)
+	}
+	resp, _, _ := next.dnsCache.Get(key)
+	if resp == nil {
+		t.Fatal("entry disappeared after the old controller closed")
+	}
+
+	// And the successor closes it for real.
+	next.dnsCacheShared = false
+	if err := next.Close(); err != nil {
+		t.Fatalf("close successor: %v", err)
+	}
+}
+
+// TestTransferResponseCacheNilIsSafe pins the no-cache cases (a controller that
+// never had one, and a nil receiver) rather than panicking on update-dns.
+func TestTransferResponseCacheNilIsSafe(t *testing.T) {
+	var nilC *DnsController
+	src := &DnsController{}
+	dst := &DnsController{}
+	nilC.TransferResponseCache(dst)
+	src.TransferResponseCache(dst)
+	src.TransferResponseCache(nil)
+	if dst.dnsCache != nil {
+		t.Fatal("nothing to transfer, nothing should be set")
 	}
 }
