@@ -248,3 +248,35 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+// TestSamplesAppendToTheOpenFile pins the regression that made the history a
+// series of short files: once a file is open, samples must land in it instead of
+// accumulating in memory and triggering another flush.
+func TestSamplesAppendToTheOpenFile(t *testing.T) {
+	common.NewGauge("test_hist_append").With0().Set(1)
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64, []string{"test_hist_append"})
+	base := time.Unix(1795927744, 0)
+	total := 3 * bufferSamples
+	for i := 0; i < total; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files := historyFiles(t, dir)
+	if len(files) != 1 {
+		t.Fatalf("files = %v, want one growing file", files)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, files[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	rows := strings.Split(strings.TrimSpace(text[strings.Index(text, samplesMarker+"\n")+len(samplesMarker)+1:]), "\n")
+	if len(rows) != total {
+		t.Fatalf("rows = %d, want %d in one file", len(rows), total)
+	}
+}
