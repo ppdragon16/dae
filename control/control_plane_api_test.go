@@ -94,3 +94,39 @@ func TestAnnotationLinesSurviveDialerRecycling(t *testing.T) {
 		t.Fatalf("group has %d dialers", len(g.Dialers))
 	}
 }
+
+// TestSetPriorityMarksTheLineSet pins what the panel shows after a successful
+// write-back: setting a priority at runtime must make the line report itself as
+// having one, otherwise reloading the page still says "not set (default 0)"
+// until the daemon re-reads the config.
+func TestSetPriorityMarksTheLineSet(t *testing.T) {
+	common.InitMetrics()
+	option := &dialer.GlobalOption{
+		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
+		CheckInterval:     time.Hour,
+	}
+	proxy := &raceStubProxy{}
+	d := dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: "btf"}}, false)
+	g := outbound.NewDialerGroup(option, "us", []*dialer.Dialer{d},
+		[]*dialer.Annotation{{}}, // no priority annotation in the config
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_MinLastLatency},
+		func(alive bool, networkType *common.NetworkType) {})
+	c := &ControlPlane{outbounds: []*outbound.DialerGroup{g}}
+
+	before := c.PrioritiesSnapshot()
+	if len(before) != 1 || before[0].Dialers[0].PrioritySet {
+		t.Fatalf("expected an unset line, got %+v", before)
+	}
+
+	if _, err := c.SetPriority("us", "btf", "", "1"); err != nil {
+		t.Fatal(err)
+	}
+	after := c.PrioritiesSnapshot()
+	got := after[0].Dialers[0]
+	if !got.PrioritySet {
+		t.Fatalf("priority still reported as unset after SetPriority: %+v", got)
+	}
+	if got.PrioritySpec != "1" || got.Priority != 1 {
+		t.Fatalf("spec = %q priority = %d", got.PrioritySpec, got.Priority)
+	}
+}

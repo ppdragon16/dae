@@ -132,6 +132,10 @@ func (c *ControlPlane) SetPriority(outboundName, dialerName, subtag, priority st
 			anno := group.GetAnnotation(d)
 			anno.Priority = pri
 			anno.ConditionalPriority = condPris
+			// The line carries an explicit priority now, which is what the panel
+			// reports as "set" and uses as the write-back precondition; without
+			// this it kept saying "not set (default 0)" after a successful save.
+			anno.HasPriority = true
 			matched++
 		}
 	}
