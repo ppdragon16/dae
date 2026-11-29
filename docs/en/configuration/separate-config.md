@@ -42,7 +42,7 @@ global {
     wan_interface: eth0
     allow_insecure: false
 
-    dial_mode: domain
+    dial_target_override: true
     disable_waiting_network: false
     auto_config_kernel_parameter: true
     sniffing_timeout: 100ms

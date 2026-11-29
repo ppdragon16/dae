@@ -14,7 +14,58 @@ curl --silent "https://api.github.com/repos/daeuniverse/dae/releases" | jq -r '.
 
 This fork ships its own releases; the full notes live on the
 [fork's GitHub Releases](https://github.com/ppdragon16/dae/releases).
-The sections below are upstream's changelog.
+The sections below cover the `next` branch of this fork, then upstream's
+changelog.
+
+## Unreleased (`next`)
+
+### Control API
+
+Every management action now goes through one token-checked HTTP API instead of the
+old text control port. Its settings live in a dedicated `api` section:
+
+```jsonc
+api {
+    listen: '192.168.1.1:1112'
+    token: 'change-me'
+    ui_dir: '/etc/dae/ui'
+    metrics_history_dir: '/var/run/dae-metrics'
+    metrics_history_step: 30s
+    metrics_history_max_size_mb: 64
+}
+```
+
+- Connections: list/filter, streamed deltas (`?stream=1`), close by id or by filter
+- Traffic: cumulative counters plus `?stream=1` deltas; rates are computed client-side from the delta and the client's own elapsed time
+- Metrics: native Prometheus exposition at same origin (no separate listener); no `metrics_port` any more
+- Metrics history: gauge samples every `metrics_history_step`, stored as columnar text with a total size budget, read back via `/api/metrics/history?window=1h&names=...` for the dashboard's trend charts
+- Logs: raw tail with constant memory, filtered/paginated events with `X-Total-Matched`, and `?stream=1` NDJSON follow (started/append/reset) so a reader never re-downloads the file
+- Config: read/write the entry file and the included fragments, hot `reload`/`update sub`/`update dns`/`update routing`
+- Write-back: outbound redirects, dialer priorities (one editor per shared `filter:` line) and static DNS entries are saved into the config with format-preserving patches
+- Auth: `Authorization: Bearer`, `dae_token` cookie or `?token=`; `POST /api/auth/login` swaps a token for an `HttpOnly` cookie session
+- Static dashboard: files under `ui_dir` are served at `/ui/` without a token
+
+### Dashboard
+
+`ui/` is a dependency-free dashboard (eleven pages, five shared scripts, no build
+step, no vendor bundle) for the API above: live counters and 10m/1h/6h trends, an
+outbound traffic pie, a DNS cache trend, log tail with follow, connections and
+dialers with per-group trends, a split-config editor, and the redirects, static
+DNS and priorities editors. Chinese source with an English translation, auto/
+light/dark themes, `make check-ui` runs the audits and behaviour tests.
+
+### Removed
+
+- `global.command_port` (text control server) and `global.metrics_port` -- both folded into `api`
+- `global.api_listen` / `global.api_token` / `global.api_ui_dir` -- moved into the `api` section; there is no compatibility fallback
+- `dial_mode` -- split into `dial_target_override`, `reroute_mode` and `sniff_verify_mode`
+
+### Fixes
+
+- `update dns` no longer discards the DNS response cache: the cache (and the per-controller hash seed its keys are mixed with) is handed to the new controller instead of a fresh one being built
+- Static DNS entries are persisted joined with bare commas; the config parser does not trim spaces, so `'1.1.1.1, 2.2.2.2'` became `" 2.2.2.2"`
+- Metrics history: buffered samples are appended to the open file instead of piling up in memory, and a schema change remaps buffered samples from their own schema rather than the new one (which shifted values across columns)
+- Dashboard assets are served with `Cache-Control: no-cache`, so a reload actually picks up changed files
 
 ### v2026.11.20
 
