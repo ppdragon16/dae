@@ -103,7 +103,13 @@ type ControlPlane struct {
 	closeErr  error
 
 	// Subscription update support.
-	cfgFile                        string
+	cfgFile string
+	// filterLines maps an outbound to the canonical text of each of its config
+	// `filter:` lines. The control API compares it with the file before rewriting a
+	// priority annotation, which is keyed by line index. Stored as a snapshot on
+	// the plane (not on DialerGroup): reload replaces the map wholesale, so nothing
+	// outlives the group it describes.
+	filterLines                    atomic.Pointer[map[string][]string]
 	subscriptionDir                string
 	subscriptionAutoUpdateInterval time.Duration
 	lastSubHash                    uint64
@@ -306,6 +312,8 @@ func NewControlPlane(
 	// reload picks up fresh transports automatically.
 	grpc.CleanGlobalClientConnectionCache()
 
+	// Per-outbound canonical `filter:` line text (the panel's write-back guard).
+	filterLines := make(map[string][]string, len(groups))
 	dialerSet := outbound.NewDialerSetFromLinks(option, tagToNodeList)
 	groupNameRedirects := make(map[string]string)
 	for _, group := range groups {
@@ -369,7 +377,7 @@ func NewControlPlane(
 		dialerGroup := outbound.NewDialerGroup(finalOption, group.Name, dialers, annos, *policy,
 			core.outboundAliveChangeCallback(id, group.Name, global.NoConnectivityTrySniff, noConnectivityOutbound))
 		dialerGroup.SetAnnotationLines(ownerLine)
-		dialerGroup.SetFilterLines(filterLineTexts(group))
+		filterLines[group.Name] = filterLineTexts(group)
 		outbounds = append(outbounds, dialerGroup)
 	}
 	for fromName, toName := range groupNameRedirects {
@@ -494,6 +502,7 @@ func NewControlPlane(
 		subscriptionAutoUpdateInterval: global.SubscriptionAutoUpdateInterval,
 	}
 	plane.inuseDialers = inuseDialers
+	plane.filterLines.Store(&filterLines)
 	plane.lastSubHash = plane.subStateHash(tagToNodeList, groups)
 	if err := plane.rebuildOutboundRedirects(groups); err != nil {
 		return nil, err
@@ -1659,7 +1668,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		// the new ones left every recycled dialer without an owner, and the panel
 		// then showed one editor row per dialer instead of one per config line.
 		group.SetAnnotationLines(annotationLinesFor(newDialers, newAnnoLines, group.Dialers))
-		group.SetFilterLines(filterLineTexts(groupCfg))
+		c.setFilterLines(group.Name, filterLineTexts(groupCfg))
 	}
 
 	// Phase 4: Cleanup.
@@ -2181,13 +2190,28 @@ func filterLineTexts(g config.Group) []string {
 }
 
 // FilterLineText reports the canonical text of the filter line that owns a line
-// index in a group, and whether the group knows its filter lines.
+// index in a group, and whether the group's filter lines are known.
 func (c *ControlPlane) FilterLineText(outboundName string, line int) (string, bool) {
-	for _, dg := range c.outbounds {
-		if dg.Name != outboundName {
-			continue
-		}
-		return dg.FilterLineText(line)
+	byName := c.filterLines.Load()
+	if byName == nil {
+		return "", false
 	}
-	return "", false
+	lines, ok := (*byName)[outboundName]
+	if !ok || line < 0 || line >= len(lines) {
+		return "", false
+	}
+	return lines[line], true
+}
+
+// setFilterLines replaces one group's snapshot. Callers hold no lock: the map is
+// swapped through an atomic pointer, so readers always see a complete copy.
+func (c *ControlPlane) setFilterLines(outboundName string, lines []string) {
+	next := make(map[string][]string)
+	if cur := c.filterLines.Load(); cur != nil {
+		for k, v := range *cur {
+			next[k] = v
+		}
+	}
+	next[outboundName] = lines
+	c.filterLines.Store(&next)
 }

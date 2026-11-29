@@ -489,27 +489,11 @@ func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int
 	if len(rows) == 0 || len(schema) == 0 {
 		return nil
 	}
-	keep := make([]int, 0, len(schema))
-	for i, id := range schema {
-		if names == nil || hasName(id, names) {
-			keep = append(keep, i)
-		}
-	}
+	keep := keepColumns(schema, names)
 	if len(keep) == 0 {
 		return nil
 	}
-	if _, err := w.WriteString(formatHeader + "\n"); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "%s%d\n", schemaMarker, len(keep)); err != nil {
-		return err
-	}
-	for _, i := range keep {
-		if _, err := w.WriteString(schema[i] + "\n"); err != nil {
-			return err
-		}
-	}
-	if _, err := w.WriteString(samplesMarker + "\n"); err != nil {
+	if err := writeBlockHeader(w, schema, keep); err != nil {
 		return err
 	}
 	var buf []byte
@@ -533,6 +517,36 @@ func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int
 		}
 	}
 	return nil
+}
+
+// keepColumns returns the schema indexes a request keeps: all of them when names
+// is nil, otherwise the ones whose metric name is selected.
+func keepColumns(schema []string, names map[string]struct{}) []int {
+	keep := make([]int, 0, len(schema))
+	for i, id := range schema {
+		if names == nil || hasName(id, names) {
+			keep = append(keep, i)
+		}
+	}
+	return keep
+}
+
+// writeBlockHeader writes one "#schema N" block header followed by the selected
+// column names, the framing both the in-memory and the on-disk readers emit.
+func writeBlockHeader(w *bufio.Writer, schema []string, keep []int) error {
+	if _, err := w.WriteString(formatHeader + "\n"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "%s%d\n", schemaMarker, len(keep)); err != nil {
+		return err
+	}
+	for _, i := range keep {
+		if _, err := w.WriteString(schema[i] + "\n"); err != nil {
+			return err
+		}
+	}
+	_, err := w.WriteString(samplesMarker + "\n")
+	return err
 }
 
 func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]struct{}) error {
@@ -562,28 +576,12 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 				continue
 			}
 			// Schema complete: decide which columns this window keeps.
-			keep = keep[:0]
-			for i, id := range schema {
-				if names == nil || hasName(id, names) {
-					keep = append(keep, i)
-				}
-			}
+			keep = keepColumns(schema, names)
 			if len(keep) == 0 {
 				return nil // nothing from this file is wanted
 			}
 			writing = true
-			if _, err := w.WriteString(formatHeader + "\n"); err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "%s%d\n", schemaMarker, len(keep)); err != nil {
-				return err
-			}
-			for _, i := range keep {
-				if _, err := w.WriteString(schema[i] + "\n"); err != nil {
-					return err
-				}
-			}
-			if _, err := w.WriteString(samplesMarker + "\n"); err != nil {
+			if err := writeBlockHeader(w, schema, keep); err != nil {
 				return err
 			}
 			continue

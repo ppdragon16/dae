@@ -97,21 +97,6 @@ func (g *Gauge) With2(v [2]string) *Series {
 	return g.createSlow(key, v[0], v[1], "", "")
 }
 
-func (g *Gauge) With3(v [3]string) *Series {
-	var h maphash.Hash
-	h.Reset()
-	h.SetSeed(metricSeed)
-	h.WriteString(v[0])
-	h.WriteString(v[1])
-	h.WriteString(v[2])
-	key := h.Sum64()
-
-	if s, ok := g.series.Load(key); ok {
-		return s.(*Series)
-	}
-	return g.createSlow(key, v[0], v[1], v[2], "")
-}
-
 func (g *Gauge) With4(v [4]string) *Series {
 	var h maphash.Hash
 	h.SetSeed(metricSeed)

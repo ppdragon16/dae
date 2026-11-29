@@ -33,9 +33,8 @@ var controlAPIServer *controlapi.Server
 var processStartedAt = time.Now()
 
 // startControlAPIServer builds and starts the JSON control API from the
-// global config. No-op when api_listen is empty. token is required whenever
-// listen is set; a token-less listen is refused by the config patch so the
-// combination here is always valid.
+// api section. No-op when api.listen is empty; token is required whenever listen
+// is set, and that is checked here too.
 func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, apiCfg config.Api, logFile string) error {
 	if controlAPIServer != nil {
 		controlAPIServer.Close()
@@ -71,9 +70,9 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	ops := &controlapi.OpsImpl{
 		ProgressPath:        SignalProgressFilePath,
 		SignalReload:        signalReload,
-		SignalUpdateSubs:    signalUpdateSubs,
-		SignalUpdateDns:     signalUpdateDns,
-		SignalUpdateRouting: signalUpdateRouting,
+		SignalUpdateSubs:    signalUpdate(consts.UpdateSubSend),
+		SignalUpdateDns:     signalUpdate(consts.UpdateDnsSend),
+		SignalUpdateRouting: signalUpdate(consts.UpdateRoutingSend),
 		RestartFunc:         restartDaemon,
 	}
 	// /api/metrics renders natively inside the API (common.MetricsHandler), so
@@ -122,23 +121,23 @@ func signalReload(ctx context.Context) error {
 	return nil
 }
 
-// signalUpdateSubs mirrors `dae update-sub`: write UpdateSubSend and signal
-// SIGHUP. The daemon dispatches update-sub / update-dns / update-routing from
-// the progress-file discriminator on SIGHUP; SIGUSR1 is the reload signal and
-// ignores the discriminator, so sending it here reloaded the config instead of
-// refreshing subscriptions.
-func signalUpdateSubs(ctx context.Context) error {
-	if err := os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateSubSend}, 0644); err != nil {
-		return err
+// signalUpdate mirrors `dae update sub|dns|routing`: write the progress-file
+// discriminator and signal SIGHUP. The daemon dispatches on that byte; SIGUSR1 is
+// the reload signal and ignores it, so sending it here reloaded the config instead
+// of refreshing what was asked for.
+func signalUpdate(marker byte) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if err := os.WriteFile(SignalProgressFilePath, []byte{marker}, 0644); err != nil {
+			return err
+		}
+		pid, err := daemonPid()
+		if err != nil {
+			return err
+		}
+		return syscall.Kill(pid, syscall.SIGHUP)
 	}
-	pid, err := daemonPid()
-	if err != nil {
-		return err
-	}
-	return syscall.Kill(pid, syscall.SIGHUP)
 }
 
-// daemonPid reads the daemon's pid from the pid file.
 func daemonPid() (int, error) {
 	b, err := os.ReadFile(PidFilePath)
 	if err != nil {
@@ -178,32 +177,6 @@ func restartDaemon(ctx context.Context) error {
 	// Give the service manager a moment to accept the job before we die.
 	time.Sleep(300 * time.Millisecond)
 	return nil
-}
-
-// signalUpdateDns mirrors `dae update dns`: write the update-dns discriminator
-// and signal SIGHUP (see signalUpdateSubs for why not SIGUSR1).
-func signalUpdateDns(ctx context.Context) error {
-	if err := os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateDnsSend}, 0644); err != nil {
-		return err
-	}
-	pid, err := daemonPid()
-	if err != nil {
-		return err
-	}
-	return syscall.Kill(pid, syscall.SIGHUP)
-}
-
-// signalUpdateRouting mirrors `dae update routing`: write the update-routing
-// discriminator and signal SIGHUP.
-func signalUpdateRouting(ctx context.Context) error {
-	if err := os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateRoutingSend}, 0644); err != nil {
-		return err
-	}
-	pid, err := daemonPid()
-	if err != nil {
-		return err
-	}
-	return syscall.Kill(pid, syscall.SIGHUP)
 }
 
 // metricsHistory is the process-wide recorder. The API server is rebuilt on
