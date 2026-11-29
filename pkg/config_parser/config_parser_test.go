@@ -5,7 +5,10 @@
 
 package config_parser
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestParse(t *testing.T) {
 	sections, err := Parse(`
@@ -89,5 +92,41 @@ routing {
 	}
 	for _, section := range sections {
 		t.Logf("\n%v", section.String(false, false))
+	}
+}
+
+// TestParseRejectsJSONListSyntax pins the guard around a grammar dead end: a value
+// written as `['x']` used to recurse in the adaptive predictor until the goroutine
+// stack overflowed (fatal, so the daemon died on a config it could not report). It
+// must be a plain parse error instead, and annotations must keep parsing.
+func TestParseRejectsJSONListSyntax(t *testing.T) {
+	cases := []string{
+		"dns {\n    static {\n        t.com {\n            a: ['1.1.1.1']\n        }\n    }\n}\n",
+		`group {
+    g {
+        policy: fixed(0)
+        udp_check_dns: ["1.1.1.1:53"]
+        filter: subtag(x)
+    }
+}
+`,
+	}
+	for _, in := range cases {
+		if _, err := Parse(in); !errors.Is(err, ErrUnsupportedListSyntax) {
+			t.Fatalf("want ErrUnsupportedListSyntax, got %v", err)
+		}
+	}
+
+	// The supported comma-separated form, and an annotation bracket, still parse.
+	ok := `group {
+    g {
+        policy: fixed(0)
+        udp_check_dns: '1.1.1.1:53,8.8.8.8:53'
+        filter: subtag(x) && name(n) [priority: '1', dns_cache_tag: 'hk']
+    }
+}
+`
+	if _, err := Parse(ok); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
 	}
 }

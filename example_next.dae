@@ -48,7 +48,9 @@ api {
     metrics_history_max_size_mb: 64
     # Record only these metrics; a name covers all of its label combinations.
     # Empty records every metric.
-    # metrics_history_names: ['dae_rss_kb', 'dae_active_connections', 'dae_traffic_up_bytes', 'dae_traffic_down_bytes', 'dae_check_latency', 'dae_check_moving_latency']
+    # Comma-separated in ONE quoted value (list syntax in brackets is not parsed):
+    #   metrics_history_names: 'dae_rss_kb,dae_active_connections,dae_traffic_up_bytes'
+    # metrics_history_names: 'dae_rss_kb,dae_active_connections,dae_traffic_up_bytes,dae_traffic_down_bytes,dae_check_latency,dae_check_moving_latency'
 }
 
 subscription {
