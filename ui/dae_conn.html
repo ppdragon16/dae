@@ -289,50 +289,6 @@
         (c.network || '').toLowerCase().includes(t); // "tcp" / "udp"
     };
 
-    function buildTable(rows) {
-      const card = document.createElement('div');
-      card.className = 'card';
-      card.innerHTML = `
-        <div class="meta" style="margin-bottom:10px">${t('conn.showing', {shown: rows.length, total: allConnections.length})}</div>
-        <div class="scroll" data-no-i18n>
-        <table>
-          <colgroup>
-            <col style="width:6%">   <!-- 网络 -->
-            <col style="width:21%">  <!-- 来源 -->
-            <col style="width:26%">  <!-- 目标 (固定) -->
-            <col style="width:9%">   <!-- 出口 -->
-            <col style="width:14%">  <!-- 拨号器 -->
-            <col style="width:7%">   <!-- ↑ -->
-            <col style="width:8%">   <!-- ↓ -->
-            <col style="width:9%">   <!-- 时长 -->
-          </colgroup>
-          <thead><tr>
-            <th>${t('conn.col.network')}</th><th>${t('conn.col.src')}</th><th>${t('conn.col.dst')}</th>
-            <th>${t('conn.col.outbound')}</th><th>${t('conn.col.dialer')}</th><th style="text-align:right">↑</th><th style="text-align:right">↓</th><th>${t('conn.col.age')}</th>
-          </tr></thead>
-          <tbody></tbody>
-        </table></div>`;
-      const tbody = card.querySelector('tbody');
-      rows.forEach(c => {
-        const tr = document.createElement('tr');
-        const src = splitAddr(c.src), dst = splitAddr(c.dst);
-        const dur = c.start_unix_ms ? fmtDur(Date.now() - c.start_unix_ms) : '-';
-        tr.innerHTML = `
-          <td>${c.network || ''}</td>
-          <td title="${c.src}">${src.host}:${src.port}</td>
-          <td class="dst" title="${c.dst}">${(c.domain || dst.host) + (dst.port ? ':' + dst.port : '')}</td>
-          <td class="out">${c.outbound || ''}</td>
-          <td>${c.dialer || ''}</td>
-          <td class="num">${CHART.fmtBytes(c.up, { binary: true })}</td>
-          <td class="num">${CHART.fmtBytes(c.down, { binary: true })}</td>
-          <td>${dur}</td>`;
-        tbody.appendChild(tr);
-      });
-      return card;
-    }
-
-    // 趋势卡片只建一次; 每秒刷新只重建 #body (工具栏 + 表格),
-    // 这样时间范围控件的监听器不会丢。
     function ensureLayout() {
       const main = document.getElementById('main');
       if (document.getElementById('body')) return;
@@ -360,18 +316,14 @@
       main.appendChild(body);
     }
 
-    function render() {
-      ensureLayout();
-      const body = document.getElementById('body');
-      const focus = body.querySelector('input');
-      const pos = focus ? [focus.value, focus.selectionStart] : null;
-      // 每秒重渲染会重建表格容器, 滚动位置必须显式保存/恢复,
-      // 否则列表会自动跳回顶部(用户往下翻时特别难受)。
-      const oldScroll = body.querySelector('.scroll');
-      const scrollTop = oldScroll ? oldScroll.scrollTop : 0;
-      const pageScrollY = window.scrollY;
+    // 表格骨架与行对象都复用。每秒重建整张表会白白分配 ~400 个 DOM 节点,
+    // 还得手动保存/恢复滚动位置和输入焦点; 现在只在数据变化时更新文本。
+    let connEls = null;   // {meta, btn, search, tbody, rows: Map<id, row>}
+    let connOrder = '';   // 上一次的行顺序, 没变就不动 DOM 位置
 
-      body.innerHTML = '';
+    function ensureTable(body) {
+      if (connEls) return connEls;
+
       const bar = document.createElement('div');
       bar.className = 'card toolbar';
       const search = document.createElement('input');
@@ -379,47 +331,117 @@
       search.placeholder = t('conn.searchPlaceholder');
       search.value = searchTerm;
       search.oninput = () => { searchTerm = search.value; render(); };
-      const visible = allConnections.filter(matches);
+
       const btn = document.createElement('button');
       btn.className = 'danger';
-      // 有过滤词时只关闭筛选出来的那些, 否则就是全部
-      btn.textContent = searchTerm
-        ? t('conn.closeFiltered', {n: visible.length})
-        : t('conn.closeAll');
-      btn.onclick = async () => {
-        const scope = searchTerm
-          ? t('conn.scopeFiltered', {n: visible.length, q: searchTerm})
-          : t('conn.scopeAll', {n: allConnections.length});
-        if (!confirm(t('conn.confirmClose', {scope: scope}))) return;
-        try {
-          // 带 ids= 时服务端只关这些 id, 与 all=true 互斥。
-          const url = searchTerm
-            ? '/api/connections?ids=' + visible.map(c => c.id).join(',')
-            : '/api/connections?all=true';
-          const res = await apiJSON(url, { method: 'DELETE' });
-          alert(t('conn.closed', {n: res.closed}) + (res.failed ? t('conn.closedFailed', {n: res.failed}) : ''));
-        } catch (e) { alert('❌ ' + e.message); }
-      };
+      btn.onclick = closeVisible;
+
       bar.appendChild(search);
       bar.appendChild(btn);
+
+      // 表头/列宽只建一次; 行由 syncRows 维护
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = `
+        <div class="meta" style="margin-bottom:10px" id="connMeta"></div>
+        <div class="scroll" data-no-i18n>
+        <table>
+          <colgroup>
+            <col style="width:6%">   <!-- 网络 -->
+            <col style="width:21%">  <!-- 来源 -->
+            <col style="width:26%">  <!-- 目标 (固定) -->
+            <col style="width:9%">   <!-- 出口 -->
+            <col style="width:14%">  <!-- 拨号器 -->
+            <col style="width:7%">   <!-- ↑ -->
+            <col style="width:8%">   <!-- ↓ -->
+            <col style="width:9%">   <!-- 时长 -->
+          </colgroup>
+          <thead><tr>
+            <th>${t('conn.col.network')}</th><th>${t('conn.col.src')}</th><th>${t('conn.col.dst')}</th>
+            <th>${t('conn.col.outbound')}</th><th>${t('conn.col.dialer')}</th><th style="text-align:right">↑</th><th style="text-align:right">↓</th><th>${t('conn.col.age')}</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table></div>`;
+      const meta = card.querySelector('#connMeta');
+      const tbody = card.querySelector('tbody');
       body.appendChild(bar);
-      body.appendChild(buildTable(visible));
+      body.appendChild(card);
 
-      // 恢复滚动位置（表格容器 + 页面本身）
-      const newScroll = body.querySelector('.scroll');
-      if (newScroll) newScroll.scrollTop = scrollTop;
-      if (pageScrollY) window.scrollTo(0, pageScrollY);
+      connEls = { meta: meta, btn: btn, search: search, tbody: tbody, rows: new Map() };
+      return connEls;
+    }
 
-      // 每秒重渲染不打断输入：恢复焦点与光标。
-      if (pos !== null) {
-        const inp = body.querySelector('input');
-        inp.value = pos[0];
-        inp.focus();
-        inp.setSelectionRange(pos[1], pos[1]);
+    // 一行 8 个单元格只建一次, 之后只改文本
+    function buildRow() {
+      const tr = document.createElement('tr');
+      const cells = [];
+      for (let i = 0; i < 8; i++) {
+        const td = document.createElement('td');
+        if (i === 2) td.className = 'dst';
+        if (i === 3) td.className = 'out';
+        if (i === 5 || i === 6) td.className = 'num';
+        tr.appendChild(td);
+        cells.push(td);
       }
+      return { tr: tr, cells: cells };
+    }
 
-      renderTrend();
-      startTrend();
+    function updateRow(row, c) {
+      const [net, src, dst, out, dialer, up, down, age] = row.cells;
+      const sa = splitAddr(c.src);
+      const da = splitAddr(c.dst);
+      net.textContent = c.network || '';
+      src.textContent = sa.host + ':' + sa.port;
+      src.title = c.src;
+      dst.textContent = (c.domain || da.host) + (da.port ? ':' + da.port : '');
+      dst.title = c.dst;
+      out.textContent = c.outbound || '';
+      dialer.textContent = c.dialer || '';
+      up.textContent = CHART.fmtBytes(c.up, { binary: true });
+      down.textContent = CHART.fmtBytes(c.down, { binary: true });
+      age.textContent = c.start_unix_ms ? fmtDur(Date.now() - c.start_unix_ms) : '-';
+    }
+
+    function syncRows(visible) {
+      const { tbody, rows } = connEls;
+      const order = visible.map(c => c.id).join(',');
+      let reorder = order !== connOrder;
+      connOrder = order;
+      const seen = new Set();
+      for (const c of visible) {
+        let row = rows.get(c.id);
+        if (!row) {
+          row = buildRow();
+          rows.set(c.id, row);
+          reorder = true;
+        }
+        seen.add(c.id);
+        updateRow(row, c);
+        // 顺序变了才移动节点; 已在该位置时 appendChild 也不会重排
+        if (reorder) tbody.appendChild(row.tr);
+      }
+      for (const [id, row] of rows) {
+        if (!seen.has(id)) {
+          row.tr.remove();
+          rows.delete(id);
+        }
+      }
+    }
+
+    async function closeVisible() {
+      const visible = allConnections.filter(matches);
+      const scope = searchTerm
+        ? t('conn.scopeFiltered', {n: visible.length, q: searchTerm})
+        : t('conn.scopeAll', {n: allConnections.length});
+      if (!confirm(t('conn.confirmClose', {scope: scope}))) return;
+      try {
+        // 带 ids= 时服务端只关这些 id, 与 all=true 互斥。
+        const url = searchTerm
+          ? '/api/connections?ids=' + visible.map(c => c.id).join(',')
+          : '/api/connections?all=true';
+        const res = await apiJSON(url, { method: 'DELETE' });
+        alert(t('conn.closed', {n: res.closed}) + (res.failed ? t('conn.closedFailed', {n: res.failed}) : ''));
+      } catch (e) { alert('❌ ' + e.message); }
     }
 
     // ---- 顶部连接数趋势: 一条 all (全部连接) + 每个 outbound|subtag 一条 ----
@@ -521,6 +543,22 @@
       RANGE.init('rangeWindow', () => { renderTrend(); refreshTrend(); });
       refreshTrend();
       setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
+    }
+
+    function render() {
+      ensureLayout();
+      const els = ensureTable(document.getElementById('body'));
+      const visible = allConnections.filter(matches);
+
+      els.meta.textContent = t('conn.showing', {shown: visible.length, total: allConnections.length});
+      // 有过滤词时只关闭筛选出来的那些, 否则就是全部
+      els.btn.textContent = searchTerm
+        ? t('conn.closeFiltered', {n: visible.length})
+        : t('conn.closeAll');
+      syncRows(visible);
+
+      renderTrend();
+      startTrend();
     }
 
     async function load() {

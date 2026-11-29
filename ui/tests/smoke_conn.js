@@ -77,7 +77,9 @@ const apiJSON = async url => (String(url).includes('/api/connections') && !Strin
 const apiText = async () => historyText;
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
   'apiJSON','apiText','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-  inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, hidden: () => [...hiddenGroup] };`);
+  inline + `return { render, ensureLayout, refreshTrend, renderTrend, load,
+    hidden: () => [...hiddenGroup], els: () => connEls,
+    setConns: v => { allConnections = v; } };`);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
   apiJSON, apiText, () => 0, () => {}, console, () => {}, () => {}, localStorage);
 
@@ -99,6 +101,22 @@ mod.render();
 const trendSvgBefore = byId['trend-chart'];
 mod.render();
 eq('刷新后趋势图元素是同一个', byId['trend-chart'] === trendSvgBefore, true);
+
+// 行复用: 同一批数据 render 两次, 行对象不重建 (每秒轮询不该产生 400 个节点)
+mod.setConns([
+  { id: 1, network: 'tcp', src: '192.168.16.14:51553', dst: '1.1.1.1:443', domain: 'a.example',
+    outbound: 'mix', dialer: 'evo', up: 1024, down: 2048, start_unix_ms: Date.now() - 5000 },
+  { id: 2, network: 'udp', src: '192.168.16.14:51554', dst: '8.8.8.8:53', domain: '',
+    outbound: 'us', dialer: 'ddo', up: 0, down: 64, start_unix_ms: Date.now() - 3000 },
+]);
+mod.render();
+const connTable = mod.els();
+eq('表格有 2 行', connTable.tbody.children.length, 2);
+eq('每行 8 个单元格', connTable.tbody.children[0].children.length, 8);
+const rowsBefore = connTable.tbody.children.slice();
+mod.render();
+eq('数据不变时行对象复用', connTable.tbody.children[0] === rowsBefore[0], true);
+eq('单元格文本已更新', connTable.tbody.children[0].children[5].textContent, '1.00 KiB');
 
 // 趋势数据: 按 outbound|subtag 分组, us|ddo 求和 3+4=7 → 5+6=11 → 6+8=14
 setTimeout(async () => {

@@ -349,6 +349,15 @@
       return { html: out, matched: true };
     }
 
+    // 渲染分块进行: 20 万行一次性拼出来的字符串约 40 MB, 浏览器还要再解析一遍。
+    // 按 CHUNK 行分批 insertAdjacentHTML, 峰值降到 1 MB 量级; 小日志仍一次画完。
+    const RENDER_CHUNK = 4000;
+    let renderGen = 0;        // 新一轮渲染会让上一轮的分块循环自行停止
+    let scrollAfterRender = false;  // 首屏跟随: 等最后一块画完再滚到底
+    const nextFrame = window.requestAnimationFrame
+      ? (fn) => window.requestAnimationFrame(fn)
+      : (fn) => setTimeout(fn, 0);
+
     function render() {
       const text = findInput.value;
       const re = compileFind(text);
@@ -368,18 +377,36 @@
       viewLines = rows.map(r => r.i);
       lastMatchedLines = matchedLines;
 
-      // 一次性拼 HTML: 比 createElement 逐行快一个数量级(十万行级别)
-      let buf = '';
-      for (const r of rows) buf += '<div class="line">' + (r.html || '&nbsp;') + '</div>';
-      logView.innerHTML = buf;
+      const gen = ++renderGen;
+      logView.innerHTML = '';
 
-      matchEls = Array.from(logView.querySelectorAll('mark'));
-      currentMatch = matchEls.length ? 0 : -1;
-      applyCurrent();
-      updateFindInfo(re);
+      // 分块画完后再做 mark 索引/滚动, 否则查到的只是已画出的部分
+      const finish = () => {
+        matchEls = Array.from(logView.querySelectorAll('mark'));
+        currentMatch = matchEls.length ? 0 : -1;
+        applyCurrent();
+        updateFindInfo(re);
+        prevBtn.disabled = nextBtn.disabled = matchEls.length === 0;
+        logView.classList.remove('hidden');
+        if (scrollAfterRender) {
+          scrollAfterRender = false;
+          scrollToBottom();
+        }
+      };
 
-      prevBtn.disabled = nextBtn.disabled = matchEls.length === 0;
-      logView.classList.remove('hidden');
+      let at = 0;
+      const paintChunk = () => {
+        if (gen !== renderGen) return;   // 被新一轮渲染取代
+        const end = Math.min(at + RENDER_CHUNK, rows.length);
+        let buf = '';
+        for (; at < end; at++) buf += '<div class="line">' + (rows[at].html || '&nbsp;') + '</div>';
+        // 一次性拼 HTML: 比 createElement 逐行快一个数量级(十万行级别)
+        logView.insertAdjacentHTML('beforeend', buf);
+        if (at < rows.length) { nextFrame(paintChunk); return; }
+        finish();
+      };
+
+      paintChunk();   // 小日志一块画完; 大日志先画第一块, 剩余逐帧补齐
     }
 
     // find 状态行: n/total 处 · m 行(命中行数, 过滤时等于可见行数)
@@ -434,6 +461,7 @@
         const elapsed = Math.round(performance.now() - t0);
         logMeta.textContent = `${rawLines.length} 行 · ${sizeMb} MB · ${elapsed} ms`;
 
+        scrollAfterRender = followToggle.checked;
         render();
       } catch (err) {
         errorSection.textContent = t('raw.loadFailed', {msg: err.message});
@@ -555,10 +583,7 @@
 
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
-      loadRaw().then(() => {
-        if (followToggle.checked) scrollToBottom();
-        syncFollow();
-      });
+      loadRaw().then(syncFollow);
       followToggle.addEventListener('change', () => {
         localStorage.setItem('dae.follow', followToggle.checked ? '1' : '0');
         if (followToggle.checked) scrollToBottom();
