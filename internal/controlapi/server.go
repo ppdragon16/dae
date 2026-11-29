@@ -273,6 +273,9 @@ type Config struct {
 	// History is the metrics time series behind /api/metrics/history; nil
 	// disables both the endpoint and the pre-scrape sampling hook.
 	History *metricshistory.Recorder
+	// StartedAt is the daemon's start time, reported by /api/status so a
+	// dashboard can label a cumulative number ("since ..."). Zero omits it.
+	StartedAt time.Time
 }
 
 // Server is the control API HTTP server.

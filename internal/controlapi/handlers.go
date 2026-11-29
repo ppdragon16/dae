@@ -98,7 +98,7 @@ func (s *Server) guardFiles(h http.HandlerFunc) http.HandlerFunc {
 // ---- status ----
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"service": "dae-control-api",
 		"endpoints": []string{
 			"/api/status", "/api/config/files", "/api/config/file",
@@ -108,7 +108,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"/api/static", "/api/buffer", "/api/traffic", "/api/connections",
 			"/api/connections/{id}", "/api/metrics", "/api/metrics/history",
 		},
-	})
+	}
+	// Uptime lets a dashboard write "since <start>" next to a cumulative total
+	// (traffic, the per-group pie) without guessing.
+	if !s.cfg.StartedAt.IsZero() {
+		body["started_at"] = s.cfg.StartedAt.Unix()
+		body["uptime_s"] = int64(time.Since(s.cfg.StartedAt).Seconds())
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // ---- config & lifecycle ----

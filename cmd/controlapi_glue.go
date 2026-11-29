@@ -28,6 +28,10 @@ import (
 // controlAPIServer is the process-wide API server.
 var controlAPIServer *controlapi.Server
 
+// processStartedAt is set once at startup so /api/status can label cumulative
+// numbers ("since ...").
+var processStartedAt = time.Now()
+
 // startControlAPIServer builds and starts the JSON control API from the
 // global config. No-op when api_listen is empty. token is required whenever
 // listen is set; a token-less listen is refused by the config patch so the
@@ -75,10 +79,11 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	// /api/metrics renders natively inside the API (common.MetricsHandler), so
 	// the dashboard and Prometheus need no separate metrics listener.
 	srv := controlapi.New(controlapi.Config{
-		Listen:  apiCfg.Listen,
-		Token:   apiCfg.Token,
-		UIDir:   apiCfg.UIDir,
-		History: history,
+		Listen:    apiCfg.Listen,
+		Token:     apiCfg.Token,
+		UIDir:     apiCfg.UIDir,
+		History:   history,
+		StartedAt: processStartedAt,
 	}, c, ops, files)
 	addr, err := srv.Start()
 	if err != nil {

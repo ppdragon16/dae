@@ -1392,3 +1392,30 @@ func TestMetricsHistoryEndpoint(t *testing.T) {
 		}
 	}
 }
+
+// TestStatusReportsUptime pins the two fields a dashboard needs to label a
+// cumulative total ("since ..."): started_at and uptime_s. They are omitted when
+// the server was built without a start time (tests, embedders).
+func TestStatusReportsUptime(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+	var bare map[string]any
+	if err := json.Unmarshal(do(t, s, "GET", "/api/status", "k", "").Body.Bytes(), &bare); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bare["started_at"]; ok {
+		t.Fatalf("started_at should be omitted when unset: %v", bare)
+	}
+
+	started := time.Now().Add(-90 * time.Second)
+	withUptime := New(Config{Listen: "127.0.0.1:0", Token: "k", StartedAt: started}, nil, nil, nil)
+	var body map[string]any
+	if err := json.Unmarshal(do(t, withUptime, "GET", "/api/status", "k", "").Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got := int64(body["started_at"].(float64)); got != started.Unix() {
+		t.Fatalf("started_at = %d, want %d", got, started.Unix())
+	}
+	if up := int64(body["uptime_s"].(float64)); up < 89 || up > 92 {
+		t.Fatalf("uptime_s = %d, want ~90", up)
+	}
+}
