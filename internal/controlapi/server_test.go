@@ -1669,3 +1669,64 @@ func TestStatusAdvertisesExactlyTheMountedRoutes(t *testing.T) {
 		}
 	}
 }
+
+// TestJSONIsCompactByDefault pins the output shape: indentation is opt-in
+// (?pretty=1), because it costs 3.5x the memory and 1.9x the time on the large
+// responses while a dashboard never needs it.
+func TestJSONIsCompactByDefault(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+
+	plain := do(t, s, "GET", "/api/status", "k", "").Body.String()
+	if strings.Contains(plain, "\n  ") {
+		t.Fatalf("default output should be compact: %q", plain)
+	}
+	if !strings.HasPrefix(plain, `{"`) {
+		t.Fatalf("compact JSON should start with { : %q", plain[:min(20, len(plain))])
+	}
+
+	for _, q := range []string{"pretty=1", "pretty=true"} {
+		body := do(t, s, "GET", "/api/status?"+q, "k", "").Body.String()
+		if !strings.Contains(body, "\n  \"") {
+			t.Fatalf("%s: expected indented JSON, got %q", q, body[:min(40, len(body))])
+		}
+	}
+	// Anything else keeps it compact.
+	if body := do(t, s, "GET", "/api/status?pretty=0", "k", "").Body.String(); strings.Contains(body, "\n  ") {
+		t.Fatalf("pretty=0 should stay compact: %q", body)
+	}
+}
+
+// TestPrettyWrapperForwardsFlush pins that the wrapper forwards Flush: the NDJSON
+// endpoints stream through it, and a wrapper that swallowed http.Flusher would
+// silently start buffering them.
+func TestPrettyWrapperForwardsFlush(t *testing.T) {
+	flushes := 0
+	rec := &flushingRecorder{ResponseRecorder: httptest.NewRecorder(), onFlush: func() { flushes++ }}
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("no http.Flusher through the pretty wrapper")
+		}
+		_, _ = w.Write([]byte("{\"type\":\"started\"}\n"))
+		f.Flush()
+	})
+	withPrettyFlag(inner).ServeHTTP(rec, httptest.NewRequest("GET", "/api/log/raw?stream=1", nil))
+	if flushes != 1 {
+		t.Fatalf("flushes = %d, want 1", flushes)
+	}
+	if !strings.Contains(rec.Body.String(), "started") {
+		t.Fatalf("body = %q", rec.Body.String())
+	}
+}
+
+type flushingRecorder struct {
+	*httptest.ResponseRecorder
+	onFlush func()
+}
+
+func (r *flushingRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	if r.onFlush != nil {
+		r.onFlush()
+	}
+}

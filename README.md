@@ -205,6 +205,8 @@ api {
 }
 ```
 
+> Responses are compact JSON. Add `?pretty=1` when reading them by hand.
+
 > `token` is the only credential: every `/api/*` route needs it, while files
 > under `ui_dir` are readable without one. There is no separate `command_port`
 > text server and no `metrics_port` listener any more -- both folded into this
