@@ -56,3 +56,41 @@ func TestPrioritiesSnapshotReportsPrioritySet(t *testing.T) {
 		t.Fatalf("unset line priority = %d, want 0", unset.Priority)
 	}
 }
+
+// TestAnnotationLinesSurviveDialerRecycling pins the map that groups the panel's
+// priority editors by config line. ReplaceDialers keeps the existing dialer
+// instances, so a map keyed by the freshly built ones loses every owner and the
+// panel falls back to one row per dialer.
+func TestAnnotationLinesSurviveDialerRecycling(t *testing.T) {
+	common.InitMetrics()
+	option := &dialer.GlobalOption{
+		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
+		CheckInterval:     time.Hour,
+	}
+	proxy := &raceStubProxy{}
+	mk := func(name string) *dialer.Dialer {
+		return dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: name}}, false)
+	}
+	old1, old2 := mk("hk04"), mk("hk05")
+	// One filter line owns both dialers.
+	g := outbound.NewDialerGroup(option, "v4", []*dialer.Dialer{old1, old2},
+		[]*dialer.Annotation{{Priority: 1, HasPriority: true}, {Priority: 1, HasPriority: true}},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_MinLastLatency},
+		func(alive bool, networkType *common.NetworkType) {})
+
+	// A re-filter produces fresh instances with the same properties.
+	new1, new2 := mk("hk04"), mk("hk05")
+	g.ReplaceDialers([]*dialer.Dialer{new1, new2},
+		[]*dialer.Annotation{{Priority: 2, HasPriority: true}, {Priority: 2, HasPriority: true}})
+	g.SetAnnotationLines(annotationLinesFor([]*dialer.Dialer{new1, new2}, []int{0, 0}, g.Dialers))
+
+	for _, d := range g.Dialers {
+		line, ok := g.AnnotationLine(d)
+		if !ok || line != 0 {
+			t.Fatalf("dialer %s lost its owning filter line (ok=%v line=%d)", d.Name, ok, line)
+		}
+	}
+	if len(g.Dialers) != 2 {
+		t.Fatalf("group has %d dialers", len(g.Dialers))
+	}
+}

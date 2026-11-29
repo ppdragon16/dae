@@ -1639,13 +1639,6 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 				newDialers[j] = cloned
 			}
 		}
-		ownerLine := make(map[*dialer.Dialer]int, len(newDialers))
-		for i, d := range newDialers {
-			if i < len(newAnnoLines) {
-				ownerLine[d] = newAnnoLines[i]
-			}
-		}
-
 		// Log updated node list.
 		log.Infof("[update-sub] Group %q updated node list:", group.Name)
 		for _, d := range newDialers {
@@ -1658,8 +1651,13 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		// Hot-swap dialers in the group. ReplaceDialers returns the new dialers
 		// it recycled away (superseded by the old instance, which is kept to
 		// preserve established connections); collect them for cleanup.
-		group.SetAnnotationLines(ownerLine)
 		discardedDialers = append(discardedDialers, group.ReplaceDialers(newDialers, newAnnos)...)
+		// ReplaceDialers recycles the existing dialer instances (so established
+		// connections survive) and drops the new ones. The line map must therefore
+		// be keyed by the dialers that actually ended up in the group: keying it by
+		// the new ones left every recycled dialer without an owner, and the panel
+		// then showed one editor row per dialer instead of one per config line.
+		group.SetAnnotationLines(annotationLinesFor(newDialers, newAnnoLines, group.Dialers))
 	}
 
 	// Phase 4: Cleanup.
@@ -1942,6 +1940,25 @@ func (c *ControlPlane) UpdateDns() error {
 	log.Warnln("[update-dns] DNS update completed successfully")
 	runtime.GC()
 	return nil
+}
+
+// annotationLinesFor maps each dialer that ended up in a group to the config
+// filter line it took its annotation from. Matching is by Property because that
+// is the identity ReplaceDialers recycles on.
+func annotationLinesFor(newDialers []*dialer.Dialer, annoLines []int, final []*dialer.Dialer) map[*dialer.Dialer]int {
+	lineByProperty := make(map[dialer.Property]int, len(newDialers))
+	for i, d := range newDialers {
+		if i < len(annoLines) {
+			lineByProperty[*d.Property] = annoLines[i]
+		}
+	}
+	out := make(map[*dialer.Dialer]int, len(final))
+	for _, d := range final {
+		if line, ok := lineByProperty[*d.Property]; ok {
+			out[d] = line
+		}
+	}
+	return out
 }
 
 // buildOutboundName2Id reconstructs the outbound name→index mapping from
