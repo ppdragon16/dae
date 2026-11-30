@@ -94,6 +94,11 @@ type Upstream struct {
 	netutils.Ip46
 	IsAsIs   bool
 	Outbound consts.OutboundIndex // 0xFF = unspecified (use traffic routing)
+	// Label names the upstream for metrics ("udp://1.1.1.1:53", "race:cn",
+	// "asis"). Built once at construction so a per-query gauge update does not
+	// allocate a string; Upstream doubles as a map key, and a string field keeps
+	// it comparable.
+	Label string
 	// RaceGroup is non-nil only on the synthetic upstream standing for a race
 	// group, and carries that group's members. It sits behind a pointer on
 	// purpose: Upstream doubles as a forwarder-cache map key, so it must stay
@@ -115,12 +120,14 @@ func NewUpstream(ctx context.Context, upstream *url.URL, resolverNetwork string)
 
 	// Static scheme does not require DNS resolution
 	if scheme == UpstreamScheme_Static {
-		return &Upstream{
+		up = &Upstream{
 			Scheme:   scheme,
 			Hostname: hostname,
 			Port:     port,
 			Path:     path,
-		}, nil
+		}
+		up.Label = up.String()
+		return up, nil
 	}
 
 	ip46, err := netutils.ParseOrResolveIp46(hostname)
@@ -131,13 +138,15 @@ func NewUpstream(ctx context.Context, upstream *url.URL, resolverNetwork string)
 		return nil, common.Errf("dns_upstream %v has no record", upstream.String())
 	}
 
-	return &Upstream{
+	up = &Upstream{
 		Scheme:   scheme,
 		Hostname: hostname,
 		Port:     port,
 		Path:     path,
 		Ip46:     ip46,
-	}, nil
+	}
+	up.Label = up.String()
+	return up, nil
 }
 
 func (u *Upstream) isUdpSupported() bool {

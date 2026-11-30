@@ -344,6 +344,54 @@ func dnsQueryInfo(data []byte) (queryInfo queryInfo) {
 	return
 }
 
+// dnsQtypeLabels bounds the qtype series to the types a dashboard cares about:
+// every distinct label is a column in the metrics history, and an unknown type
+// from a spray of random qtypes must not add more.
+var dnsQtypeLabels = map[uint16]string{
+	dnsmessage.TypeA:     "A",
+	dnsmessage.TypeAAAA:  "AAAA",
+	dnsmessage.TypeHTTPS: "HTTPS",
+	dnsmessage.TypePTR:   "PTR",
+	dnsmessage.TypeTXT:   "TXT",
+	dnsmessage.TypeSRV:   "SRV",
+	dnsmessage.TypeCAA:   "CAA",
+	dnsmessage.TypeMX:    "MX",
+	dnsmessage.TypeNS:    "NS",
+	dnsmessage.TypeSOA:   "SOA",
+}
+
+func dnsQtypeLabel(qtype uint16) string {
+	if label, ok := dnsQtypeLabels[qtype]; ok {
+		return label
+	}
+	return "OTHER"
+}
+
+// dnsUpstreamLabel returns the metric label for an upstream. It is precomputed
+// on the Upstream (see its Label field) so a per-query gauge update allocates
+// nothing.
+func dnsUpstreamLabel(upstream *dns.Upstream) string {
+	if upstream == nil || upstream.Label == "" {
+		return "unknown"
+	}
+	return upstream.Label
+}
+
+// countCacheLookup records how a query was answered from the cache: "hit" for a
+// fresh answer, "stale" for an expired entry that is still served while it is
+// refreshed in the background. Misses are counted by countCacheMiss.
+func countCacheLookup(expired bool) {
+	if expired {
+		common.Metrics.DnsCacheLookups.With1("stale").Inc()
+		return
+	}
+	common.Metrics.DnsCacheLookups.With1("hit").Inc()
+}
+
+func countCacheMiss() {
+	common.Metrics.DnsCacheLookups.With1("miss").Inc()
+}
+
 func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	if len(data) < 12 {
 		return false
@@ -505,6 +553,10 @@ func (c *DnsController) handleDNSRequest(
 	queryInfo queryInfo,
 	dnsResp *dnsResponseData,
 ) error {
+	// Counted here rather than in Handle so the A/AAAA preference alternate lookup
+	// is counted with its own qtype.
+	common.Metrics.DnsQueries.With1(dnsQtypeLabel(queryInfo.qtype)).Inc()
+
 	// Route Request.
 	hashKey := c.hashKeyForDnsRequest(queryInfo.qname, queryInfo.qtype, req.routingResult.Mac, req.Src.Addr())
 	RequestIndex, ok := c.requestSelectCache.Get(hashKey)
@@ -518,6 +570,7 @@ func (c *DnsController) handleDNSRequest(
 	}
 
 	if RequestIndex == consts.DnsRequestOutboundIndex_Reject {
+		common.Metrics.DnsRejects.With1("routing").Inc()
 		c.reject(data)
 		dnsResp.respData = data
 		dnsResp.fromPool = false
@@ -535,6 +588,8 @@ func (c *DnsController) handleDNSRequest(
 			Port:     req.Dst.Port(),
 			Ip46:     netutils.FromAddr(req.Dst.Addr()),
 			IsAsIs:   true,
+			// Every client-chosen resolver collapses into one series.
+			Label: "asis",
 		}
 	} else {
 		var err error
@@ -717,6 +772,7 @@ func (c *DnsController) probeCachedAnswer(queryInfo queryInfo, dialArg *dialArgu
 // would carry it cannot proxy IPv6. It uses a fresh buffer because the query
 // bytes may be shared across racing dialers.
 func (c *DnsController) rejectAAAA(queryInfo queryInfo, data []byte, dnsResp *dnsResponseData) {
+	common.Metrics.DnsRejects.With1("aaaa").Inc()
 	if log.IsLevelEnabled(log.DebugLevel) {
 		log.WithFields(log.Fields{
 			"qname": queryInfo.qname,
@@ -772,6 +828,7 @@ func (c *DnsController) forwardDNSSingle(
 		return nil, nil
 	}
 	if key, respData, expired, isNew := c.probeCachedAnswer(queryInfo, dialArg); respData != nil {
+		countCacheLookup(expired)
 		if expired && !c.dnsCache.RefreshDelayed(key, time.Now()) {
 			// Refresh asynchronously. A failed refresh backs the next one off
 			// exponentially: while an upstream is down, every query on the
@@ -781,6 +838,7 @@ func (c *DnsController) forwardDNSSingle(
 		c.useCachedResponse(queryInfo, data, dnsResp, upstream, respData, isNew)
 		return upstream, nil
 	}
+	countCacheMiss()
 	if err := c.forwardOne(data, upstream, dialArg, queryInfo, dnsResp); err != nil {
 		return nil, err
 	}
@@ -925,11 +983,13 @@ func (c *DnsController) forwardDNSRaceGroup(
 		chosenUpstream, chosenFresh = cand.upstream, !expired
 	}
 	if chosenUpstream != nil {
+		countCacheLookup(!chosenFresh)
 		return chosenUpstream, nil
 	}
 
 	// Miss: forward. A single candidate sends directly; a race group's members
 	// send concurrently and the first success wins.
+	countCacheMiss()
 	if len(usable) == 1 {
 		// Filtering left exactly one member: same as a plain upstream, only
 		// its dialer was chosen as part of the group.
@@ -1391,7 +1451,21 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 		defer releaseQuery()
 	}
 	// Pending for the same lookup.
+	start := time.Now()
 	respData, leader, shared, err := c.singleFlightForwardDNS(queryInfo, data, upstream, dialArg, false)
+	// Only the flight's leader performed the exchange: shared callers waited on
+	// someone else's round trip, so timing (or counting an error) there would
+	// double-count one upstream attempt.
+	if leader {
+		label := dnsUpstreamLabel(upstream)
+		if err != nil {
+			// A failed exchange's duration is mostly the timeout, which would make
+			// the latency series spike for a reason the error counter already tells.
+			common.Metrics.DnsUpstreamErrs.With1(label).Inc()
+		} else {
+			common.Metrics.DnsUpstreamUs.With1(label).Set(time.Since(start).Microseconds())
+		}
+	}
 	dnsResp.isNew = leader
 	dnsResp.upstreamFrom = upstream
 	if respData != nil {

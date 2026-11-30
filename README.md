@@ -284,7 +284,11 @@ Key series (all prefixed `dae_`):
 | `buffer_retained_bytes` | bytes currently held by the buffer pools |
 | `buffer_pool_{gets,puts,ring_hits,pool_hits,allocs,demoted,occupancy}` | buffer pool stats per class |
 | `check_latency` / `check_moving_latency` / `dialer_select_index` | connectivity checks and selection |
-| `dns_cache_size` / `core_bitmap_count` / `traffic_bytes` | DNS and routing counters |
+| `dns_cache_size` | DNS entries currently cached |
+| `dns_queries_total{qtype}` / `dns_cache_lookups_total{result}` | DNS queries handled, split by answer (`hit`, `stale`, `miss`); `qtype` is bounded to the common types plus `OTHER` |
+| `dns_rejects_total{reason}` | DNS queries answered locally (`routing` verdict, or `aaaa` when no dialer can proxy IPv6) |
+| `dns_upstream_errors_total{upstream}` / `dns_upstream_latency_us{upstream}` | failed exchanges and the last successful-attempt duration per upstream |
+| `core_bitmap_count` / `traffic_bytes` | routing counters |
 | `error_count` / `datapath_events` / `routing_tuples_entries` | forwarding errors and datapath events |
 
 > Rates belong to Prometheus (`rate()`): dae exposes cumulative totals only, for

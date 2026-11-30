@@ -409,7 +409,7 @@ func (s *Dns) registerRaceGroup(tag string, specs []string, memberIndices []uint
 		Tag:      tag,
 		Specs:    specs,
 		Indices:  memberIndices,
-		Upstream: &Upstream{Scheme: UpstreamScheme_Race, Hostname: tag},
+		Upstream: &Upstream{Scheme: UpstreamScheme_Race, Hostname: tag, Label: "race:" + tag},
 	}
 	return placeholder
 }
