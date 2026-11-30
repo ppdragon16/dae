@@ -32,7 +32,7 @@ function makeDoc() {
     documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
     getElementById: id => (gid[id] = gid[id] || el('div')),
     createElement: el, createElementNS: (_, t) => el(t),
-    addEventListener() {}, body: el('body'),
+    addEventListener() {}, removeEventListener() {}, body: el('body'),
     querySelector: () => null,
     querySelectorAll: () => [],
   };
@@ -49,6 +49,8 @@ const win = {
   history: { replaceState() {} },
   devicePixelRatio: 1,
   URLSearchParams, URL,
+  addEventListener(ev, fn) { win._handlers = win._handlers || {}; win._handlers[ev] = fn; },
+  removeEventListener() {},
 };
 win.window = win;
 for (const f of ['theme.js', 'i18n.js', 'chart.js']) {

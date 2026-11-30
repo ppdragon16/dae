@@ -393,10 +393,21 @@
       var i = lo > 0 && Math.abs(g.times[lo - 1] - target) < Math.abs(g.times[lo] - target) ? lo - 1 : lo;
       return g.times[i];
     };
+    // CSS 像素 -> viewBox 坐标。viewBox 的宽高等于绘制时的尺寸, 若元素之后被拉伸
+    // (窗口缩放、布局变化) 浏览器会等比缩放并居中, 直接拿 clientX 当坐标就会偏。
+    var toViewX = function (clientX, rect) {
+      var vb = svg.viewBox && svg.viewBox.baseVal;
+      var x = clientX - rect.left;
+      if (!vb || !(vb.width > 0) || !(vb.height > 0) || !(rect.width > 0) || !(rect.height > 0)) return x;
+      var scale = Math.min(rect.width / vb.width, rect.height / vb.height);
+      if (!(scale > 0)) return x;
+      var offX = (rect.width - vb.width * scale) / 2;   // meet 时水平居中
+      return (x - offX) / scale;
+    };
     var show = function (ev, touch) {
       var g = svg._chGeom;
       var rect = svg.getBoundingClientRect();
-      var x = ev.clientX - rect.left;
+      var x = toViewX(ev.clientX, rect);
       if (x < g.padL || x > g.padL + g.plotW) { hide(); return; }
       var t = nearest(x);
       if (t === null) return;
@@ -433,7 +444,10 @@
   // opts: {fmtY, zeroBased, height}
   function line(svg, seriesList, opts) {
     const o = opts || {};
-    const h = o.height || DEFAULT_LINE_HEIGHT;
+    // 高度以元素真实渲染出来的为准: viewBox 高和 CSS 高不一致时, 浏览器会按
+    // preserveAspectRatio 等比缩放并把内容居中, 图会变窄, hover 算出来的位置也偏。
+    const cssH = svg.clientHeight || 0;
+    const h = cssH > 0 ? cssH : (o.height || DEFAULT_LINE_HEIGHT);
     const fmtY = o.fmtY || fmtCount;
     const zeroBased = !!o.zeroBased;
     const width = Math.max(200, Math.round(

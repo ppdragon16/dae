@@ -736,6 +736,16 @@
       }
     }
 
+    // 窗口尺寸变化后重画: viewBox 是绘制时的宽度, 不重画会被拉伸
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      if (resizeTimer) return;
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        if (blocks.length) renderAll();
+      }, 150);
+    });
+
     function startHistory() {
       if (historyStarted) return;
       historyStarted = true;

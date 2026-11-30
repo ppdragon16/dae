@@ -11,7 +11,14 @@ function el(tag) {
     removeAttribute(k) { delete this.attrs[k]; },
     appendChild(c) { this.children.push(c); return c; },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
-    getBoundingClientRect() { return { left: 0, top: 0, width: this._width, height: this._height }; },
+    getBoundingClientRect() {
+      return this._rect || { left: 0, top: 0, width: this._width, height: this._height };
+    },
+    get viewBox() {
+      const m = /^0 0 ([\d.]+) ([\d.]+)$/.exec(this.attrs.viewBox || '');
+      if (!m) return null;
+      return { baseVal: { width: Number(m[1]), height: Number(m[2]) } };
+    },
     get parentElement() { return { clientWidth: this._width }; },
     set innerHTML(v) { if (v === '') { this.children = []; } this._html = v; },
     get innerHTML() { return this._html; },
@@ -342,6 +349,38 @@ eq('无 value 时不渲染 .val', (() => {
 // 延迟配色阈值 (总览与 dialer 面板共用)
 eq('latClass 阈值', [CHART.latClass(0), CHART.latClass(99), CHART.latClass(100), CHART.latClass(199), CHART.latClass(200), CHART.latClass(NaN)],
    ['', 'lat-good', 'lat-mid', 'lat-mid', 'lat-bad', '']);
+
+// ---- viewBox 必须等于渲染尺寸 (否则浏览器等比缩放+居中, 图变窄且 hover 偏) ----
+(function () {
+  const svg = el('svg');
+  svg._width = 400;
+  svg._height = 130;   // CSS 高度
+  CHART.line(svg, [{ points: [{ t: 1000, v: 1 }, { t: 1060, v: 5 }], color: 'red' }], { height: 150 });
+  eq('viewBox 用渲染高度而非传入的 150', svg.attrs.viewBox, '0 0 400 130');
+})();
+
+// ---- hover: CSS 像素按 viewBox 反算 (含等比缩放与居中偏移) ----
+(function () {
+  // 元素被拉伸: viewBox 是 400x150, 实际渲染 400x100 -> scale=2/3, 左右各留 66.7
+  const svg = el('svg');
+  svg._width = 400;
+  svg._height = 0;                 // 让它用传入的 height 画
+  svg.setAttribute('viewBox', '0 0 400 150');
+  const pts = [{ t: 1000, v: 1 }, { t: 1030, v: 3 }, { t: 1060, v: 5 }];
+  CHART.line(svg, [{ points: pts, color: 'red' }], { height: 150 });
+  eq('绘制时 viewBox 400x150', svg.attrs.viewBox, '0 0 400 150');
+
+  // 之后元素变成 400x100 渲染
+  svg._rect = { left: 0, top: 0, width: 400, height: 100 };
+  // 想让 viewBox 里的 x=178 (t=1030 的位置) 被点到: clientX = 66.67 + 178*2/3
+  const scale = Math.min(400 / 400, 100 / 150);
+  const offX = (400 - 400 * scale) / 2;
+  const clientX = offX + 178 * scale;
+  svg._handlers.pointermove({ clientX });
+  const guideX = Number(svg._chGuide.attrs.x1);
+  // t=1030 在 plot [2, 354] 上的位置: 2 + 352*(30/60) = 178
+  eq('拉伸后 hover 仍落在 t=1030', Math.abs(guideX - 178) < 1.5, true);
+})();
 
 // 偏好: 默认对数, 可关闭, 记在 localStorage
 eq('默认用对数', CHART.logPref(), true);

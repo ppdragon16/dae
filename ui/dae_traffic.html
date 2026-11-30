@@ -492,7 +492,7 @@
         fmtY: v => CHART.fmtRate(v, { binary: true }),
         zeroBased: true,
         logY: CHART.logPref(),
-        height: 150,
+        // 不传 height: 用 .chart 的真实高度, viewBox 才和渲染尺寸一致
       });
       if (!drawn) svg.innerHTML = '';
     }
@@ -604,6 +604,17 @@
         bar.textContent = t('traffic.fetchFailed', {msg: err.message});
       }
     }
+
+    // 窗口尺寸变化后重画: 不然 viewBox 停在旧宽度, 图会被拉伸 (hover 虽然已经
+    // 按比例反算, 但字形和线条也会跟着糊)
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      if (resizeTimer) return;
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        if (rateBlocks) renderRateChart(rateBlocks);
+      }, 150);
+    });
 
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
