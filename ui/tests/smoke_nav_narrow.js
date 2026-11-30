@@ -7,7 +7,7 @@ function makeEnv(width) {
   function node(tag) {
     const n = {
       tagName: tag, children: [], attrs: {}, _text: '', className: '', id: '', hidden: false,
-      style: {}, offsetHeight: 0, _scroll: [],
+      style: {}, offsetHeight: 0, _scroll: [], scrollWidth: 0, offsetWidth: 0, clientWidth: 0,
       setAttribute(k, v) { this.attrs[k] = v; },
       getAttribute(k) { return this.attrs[k]; },
       appendChild(c) { this.children.push(c); return c; },
@@ -66,6 +66,10 @@ function makeEnv(width) {
   return { win, document, node };
 }
 
+function env_apply(nav, width) {
+  nav.clientWidth = width;
+  nav.owner_win && nav.owner_win.NAV.applyNarrow();
+}
 function run(width, height) {
   const env = makeEnv(width);
   for (const f of ['theme.js', 'i18n.js', 'nav.js']) {
@@ -77,6 +81,8 @@ function run(width, height) {
   env.document._ready();
   const nav = env.win.NAV.nav();
   nav.offsetHeight = height;   // 桩: 量不到真实布局, 给它一个两行高度
+  nav.clientWidth = width;
+  nav.owner_win = env.win;
   env.win.NAV.applyNarrow();
   return { env, nav };
 }
@@ -121,6 +127,20 @@ const eq = (label, got, want) => {
   eq('转屏同样重新判定', nav.classList.contains('nav-narrow'), true);
 }
 
+// 宽屏但内容放不下 (中英文标签宽度不同): 退回 flex, 控件不会压到导航上
+{
+  const { nav } = run(1100, 44);
+  const items = nav.children.find(c => c.className === 'nav-items');
+  const controls = nav.children.find(c => c.className === 'nav-controls');
+  items.scrollWidth = 700;
+  controls.offsetWidth = 240;
+  nav.clientWidth = 1100;
+  env_apply(nav, 1100);
+  eq('放得下时仍是 grid', nav.classList.contains('nav-tight'), false);
+  items.scrollWidth = 1000;   // 1100 - 32 = 1068 < 1000 + 240
+  env_apply(nav, 1100);
+  eq('放不下时切 flex', nav.classList.contains('nav-tight'), true);
+}
 // 结构: 两行模式下 CSS 关键规则存在 (控件 order -1 排第一行, 导航项纵向排列)
 {
   const { env } = run(390, 84);
@@ -129,6 +149,10 @@ const eq = (label, got, want) => {
   eq('顶栏改纵向排列', /\.topnav\.nav-narrow\s*\{[^}]*flex-direction:\s*column/.test(css), true);
   eq('导航项图标/文字纵向', /\.topnav\.nav-narrow \.nav-items a\s*\{[^}]*flex-direction:\s*column/.test(css), true);
   eq('两行时高度自适应', /\.topnav\.nav-narrow\s*\{[^}]*height:\s*auto/.test(css), true);
+  // 宽屏: 三列 grid, 两侧等宽 -> 导航在整条顶栏里几何居中
+  eq('宽屏顶栏是 grid', /\.topnav\s*\{[^}]*display:\s*grid/.test(css), true);
+  eq('两侧等宽 (1fr)', /\.topnav\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto minmax\(0, 1fr\)/.test(css), true);
+  eq('导航在中间列且居中', /\.topnav \.nav-items\s*\{[^}]*grid-column:\s*2[^}]*justify-self:\s*center/.test(css), true);
 }
 
 // 当前项在两行模式下仍会滚入视野

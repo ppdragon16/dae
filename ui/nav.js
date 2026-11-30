@@ -14,18 +14,18 @@
 (function (global) {
   'use strict';
 
-  // 顺序与 index.html 的磁贴一致: 总览在最前.
+  // 顺序: 总览 → 配置 → 日志 → 原始日志 → 拨号器 → 流量 → 连接 → 重定向 → 静态 DNS → 缓冲池.
   var NAV = [
     { href: 'index.html',       icon: '🏠', nameKey: 'nav.overview' },
+    { href: 'dae_conf.html',    icon: '⚙️', nameKey: 'tile.conf.name' },
     { href: 'dae_log.html',     icon: '📋', nameKey: 'tile.log.name' },
     { href: 'dae_log_raw.html', icon: '📜', nameKey: 'tile.logRaw.name' },
-    { href: 'dae_conn.html',    icon: '🔗', nameKey: 'tile.conn.name' },
-    { href: 'dae_traffic.html', icon: '📈', nameKey: 'tile.traffic.name' },
     { href: 'dae_dialer.html',  icon: '📡', nameKey: 'tile.dialer.name' },
-    { href: 'dae_buffer.html',  icon: '🧺', nameKey: 'tile.buffer.name' },
-    { href: 'dae_conf.html',    icon: '⚙️', nameKey: 'tile.conf.name' },
+    { href: 'dae_traffic.html', icon: '📈', nameKey: 'tile.traffic.name' },
+    { href: 'dae_conn.html',    icon: '🔗', nameKey: 'tile.conn.name' },
     { href: 'dae_redir.html',   icon: '🔀', nameKey: 'tile.redir.name' },
-    { href: 'dae_static.html',  icon: '🗂️', nameKey: 'tile.static.name' }
+    { href: 'dae_static.html',  icon: '🗂️', nameKey: 'tile.static.name' },
+    { href: 'dae_buffer.html',  icon: '🧺', nameKey: 'tile.buffer.name' }
   ];
 
   var HEIGHT = 44;
@@ -99,6 +99,23 @@
     if (!navEl) return false;
     var narrow = isNarrow();
     navEl.classList.toggle('nav-narrow', narrow);
+
+    // 宽屏时再判一次内容是否放得下: 按实际文字宽度算 (中英文差很多), 放不下就
+    // 退回 flex 布局, 否则 grid 的中间列会把两侧挤成 0, 控件压到导航上。
+    var tight = false;
+    if (!narrow) {
+      var items = null, controls = null;
+      for (var i = 0; i < navEl.children.length; i++) {
+        var c = navEl.children[i];
+        if (c.className === 'nav-items') items = c;
+        else if (c.className === 'nav-controls') controls = c;
+      }
+      var need = ((items && items.scrollWidth) || 0) + ((controls && controls.offsetWidth) || 0);
+      var avail = (navEl.clientWidth || 0) - 20 /* 左右 padding */ - 12 /* 两个 6px gap */;
+      tight = need > 0 && avail > 0 && need > avail;
+    }
+    navEl.classList.toggle('nav-tight', tight);
+
     // 固定定位的导航不参与页面流: 用内联 padding 让位。两行时高度变了,
     // 所以按实际高度算 (取不到时退回常量)。
     var h = navEl.offsetHeight || (narrow ? HEIGHT * 2 : HEIGHT);
@@ -111,19 +128,31 @@
     var css = ''
       + '.topnav {'
       + '  position: fixed; top: 0; left: 0; right: 0; z-index: 200;'
-      + '  display: flex; align-items: center; gap: 6px;'
+      // 三列 grid: 导航在中间, 两侧都是 1fr, 所以导航在整条顶栏里真正居中
+      + '  display: grid; align-items: center; column-gap: 6px;'
+      + '  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);'
       + '  height: ' + HEIGHT + 'px; padding: 0 10px;'
       + '  background: var(--card-bg);'
       + '  box-shadow: inset 0 -1px 0 var(--divider-color);'
       + '}'
       + '.topnav .nav-items {'
+      + '  grid-column: 2; grid-row: 1; justify-self: center;'
       + '  display: flex; align-items: center; gap: 2px;'
-      + '  flex: 1 1 auto; min-width: 0;'
+      + '  min-width: 0; max-width: 100%;'
+      // 空间够就居中; 不够时 safe 关键字退回左对齐, 第一项仍然可达
+      + '  justify-content: safe center;'
       + '  overflow-x: auto; overflow-y: hidden;'
       + '  -webkit-overflow-scrolling: touch; scrollbar-width: none;'
       + '}'
       + '.topnav .nav-items::-webkit-scrollbar { display: none; }'
-      + '.topnav .nav-controls { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }'
+      + '.topnav .nav-controls {'
+      + '  grid-column: 3; grid-row: 1; justify-self: end;'
+      + '  display: flex; align-items: center; gap: 6px; min-width: 0;'
+      + '}'
+      // 导航比可用宽度还宽时: grid 的中间列会吃掉两侧, 控件就压到导航上了。
+      // 这时退回 flex, 导航 auto margin 居中 (溢出时自动变回左对齐并横向滚动)。
+      + '.topnav.nav-tight { display: flex; }'
+      + '.topnav.nav-tight .nav-items { margin: 0 auto; justify-content: flex-start; }'
       + '.nav-seg { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 7px; overflow: hidden; }'
       + '.nav-seg button {'
       + '  font: inherit; font-size: 11.5px; font-weight: 600; line-height: 1.4;'
@@ -162,13 +191,13 @@
       // 窄屏: 顶栏拆两行 —— 第一行是右侧控件 (状态/主题/语言), 第二行是导航,
       // 导航项的图标在上、文字在下, 这样每项只要 ~46px 宽, 一屏能放下六七个。
       + '.topnav.nav-narrow {'
+      + '  display: flex; flex-direction: column; align-items: stretch;'
       + '  height: auto; padding: 4px 8px 2px; gap: 4px;'
-      + '  flex-direction: column; align-items: stretch;'
       + '}'
       + '.topnav.nav-narrow .nav-controls {'
       + '  order: -1; justify-content: flex-end; width: 100%;'
       + '}'
-      + '.topnav.nav-narrow .nav-items { width: 100%; gap: 0; padding-bottom: 2px; }'
+      + '.topnav.nav-narrow .nav-items { width: 100%; gap: 0; padding-bottom: 2px; justify-content: flex-start; }'
       + '.topnav.nav-narrow .nav-items a {'
       + '  flex-direction: column; gap: 1px; padding: 3px 7px;'
       + '  font-size: 10.5px; line-height: 1.2; text-align: center;'
