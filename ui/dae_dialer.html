@@ -358,7 +358,32 @@
 
     // ---- 时延趋势: 点表格行选中 dialer, 画 moving(实线) + current(虚线) ----
     const MAX_PICKED = 4;
+    // 选中的 dialer 记在 localStorage 里, 刷新/换页回来还画同样的几条线。
+    // 存的是名字 (与趋势图按 dialer 名过滤同一套标识); 空数组也记, 表示"用户全取消了"。
+    const PICK_KEY = 'dae.dialerPicked';
     const picked = new Set();
+    let pickedRestored = false;   // 是否从 localStorage 恢复过 (含空数组)
+
+    function loadPicked() {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      let raw = null;
+      try { raw = localStorage.getItem(PICK_KEY); } catch (_) { return; }
+      if (raw === null) return;
+      // 坏数据当作"没存过": 第一次渲染时仍会默认选第一条并覆盖掉它
+      let list = null;
+      try { list = JSON.parse(raw); } catch (_) { return; }
+      if (!Array.isArray(list)) return;
+      pickedRestored = true;
+      list.filter(n => typeof n === 'string' && n).slice(0, MAX_PICKED)
+        .forEach(n => picked.add(n));
+    }
+
+    function savePicked() {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      try { localStorage.setItem(PICK_KEY, JSON.stringify([...picked])); } catch (_) {}
+    }
+
+    loadPicked();
     let trendBlocks = null;
     let trendBusy = false;
     let trendStarted = false;
@@ -436,9 +461,8 @@
         if (picked.size >= MAX_PICKED) return; // 超过 4 条画不下
         picked.add(name);
       }
-      document.querySelectorAll('tr[data-dialer]').forEach(tr => {
-        tr.classList.toggle('picked', picked.has(tr.dataset.dialer));
-      });
+      savePicked();
+      applyPickedClasses();
       renderTrend();
     }
 
@@ -629,10 +653,25 @@
       });
 
 
-        // 首次: 默认选中表格里的第一条, 让趋势图一进来就有内容
-        if (!picked.size && !pickedDefaulted) {
-          const first = body.querySelector('tr[data-dialer]');
-          if (first) picked.add(first.dataset.dialer);
+        if (!pickedDefaulted) {
+          // 记住的选择可能包含已经删掉的 dialer: 第一次拿到数据时清掉,
+          // 否则图例会挂着一条永远没数据的线。
+          // 掉线 (alive=false) 的不清: 那多半是临时抖动, 曲线还要接着看;
+          // 只有"后端不再返回"才说明它真的没了。
+          const names = new Set();
+          groups.forEach(g => (g.dialers || []).forEach(d => names.add(d.name)));
+          let pruned = false;
+          for (const n of [...picked]) {
+            if (!names.has(n)) { picked.delete(n); pruned = true; }
+          }
+          // 从没存过 (第一次打开) 才默认选中第一条; 存过空数组 = 用户主动全取消,
+          // 保持空着, 不要再自作主张加回来。
+          if (!picked.size && !pickedRestored) {
+            const first = body.querySelector('tr[data-dialer]');
+            if (first) { picked.add(first.dataset.dialer); pruned = true; }
+          }
+          if (pruned) savePicked();
+          pickedRestored = true;
         }
         pickedDefaulted = true;
         applyPickedClasses();
