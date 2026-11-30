@@ -472,13 +472,13 @@
 
     // 状态点: /api/status 只要认证通过就是活的。没存 token 时显示"未认证",
     // 不弹输入框——进具体页面时再问。
-    async function checkStatus() {
+    async function checkStatus(retried) {
       const dot = document.getElementById('dot');
       const text = document.getElementById('statusText');
       const footer = document.getElementById('footer');
       try {
-        // cookie 会话（api.js 的 ensureSession 建立）自动随请求携带;
-        // 没有会话时状态点是灰色, 进具体页面时会要求登录。
+        // cookie 会话（api.js 的 ensureSession 建立）自动随请求携带; 没有会话时
+        // 下面会直接弹登录框 (新浏览器第一次访问), 而不是让人自己去找入口。
         const resp = await fetch('/api/status');
         if (resp.ok) {
           dot.className = 'dot ok';
@@ -491,6 +491,17 @@
         } else if (resp.status === 401) {
           NAV.setStartedAt(0);
           text.textContent = t('status.needToken');
+          // 新浏览器第一次访问: 直接弹 token 输入框 (与其它页面一致), 而不是只
+          // 显示"需要 Token"让用户自己找。取消/失败就保持提示。
+          // 只重试一次: 万一登录后仍是 401 (cookie 被拒), 也不能无限递归
+          if (retried) return;
+          try {
+            await ensureSession();
+          } catch (_) {
+            dot.className = 'dot bad';
+            return;
+          }
+          return checkStatus(true);   // 登录成功: 重新检查 (会走到 ok 分支并 startLive)
         } else {
           text.textContent = t('status.apiError', {status: resp.status});
         }
