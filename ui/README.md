@@ -31,6 +31,12 @@ api {
 | `dae_static.html` | static DNS entries (create/edit/clear, optional config write-back) |
 | `dae_pri.html` | dialer priorities, one editor per shared `filter:` line |
 
+Shared assets:
+
+| File | Purpose |
+|---|---|
+| `favicon.svg` | title icon for every page (a goose head -- the project's nickname -- in white on the theme blue) |
+
 Shared scripts (loaded by every page):
 
 | File | Purpose |
