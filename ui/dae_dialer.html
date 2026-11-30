@@ -67,6 +67,7 @@
       --shadow: 0 4px 6px rgba(0,0,0,0.05);
       --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
       --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+      --modal-mask: rgba(0,0,0,0.38);
     }
 
     /* 深色: 与上面一一对应, 只换颜色值 */
@@ -119,6 +120,7 @@
       --shadow: 0 4px 10px rgba(0,0,0,0.45);
       --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
       --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+      --modal-mask: rgba(0,0,0,0.55);
     }
 
     body {
@@ -199,13 +201,70 @@
     tr.dead td { color: var(--grey); }
 
     .star { color: var(--yellow); margin-left: 4px; }
+
+    /* 配置里的 priority annotation: 每个 dialer 名下方一行小字 + 编辑按钮 */
+    .d-name { display: inline; }
+    .d-pri {
+      display: flex; align-items: center; gap: 3px;
+      margin-top: 2px; font-size: 10.5px; line-height: 1.3;
+      color: var(--muted); font-weight: 400; white-space: nowrap;
+    }
+    .d-pri .v { font-variant-numeric: tabular-nums; }
+    .d-pri .v.unset { font-style: italic; }
+    .edit-pri {
+      font: inherit; font-size: 10.5px; line-height: 1;
+      padding: 1px 3px; border: none; border-radius: 4px;
+      background: transparent; color: var(--grey); cursor: pointer;
+    }
+    .edit-pri:hover { background: var(--row-hover); color: var(--primary-color); }
+    .edit-pri:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 1px; }
+
+    /* priority 编辑弹窗 (原 dae_pri 面板) */
+    .modal-mask {
+      position: fixed; inset: 0; z-index: 300;
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+      background: var(--modal-mask);
+    }
+    .modal {
+      width: 100%; max-width: 380px; padding: 16px;
+      background: var(--card-bg); border-radius: 12px;
+      box-shadow: var(--shadow-pop);
+    }
+    .modal h3 { margin: 0 0 2px; font-size: 14px; }
+    .modal .modal-sub { font-size: 11.5px; color: var(--grey); margin-bottom: 10px; }
+    .modal .unit-dialers {
+      display: flex; flex-direction: column; gap: 3px;
+      max-height: 30vh; overflow-y: auto;
+      margin-bottom: 12px; font-size: 12px;
+    }
+    .modal .unit-dialers .item { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .modal .unit-dialers .subtag {
+      flex: 0 0 auto; font-size: 10.5px; color: var(--chip-fg); background: var(--chip-bg);
+      border-radius: 5px; padding: 1px 5px;
+    }
+    .modal .unit-dialers .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .modal .unit-dialers .cur { margin-left: auto; flex: 0 0 auto; font-size: 10.5px; color: var(--muted); }
+    .modal .unit-row { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+    .modal input[type="text"] {
+      flex: 1; min-width: 0;
+      font-family: var(--font-mono); font-size: 12.5px;
+      padding: 7px 10px; border: 1px solid var(--divider-color); border-radius: 8px;
+      background: var(--card-bg); color: var(--text-color); outline: none;
+    }
+    .modal input[type="text"]:focus { border-color: var(--primary-color); }
+    .modal .persist { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--grey); white-space: nowrap; cursor: pointer; }
+    .modal .err { min-height: 16px; font-size: 11.5px; color: var(--red); margin-bottom: 6px; }
+    .modal .actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .modal .actions button { font-size: 13px; font-weight: 600; padding: 7px 14px; border: none; border-radius: 8px; cursor: pointer; }
+    .modal .actions button.save { background: var(--green); color: #fff; }
+    .modal .actions button.ghost { background: var(--card-bg); color: var(--text-color); border: 1px solid var(--divider-color); }
+    .modal .actions button:disabled { opacity: .5; cursor: not-allowed; }
     .off-pos { color: var(--orange); }
     .off-neg { color: var(--green); }
     .lat-good { color: var(--green); }
     .lat-mid { color: var(--orange); }
     .lat-bad { color: var(--red); }
     .mask { color: var(--grey); letter-spacing: 0.5px; }
-    .cond { color: var(--grey); font-size: 10.5px; display: block; }
 
     .loading, .error { text-align: center; margin-top: 50px; }
     .loading { color: var(--muted); }
@@ -430,8 +489,10 @@
       // 摘要签名: 内容没变就不重建表格 (5s 轮询下避免闪烁和丢横向滚动位置)
       const sig = JSON.stringify(groups.map(g => [
         g.outbound, g.selected,
-        g.dialers.map(d => [d.name, d.current_priority, d.cond_priority, d.add_latency_ms,
-                            d.alive, d.networks, movLat.get(d.name) || 0, curLat.get(d.name) || 0]),
+        g.dialers.map(d => [d.name, d.current_priority, d.add_latency_ms,
+                            d.alive, d.networks, movLat.get(d.name) || 0, curLat.get(d.name) || 0,
+                            // 配置里的 priority 变了也要重建 (小字显示的是它)
+                            d.priority_spec, d.priority_set, d.owner]),
       ]));
       if (sig !== lastSig) {
         lastSig = sig;
@@ -489,6 +550,13 @@
           </tr></thead>
           <tbody></tbody>`;
         const tbody = table.querySelector('tbody');
+        tbody.addEventListener('click', e => {
+          const btn = e.target && e.target.closest ? e.target.closest('button.edit-pri') : null;
+          if (!btn) return;
+          e.stopPropagation();
+          const unit = unitByDialer.get(btn.getAttribute('data-outbound') + '\u0000' + btn.getAttribute('data-name'));
+          if (unit) openPriEditor(unit);
+        });
 
         // 排列: pri 由大到小; pri 相同时按 (moving + off) 由小到大
         const rows = [...group.dialers].sort((a, b) => {
@@ -500,13 +568,19 @@
           return la - lb;
         });
 
+        // 配置里的 priority 按"共享同一条 filter 行"归并: 同一 unit 的所有 dialer
+        // 共用一个 priority 设置 (编辑弹窗里一起列出来)。
+        const units = groupByOwner(group.dialers);
+        units.forEach(u => {
+          u.outbound = group.outbound;
+          u.dialers.forEach(d => unitByDialer.set(group.outbound + '\u0000' + d.name, u));
+        });
+
         rows.forEach(d => {
           const tr = document.createElement('tr');
           if (!d.alive) tr.className = 'dead';
+          const unit = unitByDialer.get(group.outbound + '\u0000' + d.name);
 
-          const cond = d.cond_priority
-            ? `<span class="cond" title="${t('dialer.condTitle', {p: d.cond_priority})}">${d.cond_priority}</span>`
-            : '';
           const pickedBy = selectedBy.get(d.name);
           const star = pickedBy
             ? `<span class="star" title="${t('dialer.selectedTitle', {nets: pickedBy.join(', ')})}">★</span>`
@@ -526,8 +600,22 @@
           tr.dataset.dialer = d.name;
           if (picked.has(d.name)) tr.classList.add('picked');
           tr.addEventListener('click', () => togglePicked(d.name));
+          const priText = unit
+            ? t('dialer.priLine', { v: unit.set ? (unit.spec || '0') : t('dialer.priNotSet') })
+            : '';
+          // 没有 owner = 配置里没有对应的 filter 行 (direct/block 这类内置 outbound):
+          // 照样标出 "not set", 但没有可写的地方, 不给编辑按钮。
+          const editable = !!(unit && unit.owner);
+          const priAttr = unit
+            ? `<span class="d-pri"><span class="v${unit.set ? '' : ' unset'}">${priText}</span>` +
+              (editable
+                ? `<button type="button" class="edit-pri" data-outbound="${group.outbound}" data-name="${d.name}"` +
+                  ` title="${t('dialer.priEditTitle')}" aria-label="${t('dialer.priEditTitle')}">✏️</button>`
+                : '') +
+              `</span>`
+            : '';
           tr.innerHTML = `
-            <td class="dialer"><span class="dot ${d.alive ? 'on' : 'off'}"></span>${d.name}${star}${cond}</td>
+            <td class="dialer"><span class="dot ${d.alive ? 'on' : 'off'}"></span><span class="d-name">${d.name}${star}</span>${priAttr}</td>
             <td class="num">${d.current_priority}</td>
             <td class="num">${cell(cur)}</td>
             <td class="num">${cell(mov)}${off}</td>
@@ -552,6 +640,198 @@
 
       renderTrend();
       startTrend();
+    }
+
+    // ---- priority 编辑 (原 dae_pri 面板并入这里) ----
+
+    // 按 owner 归并: 配置里共享同一条 filter 行注释的 dialer 属于同一个 unit,
+    // 它们共用一份 priority 设置。
+    function groupByOwner(dialers) {
+      const units = [];
+      const byKey = new Map();
+      (dialers || []).forEach((d, i) => {
+        const key = d.owner || ('single#' + i);
+        let u = byKey.get(key);
+        if (!u) {
+          u = {
+            key: key, owner: d.owner || '', outbound: '', dialers: [],
+            spec: d.priority_spec,
+            // 配置里没写 priority 时后端只给默认值 0: 输入框留空、显示 not set,
+            // 免得用户一点保存就往 filter 行里塞 `priority: '0'`
+            set: d.priority_set !== false,
+          };
+          byKey.set(key, u);
+          units.push(u);
+        }
+        u.dialers.push(d);
+      });
+      return units;
+    }
+
+    const unitByDialer = new Map();   // outbound\0name -> unit
+    let priModal = null;              // 打开中的弹窗
+
+    function closePriEditor() {
+      if (!priModal) return;
+      if (priModal.mask.parentNode) priModal.mask.parentNode.removeChild(priModal.mask);
+      document.removeEventListener('keydown', priModal.onKey);
+      priModal = null;
+    }
+
+    // 弹窗: 列出共享这条 annotation 的 dialer + priority 输入框 + 写回 + 保存
+    function openPriEditor(unit) {
+      closePriEditor();
+      const mask = document.createElement('div');
+      mask.className = 'modal-mask';
+      const box = document.createElement('div');
+      box.className = 'modal';
+      box.setAttribute('role', 'dialog');
+      box.setAttribute('aria-modal', 'true');
+
+      const title = document.createElement('h3');
+      title.textContent = t('dialer.priTitle');
+      const sub = document.createElement('div');
+      sub.className = 'modal-sub';
+      sub.textContent = t('dialer.priShared', { group: unit.outbound.toUpperCase(), n: unit.dialers.length });
+      box.appendChild(title);
+      box.appendChild(sub);
+
+      const list = document.createElement('div');
+      list.className = 'unit-dialers';
+      unit.dialers.forEach(d => {
+        const item = document.createElement('div');
+        item.className = 'item';
+        const tag = document.createElement('span');
+        tag.className = 'subtag';
+        tag.textContent = '[' + (d.subtag || '-') + ']';
+        const name = document.createElement('span');
+        name.className = 'name';
+        name.textContent = d.name;
+        name.title = d.name;
+        item.appendChild(tag);
+        item.appendChild(name);
+        if (d.current_priority !== undefined) {
+          const cur = document.createElement('span');
+          cur.className = 'cur';
+          cur.title = t('pri.currentTitle');
+          cur.textContent = 'cur ' + d.current_priority;
+          item.appendChild(cur);
+        }
+        list.appendChild(item);
+      });
+      box.appendChild(list);
+
+      const row = document.createElement('div');
+      row.className = 'unit-row';
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.value = unit.set ? (unit.spec || (unit.dialers[0] && unit.dialers[0].priority_spec) || '0') : '';
+      input.placeholder = t('pri.unsetPlaceholder');
+      input.title = t('pri.specHint');
+      row.appendChild(input);
+
+      const label = document.createElement('label');
+      label.className = 'persist';
+      const persistBox = document.createElement('input');
+      persistBox.type = 'checkbox';
+      persistBox.checked = true;
+      label.appendChild(persistBox);
+      label.appendChild(document.createTextNode(' ' + t('pri.persist')));
+      row.appendChild(label);
+      box.appendChild(row);
+
+      const err = document.createElement('div');
+      err.className = 'err';
+      box.appendChild(err);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.className = 'ghost';
+      cancel.textContent = t('common.close');
+      cancel.onclick = closePriEditor;
+      const save = document.createElement('button');
+      save.type = 'button';
+      save.className = 'save';
+      save.textContent = t('common.save');
+      actions.appendChild(cancel);
+      actions.appendChild(save);
+      box.appendChild(actions);
+
+      // 与当前配置值不同才可保存: 清空一个"已设置"的行 = 删除 priority 注解.
+      // unit.spec 在保存成功后会被更新, 所以每次都读它。
+      const configValue = () => ((unit.set ? (unit.spec || '') : '')).trim();
+      const syncBtn = () => {
+        save.disabled = input.value.trim() === configValue();
+        if (!save.disabled) err.textContent = '';
+      };
+      input._sync = syncBtn;
+      input.addEventListener('input', syncBtn);
+      syncBtn();
+      save.onclick = () => savePriority(unit.outbound, unit, input, persistBox, save, err);
+      input.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && !save.disabled) { e.preventDefault(); save.onclick(); }
+      });
+
+      mask.appendChild(box);
+      // 点遮罩关闭, 点对话框本身不关
+      mask.addEventListener('click', e => { if (e.target === mask) closePriEditor(); });
+      const onKey = e => { if (e.key === 'Escape') { e.preventDefault(); closePriEditor(); } };
+      document.addEventListener('keydown', onKey);
+
+      document.body.appendChild(mask);
+      priModal = { mask: mask, box: box, input: input, persist: persistBox, save: save, err: err, unit: unit, onKey: onKey };
+      input.focus();
+      return priModal;
+    }
+
+    // 写回配置: persist=true 时带上 from (加载时的 spec), 服务端用它做 CAS;
+    // 409 时不改配置, 输入框退回原值。
+    async function savePriority(outbound, unit, inputPri, persistBox, btn, err) {
+      const first = unit.dialers[0];
+      let originalValue = unit.set ? (unit.spec || '') : '';
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '...';
+      if (err) err.textContent = '';
+      try {
+        const persist = persistBox.checked;
+        const body = {
+          dialer: first.name,
+          subtag: first.subtag || '',
+          priority: inputPri.value.trim(),
+          persist: persist
+        };
+        if (persist) body.from = unit.set ? (unit.spec || '') : '';
+        const res = await apiJSON('/api/priorities/' + encodeURIComponent(outbound), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        // 服务端已接受: 记下新的配置值, 供下一次 CAS 与按钮状态使用
+        const next = inputPri.value.trim();
+        unit.set = next !== '';
+        unit.spec = next;
+        originalValue = next;
+        if (inputPri._sync) inputPri._sync();
+        if (res && res.persisted) {
+          const p = res.persisted;
+          alert(t('pri.savedPersisted', { file: p.file, n: p.dialers_on_line || unit.dialers.length }));
+        } else {
+          alert(t('pri.saved'));
+        }
+        closePriEditor();
+        load();   // 刷新小字 (配置值变了)
+      } catch (e) {
+        // 没写成功: 输入框退回保存前的值 (未设置的单元退回空白占位)
+        inputPri.value = originalValue;
+        if (inputPri._sync) inputPri._sync();
+        if (err) err.textContent = t('persist.conflict', { msg: e.message });
+      } finally {
+        if (inputPri._sync) inputPri._sync(); else btn.disabled = false;
+        btn.textContent = original;
+      }
     }
 
     async function load() {

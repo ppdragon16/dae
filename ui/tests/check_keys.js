@@ -9,7 +9,7 @@ const RANGE_WINDOWS = (() => {
 })();
 const { zh, en } = require('./check_i18n.js');
 const pages = ['index.html','dae_conf.html','dae_log.html','dae_log_raw.html','dae_conn.html',
-               'dae_traffic.html','dae_dialer.html','dae_buffer.html','dae_pri.html','dae_redir.html','dae_static.html',
+               'dae_traffic.html','dae_dialer.html','dae_buffer.html','dae_redir.html','dae_static.html',
                'theme.js', 'nav.js', 'chart.js', 'api.js'];
 let problems = 0;
 const used = new Set();

@@ -82,7 +82,6 @@
     'tile.buffer.name': '缓冲池',
     'tile.conf.name': '配置',
     'tile.redir.name': '映射',
-    'tile.pri.name': '优先级',
     'tile.static.name': '静态 DNS',
 
     // ---- 配置页 ----
@@ -174,13 +173,17 @@
     'dialer.loading': '加载中...',
     'dialer.noData': '没有 dialer 数据',
     'dialer.loadFailed': '无法加载 dialer 数据: {msg}',
-    'dialer.condTitle': '条件优先级: {p}',
     'dialer.selectedTitle': '当前选中: {nets}',
     'dialer.trendTitle': '时延趋势',
     'dialer.trendHint': '点击表格行查看该 dialer 的时延趋势（最多 4 条）',
     'dialer.trendNote': '当前时延（current）随时间的变化',
     'dialer.trendNoData': '该窗口内还没有采样数据',
     'dialer.trendRemove': '点击从图中移除',
+    'dialer.priLine': 'priority: {v}',
+    'dialer.priNotSet': '未设置',
+    'dialer.priEditTitle': '编辑 priority',
+    'dialer.priTitle': 'priority',
+    'dialer.priShared': '{group} · {n} 个 dialer 共享这条 annotation',
 
     // ---- 缓冲池页 ----
     'buffer.retained': 'Retained（当前驻留）',
@@ -211,9 +214,6 @@
     'pri.unsetPlaceholder': '未设置（默认 0）',
     'persist.conflict': '写回被拒绝：{msg}',
     'pri.currentTitle': '当前生效优先级（按条件规则与延迟解算）',
-    'pri.save': '保存',
-    'pri.noGroup': '没有可编辑的出口组',
-    'pri.loadFailed': '无法加载优先级: {msg}',
 
     // ---- 重定向页 ----
     'redir.saved': '✅ 已保存',
@@ -305,7 +305,6 @@
     'tile.buffer.name': 'Buffer pools',
     'tile.conf.name': 'Config',
     'tile.redir.name': 'Redirects',
-    'tile.pri.name': 'Priorities',
     'tile.static.name': 'Static DNS',
 
     'conf.files': 'Config files',
@@ -391,13 +390,17 @@
     'dialer.loading': 'Loading...',
     'dialer.noData': 'No dialer data',
     'dialer.loadFailed': 'Cannot load dialer data: {msg}',
-    'dialer.condTitle': 'Conditional priority: {p}',
     'dialer.selectedTitle': 'Selected for: {nets}',
     'dialer.trendTitle': 'Latency trend',
     'dialer.trendHint': 'Click a table row to plot its latency (up to 4)',
     'dialer.trendNote': 'current latency over time',
     'dialer.trendNoData': 'no samples in this window yet',
     'dialer.trendRemove': 'click to remove from the chart',
+    'dialer.priLine': 'priority: {v}',
+    'dialer.priNotSet': 'not set',
+    'dialer.priEditTitle': 'Edit priority',
+    'dialer.priTitle': 'priority',
+    'dialer.priShared': '{group} · {n} dialers share this annotation',
 
     'buffer.retained': 'Retained (currently held)',
     'buffer.memory': 'Memory',
@@ -426,9 +429,6 @@
     'pri.unsetPlaceholder': 'not set (default 0)',
     'persist.conflict': 'Write-back refused: {msg}',
     'pri.currentTitle': 'Effective priority after conditional rules and latency',
-    'pri.save': 'Save',
-    'pri.noGroup': 'No editable outbound groups',
-    'pri.loadFailed': 'Cannot load priorities: {msg}',
 
     'redir.saved': '✅ Saved',
     'redir.savedPersisted': '✅ Saved and written back to {file}',

@@ -16,7 +16,6 @@ const required = {
   'dae_log_raw.html':  [/input\[type="text"\]/],
   'dae_dialer.html':   [/\.scroll table\s*\{[^}]*min-width/, /\.group-head\s*\{[^}]*flex-wrap/],
   'dae_buffer.html':   [/table\s*\{[^}]*min-width/, /\.card\s*\{[^}]*overflow-x/],
-  'dae_pri.html':      [/\.unit-controls/, /grid-template-columns:\s*minmax\(0, 1fr\)/],
   'dae_redir.html':    [/\.row\s*\{[^}]*flex-wrap/],
   'dae_static.html':   [/\.entry-head\s*\{[^}]*flex-wrap/],
   'dae_conf.html':     [/\.editor-controls\s*\{[^}]*flex-wrap/],

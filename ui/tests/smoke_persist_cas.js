@@ -83,8 +83,8 @@ function loadPanel(file, opts) {
   await r2.mod.updateRedirect('fb', 'mix', 'us', false, { textContent: '', disabled: false });
   eq('不写回时不发 from', r2.calls[0].body, { to: 'us', persist: false });
 
-  // ---- dae_pri: from 是该单元加载时的 spec ----
-  const p = loadPanel('dae_pri.html', { reply: { persisted: { file: 'g.dae', dialers_on_line: 2 } } });
+  // ---- dae_dialer (原 dae_pri): from 是该单元加载时的 spec ----
+  const p = loadPanel('dae_dialer.html', { reply: { persisted: { file: 'g.dae', dialers_on_line: 2 } } });
   const unit = { set: true, spec: '1,2(,150ms)', dialers: [{ name: 'd1', subtag: 'x' }] };
   const inputPri = { value: '2' };
   const persistBox = { checked: true };
@@ -92,7 +92,7 @@ function loadPanel(file, opts) {
   eq('priority 带 from', p.calls[0].body, { dialer: 'd1', subtag: 'x', priority: '2', persist: true, from: '1,2(,150ms)' });
 
   // 冲突时: 输入框退回 spec, 未设置的退回空白并重新禁用保存
-  const pc = loadPanel('dae_pri.html', { conflictPriority: true });
+  const pc = loadPanel('dae_dialer.html', { conflictPriority: true });
   const inputPriC = { value: '9', _sync() { this.synced = this.value.trim() === ''; } };
   // 用新的 unit: 上一次成功的保存会把 unit.spec 更新成新值
   const unitConflict = { set: true, spec: '1,2(,150ms)', dialers: [{ name: 'd1', subtag: 'x' }] };
@@ -115,7 +115,7 @@ function loadPanel(file, opts) {
   eq('static 冲突时 TTL 回滚', fields.ttl.value, '600');
 
   // ---- 保存"未设置": 清空已设置的行 -> priority="" (服务端删除注解) ----
-  const pclr = loadPanel('dae_pri.html', { reply: { persisted: { file: 'g.dae', dialers_on_line: 1 } } });
+  const pclr = loadPanel('dae_dialer.html', { reply: { persisted: { file: 'g.dae', dialers_on_line: 1 } } });
   const unitSet = { set: true, spec: '1', dialers: [{ name: 'btf', subtag: '' }] };
   const inputClr = { value: '', _sync() { this.disabled = this.value === ''; } };
   await pclr.mod.savePriority('us', unitSet, inputClr, { checked: true }, { textContent: '', disabled: false });

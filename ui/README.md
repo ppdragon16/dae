@@ -24,12 +24,11 @@ api {
 | `dae_log_raw.html` | whole raw log with regex find, filter and follow |
 | `dae_conn.html` | live connections (streamed deltas) + per-group connection trend |
 | `dae_traffic.html` | live rate canvas, per-outbound rate trend, traffic pie, dialer ranking |
-| `dae_dialer.html` | dialers per group with priority/latency, latency trend of selected rows |
+| `dae_dialer.html` | dialers per group with priority/latency, latency trend of selected rows, per-line priority editor (popup writes back to the config) |
 | `dae_buffer.html` | buffer pool statistics |
 | `dae_conf.html` | multi-file config editor (entry + include fragments) |
 | `dae_redir.html` | outbound redirect targets, optionally written back to the config |
 | `dae_static.html` | static DNS entries (create/edit/clear, optional config write-back) |
-| `dae_pri.html` | dialer priorities, one editor per shared `filter:` line |
 
 Shared assets:
 

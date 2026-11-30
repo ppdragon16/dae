@@ -25,8 +25,7 @@
     { href: 'dae_buffer.html',  icon: '🧺', nameKey: 'tile.buffer.name' },
     { href: 'dae_conf.html',    icon: '⚙️', nameKey: 'tile.conf.name' },
     { href: 'dae_redir.html',   icon: '🔀', nameKey: 'tile.redir.name' },
-    { href: 'dae_static.html',  icon: '🗂️', nameKey: 'tile.static.name' },
-    { href: 'dae_pri.html',     icon: '📊', nameKey: 'tile.pri.name' }
+    { href: 'dae_static.html',  icon: '🗂️', nameKey: 'tile.static.name' }
   ];
 
   var HEIGHT = 44;
