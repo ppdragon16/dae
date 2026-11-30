@@ -122,6 +122,18 @@ eq('掉线显示破折号, 没样本也显示', dead, ['—', '—']);
 mod.renderOutbounds([], null);
 eq('空态', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSelection'));
 
+// 结构: 实时卡片的三行都是"标签 | 内容"两列 (右边内容从同一条竖线开始)
+{
+  const style = src.match(/<style>([\s\S]*?)<\/style>/)[1];
+  const card = src.slice(src.indexOf('class="live-card"'), src.indexOf('id="liveErr"'));
+  eq('三个标签列', [...card.matchAll(/class="live-key[^"]*"/g)].length, 3);
+  eq('三个内容列', [...card.matchAll(/class="live-vals[^"]*"/g)].length, 3);
+  eq('标签在前, 内容紧跟其后 (自动排进两列)',
+     /live-key[^>]*>内存<\/span>\s*<div class="live-vals">/.test(card), true);
+  eq('卡片是两列网格', /grid-template-columns:\s*max-content minmax\(0, 1fr\)/.test(style), true);
+  eq('分隔线画在两列上 (连贯)', /\.live-key\.sep,\s*\.live-vals\.sep\s*\{[^}]*border-top/.test(style), true);
+}
+
 // 选中关系单独轮询: 取到后缓存下来, 供每秒的延迟刷新复用
 (async () => {
   // 1) 10s 的 priorities 轮询: 此时还没有延迟样本 -> 先显示破折号

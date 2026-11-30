@@ -173,40 +173,41 @@
     .act-status.bad { color: var(--red); }
 
     /* 实时状态卡: 两行 — 第一行内存, 第二行连接 + 流量; 每秒刷新 */
+    /* 实时卡片: 两列网格 (标签 | 内容)。标签列宽 = 当前语言里最宽的标签,
+       所以"内存/连接/出口"右边的数字从同一条竖线开始, 中英文都不用手调宽度。 */
     .live-card {
       background: var(--card-bg);
       padding: 14px 16px;
       border-radius: var(--border-radius);
       box-shadow: var(--shadow);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
+      display: grid;
+      grid-template-columns: max-content minmax(0, 1fr);
+      column-gap: 0;
+      align-items: baseline;
       margin-bottom: 12px;
     }
-    .live-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px 26px;
-      align-items: baseline;
-    }
-    /* 两行之间的细分隔线, 让分组更清楚 */
-    .live-row + .live-row {
-      border-top: 1px solid var(--divider-color);
-      padding-top: 8px;
-    }
-    .live-item { display: flex; align-items: baseline; gap: 7px; }
-    .live-item .k { font-size: 11.5px; color: var(--grey); }
-    .live-item .v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
-    .live-item .v.up { color: var(--primary-color); }
-    .live-item .v.down { color: var(--green); }
-    .live-item .sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-    /* 出口列表: 每个出口一个小块 (名字 / 延迟 / network 覆盖) */
-    .out-list { display: flex; flex-wrap: wrap; gap: 6px 18px; flex: 1 1 auto; min-width: 0; }
+    /* 行距用 padding 而不是 row-gap: 分隔线画在两列上时才不会断开 */
+    .live-key { font-size: 11.5px; color: var(--grey); padding: 8px 14px 8px 0; white-space: nowrap; }
+    .live-vals { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; min-width: 0; padding: 8px 0; }
+    .live-card > .live-key:first-child,
+    .live-card > .live-vals:nth-child(2) { padding-top: 0; }
+    /* 行间分隔线: 标签列和内容列各画一条, column-gap 为 0 所以连成一条 */
+    .live-key.sep, .live-vals.sep { border-top: 1px solid var(--divider-color); }
+    .live-vals .kv { display: inline-flex; align-items: baseline; gap: 6px; }
+    .live-vals .k { font-size: 11.5px; color: var(--grey); }
+    .live-vals .v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .live-vals .v.up { color: var(--primary-color); }
+    .live-vals .v.down { color: var(--green); }
+    .live-vals .sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    /* 出口列表: 每个出口一个小块 (名字 / 延迟 / network 覆盖), 字号比主数值小一档 */
+    .out-list { display: flex; flex-wrap: wrap; gap: 6px 18px; min-width: 0; }
     .out-item { display: flex; align-items: baseline; gap: 5px; }
     .out-item .k { font-size: 11.5px; color: var(--grey); font-weight: 600; }
     .out-item .v { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
     .out-item .v.none { color: var(--muted); font-weight: 400; }
     .out-item .sub { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    /* 趋势块与错误提示横跨两列 */
+    .live-trends, .live-card .err { grid-column: 1 / -1; }
     .live-card .err { font-size: 11px; color: var(--red); }
 
     /* 出站下载量饼图: 左环右图例, 与截图一致 */
@@ -333,8 +334,10 @@
     @media (max-width: 620px) {
       body { padding: 12px; }
       .act-card .act { flex: 1 1 46%; }
-      .live-row { gap: 6px 16px; }
-      .out-list { flex: 1 1 100%; }
+      /* 窄屏仍是两列: 标签列很窄 (两三个字), 内容列自己折行 */
+      .live-key { padding-right: 10px; }
+      .live-vals { gap: 4px 14px; }
+      .out-list { gap: 4px 12px; }
       .range-bar { flex-wrap: wrap; justify-content: flex-start; }
       .trend-bar { flex-wrap: wrap; }
       .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
@@ -362,40 +365,26 @@
     </div>
 
     <div class="live-card" id="liveCard">
-      <!-- 第一行: 内存 -->
-      <div class="live-row">
-        <div class="live-item">
-          <span class="k" data-i18n="live.memory">内存</span>
-          <span class="v" id="v-rss">—</span>
-          <span class="sub" id="s-mem"></span>
-        </div>
+      <!-- 三行统一成"标签 | 内容"两列 (扁平写: 每行就是相邻的两个网格单元),
+           右边内容从同一条竖线开始; 标签列宽 = 当前语言里最宽的标签 -->
+      <span class="live-key" data-i18n="live.memory">内存</span>
+      <div class="live-vals">
+        <span class="kv"><span class="v" id="v-rss">—</span><span class="sub" id="s-mem"></span></span>
       </div>
-      <!-- 第二行: 连接 + 流量 -->
-      <div class="live-row">
-        <div class="live-item">
-          <span class="k" data-i18n="live.connections">连接</span>
-          <span class="v" id="v-conn">—</span>
-        </div>
-        <div class="live-item">
-          <span class="k">↑</span>
-          <span class="v up" id="v-up">—</span>
-        </div>
-        <div class="live-item">
-          <span class="k">↓</span>
-          <span class="v down" id="v-down">—</span>
-        </div>
-        <div class="live-item">
-          <span class="k" data-i18n="live.total">累计</span>
-          <span class="sub" id="s-total">—</span>
-        </div>
+
+      <span class="live-key sep" data-i18n="live.connections">连接</span>
+      <div class="live-vals sep">
+        <span class="v" id="v-conn">—</span>
+        <span class="kv"><span class="k">↑</span><span class="v up" id="v-up">—</span></span>
+        <span class="kv"><span class="k">↓</span><span class="v down" id="v-down">—</span></span>
+        <span class="kv"><span class="k" data-i18n="live.total">累计</span><span class="sub" id="s-total">—</span></span>
       </div>
-      <!-- 第三行: 每个出口当前选中的 dialer 的延迟与 network 覆盖 -->
-      <div class="live-row">
-        <div class="live-item">
-          <span class="k" data-i18n="live.outbounds">出口</span>
-        </div>
+
+      <span class="live-key sep" data-i18n="live.outbounds">出口</span>
+      <div class="live-vals sep">
         <div class="out-list" id="v-outbounds"><span class="sub">—</span></div>
       </div>
+
       <div class="live-trends" id="liveTrends" hidden>
         <div class="trend-bar">
           <span class="k" data-i18n="live.trends">趋势</span>
