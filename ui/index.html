@@ -205,6 +205,8 @@
     .out-item .k { font-size: 11.5px; color: var(--grey); font-weight: 600; }
     .out-item .v { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
     .out-item .v.none { color: var(--muted); font-weight: 400; }
+    /* 全挂了 (没有任何被选中的 dialer) 的出口: 红色 + ⚠ */
+    .out-item .v.broken { color: var(--red); font-weight: 600; }
     .out-item .sub { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     /* 趋势块与错误提示横跨两列 */
     .live-trends, .live-card .err { grid-column: 1 / -1; }
@@ -850,8 +852,25 @@
       const items = [];
       for (const g of groups || []) {
         const sel = g.selected || {};
+        const dialers = g.dialers || [];
         const first = firstSelected(sel);
-        if (!first) continue;
+
+        if (!first) {
+          // 没有任何 dialer 被选中。全是内置出口的组不算; 还有活着的 dialer 说明是
+          // 首次探测还没出结果, 标故障会闪一下, 所以跳过; 只剩全挂了才真的标出来。
+          // 只有内置 dialer 的组跳过; 空的 dialers 也算故障 (every 对空数组为真,
+          // 所以两件事要分开判断)
+          if (dialers.length && dialers.every(d => d.name === 'direct' || d.name === 'block')) continue;
+          if (dialers.some(d => d.alive !== false)) continue;
+          items.push({
+            name: String(g.outbound || '').toUpperCase(),
+            text: t('live.outBroken'),
+            cover: '',
+            title: t('live.outBrokenTitle', { names: dialers.map(d => d.name).join(', ') || '—' }),
+            broken: true,
+          });
+          continue;
+        }
         // direct / block 是内置出口, 没有探测延迟; 列出来只是噪音
         if (first.name === 'direct' || first.name === 'block') continue;
 
@@ -888,14 +907,16 @@
         name.className = 'k';
         name.textContent = it.name;
         const value = document.createElement('span');
-        value.className = 'v' + (it.text === '—' ? ' none' : '');
-        value.textContent = it.text;
-        const cover = document.createElement('span');
-        cover.className = 'sub';
-        cover.textContent = it.cover;
+        value.className = 'v' + (it.broken ? ' broken' : (it.text === '—' ? ' none' : ''));
+        value.textContent = (it.broken ? '⚠ ' : '') + it.text;
         item.appendChild(name);
         item.appendChild(value);
-        item.appendChild(cover);
+        if (it.cover) {
+          const cover = document.createElement('span');
+          cover.className = 'sub';
+          cover.textContent = it.cover;
+          item.appendChild(cover);
+        }
         box.appendChild(item);
       }
     }

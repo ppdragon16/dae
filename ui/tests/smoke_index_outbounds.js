@@ -118,6 +118,34 @@ mod.renderOutbounds([
 const dead = gid['v-outbounds'].children.map(c => c.children[1].textContent);
 eq('掉线显示破折号, 没样本也显示', dead, ['—', '—']);
 
+// 全挂了: 显示 "故障" 而不是把出口整行藏起来
+mod.renderOutbounds([
+  { outbound: 'v4', selected: {}, dialers: [{ name: 'hk04', alive: false }, { name: 'hk05', alive: false }] },
+  { outbound: 'mix', selected: { tcp4: 'evo' }, dialers: [{ name: 'evo', alive: true }] },
+], mod.parseLatency('dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp4"} 40'));
+const brokenRow = gid['v-outbounds'].children.map(c => ({
+  name: c.children[0].textContent,
+  value: c.children[1].textContent,
+  cls: c.children[1].className,
+  title: c.title,
+}));
+eq('全挂的出口仍然出现', brokenRow.map(r => r.name), ['V4', 'MIX']);
+eq('显示故障文案 + 图标', brokenRow[0].value, '⚠ ' + win.I18N.t('live.outBroken'));
+eq('故障用红色样式', brokenRow[0].cls, 'v broken');
+eq('tooltip 列出挂掉的 dialer', /hk04, hk05/.test(brokenRow[0].title), true);
+eq('正常的出口不受影响', brokenRow[1].value, '40ms');
+
+// 还有活着的 dialer 只是还没选中 (首次探测): 不标故障, 等下一轮
+mod.renderOutbounds([
+  { outbound: 'v4', selected: {}, dialers: [{ name: 'hk04', alive: true }] },
+], null);
+eq('探测中不标故障', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSelection'));
+
+// 没有 dialer 的出口也算故障
+mod.renderOutbounds([{ outbound: 'empty', selected: {}, dialers: [] }], null);
+eq('没有 dialer 也算故障', gid['v-outbounds'].children[0].children[1].textContent,
+   '⚠ ' + win.I18N.t('live.outBroken'));
+
 // 一个都没有 -> 空态提示
 mod.renderOutbounds([], null);
 eq('空态', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSelection'));
