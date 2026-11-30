@@ -164,6 +164,34 @@ eq('高亮跟随', gid['seg'].children.find(c => c.className === 'range-dd-menu'
   ['false', 'false', 'false', 'false', 'false', 'true', 'false', 'false']);
 eq('label()', RANGE.label(), 'range.label');
 
+// perLabelDeltas 的 match 过滤 (上游请求里只看 result="error")
+{
+  const text = [
+    '#schema 2',
+    'dae_up{upstream="a",result="ok"}',
+    'dae_up{upstream="a",result="error"}',
+    '#samples',
+    '1000 10 1',
+    '1030 30 4',
+  ].join('\n');
+  const bl = HIST.blocks(text);
+  const all = HIST.perLabelDeltas(bl, 'dae_up', 'upstream');
+  const err = HIST.perLabelDeltas(bl, 'dae_up', 'upstream', { result: 'error' });
+  eq('全部 = ok+error', all.get('a').bytes, 23);
+  eq('match 只看 error', err.get('a').bytes, 3);
+}
+
+// 图例项可带单项 tooltip (拒绝原因这类需要分别解释)
+{
+  const box = el('div');
+  CHART.legend(box, [
+    { name: 'a', label: 'A', color: 'red', value: 3, title: 'why A' },
+    { name: 'b', label: 'B', color: 'blue' },
+  ], { title: 'global' });
+  eq('单项 tooltip', box.children[0].title, 'why A');
+  eq('无单项时用全局 tooltip', box.children[1].title, 'global');
+}
+
 // ---- groupedSeries / steps / medianInterval ----
 const multi = [
   '#schema 3',
@@ -228,6 +256,10 @@ eq('无 value 时不渲染 .val', (() => {
 
   const empty = el('div');
   CHART.pieLegend(empty, [], { empty: '还没有流量' });
+  const withExtra = el('div');
+  CHART.pieLegend(withExtra, [{ name: 'a', bytes: 1, color: 'red', extra: ' ⚠2' }], { total: 1 });
+  eq('pieLegend 行内补充信息', withExtra.children[0].children[1].children[0].textContent, ' ⚠2');
+
   eq('空态类名', empty.children[0].className, 'empty');
   eq('空态文案', empty.children[0].textContent, '还没有流量');
 })();

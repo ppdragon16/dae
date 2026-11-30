@@ -68,7 +68,7 @@ for (const [path, lang, want] of cases) {
 }
 // 静态 <title> 兜底也必须是同一形态
 const pages = ['index.html','dae_conf.html','dae_log.html','dae_log_raw.html','dae_conn.html',
-               'dae_traffic.html','dae_dialer.html','dae_buffer.html','dae_redir.html','dae_static.html'];
+               'dae_traffic.html','dae_dns.html','dae_dialer.html','dae_buffer.html','dae_redir.html','dae_static.html'];
 for (const f of pages) {
   const m = fs.readFileSync(UI + '/' + f, 'utf8').match(/<title>([^<]*)<\/title>/);
   const ok = m && / · dae$/.test(m[1]) && !/data-i18n/.test(m[0]);

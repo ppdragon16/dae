@@ -286,10 +286,13 @@ var Metrics = struct {
 	// DNS pipeline. The query rate by qtype and cache outcome is what a DNS
 	// panel charts; rejects and upstream failures explain a drop in it. All are
 	// cumulative (the panel turns them into rates via metrics history).
-	DnsQueries         *Gauge // qtype
-	DnsCacheLookups    *Gauge // result: hit|stale|miss
-	DnsRejects         *Gauge // reason: routing|aaaa
-	DnsUpstreamErrs    *Gauge // upstream
+	DnsQueries      *Gauge // qtype
+	DnsCacheLookups *Gauge // result: hit|stale|miss
+	DnsRejects      *Gauge // reason: routing|aaaa
+	// One counter per (upstream, result): every exchange is either ok or error, so
+	// a single family answers both "how many were sent" and "how many failed"
+	// (same shape as http_requests_total{code}).
+	DnsUpstreamReqs    *Gauge // upstream, result=ok|error
 	DnsUpstreamUs      *Gauge // upstream; last exchange duration in microseconds
 	CheckLatency       *Gauge
 	CheckMovingLatency *Gauge
@@ -323,7 +326,7 @@ func InitMetrics() {
 	Metrics.DnsQueries = NewGauge("dae_dns_queries_total", "qtype")
 	Metrics.DnsCacheLookups = NewGauge("dae_dns_cache_lookups_total", "result")
 	Metrics.DnsRejects = NewGauge("dae_dns_rejects_total", "reason")
-	Metrics.DnsUpstreamErrs = NewGauge("dae_dns_upstream_errors_total", "upstream")
+	Metrics.DnsUpstreamReqs = NewGauge("dae_dns_upstream_requests_total", "upstream", "result")
 	// Microseconds, not milliseconds: a LAN resolver answers in well under 1ms and
 	// an int64 gauge in ms would collapse those to zero.
 	Metrics.DnsUpstreamUs = NewGauge("dae_dns_upstream_latency_us", "upstream")

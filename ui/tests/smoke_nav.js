@@ -85,11 +85,11 @@ const hrefs = items2.children.map(a => a.href);
 const allCarry = hrefs.every(h => h.includes('lang=en') && h.includes('theme=dark'));
 console.log(`${allCarry ? 'ok  ' : 'FAIL'} 参数透传: ${hrefs[1]}`);
 if (!allCarry) fail++;
-// 顺序: Overview, Config, Log, Raw Log, Dialers, Traffic, Connections,
+// 顺序: Overview, Config, Log, Raw Log, DNS, Dialers, Traffic, Connections,
 // Redirects, Static DNS, Buffer pools
 console.log('导航顺序:', items2.children.map(a => a.getAttribute('data-nav')).join(' | '));
 const wantOrder = ['index.html', 'dae_conf.html', 'dae_log.html', 'dae_log_raw.html',
-                   'dae_dialer.html', 'dae_traffic.html', 'dae_conn.html', 'dae_redir.html',
+                   'dae_dns.html', 'dae_dialer.html', 'dae_traffic.html', 'dae_conn.html', 'dae_redir.html',
                    'dae_static.html', 'dae_buffer.html'];
 const gotOrder = items2.children.map(a => a.getAttribute('data-nav'));
 console.log(`${JSON.stringify(gotOrder) === JSON.stringify(wantOrder) ? 'ok  ' : 'FAIL'} 导航顺序固定`);

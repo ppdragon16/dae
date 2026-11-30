@@ -1458,11 +1458,16 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 	// double-count one upstream attempt.
 	if leader {
 		label := dnsUpstreamLabel(upstream)
+		// One exchange actually went upstream (a race group counts one per member,
+		// a background stale refresh counts too: it really did send the query).
+		// The result label splits success from failure, so the panel derives both
+		// the request count and the error rate from this one family.
 		if err != nil {
-			// A failed exchange's duration is mostly the timeout, which would make
-			// the latency series spike for a reason the error counter already tells.
-			common.Metrics.DnsUpstreamErrs.With1(label).Inc()
+			common.Metrics.DnsUpstreamReqs.With2([2]string{label, "error"}).Inc()
 		} else {
+			common.Metrics.DnsUpstreamReqs.With2([2]string{label, "ok"}).Inc()
+			// A failed exchange's duration is mostly the timeout, which would make
+			// the latency series spike for a reason the error label already tells.
 			common.Metrics.DnsUpstreamUs.With1(label).Set(time.Since(start).Microseconds())
 		}
 	}

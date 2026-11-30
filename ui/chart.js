@@ -201,14 +201,15 @@
     return out;
   }
 
-  // 每个指定标签值的窗口增量, 如 perLabelDeltas(bl, 'dae_traffic_bytes', 'dialer')
-  function perLabelDeltas(bl, name, labelKey) {
+  // 每个指定标签值的窗口增量, 如 perLabelDeltas(bl, 'dae_traffic_bytes', 'dialer')。
+  // match 可选, 只统计标签值匹配的 series (如 {result:'error'})。
+  function perLabelDeltas(bl, name, labelKey, match) {
     const perId = new Map();
     for (const b of bl) {
       for (const row of b.rows) {
         for (let i = 0; i < b.schema.length; i++) {
           const id = b.schema[i];
-          if (nameOf(id) !== name) continue;
+          if (nameOf(id) !== name || !matches(id, match)) continue;
           const v = row[i + 1];
           if (!Number.isFinite(v)) continue;
           let arr = perId.get(id);
@@ -370,6 +371,13 @@
       name.className = 'name';
       name.textContent = it.name;
       name.title = it.name;
+      if (it.extra) {
+        // 例如错误数: 同一行里补一段红色小字
+        const extra = document.createElement('span');
+        extra.className = 'x';
+        extra.textContent = it.extra;
+        name.appendChild(extra);
+      }
       const val = document.createElement('span');
       val.className = 'val';
       val.textContent = fmt(it.bytes);
@@ -394,7 +402,9 @@
     for (const it of items) {
       const span = document.createElement('span');
       span.className = 'item' + (it.off ? ' off' : '');
-      if (o.title) span.title = o.title;
+      // 单项说明优先于整条图例的说明 (例如每个拒绝原因各自的含义)
+      if (it.title) span.title = it.title;
+      else if (o.title) span.title = o.title;
       const hasValue = it.value !== undefined && it.value !== null;
       span.innerHTML = '<span class="swatch"></span><span class="name"></span>' +
         (hasValue ? '<span class="val"></span>' : '');

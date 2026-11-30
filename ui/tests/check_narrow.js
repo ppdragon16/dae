@@ -20,6 +20,7 @@ const required = {
   'dae_static.html':   [/\.entry-head\s*\{[^}]*flex-wrap/],
   'dae_conf.html':     [/\.editor-controls\s*\{[^}]*flex-wrap/],
   'dae_traffic.html':  [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/],
+  'dae_dns.html':      [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 100%/],
 };
 
 for (const page of pages) {

@@ -1,0 +1,774 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="theme-color" content="#f5f5f7">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <title>DNS · dae</title>
+  <script src="theme.js"></script>
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="chart.js"></script>
+  <script src="nav.js"></script>
+  <style>
+
+    /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
+    html:not(.i18n-ready) body { visibility: hidden; }
+    :root {
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
+      --border-radius: 12px;
+      --bg-color: #f5f5f7;
+      --card-bg: #ffffff;
+      --elevated-bg: #ffffff;
+      --text-color: #1d1d1f;
+      --grey: #86868b;
+      --muted: #8e8e93;
+      --divider-color: #e5e5ea;
+      --primary-color: #007AFF;
+      --green: #34c759;
+      --red: #ff3b30;
+      --orange: #ff9500;
+      --yellow: #ffcc00;
+      --row-hover: #f7f8fa;
+      --row-zebra: #fafafc;
+      --mark-bg: #ffe58f;
+      --mark-current: #ff9500;
+      --mark-fg: #1d1d1f;
+      --lookup-cell-bg: #fff8e1;
+      --lookup-cell-hover: #ffefc2;
+      --chip-bg: #f2f2f7;
+      --chip-fg: #86868b;
+      --chip-info-bg: #eef4ff;
+      --chip-info-fg: #0058b3;
+      --tag-entry-bg: #e8f0fe;
+      --tag-entry-fg: #0058b3;
+      --editor-bg: #fcfcfd;
+      --switch-track: #d6d6db;
+      --grid-line: #f0f0f2;
+      --ok-bg: #eaf9ee;
+      --ok-fg: #1d7a35;
+      --err-bg: #ffeceb;
+      --err-fg: #b3261e;
+      --warn-bg: #fff4e5;
+      --warn-fg: #9a5b00;
+      --info-bg: #f0f6ff;
+      --info-fg: #0058b3;
+      --chart-1: #0071e3;
+      --chart-2: #30b0c7;
+      --chart-3: #5e5ce6;
+      --chart-4: #af52de;
+      --chart-5: #ff9500;
+      --chart-6: #ffcc00;
+      --chart-7: #34c759;
+      --chart-8: #8e8e93;
+      --shadow: 0 4px 6px rgba(0,0,0,0.05);
+      --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
+      --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+    }
+
+    /* 深色: 与上面一一对应, 只换颜色值 */
+      :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg-color: #1c1c1e;
+      --card-bg: #2c2c2e;
+      --elevated-bg: #3a3a3c;
+      --text-color: #f2f2f7;
+      --grey: #98989d;
+      --muted: #9b9ba0;
+      --divider-color: #38383a;
+      --primary-color: #0A84FF;
+      --green: #30d158;
+      --red: #ff453a;
+      --orange: #ff9f0a;
+      --yellow: #ffd60a;
+      --row-hover: #3a3a3c;
+      --row-zebra: #232325;
+      --mark-bg: #7a5b00;
+      --mark-current: #ff9f0a;
+      --mark-fg: #f2f2f7;
+      --lookup-cell-bg: #3a2f10;
+      --lookup-cell-hover: #4a3c14;
+      --chip-bg: #3a3a3c;
+      --chip-fg: #98989d;
+      --chip-info-bg: #12314f;
+      --chip-info-fg: #64b5ff;
+      --tag-entry-bg: #12314f;
+      --tag-entry-fg: #64b5ff;
+      --editor-bg: #232325;
+      --switch-track: #48484a;
+      --grid-line: #38383a;
+      --ok-bg: #12351f;
+      --ok-fg: #30d158;
+      --err-bg: #3a1513;
+      --err-fg: #ff6961;
+      --warn-bg: #3a2a0a;
+      --warn-fg: #ffd60a;
+      --info-bg: #0d2540;
+      --info-fg: #64b5ff;
+      --chart-1: #0a84ff;
+      --chart-2: #40c8e0;
+      --chart-3: #7d7aff;
+      --chart-4: #bf5af2;
+      --chart-5: #ff9f0a;
+      --chart-6: #ffd60a;
+      --chart-7: #30d158;
+      --chart-8: #98989d;
+      --shadow: 0 4px 10px rgba(0,0,0,0.45);
+      --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
+      --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+    }
+    body {
+      font-family: var(--font-ui);
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      margin: 0;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+    }
+
+    /* 表单控件默认不继承正文字体; 统一到 --font-ui */
+    button, input, select, textarea { font-family: var(--font-ui); }
+
+    #main {
+      width: 100%;
+      max-width: 860px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      padding: 16px;
+      border-radius: var(--border-radius);
+      box-shadow: var(--shadow);
+      min-width: 0;
+    }
+
+    .range-bar {
+      display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+      margin-bottom: 12px;
+    }
+    .range-bar .k { font-size: 11.5px; color: var(--grey); }
+
+    .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+    .hd .k { font-size: 12px; font-weight: 600; color: var(--text-color); }
+    .hd .now { font-size: 11.5px; color: var(--grey); font-variant-numeric: tabular-nums; text-align: right; }
+    .hd .now .sub { margin-left: 6px; font-size: 10.5px; color: var(--muted); }
+
+    .chart { display: block; width: 100%; height: 130px; overflow: visible; }
+    .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+
+    /* 顶部当前值: 与其它面板的"实时卡片"同一套观感 */
+    .live-card {
+      background: var(--card-bg); padding: 14px 16px;
+      border-radius: var(--border-radius); box-shadow: var(--shadow);
+    }
+    .live-row { display: flex; flex-wrap: wrap; gap: 8px 26px; align-items: baseline; }
+    .live-item { display: flex; align-items: baseline; gap: 7px; }
+    .live-item .k { font-size: 11.5px; color: var(--grey); }
+    .live-item .v { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .live-item .sub { font-size: 11px; color: var(--muted); }
+
+    .trend-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11.5px; color: var(--grey); margin-top: 4px; }
+
+    .pie-body { display: flex; align-items: center; gap: 18px; }
+    .pie-body svg { width: 132px; height: 132px; flex: none; }
+    .pie-legend { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+    .pie-legend .row {
+      display: grid; grid-template-columns: 10px minmax(0, 1fr) auto auto;
+      align-items: center; gap: 8px; font-size: 12px; font-variant-numeric: tabular-nums;
+    }
+    .pie-legend .swatch { width: 9px; height: 9px; border-radius: 50%; }
+    .pie-legend .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pie-legend .name .x { color: var(--red); font-weight: 600; margin-left: 2px; }
+    .pie-legend .val { font-weight: 600; text-align: right; }
+    .pie-legend .pct { color: var(--muted); text-align: right; min-width: 34px; }
+    .pie-legend .empty { font-size: 11.5px; color: var(--muted); }
+
+    .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11.5px; color: var(--grey); margin-top: 2px; }
+    .legend .item { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none; }
+    .legend .item .swatch { width: 9px; height: 9px; border-radius: 50%; }
+    .legend .item .val { color: var(--text-color); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .legend .item.off { opacity: .4; }
+
+    .empty-state { font-size: 12px; color: var(--muted); padding: 10px 0; }
+
+    /* 窄屏 (与顶栏同一阈值): 工具栏折行, 分栏改单列, 饼图缩小并让图例占满整行 */
+    @media (max-width: 620px) {
+      body { padding: 12px; }
+      .card { padding: 13px; }
+      .range-bar { flex-wrap: wrap; justify-content: flex-start; }
+      .hd { flex-wrap: wrap; }
+      .split { grid-template-columns: 1fr; }
+      .live-row { gap: 6px 16px; }
+      .live-item .v { font-size: 15px; }
+      .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
+      .pie-body svg { width: 120px; height: 120px; }
+      .pie-legend { flex: 1 1 100%; width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div id="main">
+    <div class="range-bar">
+      <span class="k" data-i18n="range.title">时间范围</span>
+      <div class="range-dd" id="rangeWindow"></div>
+    </div>
+
+    <!-- 当前值: 直接来自 /api/metrics 的瞬时 gauge -->
+    <div class="live-card">
+      <div class="live-row">
+        <div class="live-item">
+          <span class="k" data-i18n="dns.cacheSize">缓存条目</span>
+          <span class="v" id="v-cache">—</span>
+        </div>
+        <div class="live-item">
+          <span class="k" data-i18n="dns.upstreams">上游</span>
+          <span class="v" id="v-upstreams">—</span>
+        </div>
+        <div class="live-item">
+          <span class="k" data-i18n="dns.totalQueries">累计查询</span>
+          <span class="v" id="v-queries">—</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 两列布局: 速率/命中率 一行, 类型/拒绝 一行, 缓存/上游错误 一行;
+         上游延迟单独占一行 (它的图例里有多个上游, 需要整行宽度)。 -->
+    <div class="split">
+      <div class="card">
+        <div class="hd">
+          <span class="k" data-i18n="dns.queryRate">查询速率</span>
+          <span class="now" id="rate-now"></span>
+        </div>
+        <svg class="chart" id="rate-chart"></svg>
+        <div class="legend" id="rate-legend"></div>
+      </div>
+      <div class="card">
+        <div class="hd">
+          <span class="k" data-i18n="dns.hitRate">缓存命中率</span>
+          <span class="now" id="hit-now"></span>
+        </div>
+        <svg class="chart" id="hit-chart"></svg>
+        <div class="legend" id="hit-legend"></div>
+        <div class="empty-state" id="hit-empty" hidden></div>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <div class="hd">
+          <span class="k" data-i18n="dns.qtype">查询类型</span>
+          <span class="now" id="qtype-now"></span>
+        </div>
+        <div class="pie-body">
+          <svg id="qtype-pie" viewBox="0 0 140 140"></svg>
+          <div class="pie-legend" id="qtype-legend"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="hd">
+          <span class="k" data-i18n="dns.rejects">拒绝的查询</span>
+          <span class="now"><span id="reject-now"></span><span class="sub" id="reject-ratio"></span></span>
+        </div>
+        <svg class="chart" id="reject-chart"></svg>
+        <div class="legend" id="reject-legend"></div>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <div class="hd">
+          <span class="k" data-i18n="dns.cacheTrend">缓存条目</span>
+          <span class="now" id="cache-now"></span>
+        </div>
+        <svg class="chart" id="cache-chart"></svg>
+      </div>
+      <div class="card">
+        <div class="hd">
+          <span class="k" data-i18n="dns.upstreamsTitle">上游</span>
+          <span class="now" id="upq-now"></span>
+        </div>
+        <div class="pie-body">
+          <svg id="upq-pie" viewBox="0 0 140 140"></svg>
+          <div class="pie-legend" id="upq-legend"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="hd">
+        <span class="k" data-i18n="dns.upstreamLatency">上游延迟</span>
+        <span class="now" id="lat-now"></span>
+      </div>
+      <svg class="chart" id="lat-chart"></svg>
+      <div class="legend" id="lat-legend"></div>
+      <div class="empty-state" id="lat-empty" hidden></div>
+    </div>
+
+  </div>
+
+  <script>
+    // DNS 面板: 数据全部来自 /api/metrics 与 /api/metrics/history, 没有专门的
+    // DNS 接口 —— daemon 只把这些数字记成指标, 面板负责画。
+    const NAMES = [
+      'dae_dns_queries_total',
+      'dae_dns_cache_lookups_total',
+      'dae_dns_rejects_total',
+      'dae_dns_upstream_requests_total',
+      'dae_dns_upstream_latency_us',
+      'dae_dns_cache_size',
+    ].join(',');
+
+    // 缓存结果 -> 颜色与文案。命中是好的(绿), 过期是"还能用但该刷新"(橙),
+    // 未命中就是真的去问了(灰)。
+    const OUTCOME = [
+      // tip 里的 key 写成字面量: check_keys.js 只认 t( 后面的字符串
+      { key: 'hit', color: 'var(--chart-7)', nameKey: 'dns.outcomeHit', tip: () => t('dns.tipHit') },
+      { key: 'stale', color: 'var(--chart-5)', nameKey: 'dns.outcomeStale', tip: () => t('dns.tipStale') },
+      { key: 'miss', color: 'var(--chart-8)', nameKey: 'dns.outcomeMiss', tip: () => t('dns.tipMiss') },
+    ];
+
+    let blocks = [];
+    let historyBusy = false;
+    let historyStarted = false;
+    // 图例里被点掉的系列 (按 key)。Query rate 默认只显示总量: 三条分解线
+    // 加进来以后图太密, 想看细节再点图例把它们打开。
+    const hidden = new Set(['rate:hit', 'rate:stale', 'rate:miss']);
+
+    // 速率按分钟计: 历史 30s 一个采样点, 按秒算出来的数字在 0~2 之间来回跳,
+    // 分钟更稳也更好读。先把 HIST.rate 的每秒速率乘 60。
+    function ratePerMin(points) {
+      return HIST.rate(points).map(p => ({ t: p.t, v: p.v * 60 }));
+    }
+    // 显示精度: 小于 10 保留一位小数, 其余取整。总量按"显示出来的值"相加,
+    // 保证 legend 各项之和恒等于右上角 (分别取整、总量另算就会差一点)。
+    function dispRate(v) {
+      if (!Number.isFinite(v)) return 0;
+      const r = Math.round(v * 10) / 10;
+      return r >= 10 ? Math.round(r) : r;
+    }
+    function fmtPerMin(v) { return dispRate(v) + '/min'; }
+
+    // 延迟: 局域网解析器常常远小于 1ms, 取整会变成 0ms, 所以保留一位小数
+    function dispMs(v) {
+      if (!Number.isFinite(v)) return 0;
+      const r = Math.round(v * 10) / 10;
+      return r >= 100 ? Math.round(r) : r;
+    }
+    function fmtMs(v) { return dispMs(v) + 'ms'; }
+
+    // 'https://1.1.1.1:853' -> '1.1.1.1:853': 图例里去掉协议前缀, 省地方
+    function shortUpstream(name) {
+      const i = name.indexOf('://');
+      return i < 0 ? name : name.slice(i + 3);
+    }
+
+    // "/api/metrics" 的 Prometheus 文本: 这里只要三个当前值, 顺手做个极简解析
+    function parseLive(text) {
+      const out = { cache: null, upstreams: new Set(), queries: 0 };
+      for (const line of (text || '').split('\n')) {
+        if (!line || line.charCodeAt(0) === 35) continue;   // '#' 注释
+        const sp = line.lastIndexOf(' ');
+        if (sp < 0) continue;
+        const v = Number.parseInt(line.slice(sp + 1), 10);
+        if (!Number.isFinite(v)) continue;
+        const brace = line.indexOf('{');
+        const name = brace < 0 ? line.slice(0, sp) : line.slice(0, brace);
+        if (name === 'dae_dns_cache_size') {
+          out.cache = v;
+        } else if (name === 'dae_dns_upstream_latency_us') {
+          const m = /upstream="([^"]*)"/.exec(line);
+          if (m) out.upstreams.add(m[1]);
+        } else if (name === 'dae_dns_queries_total') {
+          out.queries += v;
+        }
+      }
+      return out;
+    }
+
+    function setText(id, value) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value;
+    }
+
+    function renderLive(text) {
+      const live = parseLive(text);
+      setText('v-cache', live.cache === null ? '—' : CHART.fmtCount(live.cache));
+      setText('v-upstreams', live.upstreams.size ? String(live.upstreams.size) : '—');
+      setText('v-queries', live.queries ? CHART.fmtCount(live.queries) : '—');
+    }
+
+    // ---- 查询速率: 总量 + hit / stale / miss 三条分解线 ----
+    // 只看三条分解线没法一眼看出"一共多少查询", 所以再画一条总量线 (带填充,
+    // 画在最上层), 三条分解线只描边, 避免四层填充叠在一起。
+    function renderRate(bl) {
+      const per = HIST.groupedSeries(bl, 'dae_dns_cache_lookups_total', 'result');
+      const parts = OUTCOME.map(o => ({ o: o, pts: ratePerMin(per.get(o.key) || []) }));
+
+      // 总量: 三个结果的逐点相加
+      const totalByT = new Map();
+      for (const part of parts) {
+        for (const p of part.pts) totalByT.set(p.t, (totalByT.get(p.t) || 0) + p.v);
+      }
+      const totalPts = [...totalByT.entries()]
+        .map(([t, v]) => ({ t: t, v: v }))
+        .sort((a, b) => a.t - b.t);
+      const totalHidden = hidden.has('rate:total');
+
+      // 画序: 分解线在下 (只描边), 总量在上 (带填充)
+      const series = parts.map(part => ({
+        points: hidden.has('rate:' + part.o.key) ? [] : part.pts,
+        color: part.o.color,
+        dash: true,
+      }));
+      series.push({ points: totalHidden ? [] : totalPts, color: 'var(--chart-1)' });
+
+      // 图例: 总量排第一; 各项数值之和就是右上角那个总量
+      let lastTotal = 0;
+      const items = [];
+      for (const part of parts) {
+        lastTotal += dispRate(part.pts.length ? part.pts[part.pts.length - 1].v : 0);
+      }
+      items.push({
+        name: 'rate:total',
+        label: t('dns.total'),
+        title: t('dns.tipTotal'),
+        color: 'var(--chart-1)',
+        value: lastTotal,
+        off: totalHidden,
+      });
+      for (const part of parts) {
+        const o = part.o;
+        items.push({
+          name: 'rate:' + o.key,
+          label: t(o.nameKey),
+          title: o.tip ? o.tip() : undefined,
+          color: o.color,
+          value: part.pts.length ? part.pts[part.pts.length - 1].v : 0,
+          off: hidden.has('rate:' + o.key),
+        });
+      }
+
+      CHART.legend(document.getElementById('rate-legend'), items, {
+        fmt: fmtPerMin,
+        onToggle: (name, off) => { off ? hidden.add(name) : hidden.delete(name); renderRate(blocks); },
+      });
+      setText('rate-now', lastTotal ? t('dns.perMin', { n: dispRate(lastTotal) }) : '');
+      const drawn = CHART.line(document.getElementById('rate-chart'), series, {
+        height: 130,
+        fmtY: fmtPerMin,
+      });
+      if (!drawn) document.getElementById('rate-chart').innerHTML = '';
+    }
+
+    // ---- 命中率: 两条线 ----
+    //   命中            hit / (hit+stale+miss)     —— 拿到的是未过期的缓存答案
+    //   含过期命中      (hit+stale) / 总数          —— 根本没去上游, 由缓存回答
+    // 两个口径差得大就说明缓存条目大量过期后还在被继续使用。
+    function renderHitRate(bl) {
+      const per = HIST.groupedSeries(bl, 'dae_dns_cache_lookups_total', 'result');
+      const rates = new Map();
+      for (const o of OUTCOME) {
+        for (const p of HIST.rate(per.get(o.key) || [])) {
+          let row = rates.get(p.t);
+          if (!row) rates.set(p.t, row = { hit: 0, served: 0, total: 0 });
+          row.total += p.v;
+          if (o.key === 'hit') row.hit += p.v;
+          // stale 也是缓存给的答案, "含过期"要算上它
+          if (o.key === 'hit' || o.key === 'stale') row.served += p.v;
+        }
+      }
+      const rows = [...rates.entries()]
+        .filter(([, r]) => r.total > 0)
+        .sort((a, b) => a[0] - b[0]);
+      const svg = document.getElementById('hit-chart');
+      const empty = document.getElementById('hit-empty');
+      if (!rows.length) {
+        // 空窗口: 图例也别留两条没有数值的项
+        CHART.legend(document.getElementById('hit-legend'), []);
+        svg.innerHTML = '';
+        empty.hidden = false;
+        empty.textContent = t('dns.noSamples');
+        setText('hit-now', '');
+        return;
+      }
+      const pct = k => rows.map(([tt, r]) => ({ t: tt, v: r[k] / r.total * 100 }));
+      const defs = [
+        // tip 里的 i18n key 必须写成字面量调用, check_keys.js 只扫那种形式
+        { key: 'fresh', color: 'var(--chart-3)', nameKey: 'dns.hitFresh', tip: () => t('dns.tipHitFresh'), pts: pct('hit') },
+        { key: 'served', color: 'var(--chart-8)', nameKey: 'dns.hitWithStale', tip: () => t('dns.tipHitWithStale'), pts: pct('served') },
+      ];
+      const series = [];
+      const items = [];
+      for (const d of defs) {
+        const last = d.pts.length ? d.pts[d.pts.length - 1].v : null;
+        series.push({ points: hidden.has('hit:' + d.key) ? [] : d.pts, color: d.color });
+        items.push({
+          name: 'hit:' + d.key,
+          label: t(d.nameKey),
+          title: d.tip ? d.tip() : undefined,
+          color: d.color,
+          value: last,
+          off: hidden.has('hit:' + d.key),
+        });
+      }
+      CHART.legend(document.getElementById('hit-legend'), items, {
+        fmt: v => CHART.fmtPct(v),
+        onToggle: (name, off) => { off ? hidden.add(name) : hidden.delete(name); renderHitRate(blocks); },
+      });
+      const drawn = CHART.line(svg, series, { height: 130, fmtY: v => Math.round(v) + '%' });
+      if (!drawn) svg.innerHTML = '';
+      empty.hidden = drawn;
+      empty.textContent = drawn ? '' : t('dns.noSamples');
+      const last = items.length && items[0].value !== null ? items[0].value : null;
+      setText('hit-now', last === null ? '' : CHART.fmtPct(last));
+    }
+
+    // ---- qtype 分布: 窗口内各类型的增量占比 ----
+    function renderQtypes(bl) {
+      const per = HIST.perLabelDeltas(bl, 'dae_dns_queries_total', 'qtype');
+      const rows = [...per.entries()]
+        .map(([qtype, v]) => ({ qtype, n: v.bytes }))
+        .sort((a, b) => b.n - a.n);
+      const total = rows.reduce((s, r) => s + r.n, 0);
+      const svg = document.getElementById('qtype-pie');
+      const legend = document.getElementById('qtype-legend');
+      setText('qtype-now', total ? t('dns.totalN', { n: CHART.fmtCount(total) }) : '');
+      if (!total) {
+        svg.innerHTML = '';
+        CHART.pieLegend(legend, [], { empty: t('dns.noSamples') });
+        return;
+      }
+      const slices = rows.slice(0, 6).map((r, i) => ({
+        name: r.qtype, bytes: r.n, color: CHART.pieColor(i),
+      }));
+      const rest = rows.slice(6).reduce((s, r) => s + r.n, 0);
+      if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: CHART.pieColor(slices.length) });
+      CHART.donut(svg, slices, total, { fmt: v => CHART.fmtCount(v) });
+      CHART.pieLegend(legend, slices, {
+        total: total,
+        empty: t('dns.noSamples'),
+        fmt: v => CHART.fmtCount(v),
+      });
+    }
+
+    // ---- 拒绝 / 上游错误: 按 reason / upstream 的速率线 ----
+    function renderCounters(bl, metric, labelKey, chartId, legendId, nowId, prefix, nameOfKey, tipOfKey) {
+      const per = HIST.groupedSeries(bl, metric, labelKey);
+      const series = [];
+      const items = [];
+      let total = 0;
+      let i = 0;
+      for (const [key, raw] of per) {
+        const pts = ratePerMin(raw);
+        const last = pts.length ? pts[pts.length - 1].v : 0;
+        total += dispRate(last);
+        const color = 'var(--chart-' + ((i % 8) + 1) + ')';
+        const name = prefix + ':' + key;
+        series.push({
+          points: hidden.has(name) ? [] : pts,
+          color: color,
+        });
+        items.push({
+          name: name,
+          label: nameOfKey ? nameOfKey(key) : key,
+          title: tipOfKey ? tipOfKey(key) : undefined,
+          color: color,
+          value: last,
+          off: hidden.has(name),
+        });
+        i++;
+      }
+      CHART.legend(document.getElementById(legendId), items, {
+        fmt: fmtPerMin,
+        onToggle: (name, off) => {
+          off ? hidden.add(name) : hidden.delete(name);
+          renderCounters(bl, metric, labelKey, chartId, legendId, nowId, prefix, nameOfKey);
+        },
+      });
+      setText(nowId, total ? t('dns.perMin', { n: dispRate(total) }) : '');
+      const svg = document.getElementById(chartId);
+      const drawn = CHART.line(svg, series, { height: 130, fmtY: fmtPerMin });
+      if (!drawn) svg.innerHTML = '';
+    }
+
+    // ---- 拦截率: 窗口内 拒绝 / 全部查询 ----
+    // 拒绝的查询在 dae_dns_queries_total 里也计了一次 (先按 qtype 计数, 再判
+    // 路由), 所以两者可以直接相除; 用窗口增量而不是累计值, 重启归零也成立。
+    function renderRejectRatio(bl) {
+      const total = HIST.delta(HIST.series(bl, 'dae_dns_queries_total', { sum: true }));
+      const rejected = HIST.delta(HIST.series(bl, 'dae_dns_rejects_total', { sum: true }));
+      const el = document.getElementById('reject-ratio');
+      if (!el) return;
+      if (!total) {
+        el.textContent = '';
+        el.title = '';
+        return;
+      }
+      el.textContent = t('dns.rejectRatio', { pct: CHART.fmtPct(rejected / total * 100) });
+      el.title = t('dns.tipRejectRatio');
+    }
+
+    // ---- 上游延迟: gauge, 直接画 (微秒 -> 毫秒) ----
+    function renderLatency(bl) {
+      const per = HIST.groupedSeries(bl, 'dae_dns_upstream_latency_us', 'upstream');
+      const series = [];
+      const items = [];
+      let i = 0;
+      let best = null;
+      for (const [key, raw] of per) {
+        const pts = raw.map(p => ({ t: p.t, v: p.v / 1000 }));
+        const last = pts.length ? pts[pts.length - 1].v : null;
+        const color = 'var(--chart-' + ((i % 8) + 1) + ')';
+        const name = 'lat:' + key;
+        series.push({ points: hidden.has(name) ? [] : pts, color: color });
+        items.push({
+          name: name,
+          label: shortUpstream(key),
+          color: color,
+          value: last,
+          off: hidden.has(name),
+        });
+        if (last !== null && (best === null || last < best)) best = last;
+        i++;
+      }
+      CHART.legend(document.getElementById('lat-legend'), items, {
+        fmt: fmtMs,
+        onToggle: (name, off) => {
+          off ? hidden.add(name) : hidden.delete(name);
+          renderLatency(blocks);
+        },
+      });
+      setText('lat-now', best === null ? '' : t('dns.bestLatency', { ms: dispMs(best) }));
+      const svg = document.getElementById('lat-chart');
+      const empty = document.getElementById('lat-empty');
+      const drawn = CHART.line(svg, series, { height: 130, fmtY: fmtMs });
+      empty.hidden = drawn;
+      empty.textContent = drawn ? '' : t('dns.noSamples');
+      if (!drawn) svg.innerHTML = '';
+    }
+
+    // ---- 上游: 窗口内每个上游收到的请求数 + 其中失败数 ----
+    // 一个计数器 + result 标签, 请求数 = ok+error, 错误数 = 只看 result="error"。
+    // 注意请求数不等于"未命中数": race 一次查询会发给多个成员, stale 的后台
+    // 刷新也会再发一次。
+    function renderUpstreams(bl) {
+      const total = HIST.perLabelDeltas(bl, 'dae_dns_upstream_requests_total', 'upstream');
+      const failed = HIST.perLabelDeltas(bl, 'dae_dns_upstream_requests_total', 'upstream', { result: 'error' });
+      const rows = [...total.entries()]
+        .map(([upstream, v]) => ({ upstream, n: v.bytes, err: (failed.get(upstream) || { bytes: 0 }).bytes }))
+        .sort((a, b) => b.n - a.n);
+      const sum = rows.reduce((s2, r) => s2 + r.n, 0);
+      const errSum = rows.reduce((s2, r) => s2 + r.err, 0);
+      const svg = document.getElementById('upq-pie');
+      const legend = document.getElementById('upq-legend');
+      let summary = sum ? t('dns.totalN', { n: CHART.fmtCount(sum) }) : '';
+      if (sum && errSum) {
+        summary += ' · ' + t('dns.upstreamErrShort', {
+          n: CHART.fmtCount(errSum),
+          pct: CHART.fmtPct(errSum / sum * 100),
+        });
+      }
+      setText('upq-now', summary);
+      if (!sum) {
+        svg.innerHTML = '';
+        CHART.pieLegend(legend, [], { empty: t('dns.noSamples') });
+        return;
+      }
+      const slices = rows.slice(0, 6).map((r, i) => ({
+        name: shortUpstream(r.upstream),
+        bytes: r.n,
+        color: CHART.pieColor(i),
+        extra: r.err ? ' ⚠' + CHART.fmtCount(r.err) : '',
+      }));
+      const rest = rows.slice(6).reduce((s2, r) => s2 + r.n, 0);
+      if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: CHART.pieColor(slices.length) });
+      CHART.donut(svg, slices, sum, { fmt: v => CHART.fmtCount(v) });
+      CHART.pieLegend(legend, slices, {
+        total: sum,
+        empty: t('dns.noSamples'),
+        fmt: v => CHART.fmtCount(v),
+      });
+    }
+
+    // ---- 缓存条目 ----
+    function renderCacheSize(bl) {
+      const pts = HIST.series(bl, 'dae_dns_cache_size', { sum: true });
+      const svg = document.getElementById('cache-chart');
+      const drawn = CHART.line(svg, [{ points: pts, color: 'var(--chart-1)' }], {
+        height: 130,
+        fmtY: v => CHART.fmtCount(v),
+      });
+      if (!drawn) svg.innerHTML = '';
+      const last = pts.length ? pts[pts.length - 1].v : null;
+      setText('cache-now', last === null ? '' : CHART.fmtCount(last));
+    }
+
+    function renderAll() {
+      renderRate(blocks);
+      renderHitRate(blocks);
+      renderQtypes(blocks);
+      renderCounters(blocks, 'dae_dns_rejects_total', 'reason', 'reject-chart', 'reject-legend',
+        'reject-now', 'rej',
+        // 两个 key 都写成字面量: check_keys.js 只扫 t( 后面的字符串, 拼出来的 key 查不到
+        key => (key === 'aaaa' ? t('dns.reasonAaaa') : t('dns.reasonRouting')),
+        key => (key === 'aaaa' ? t('dns.tipAaaa') : t('dns.tipRouting')));
+      renderRejectRatio(blocks);
+      renderUpstreams(blocks);
+      renderLatency(blocks);
+      renderCacheSize(blocks);
+    }
+
+    async function refreshHistory() {
+      if (historyBusy) return;
+      historyBusy = true;
+      try {
+        const text = await apiText('/api/metrics/history?window=' + RANGE.current + '&names=' + NAMES);
+        blocks = HIST.blocks(text);
+        renderAll();
+      } catch (err) {
+        console.debug('dns history unavailable:', err.message);
+      } finally {
+        historyBusy = false;
+      }
+    }
+
+    async function pollLive() {
+      try {
+        renderLive(await apiText('/api/metrics'));
+      } catch (err) {
+        // 瞬时失败不影响图表, 下一轮再试
+      }
+    }
+
+    function startHistory() {
+      if (historyStarted) return;
+      historyStarted = true;
+      RANGE.init('rangeWindow', () => refreshHistory());
+      refreshHistory();
+      // 历史 60s 重取一次; 页面隐藏时跳过
+      setInterval(() => { if (!document.hidden) refreshHistory(); }, 60000);
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      I18N.apply(document);
+      pollLive();
+      setInterval(() => { if (!document.hidden) pollLive(); }, 10000);
+      startHistory();
+      // 标签页在后台时上面两个定时器都是跳过的: 切回前台立刻补一次,
+      // 否则最多要等 10s (数字) / 60s (图表) 才更新, 看起来像卡住了。
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        pollLive();
+        refreshHistory();
+      });
+    });
+  </script>
+</body>
+</html>
