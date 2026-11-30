@@ -292,6 +292,13 @@
       margin-bottom: 2px;
     }
     .trend .k .now { color: var(--text-color); font-variant-numeric: tabular-nums; }
+    /* 流量趋势的"对数刻度"开关 (偏好与流量面板共享) */
+    .log-inline {
+      display: inline-flex; align-items: center; gap: 3px;
+      margin-left: 6px; font-size: 10.5px; color: var(--muted);
+      cursor: pointer; white-space: nowrap;
+    }
+    .log-inline input { margin: 0; }
     .trend svg { display: block; width: 100%; height: 120px; overflow: visible; }
     .trend-legend {
       display: flex;
@@ -401,7 +408,15 @@
           <svg id="spark-conn"></svg>
         </div>
         <div class="trend">
-          <span class="k"><span data-i18n="live.trendTraffic">流量</span><span class="now" id="now-traffic"></span></span>
+          <span class="k">
+            <span><span data-i18n="live.trendTraffic">流量</span>
+              <label class="log-inline" title="">
+                <input type="checkbox" id="logToggle">
+                <span data-i18n="traffic.logScale">对数</span>
+              </label>
+            </span>
+            <span class="now" id="now-traffic"></span>
+          </span>
           <svg id="spark-traffic"></svg>
           <div class="trend-legend" id="legend-traffic"></div>
         </div>
@@ -580,6 +595,17 @@
       return kb >= 1024 ? (kb / 1024).toFixed(0) + ' MB' : Math.round(kb) + ' KB';
     }
 
+    // 流量趋势的对数开关: 布局是静态的, 这里直接按偏好初始化
+    function initLogToggle() {
+      const box = document.getElementById('logToggle');
+      if (!box) return;
+      box.checked = CHART.logPref();
+      box.onchange = () => {
+        CHART.setLogPref(box.checked);
+        renderTrends(lastTrendRows);   // 立即按新刻度重画
+      };
+    }
+
     // 画三张图; rows 变化或窗口尺寸变化都走这里
     function renderTrends(rows) {
       lastTrendRows = rows;
@@ -608,8 +634,9 @@
       const trafficSeries = [];
       if (!trendHidden.up) trafficSeries.push({ points: upPts, color: upColor });
       if (!trendHidden.down) trafficSeries.push({ points: downPts, color: downColor });
+      // 对数刻度: 一次大下载的尖峰不会把其余曲线压扁 (偏好与流量面板共享)
       CHART.line(document.getElementById('spark-traffic'), trafficSeries,
-        { fmtY: CHART.fmtRate, zeroBased: true });
+        { fmtY: CHART.fmtRate, zeroBased: true, logY: CHART.logPref() });
       CHART.legend(document.getElementById('legend-traffic'), [
         { name: t('traffic.up'), color: upColor, off: trendHidden.up },
         { name: t('traffic.down'), color: downColor, off: trendHidden.down },
@@ -1044,7 +1071,8 @@
     }
 
     document.addEventListener('DOMContentLoaded', () => {
-      I18N.apply(document);   // 先把静态文案换掉, 再渲染动态部分
+      I18N.apply(document);
+      initLogToggle();   // 对数开关的初始状态来自共享偏好
       checkStatus();
     });
   </script>

@@ -83,7 +83,8 @@ const mod = (() => {
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','PROM','apiText','apiJSON',
     'getComputedStyle','setInterval','console', inline + `
-    return { renderRateChart, renderTrafficPie, renderDialerRank, renderHistoryLabels, HIST, CHART };`);
+    return { renderRateChart, renderTrafficPie, renderDialerRank, renderHistoryLabels,
+      initLogToggle, HIST, CHART };`);
   return fn(win, doc, t, win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME, win.PROM, async () => historyText,
     async () => ({ upTotal: 0, downTotal: 0 }), () => ({ getPropertyValue: () => '#000' }), () => 0, console);
 })();
@@ -98,6 +99,25 @@ eq('按 outbound 的线数', [...byOut.keys()].sort(), ['mix', 'us']);
 eq('us 首个速率值', Math.round(win.HIST.rate(byOut.get('us'))[0].v * 100) / 100, 6.67);
 eq('图例 2 条', gid['rate-legend'].children.length, 2);
 eq('当前值是速率格式', /\/s$/.test(gid['rate-now'].textContent), true);
+
+// ---- "对数"开关: 布局是 render() 注入的, 开关必须在那之后才绑得上 ----
+gid['logToggle'] = el('input');
+store['dae.logTraffic'] = '1';
+mod.initLogToggle();
+eq('开关初始状态取自偏好', gid['logToggle'].checked, true);
+mod.renderRateChart(bl);
+const logGrid = gid['rate-chart'].children.filter(c => c.tagName === 'line').length;
+
+gid['logToggle'].checked = false;
+gid['logToggle'].onchange();
+eq('取消勾选后写入偏好', [win.CHART.logPref(), store['dae.logTraffic']], [false, '0']);
+const linGrid = gid['rate-chart'].children.filter(c => c.tagName === 'line').length;
+// 这份数据的速率在 1~10 之间: 对数档 1/2/5/10 四条网格, 线性三条
+eq('勾选状态立即改变刻度', [logGrid, linGrid], [4, 3]);
+
+gid['logToggle'].checked = true;
+gid['logToggle'].onchange();
+eq('再勾选回对数', [win.CHART.logPref(), gid['rate-chart'].children.filter(c => c.tagName === 'line').length], [true, 4]);
 eq('提示说明了速率', /速率|rate/.test(gid['step-hint'].textContent), true);
 
 // 点图例隐藏一条线: 图例变灰, 画布只剩另一条, 纵轴按可见线重算

@@ -168,10 +168,17 @@
 
     /* 页面级时间范围 (与 index 同一个控件样式) */
     .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    /* 趋势卡片的"对数刻度"开关: 放在标题和右上角数值之间 */
+    .log-switch {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 11px; color: var(--grey); cursor: pointer; white-space: nowrap;
+    }
+    .log-switch input { margin: 0; }
     .range-bar .k { font-size: 11.5px; color: var(--grey); }
 
-    /* 卡片标题行: 左标题, 右当前值 */
+    /* 卡片标题行: 左标题 (后面跟"对数"开关), 右当前值 */
     .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; }
     .hd .k { font-size: 12.5px; font-weight: 700; }
     .hd .now { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
     .chart { display: block; width: 100%; height: 130px; overflow: visible; }
@@ -359,7 +366,16 @@
             <div class="meta" style="margin-top:8px">${t('traffic.hint', {n: MAX_POINTS})}</div>
           </div>
           <div class="card">
-            <div class="hd"><span class="k" data-i18n="traffic.historyTitle">流量趋势</span><span class="now" id="rate-now"></span></div>
+            <div class="hd">
+              <span class="hd-left">
+                <span class="k" data-i18n="traffic.historyTitle">流量趋势</span>
+                <label class="log-switch" title="">
+                  <input type="checkbox" id="logToggle">
+                  <span data-i18n="traffic.logScale">对数</span>
+                </label>
+              </span>
+              <span class="now" id="rate-now"></span>
+            </div>
             <div class="meta" id="range-label" style="margin-bottom:2px"></div>
             <div class="meta" id="step-hint" style="margin-bottom:4px"></div>
             <svg id="rate-chart" class="chart"></svg>
@@ -384,6 +400,7 @@
         // 这段模板是脚本里生成的, 插入后要再翻译一次 (load 时的 I18N.apply 早于它)
         I18N.apply(main);
         chart = document.getElementById('chart');
+        initLogToggle();   // 整块布局刚注入, 这里才拿得到 #logToggle
       }
       document.getElementById('v-up').textContent = fmtRate(rate.up);
       document.getElementById('v-down').textContent = fmtRate(rate.down);
@@ -406,6 +423,17 @@
     // 点图例可以隐藏/显示对应线, 纵轴只按可见线重新算 scale。
     let rateBlocks = null;
     const hiddenOut = new Set();
+
+    // "对数"开关: 记住偏好 (总览的流量趋势也跟着变), 然后重画
+    function initLogToggle() {
+      const box = document.getElementById('logToggle');
+      if (!box) return;
+      box.checked = CHART.logPref();
+      box.onchange = () => {
+        CHART.setLogPref(box.checked);
+        renderRateChart(rateBlocks || []);
+      };
+    }
 
     function renderRateChart(blocks) {
       rateBlocks = blocks;
@@ -463,6 +491,7 @@
       const drawn = CHART.line(svg, seriesList, {
         fmtY: v => CHART.fmtRate(v, { binary: true }),
         zeroBased: true,
+        logY: CHART.logPref(),
         height: 150,
       });
       if (!drawn) svg.innerHTML = '';
@@ -577,7 +606,7 @@
     }
 
     document.addEventListener('DOMContentLoaded', () => {
-      I18N.apply(document);   // 静态文案先换
+      I18N.apply(document);
       poll();
       setInterval(poll, 1000);
     });

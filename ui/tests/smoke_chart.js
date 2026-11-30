@@ -302,5 +302,50 @@ eq('无 value 时不渲染 .val', (() => {
   eq('重绘后高亮点仍出现', svg._chDots.length, 1);
 }
 
+
+// ---- 对数纵轴 (logY) ----
+(function () {
+  const mk = pts => [{ points: pts, color: 'red' }];
+  // 1 / 10 / 100 / 1000 四个点: 对数刻度下它们应等距
+  const svg = el('svg');
+  CHART.line(svg, mk([
+    { t: 1000, v: 1 }, { t: 1030, v: 10 }, { t: 1060, v: 100 }, { t: 1090, v: 1000 },
+  ]), { logY: true, fmtY: v => String(v) });
+  const gridYs = svg.children.filter(c => c.tagName === 'line').map(c => Number(c.attrs.y1));
+  const labels = svg.children.filter(c => c.tagName === 'text').map(c => c.textContent);
+  eq('对数刻度按 10 的幂标注', labels.slice(0, 4), ['1', '10', '100', '1000']);
+  const gaps = gridYs.slice(1).map((y, i) => Math.round((y - gridYs[i]) * 10) / 10);
+  eq('每档间距相等 (对数)', new Set(gaps).size, 1);
+
+  // 跨三个数量级: 线性把 1/10/100 挤在一起, 对数每档等距
+  const many = [{ t: 1000, v: 1 }, { t: 1030, v: 10 }, { t: 1060, v: 100 }, { t: 1090, v: 1000 }];
+  // d = "M x0 y0 L x1 y1 ...": 第 1、2 个点的 y
+  const ysOf = s => {
+    const parts = s.children.filter(c => c.tagName === 'path')[1].attrs.d.split(' ');
+    return [Number(parts[1]), Number(parts[3])];
+  };
+  const lin = el('svg');
+  CHART.line(lin, mk(many), { fmtY: v => String(v) });
+  const lg = el('svg');
+  CHART.line(lg, mk(many), { logY: true, fmtY: v => String(v) });
+  const linGap = Math.abs(ysOf(lin)[0] - ysOf(lin)[1]);
+  const logGap = Math.abs(ysOf(lg)[0] - ysOf(lg)[1]);
+  eq('线性: 1 和 10 几乎重叠', linGap < 3, true);
+  eq('对数: 1 和 10 拉开一档 (约 1/3 图高)', logGap > 25 && logGap < 45, true);
+
+  // 全为 0 / 非正数: 自动退回线性 (不能出现 NaN 坐标)
+  const zerosvg = el('svg');
+  CHART.line(zerosvg, mk([{ t: 1000, v: 0 }, { t: 1030, v: 0 }, { t: 1060, v: 5 }]), { logY: true, fmtY: v => String(v) });
+  eq('含 0 也不产生 NaN', /NaN/.test(zerosvg.children.filter(c => c.tagName === 'path')[1].attrs.d), false);
+})();
+
+// 偏好: 默认对数, 可关闭, 记在 localStorage
+eq('默认用对数', CHART.logPref(), true);
+CHART.setLogPref(false);
+eq('关掉后记住', [CHART.logPref(), store['dae.logTraffic']], [false, '0']);
+CHART.setLogPref(true);
+eq('再打开', CHART.logPref(), true);
+
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

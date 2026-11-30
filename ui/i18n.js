@@ -162,6 +162,7 @@
     'conn.col.age': '时长',
 
     // ---- 流量页 ----
+    'traffic.logScale': '对数',
     'traffic.up': '↑ 上行',
     'traffic.down': '↓ 下行',
     'traffic.hint': '最近 {n} 秒 · 1s 采样 · 纵轴自动缩放',
@@ -422,6 +423,7 @@
     'conn.col.dialer': 'dialer',
     'conn.col.age': 'age',
 
+    'traffic.logScale': 'log',
     'traffic.up': '↑ Up',
     'traffic.down': '↓ Down',
     'traffic.hint': 'Last {n}s · 1s sampling · auto-scaled',

@@ -456,20 +456,58 @@
       if (p.v > vMax) vMax = p.v;
     }
     if (vMax === vMin) vMax = vMin + Math.abs(vMin || 1) * 0.1;
-    const span = vMax - vMin;
-    if (zeroBased) vMin = Math.min(0, vMin);
-    vMax += span * 0.12;
-    if (!zeroBased) vMin -= span * 0.12;
+
+    // 对数纵轴 (opts.logY): 数据跨几个数量级时, 线性刻度会让一个尖峰把其余曲线
+    // 压成一条贴底的线。领域上下取整到 10 的幂, 刻度按十进制档画。
+    // 只对正值有意义 (速率 0/s 的点贴到底部); 全非正时自动退回线性。
+    let logLo = 0, logHi = 0;
+    let useLog = false;
+    if (o.logY) {
+      let pMin = Infinity, pMax = 0;
+      for (const p of pts) {
+        if (!(p.v > 0)) continue;
+        if (p.v < pMin) pMin = p.v;
+        if (p.v > pMax) pMax = p.v;
+      }
+      if (pMax > 0 && Number.isFinite(pMin)) {
+        logLo = Math.log(Math.pow(10, Math.floor(Math.log10(pMin))));
+        logHi = Math.log(Math.pow(10, Math.ceil(Math.log10(pMax))));
+        if (!(logHi > logLo)) logHi = logLo + Math.LN10;
+        useLog = true;
+      }
+    }
+    if (!useLog) {
+      const span = vMax - vMin;
+      if (zeroBased) vMin = Math.min(0, vMin);
+      vMax += span * 0.12;
+      if (!zeroBased) vMin -= span * 0.12;
+    }
 
     const padL = 2, padR = 46, padT = 6, padB = 14;
     const plotW = width - padL - padR;
     const plotH = h - padT - padB;
     const x = t => padL + ((t - t0) / Math.max(1, t1 - t0)) * plotW;
-    const y = v => padT + plotH - ((v - vMin) / Math.max(1e-9, vMax - vMin)) * plotH;
+    const y = useLog
+      ? v => padT + plotH - ((Math.log(Math.max(v, Math.exp(logLo))) - logLo) / (logHi - logLo)) * plotH
+      : v => padT + plotH - ((v - vMin) / Math.max(1e-9, vMax - vMin)) * plotH;
 
-    // 3 条水平网格 + 右侧刻度
-    for (let i = 0; i <= 2; i++) {
-      const v = vMin + (vMax - vMin) * (i / 2);
+    // 水平网格 + 右侧刻度: 线性三条等分; 对数取 10 的幂 (一档太疏时补 2x/5x)
+    let ticks;
+    if (useLog) {
+      ticks = [];
+      for (let e = Math.round(logLo / Math.LN10); e <= Math.round(logHi / Math.LN10); e++) {
+        ticks.push(Math.pow(10, e));
+      }
+      if (ticks.length < 3) {
+        const more = [];
+        for (let i = 0; i < ticks.length - 1; i++) more.push(ticks[i], ticks[i] * 2, ticks[i] * 5);
+        more.push(ticks[ticks.length - 1]);
+        ticks = more;
+      }
+    } else {
+      ticks = [vMin, (vMin + vMax) / 2, vMax];
+    }
+    for (const v of ticks) {
       const gy = y(v);
       svg.appendChild(svgEl('line', {
         x1: padL, x2: padL + plotW, y1: gy, y2: gy,
@@ -628,6 +666,27 @@
 
   // 一个页面一个控件: 状态存在 localStorage['dae.rangeWindow'], 默认 1h。
   // init 之后调用 onChange 由页面自己取数。
+  // ---- 流量趋势的纵轴刻度偏好 ----
+  //
+  // 流量是尖峰型的: 一次大下载就能让线性刻度的其余曲线全贴到底部, 所以默认用
+  // 对数。选择记在 localStorage 里, 总览和流量面板共用同一个开关。
+  var TRAFFIC_LOG_KEY = 'dae.logTraffic';
+
+  function logPref() {
+    try {
+      const v = global.localStorage && global.localStorage.getItem(TRAFFIC_LOG_KEY);
+      return v !== '0';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function setLogPref(on) {
+    try {
+      if (global.localStorage) global.localStorage.setItem(TRAFFIC_LOG_KEY, on ? '1' : '0');
+    } catch (_) {}
+  }
+
   // ---- 时间范围: Grafana 风格的快捷范围下拉 ----
   //
   // 是下拉而不是分段按钮: 范围从 5 分钟到 24 小时共 8 档, 分段按钮在手机上放不下,
@@ -863,7 +922,10 @@
     blocks, series, rate, delta, groupedSeries,
     groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey,
   };
-  global.CHART = { line, donut, legend, pieLegend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm };
+  global.CHART = {
+    line, donut, legend, pieLegend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm,
+    logPref, setLogPref,
+  };
   global.PROM = { walk: promWalk, sum: promSum };
   global.RANGE = RANGE;
 })(window);

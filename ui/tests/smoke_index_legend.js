@@ -52,7 +52,7 @@ const src = fs.readFileSync(UI + '/index.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('window','document','t','I18N','CHART','HIST','RANGE','NAV','THEME','PROM','apiText','api',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-  inline + `return { renderTrends, hidden: () => trendHidden };`);
+  inline + `return { renderTrends, initLogToggle, hidden: () => trendHidden };`);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.CHART, win.HIST, win.RANGE, win.NAV, win.THEME, win.PROM,
   async () => '', async () => ({}), () => 0, () => {}, console, () => {}, () => {}, localStorage);
 
@@ -86,6 +86,25 @@ eq('全部隐藏后当前值为空', gid['now-traffic'].textContent, '');
 
 gid['legend-traffic'].children[0]._click(); // 恢复上行
 eq('恢复一条线', traffic.children.filter(c => c.tagName === 'path').length, 2);
+
+// ---- 流量趋势的对数开关 (与流量面板共享偏好) ----
+gid['logToggle'] = el('input');
+store['dae.logTraffic'] = '1';
+mod.initLogToggle();
+eq('开关初始勾选 (默认对数)', gid['logToggle'].checked, true);
+mod.renderTrends(rows);
+const logLines = traffic.children.filter(c => c.tagName === 'line').length;
+
+gid['logToggle'].checked = false;
+gid['logToggle'].onchange();
+eq('取消勾选写入偏好', [win.CHART.logPref(), store['dae.logTraffic']], [false, '0']);
+const linLines = traffic.children.filter(c => c.tagName === 'line').length;
+// 这份数据的速率约 3~10 /s: 对数档 1/2/5/10 四条网格, 线性三条
+eq('立即改成线性刻度', [logLines, linLines], [4, 3]);
+
+gid['logToggle'].checked = true;
+gid['logToggle'].onchange();
+eq('再勾选回对数', [win.CHART.logPref(), traffic.children.filter(c => c.tagName === 'line').length], [true, 4]);
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);
