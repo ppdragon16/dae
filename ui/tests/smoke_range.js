@@ -70,10 +70,10 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 }
 const realT = (k, vars) => winForI18n.I18N.t(k, vars);
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
-  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
+  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
   return { startPie, startTrends, RANGE, current: () => RANGE.current };`);
 const mod = fn(document, winForI18n, realT, winForI18n.I18N, apiText, async () => ({}), () => 0, noop, console,
-  noop, noop, localStorage, winForI18n.HIST, winForI18n.CHART, winForI18n.RANGE);
+  noop, noop, localStorage, winForI18n.HIST, winForI18n.CHART, winForI18n.RANGE, winForI18n.PROM);
 
 let fail = 0;
 const eq = (label, got, want) => {

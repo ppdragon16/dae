@@ -261,7 +261,9 @@ cumulative numbers -- `started_at` (unix seconds) and `uptime_s`.
 ### Metrics (Prometheus)
 
 `/api/metrics` renders the Prometheus exposition natively, same origin and
-token-checked, with no separate listener. Point Prometheus straight at it:
+token-checked, with no separate listener. `?names=a,b` narrows it to the named gauges,
+which is what the panels poll (the full document is ~16 KB, a panel's handful of values
+under 1 KB). Point Prometheus straight at it:
 
 ```yaml
 scrape_configs:

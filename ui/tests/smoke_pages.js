@@ -81,10 +81,10 @@ const eq = (label, got, want) => {
 const mod = (() => {
   const src = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
-  const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','apiText','apiJSON',
+  const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','PROM','apiText','apiJSON',
     'getComputedStyle','setInterval','console', inline + `
     return { renderRateChart, renderTrafficPie, renderDialerRank, renderHistoryLabels, HIST, CHART };`);
-  return fn(win, doc, t, win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME, async () => historyText,
+  return fn(win, doc, t, win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME, win.PROM, async () => historyText,
     async () => ({ upTotal: 0, downTotal: 0 }), () => ({ getPropertyValue: () => '#000' }), () => 0, console);
 })();
 const bl = win.HIST.blocks(historyText);

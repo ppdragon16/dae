@@ -248,7 +248,9 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/status
 
 ### 指标（Prometheus）
 
-`/api/metrics` 直接输出 Prometheus exposition（同源、令牌鉴权，零分配渲染），
+`/api/metrics` 直接输出 Prometheus exposition（同源、令牌鉴权，零分配渲染）；
+`?names=a,b` 只输出指定的几个 gauge——面板轮询的就是这种窄请求（全量约 16 KB，
+面板要的几个值不到 1 KB）。
 不需要单独的监听端口，Prometheus 直接抓这个地址即可：
 
 ```yaml

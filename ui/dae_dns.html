@@ -369,6 +369,14 @@
       return i < 0 ? name : name.slice(i + 3);
     }
 
+    // 实时区只要这三个: 带上 ?names= 让 daemon 只输出它们 (整份 exposition
+    // 约 16 KB, 这三个不到 1 KB, 而面板每 10s 取一次)。
+    const LIVE_NAMES = [
+      'dae_dns_cache_size',
+      'dae_dns_upstream_latency_us',
+      'dae_dns_queries_total',
+    ].join(',');
+
     // "/api/metrics" 的 Prometheus 文本: 这里只要三个当前值, 顺手做个极简解析
     function parseLive(text) {
       const out = { cache: null, upstreams: new Set(), queries: 0 };
@@ -404,6 +412,49 @@
       setText('v-queries', live.queries ? CHART.fmtCount(live.queries) : '—');
     }
 
+    // ---- 可点图例开关的折线: 四张卡片共用 ----
+    // 命中率/拒绝/上游延迟 (以及查询速率) 原来各写一遍: 建 series、建 legend 项、
+    // 绑定开关、画线、空态。收到这里以后, 改图例行为只要改这一处。
+    // defs: [{ key, pts, color, label, title }]
+    // o: { prefix, chartId, legendId, emptyId?, nowId, fmt, fmtY, height?, legendFirst?,
+    //      onToggle(), nowText(items) }
+    function drawLines(defs, o) {
+      const series = [];
+      const items = [];
+      for (const d of defs) {
+        const name = o.prefix + d.key;
+        const off = hidden.has(name);
+        const last = d.pts.length ? d.pts[d.pts.length - 1].v : null;
+        series.push({ points: off ? [] : d.pts, color: d.color, label: d.label, dash: !!d.dash });
+        items.push({ name: name, label: d.label, title: d.title, color: d.color, value: last, off: off });
+      }
+      // 画序按 defs; 图例顺序可以单独指定 (总量项要排第一)
+      let legendItems = items;
+      if (o.legendFirst) {
+        const first = items.find(it => it.name === o.legendFirst);
+        if (first) legendItems = [first].concat(items.filter(it => it !== first));
+      }
+      CHART.legend(document.getElementById(o.legendId), legendItems, {
+        fmt: o.fmt,
+        onToggle: (name, off) => {
+          off ? hidden.add(name) : hidden.delete(name);
+          o.onToggle();
+        },
+      });
+      setText(o.nowId, o.nowText(items));
+      // CHART.line 自己会先清空 svg, 画不出来时留空即可
+      const drawn = CHART.line(document.getElementById(o.chartId), series, {
+        height: o.height || 130,
+        fmtY: o.fmtY,
+      });
+      if (o.emptyId) {
+        const empty = document.getElementById(o.emptyId);
+        empty.hidden = drawn;
+        empty.textContent = drawn ? '' : t('dns.noSamples');
+      }
+      return drawn;
+    }
+
     // ---- 查询速率: 总量 + hit / stale / miss 三条分解线 ----
     // 只看三条分解线没法一眼看出"一共多少查询", 所以再画一条总量线 (带填充,
     // 画在最上层), 三条分解线只描边, 避免四层填充叠在一起。
@@ -419,53 +470,31 @@
       const totalPts = [...totalByT.entries()]
         .map(([t, v]) => ({ t: t, v: v }))
         .sort((a, b) => a.t - b.t);
-      const totalHidden = hidden.has('rate:total');
 
-      // 画序: 分解线在下 (只描边), 总量在上 (带填充)
-      const series = parts.map(part => ({
-        points: hidden.has('rate:' + part.o.key) ? [] : part.pts,
+      // 画序: 分解线在下 (只描边), 总量在上 (带填充); 图例反过来, 总量排第一
+      const defs = parts.map(part => ({
+        key: part.o.key,
+        pts: part.pts,
         color: part.o.color,
         dash: true,
         label: t(part.o.nameKey),
+        title: part.o.tip ? part.o.tip() : undefined,
       }));
-      series.push({ points: totalHidden ? [] : totalPts, color: 'var(--chart-1)', label: t('dns.total') });
+      defs.push({ key: 'total', pts: totalPts, color: 'var(--chart-1)', label: t('dns.total'),
+                  title: t('dns.tipTotal') });
 
-      // 图例: 总量排第一; 各项数值之和就是右上角那个总量
-      let lastTotal = 0;
-      const items = [];
-      for (const part of parts) {
-        lastTotal += dispRate(part.pts.length ? part.pts[part.pts.length - 1].v : 0);
-      }
-      items.push({
-        name: 'rate:total',
-        label: t('dns.total'),
-        title: t('dns.tipTotal'),
-        color: 'var(--chart-1)',
-        value: lastTotal,
-        off: totalHidden,
+      drawLines(defs, {
+        prefix: 'rate:', chartId: 'rate-chart', legendId: 'rate-legend', nowId: 'rate-now',
+        legendFirst: 'rate:total',
+        fmt: fmtPerMin, fmtY: fmtPerMin,
+        onToggle: () => renderRate(blocks),
+        // 各项数值之和就是右上角那个总量
+        nowText: items => {
+          let total = 0;
+          for (const it of items) if (it.name !== 'rate:total') total += dispRate(it.value || 0);
+          return total ? t('dns.perMin', { n: dispRate(total) }) : '';
+        },
       });
-      for (const part of parts) {
-        const o = part.o;
-        items.push({
-          name: 'rate:' + o.key,
-          label: t(o.nameKey),
-          title: o.tip ? o.tip() : undefined,
-          color: o.color,
-          value: part.pts.length ? part.pts[part.pts.length - 1].v : 0,
-          off: hidden.has('rate:' + o.key),
-        });
-      }
-
-      CHART.legend(document.getElementById('rate-legend'), items, {
-        fmt: fmtPerMin,
-        onToggle: (name, off) => { off ? hidden.add(name) : hidden.delete(name); renderRate(blocks); },
-      });
-      setText('rate-now', lastTotal ? t('dns.perMin', { n: dispRate(lastTotal) }) : '');
-      const drawn = CHART.line(document.getElementById('rate-chart'), series, {
-        height: 130,
-        fmtY: fmtPerMin,
-      });
-      if (!drawn) document.getElementById('rate-chart').innerHTML = '';
     }
 
     // ---- 命中率: 两条线 ----
@@ -500,35 +529,18 @@
         return;
       }
       const pct = k => rows.map(([tt, r]) => ({ t: tt, v: r[k] / r.total * 100 }));
-      const defs = [
-        // tip 里的 i18n key 必须写成字面量调用, check_keys.js 只扫那种形式
-        { key: 'fresh', color: 'var(--chart-3)', nameKey: 'dns.hitFresh', tip: () => t('dns.tipHitFresh'), pts: pct('hit') },
-        { key: 'served', color: 'var(--chart-8)', nameKey: 'dns.hitWithStale', tip: () => t('dns.tipHitWithStale'), pts: pct('served') },
-      ];
-      const series = [];
-      const items = [];
-      for (const d of defs) {
-        const last = d.pts.length ? d.pts[d.pts.length - 1].v : null;
-        series.push({ points: hidden.has('hit:' + d.key) ? [] : d.pts, color: d.color, label: t(d.nameKey) });
-        items.push({
-          name: 'hit:' + d.key,
-          label: t(d.nameKey),
-          title: d.tip ? d.tip() : undefined,
-          color: d.color,
-          value: last,
-          off: hidden.has('hit:' + d.key),
-        });
-      }
-      CHART.legend(document.getElementById('hit-legend'), items, {
-        fmt: v => CHART.fmtPct(v),
-        onToggle: (name, off) => { off ? hidden.add(name) : hidden.delete(name); renderHitRate(blocks); },
+      drawLines([
+        { key: 'fresh', color: 'var(--chart-3)', label: t('dns.hitFresh'),
+          title: t('dns.tipHitFresh'), pts: pct('hit') },
+        { key: 'served', color: 'var(--chart-8)', label: t('dns.hitWithStale'),
+          title: t('dns.tipHitWithStale'), pts: pct('served') },
+      ], {
+        prefix: 'hit:', chartId: 'hit-chart', legendId: 'hit-legend', emptyId: 'hit-empty',
+        nowId: 'hit-now',
+        fmt: v => CHART.fmtPct(v), fmtY: v => Math.round(v) + '%',
+        onToggle: () => renderHitRate(blocks),
+        nowText: items => (items[0] && items[0].value !== null ? CHART.fmtPct(items[0].value) : ''),
       });
-      const drawn = CHART.line(svg, series, { height: 130, fmtY: v => Math.round(v) + '%' });
-      if (!drawn) svg.innerHTML = '';
-      empty.hidden = drawn;
-      empty.textContent = drawn ? '' : t('dns.noSamples');
-      const last = items.length && items[0].value !== null ? items[0].value : null;
-      setText('hit-now', last === null ? '' : CHART.fmtPct(last));
     }
 
     // ---- qtype 分布: 窗口内各类型的增量占比 ----
@@ -562,42 +574,27 @@
     // ---- 拒绝 / 上游错误: 按 reason / upstream 的速率线 ----
     function renderCounters(bl, metric, labelKey, chartId, legendId, nowId, prefix, nameOfKey, tipOfKey) {
       const per = HIST.groupedSeries(bl, metric, labelKey);
-      const series = [];
-      const items = [];
-      let total = 0;
+      const defs = [];
       let i = 0;
       for (const [key, raw] of per) {
-        const pts = ratePerMin(raw);
-        const last = pts.length ? pts[pts.length - 1].v : 0;
-        total += dispRate(last);
-        const color = 'var(--chart-' + ((i % 8) + 1) + ')';
-        const name = prefix + ':' + key;
-        series.push({
-          points: hidden.has(name) ? [] : pts,
-          color: color,
-          label: nameOfKey ? nameOfKey(key) : key,
-        });
-        items.push({
-          name: name,
+        defs.push({
+          key: key,
+          pts: ratePerMin(raw),
+          color: 'var(--chart-' + ((i++ % 8) + 1) + ')',
           label: nameOfKey ? nameOfKey(key) : key,
           title: tipOfKey ? tipOfKey(key) : undefined,
-          color: color,
-          value: last,
-          off: hidden.has(name),
         });
-        i++;
       }
-      CHART.legend(document.getElementById(legendId), items, {
-        fmt: fmtPerMin,
-        onToggle: (name, off) => {
-          off ? hidden.add(name) : hidden.delete(name);
-          renderCounters(bl, metric, labelKey, chartId, legendId, nowId, prefix, nameOfKey);
+      drawLines(defs, {
+        prefix: prefix + ':', chartId: chartId, legendId: legendId, nowId: nowId,
+        fmt: fmtPerMin, fmtY: fmtPerMin,
+        onToggle: () => renderCounters(bl, metric, labelKey, chartId, legendId, nowId, prefix, nameOfKey, tipOfKey),
+        nowText: items => {
+          let total = 0;
+          for (const it of items) total += dispRate(it.value || 0);
+          return total ? t('dns.perMin', { n: dispRate(total) }) : '';
         },
       });
-      setText(nowId, total ? t('dns.perMin', { n: dispRate(total) }) : '');
-      const svg = document.getElementById(chartId);
-      const drawn = CHART.line(svg, series, { height: 130, fmtY: fmtPerMin });
-      if (!drawn) svg.innerHTML = '';
     }
 
     // ---- 拦截率: 窗口内 拒绝 / 全部查询 ----
@@ -620,40 +617,30 @@
     // ---- 上游延迟: gauge, 直接画 (微秒 -> 毫秒) ----
     function renderLatency(bl) {
       const per = HIST.groupedSeries(bl, 'dae_dns_upstream_latency_us', 'upstream');
-      const series = [];
-      const items = [];
+      const defs = [];
       let i = 0;
-      let best = null;
       for (const [key, raw] of per) {
-        const pts = raw.map(p => ({ t: p.t, v: p.v / 1000 }));
-        const last = pts.length ? pts[pts.length - 1].v : null;
-        const color = 'var(--chart-' + ((i % 8) + 1) + ')';
-        const name = 'lat:' + key;
-        series.push({ points: hidden.has(name) ? [] : pts, color: color, label: shortUpstream(key) });
-        items.push({
-          name: name,
+        defs.push({
+          key: key,
+          pts: raw.map(p => ({ t: p.t, v: p.v / 1000 })),
+          color: 'var(--chart-' + ((i++ % 8) + 1) + ')',
           label: shortUpstream(key),
-          color: color,
-          value: last,
-          off: hidden.has(name),
         });
-        if (last !== null && (best === null || last < best)) best = last;
-        i++;
       }
-      CHART.legend(document.getElementById('lat-legend'), items, {
-        fmt: fmtMs,
-        onToggle: (name, off) => {
-          off ? hidden.add(name) : hidden.delete(name);
-          renderLatency(blocks);
+      drawLines(defs, {
+        prefix: 'lat:', chartId: 'lat-chart', legendId: 'lat-legend', emptyId: 'lat-empty',
+        nowId: 'lat-now',
+        fmt: fmtMs, fmtY: fmtMs,
+        onToggle: () => renderLatency(blocks),
+        // 右上角取当前最快的那条 (最小的最近值)
+        nowText: items => {
+          let best = null;
+          for (const it of items) {
+            if (it.value !== null && (best === null || it.value < best)) best = it.value;
+          }
+          return best === null ? '' : t('dns.bestLatency', { ms: dispMs(best) });
         },
       });
-      setText('lat-now', best === null ? '' : t('dns.bestLatency', { ms: dispMs(best) }));
-      const svg = document.getElementById('lat-chart');
-      const empty = document.getElementById('lat-empty');
-      const drawn = CHART.line(svg, series, { height: 130, fmtY: fmtMs });
-      empty.hidden = drawn;
-      empty.textContent = drawn ? '' : t('dns.noSamples');
-      if (!drawn) svg.innerHTML = '';
     }
 
     // ---- 上游: 窗口内每个上游收到的请求数 + 其中失败数 ----
@@ -743,7 +730,7 @@
 
     async function pollLive() {
       try {
-        renderLive(await apiText('/api/metrics'));
+        renderLive(await apiText('/api/metrics?names=' + LIVE_NAMES));
       } catch (err) {
         // 瞬时失败不影响图表, 下一轮再试
       }

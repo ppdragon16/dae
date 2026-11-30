@@ -100,18 +100,20 @@ const metricsText = [
 
 const src = fs.readFileSync(UI + '/dae_dns.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
-const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','apiText','api',
+const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','PROM','apiText','api',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { renderLive, renderAll, refreshHistory, pollLive, startHistory, parseLive,
     shortUpstream, blocks: () => blocks };`);
 let historyCalls = 0;
 let liveCalls = 0;
+const liveUrls = [];
 const apiText = async url => {
   if (String(url).includes('/api/metrics/history')) { historyCalls++; return historyText; }
   liveCalls++;
+  liveUrls.push(String(url));
   return metricsText;
 };
-const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE,
+const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
   apiText, async () => ({}), () => 0, () => {}, console, () => {}, () => {}, localStorage);
 const t = (k, v) => win.I18N.t(k, v);
 
@@ -137,6 +139,7 @@ const eq = (label, got, want) => {
   eq('上游个数', gid['v-upstreams'].textContent, '2');
   eq('累计查询 = 各 qtype 之和', gid['v-queries'].textContent, '38');
   eq('解析器只算了 DNS 指标', Object.keys(mod.parseLive(metricsText)).sort(), ['cache', 'queries', 'upstreams']);
+  eq('实时取数只请求这三个指标', liveUrls.every(u => /names=dae_dns_cache_size%2Cdae_dns_upstream_latency_us%2Cdae_dns_queries_total|names=dae_dns_cache_size,dae_dns_upstream_latency_us,dae_dns_queries_total/.test(u)), true);
 
   // ---- 历史图表 ----
   await mod.refreshHistory();
@@ -260,7 +263,7 @@ const eq = (label, got, want) => {
     '2000 100 40 20 10',
     '2030 101 47 35 14',
   ].join('\n');
-  const modFrac = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE,
+  const modFrac = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
     async () => fracText, async () => ({}), () => 0, () => {}, console, () => {}, () => {}, localStorage);
   await modFrac.refreshHistory();
   const fracRows = legendRows(gid['rate-legend']);
@@ -275,7 +278,7 @@ const eq = (label, got, want) => {
 
   // ---- 空窗口: 各图清空 + 空态文案 ----
   historyCalls = 0;
-  const mod2 = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE,
+  const mod2 = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
     async () => '#dae-metrics-history v1\n#schema 0\n#samples\n', async () => ({}), () => 0, () => {}, console,
     () => {}, () => {}, localStorage);
   await mod2.refreshHistory();

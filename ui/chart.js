@@ -201,6 +201,34 @@
     return out;
   }
 
+  // ---- Prometheus 文本 (/api/metrics) ----
+  //
+  // 逐行解析 "name{labels} value" 的样本文本, 跳过注释与空行。仪表盘只用得上
+  // 少数几个当前值, 但 index 和 dae_dns 各写了一遍同样的按行切分, 这里收成一处。
+  // fn(name, labels, value): labels 是花括号里的原文 (没有标签时是空串)。
+  function promWalk(text, fn) {
+    const lines = (text || '').split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line || line.charCodeAt(0) === 35 /* '#' */) continue;
+      const sp = line.lastIndexOf(' ');
+      if (sp < 0) continue;
+      const v = Number.parseInt(line.slice(sp + 1), 10);
+      if (!Number.isFinite(v)) continue;
+      const brace = line.indexOf('{');
+      const name = brace < 0 ? line.slice(0, sp) : line.slice(0, brace);
+      const labels = brace < 0 ? '' : line.slice(brace + 1, line.lastIndexOf('}'));
+      fn(name, labels, v);
+    }
+  }
+
+  // 一个指标所有标签组合的和 (仪表盘多数时候只关心总量)。
+  function promSum(text, name) {
+    let sum = 0;
+    promWalk(text, (n, labels, v) => { if (n === name) sum += v; });
+    return sum;
+  }
+
   // 每个指定标签值的窗口增量, 如 perLabelDeltas(bl, 'dae_traffic_bytes', 'dialer')。
   // match 可选, 只统计标签值匹配的 series (如 {result:'error'})。
   function perLabelDeltas(bl, name, labelKey, match) {
@@ -836,5 +864,6 @@
     groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey,
   };
   global.CHART = { line, donut, legend, pieLegend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm };
+  global.PROM = { walk: promWalk, sum: promSum };
   global.RANGE = RANGE;
 })(window);

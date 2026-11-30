@@ -51,11 +51,11 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
     fs.readFileSync(UI + '/' + f, 'utf8'))(
     win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
 }
-const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
+const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
   return { pollDnsCache, syncRangeLabels, RANGE };`);
 const apiText = async () => fetchText;
 const mod = fn(document, win, win.t, win.I18N, apiText, async () => ({}), () => 0, noop, console, noop, noop,
-  localStorage, win.HIST, win.CHART, win.RANGE);
+  localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
 
 let fail = 0;
 const eq = (label, got, want) => {

@@ -219,7 +219,10 @@ func (g *Gauge) GatherTo(w io.Writer, lineBuf []byte) error {
 }
 
 // GatherAll 将所有注册的指标流式写入目标 Writer
-func GatherAll(w io.Writer) error {
+// GatherAll writes every registered gauge, or only the ones named in only
+// (nil means all). A dashboard polls a handful of values every few seconds, and
+// the full exposition is ~16 KB on the router while those values are under 1 KB.
+func GatherAll(w io.Writer, only map[string]struct{}) error {
 	pBuf := lineBufPool.Get().(*[]byte)
 	defer lineBufPool.Put(pBuf)
 	lineBuf := *pBuf
@@ -229,6 +232,11 @@ func GatherAll(w io.Writer) error {
 	defer registryMu.RUnlock()
 
 	for _, g := range globalRegistry {
+		if only != nil {
+			if _, ok := only[g.name]; !ok {
+				continue
+			}
+		}
 		if err := g.GatherTo(w, lineBuf); err != nil {
 			return err
 		}
@@ -265,13 +273,30 @@ func Snapshot() (idents []string, values []int64) {
 	return idents, values
 }
 
+// parseMetricsNames turns "a,b" into a set, or nil for "everything" (no filter).
+func parseMetricsNames(csv string) map[string]struct{} {
+	if csv == "" {
+		return nil
+	}
+	names := make(map[string]struct{}, 8)
+	for _, part := range strings.Split(csv, ",") {
+		if name := strings.TrimSpace(part); name != "" {
+			names[name] = struct{}{}
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return names
+}
+
 func MetricsHandler(w http.ResponseWriter, r *http.Request) {
 	// 1. 设置标准 Prometheus 响应头
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 
-	// 2. 直接流式写入，不产生任何大块内存分配
-	if err := GatherAll(w); err != nil {
+	// 2. 直接流式写入，不产生任何大块内存分配; ?names=a,b 只输出这几个指标
+	if err := GatherAll(w, parseMetricsNames(r.URL.Query().Get("names"))); err != nil {
 		// 这里不需要返回错误给客户端，因为 Header 已经发送
 		// 可以记录到 dae 的日志中
 		return

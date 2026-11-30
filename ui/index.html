@@ -829,16 +829,17 @@
     //   dae_active_connections{...}  求和 = 当前连接数
     //   dae_rss_kb / dae_heap_inuse_kb / dae_mem_limit_bytes / dae_buffer_retained_bytes
     //   dae_traffic_up_bytes / dae_traffic_down_bytes = 累计字节
+    // 实时卡片只读这几个指标, ?names= 让 daemon 跳过其余 (整份约 16 KB)
+    const LIVE_NAMES = [
+      'dae_active_connections', 'dae_rss_kb', 'dae_heap_inuse_kb', 'dae_mem_limit_bytes',
+      'dae_buffer_retained_bytes', 'dae_traffic_up_bytes', 'dae_traffic_down_bytes',
+    ].join(',');
+
+    // /api/metrics 的 Prometheus 文本 -> 当前值。按行遍历用的是 chart.js 的
+    // PROM.walk (dae_dns 面板也在用同一份)。
     function parseMetrics(text) {
       const out = { connections: 0, totals: {} };
-      for (const line of text.split('\n')) {
-        if (line.charCodeAt(0) === 35) continue; // '#' 注释行
-        const sp = line.lastIndexOf(' ');
-        if (sp < 0) continue;
-        const value = parseInt(line.slice(sp + 1), 10);
-        if (!Number.isFinite(value)) continue;
-        const brace = line.indexOf('{');
-        const name = brace < 0 ? line.slice(0, sp) : line.slice(0, brace);
+      PROM.walk(text, (name, labels, value) => {
         if (name === 'dae_active_connections') {
           out.connections += value;
         } else if (name === 'dae_rss_kb') {
@@ -854,7 +855,7 @@
         } else if (name === 'dae_traffic_down_bytes') {
           out.totals.down = value;
         }
-      }
+      });
       return out;
     }
 
@@ -862,7 +863,7 @@
       if (liveBusy) return;
       liveBusy = true;
       try {
-        const m = parseMetrics(await apiText('/api/metrics'));
+        const m = parseMetrics(await apiText('/api/metrics?names=' + LIVE_NAMES));
         renderLive(m);
       } catch (err) {
         document.getElementById('liveErr').textContent = '实时数据获取失败: ' + err.message;

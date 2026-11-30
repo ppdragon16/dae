@@ -878,7 +878,8 @@
       try {
         const [priorities, metrics] = await Promise.all([
           apiJSON('/api/priorities'),
-          apiText('/api/metrics'),
+          // 只要两个时延指标: 整份 exposition 约 16 KB, 这两个不到 2 KB
+          apiText('/api/metrics?names=dae_check_latency,dae_check_moving_latency'),
         ]);
         render(priorities, metrics);
       } catch (err) {

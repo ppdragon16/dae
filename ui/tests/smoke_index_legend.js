@@ -50,10 +50,10 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 }
 const src = fs.readFileSync(UI + '/index.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
-const fn = new Function('window','document','t','I18N','CHART','HIST','RANGE','NAV','THEME','apiText','api',
+const fn = new Function('window','document','t','I18N','CHART','HIST','RANGE','NAV','THEME','PROM','apiText','api',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { renderTrends, hidden: () => trendHidden };`);
-const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.CHART, win.HIST, win.RANGE, win.NAV, win.THEME,
+const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.CHART, win.HIST, win.RANGE, win.NAV, win.THEME, win.PROM,
   async () => '', async () => ({}), () => 0, () => {}, console, () => {}, () => {}, localStorage);
 
 let fail = 0;
