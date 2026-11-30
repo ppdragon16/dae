@@ -123,6 +123,14 @@ Worth calling out:
   fields) instead of leaving a value on screen that was never applied
 - The overview asks for the token like every other panel: a fresh browser used to land on
   a page that said "needs a token" with no way to enter one
+- `dae validate` and the config editor now reject an `api` section that would silently do
+  nothing: `listen` without `token`, and `metrics_history_dir` with a non-positive
+  `metrics_history_step`. The daemon itself degrades instead of refusing to boot -- a
+  missing `ui_dir` only disables `/ui/` (the API keeps serving) and a bad step only
+  disables the history -- because losing the proxy over a dashboard setting is worse
+- `/api/metrics/history` answers `503 history_unavailable` when the recorder cannot write
+  (missing, read-only or full directory) instead of an empty `200` that the panel drew as
+  "no data yet"
 - Buffer pool tables stay inside their card on macOS, where the wider fallback font made an
   eleven-column table paint over the rounded corner
 

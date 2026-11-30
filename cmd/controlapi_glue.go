@@ -52,7 +52,15 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 		return fmt.Errorf("api.listen requires api.token")
 	}
 	if err := controlapi.ValidateUIDir(apiCfg.UIDir); err != nil {
-		return fmt.Errorf("api.ui_dir: %w", err)
+		// 面板目录不可用不该把整个 API 一起拖下水: 只关掉 /ui, /api 照常服务,
+		// 否则一个路径笔误就让人连配置都改不了。
+		std.Warnf("Control API: /ui/ disabled: api.ui_dir: %v", err)
+		apiCfg.UIDir = ""
+	}
+	if apiCfg.MetricsHistoryDir != "" && apiCfg.MetricsHistoryStep <= 0 {
+		// 步长 <= 0 会让 recorder 静默不采样, 与其这样不如明确关掉并说清楚。
+		std.Warnf("Control API: metrics history disabled: api.metrics_history_step must be positive (got %v)", apiCfg.MetricsHistoryStep)
+		apiCfg.MetricsHistoryDir = ""
 	}
 	history := startMetricsHistory(apiCfg)
 	if logFile == "" {
@@ -63,8 +71,13 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 		// Validate with the exact pipeline the daemon's own reload uses: write
 		// to a temp file and run readConfig over it (merger + decode + patches).
 		return controlapi.ValidateConfigContent(cfgFile, content, func(path string) error {
-			_, _, err := readConfig(path)
-			return err
+			conf, _, err := readConfig(path)
+			if err != nil {
+				return err
+			}
+			// 与 `dae validate` 同一套 api 段检查: 面板不能保存一个"看起来配了
+			// 其实起不来/不会采样"的配置。
+			return validateApiConfig(conf)
 		})
 	})
 	ops := &controlapi.OpsImpl{

@@ -125,6 +125,7 @@ type Recorder struct {
 	lastAt      time.Time
 	closed      bool
 	lastWarn    time.Time
+	lastErr     error
 	buf         []byte
 }
 
@@ -162,6 +163,17 @@ func (r *Recorder) Enabled() bool {
 	return r != nil && r.dir != "" && r.step > 0
 }
 
+// LastError reports why the last sample attempt failed, or nil after a successful one.
+// An unusable directory (missing, read-only, full) surfaces here.
+func (r *Recorder) LastError() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastErr
+}
+
 // Step returns the sampling interval.
 func (r *Recorder) Step() time.Duration {
 	if r == nil {
@@ -194,8 +206,13 @@ func (r *Recorder) MaybeSampleNow(lead time.Duration) {
 	}
 	r.lastAt = now
 	if err := r.sampleLocked(now); err != nil {
+		// 记下最近一次失败, 让 /api/metrics/history 能回一个明确的 503, 而不是
+		// 空着 200 (面板会画成"还没有数据", 用户无从知道目录写不进去)。
+		r.lastErr = err
 		r.warnLocked(now, err)
+		return
 	}
+	r.lastErr = nil
 }
 
 // sampleNow records one sample immediately, bypassing the "due" check. Tests use

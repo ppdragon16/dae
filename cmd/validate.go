@@ -33,6 +33,10 @@ var (
 				fmt.Println(err)
 				os.Exit(1)
 			}
+			if err := validateApiConfig(conf); err != nil {
+				fmt.Println(err)
+				os.Exit(1)
+			}
 		},
 	}
 )
@@ -46,6 +50,22 @@ var (
 func validateFixedDomainTtl(conf *config.Config) error {
 	_, err := control.ParseFixedDomainTtl(conf.Dns.FixedDomainTtl)
 	return err
+}
+
+// validateApiConfig rejects an api section that would silently not do what it says:
+// a listen without a token (the server refuses to start) and a history directory with a
+// non-positive step (the recorder would never sample). The daemon itself degrades
+// instead of failing to boot -- losing the proxy because of a dashboard setting is worse
+// -- so this check lives on the paths that write or verify a config.
+func validateApiConfig(conf *config.Config) error {
+	a := conf.Api
+	if a.Listen != "" && a.Token == "" {
+		return fmt.Errorf("api.listen requires api.token")
+	}
+	if a.MetricsHistoryDir != "" && a.MetricsHistoryStep <= 0 {
+		return fmt.Errorf("api.metrics_history_dir requires a positive api.metrics_history_step (got %v)", a.MetricsHistoryStep)
+	}
+	return nil
 }
 
 func init() {

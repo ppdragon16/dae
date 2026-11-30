@@ -817,9 +817,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 // column-oriented format. window is a duration (30m, 1h, 6h, 24h; default 1h)
 // and names narrows the columns by metric name.
 func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.History == nil {
+	if s.cfg.History == nil || !s.cfg.History.Enabled() {
 		writeErr(w, http.StatusServiceUnavailable, "history_unavailable",
-			"metrics history is not configured (api.metrics_history_dir is empty)")
+			"metrics history is not configured (api.metrics_history_dir is empty or api.metrics_history_step is not positive)")
+		return
+	}
+	// A recorder that cannot write (missing/read-only/full directory) must say so:
+	// serving an empty 200 makes the panel draw "no data yet" forever.
+	if err := s.cfg.History.LastError(); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "history_unavailable", err.Error())
 		return
 	}
 	window, err := parseHistoryWindow(r.URL.Query().Get("window"))

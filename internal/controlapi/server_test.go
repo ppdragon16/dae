@@ -1730,3 +1730,42 @@ func (r *flushingRecorder) Flush() {
 		r.onFlush()
 	}
 }
+
+// TestMetricsHistoryReportsUnusableRecorder pins the two cases where the history
+// endpoint must answer 503 instead of an empty 200: a recorder that never samples
+// (non-positive step) and one whose directory cannot be written. An empty body made the
+// panel draw "no data yet" forever with no hint.
+func TestMetricsHistoryReportsUnusableRecorder(t *testing.T) {
+	// 非正步长 -> Enabled() false
+	disabled := metricshistory.New(t.TempDir(), 0, 64, nil)
+	s := New(Config{Listen: "127.0.0.1:0", Token: "k", History: disabled}, nil, nil, nil)
+	rec := do(t, s, "GET", "/api/metrics/history?window=1h", "k", "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("disabled recorder: status = %d, want 503", rec.Code)
+	}
+
+	// 目录写不进去 (父路径是个文件) -> 采样失败, LastError 有值
+	blocked := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 记录器会先把头几个样本缓存在内存里 (避免开机时一堆只有一个样本的小文件),
+	// 所以多采几次让它真的去建文件; 至少得有一个序列, 否则 sampleLocked 直接返回。
+	common.InitMetrics()
+	common.Metrics.RssKb.With0().Set(1024)
+	rec2 := metricshistory.New(filepath.Join(blocked, "mh"), time.Nanosecond, 64, nil)
+	for i := 0; i < 20 && rec2.LastError() == nil; i++ {
+		rec2.MaybeSampleNow(0)
+	}
+	if rec2.LastError() == nil {
+		t.Fatal("expected a sampling error for an unwritable directory")
+	}
+	s2 := New(Config{Listen: "127.0.0.1:0", Token: "k", History: rec2}, nil, nil, nil)
+	got := do(t, s2, "GET", "/api/metrics/history?window=1h", "k", "")
+	if got.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unwritable dir: status = %d, want 503", got.Code)
+	}
+	if !strings.Contains(got.Body.String(), "history_unavailable") {
+		t.Fatalf("body = %q", got.Body.String())
+	}
+}

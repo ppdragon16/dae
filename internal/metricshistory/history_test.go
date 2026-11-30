@@ -363,3 +363,33 @@ func TestBufferRemapKeepsValuesAligned(t *testing.T) {
 		t.Fatalf("last row = %q, want %q", got, want)
 	}
 }
+
+// TestLastErrorSurfacesAndClears pins the signal the API turns into a 503: a sample
+// that cannot reach the disk is remembered, and a later successful sample clears it.
+func TestLastErrorSurfacesAndClears(t *testing.T) {
+	common.InitMetrics()
+	common.NewGauge("test_hist_lasterr").With0().Set(1)
+
+	blocked := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := New(filepath.Join(blocked, "mh"), time.Nanosecond, 64, nil)
+	for i := 0; i < 20 && bad.LastError() == nil; i++ {
+		bad.MaybeSampleNow(0)
+	}
+	if bad.LastError() == nil {
+		t.Fatal("unwritable directory should be reported")
+	}
+
+	good := New(t.TempDir(), time.Nanosecond, 64, nil)
+	for i := 0; i < 20; i++ {
+		good.MaybeSampleNow(0)
+	}
+	if err := good.LastError(); err != nil {
+		t.Fatalf("healthy recorder reports %v", err)
+	}
+	if err := good.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -39,10 +39,10 @@ var SectionDescription = map[string]Desc{
 var ApiDesc = Desc{
 	"listen":                      "Address of the JSON control API, e.g. '127.0.0.1:1112'. Empty (default) keeps the API off; the whole section is optional.",
 	"token":                       "Bearer token for the JSON control API. Required whenever listen is set.",
-	"ui_dir":                      "Directory of static dashboard files served unauthenticated under /ui/. Empty keeps /ui off; paths may not escape the directory.",
+	"ui_dir":                      "Directory of static dashboard files served unauthenticated under /ui/. Empty keeps /ui off; paths may not escape the directory. A missing directory only disables /ui/ (the API keeps serving and logs a warning).",
 	"metrics_history_dir":         "Directory of the internal metrics time series behind GET /api/metrics/history. Empty (default) disables the collector. Put it on a tmpfs if you want to spare the flash: the history is a dashboard cache, not durable data.",
-	"metrics_history_step":        "Sampling interval, e.g. '30s'. One sample costs about 1 KiB (every series' value on one line).",
-	"metrics_history_max_size_mb": "Total size budget of the history directory in MB; the oldest files are dropped first.",
+	"metrics_history_step":        "Sampling interval, e.g. '30s'; must be positive when metrics_history_dir is set. One sample costs about 1 KiB (every series' value on one line).",
+	"metrics_history_max_size_mb": "Total size budget of the history directory in MB; the oldest files are dropped first. Zero or negative falls back to 64.",
 	"metrics_history_names":       "Metrics to record, matched on the metric name (everything before '{'), so 'dae_active_connections' covers all of its label combinations. Empty records every metric.",
 }
 
