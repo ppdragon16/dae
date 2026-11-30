@@ -41,18 +41,64 @@ api {
 - Metrics history: gauge samples every `metrics_history_step`, stored as columnar text with a total size budget, read back via `/api/metrics/history?window=1h&names=...` for the dashboard's trend charts
 - Logs: raw tail with constant memory, filtered/paginated events with `X-Total-Matched`, and `?stream=1` NDJSON follow (started/append/reset) so a reader never re-downloads the file
 - Config: read/write the entry file and the included fragments, hot `reload`/`update sub`/`update dns`/`update routing`
-- Write-back: outbound redirects, dialer priorities (one editor per shared `filter:` line) and static DNS entries are saved into the config with format-preserving patches
+- Write-back: outbound redirects, dialer priorities and static DNS entries are saved into the config with format-preserving patches; every write carries the value the panel loaded (`from`) and the server answers `409 config_conflict` with `current`/`expected` when the file moved on, so one tab cannot silently overwrite an edit made in another
 - Auth: `Authorization: Bearer`, `dae_token` cookie or `?token=`; `POST /api/auth/login` swaps a token for an `HttpOnly` cookie session
+- `/api/metrics?names=a,b` narrows the exposition to the named gauges (the panels poll a handful of values, not the whole document), and JSON responses are compact unless `?pretty=1`
+- `/api/status` advertises `METHOD /path` entries generated from the same route table that mounts them
 - Static dashboard: files under `ui_dir` are served at `/ui/` without a token
+
+### Metrics
+
+- The DNS pipeline reports what it decides instead of only how many entries the cache
+  holds: `dae_dns_queries_total{qtype}`, `dae_dns_cache_lookups_total{result}`
+  (hit/stale/miss), `dae_dns_rejects_total{reason}`,
+  `dae_dns_upstream_requests_total{upstream,result}` and
+  `dae_dns_upstream_latency_us{upstream}`. `qtype` is bounded to the common types plus
+  `OTHER` and upstream labels are precomputed, so a client spraying queries cannot grow
+  the series set or allocate on the hot path
+- All of them are cumulative, so the existing sampler records them and a panel derives
+  rates; an exchange is counted once (a singleflight's leader), and a failed exchange
+  does not feed the latency series
 
 ### Dashboard
 
-`ui/` is a dependency-free dashboard (eleven pages, five shared scripts, no build
-step, no vendor bundle) for the API above: live counters and 10m/1h/6h trends, an
-outbound traffic pie, a DNS cache trend, log tail with follow, connections and
-dialers with per-group trends, a split-config editor, and the redirects, static
-DNS and priorities editors. Chinese source with an English translation, auto/
-light/dark themes, `make check-ui` runs the audits and behaviour tests.
+`ui/` is a dependency-free dashboard (eleven pages, five shared scripts, no build step, no
+vendor bundle) for the API above: an overview with live counters, a per-outbound row (the
+selected dialer's current latency and network coverage, or a "broken" mark when every
+dialer is down) and trend charts over 5m-24h, an outbound traffic pie and a DNS cache
+trend; a DNS panel with query rate by qtype, cache hit rate, rejects, upstream share and
+latency; log tail with follow (raw and parsed); connections and dialers with per-group
+trends; a split-config editor; and the redirects, static DNS and dialer-priority editors.
+Chinese source with an English translation, auto/light/dark themes, `make check-ui` runs
+the audits and behaviour tests.
+
+Worth calling out:
+
+- `chart.js` owns the time-range dropdown (5m-24h), the metrics-history parser, SVG
+  line/donut charts, toggleable legends and the value under the pointer. Traffic trends
+  use a logarithmic axis, because one large download otherwise flattens every other line;
+  the switch is on the chart and the preference is shared by both pages
+- Dialers: every row shows the `priority:` annotation from the config, and one editor
+  covers all dialers that share a `filter:` line (the standalone priorities page is gone)
+- Redirects: rows are edited freely and saved in one batch; an edited row carries a mark
+  until it is saved, and a conflicting row keeps its selection so the other edits survive
+- Narrow screens: the top bar degrades in three steps as the window shrinks (centred tabs,
+  then left-aligned, then two rows) and every panel wraps its toolbars and scrolls its
+  wide tables instead of painting outside the card
+- Every page shares one title icon
+
+### Performance
+
+- `/api/metrics/history` parses the history files in place (pooled reader/writer, no
+  per-line string copies): a 1h window with two columns went from 1.22ms/932KB to
+  0.46ms/51KB per request, all columns from 2.11ms/959KB to 1.21ms/78KB
+- The metrics-history sampler's snapshot stopped copying a string per series (81us -> 48us,
+  257 -> 4 allocations), and the `/api/metrics` exposition is still allocation free
+- `/api/log/events` borrows its scanner buffer and shares the newline: 132KB -> 1KB per page;
+  the streaming log tail reads what actually arrived instead of allocating 4MiB per tick
+- Dashboard: connection rows are reused instead of rebuilt every second, the raw log paints
+  in 4000-line chunks (peak string ~40MB -> ~1MB), and the outbound row is only rebuilt when
+  its content changed
 
 ### Removed
 
@@ -66,6 +112,24 @@ light/dark themes, `make check-ui` runs the audits and behaviour tests.
 - Static DNS entries are persisted joined with bare commas; the config parser does not trim spaces, so `'1.1.1.1, 2.2.2.2'` became `" 2.2.2.2"`
 - Metrics history: buffered samples are appended to the open file instead of piling up in memory, and a schema change remaps buffered samples from their own schema rather than the new one (which shifted values across columns)
 - Dashboard assets are served with `Cache-Control: no-cache`, so a reload actually picks up changed files
+- `pkg/config_parser`: a JSON-style list value (`a: ['1.1.1.1']`) drove the ANTLR parser into
+  a stack overflow and killed the daemon; it is now rejected up front with
+  `ErrUnsupportedListSyntax` (which the config API and `dae validate` report as an error)
+- Priority write-back verifies the `filter:` line's text, not just its index, so inserting
+  a line elsewhere in the file cannot move the annotation onto a different dialer; a
+  runtime-set priority counts as configured, and saving "not set" removes the annotation
+  instead of writing `priority: '0'`
+- A refused write-back restores the control the user edited (the select, input or entry
+  fields) instead of leaving a value on screen that was never applied
+- The overview asks for the token like every other panel: a fresh browser used to land on
+  a page that said "needs a token" with no way to enter one
+- Buffer pool tables stay inside their card on macOS, where the wider fallback font made an
+  eleven-column table paint over the rounded corner
+
+### Dependencies
+
+- outbound -> `ppdragon16/outbound v0.0.0-next.utls.79`
+- quic-go -> `ppdragon16/quic-go v0.0.0-next.utls.21`
 
 ### v2026.11.20
 
