@@ -221,20 +221,26 @@ api {
 ### Dashboard
 
 `ui/` in this repository is that dashboard: eleven plain HTML pages and five
-shared scripts, no build step and no vendor bundle. Install it by copying the
-directory to wherever `ui_dir` points:
+shared scripts, no build step and no vendor bundle.
+
+![Overview: live counters, per-outbound latency, trends, traffic pie and DNS cache](docs/dashboard-en.webp)
+
+Install it by copying the directory to wherever `ui_dir` points:
 
 ```bash
 cp -r ui /etc/dae/ui
 ```
 
-`index` shows live counters plus 10m/1h/6h trends and the traffic/DNS-cache
+`index` shows live counters, the selected dialer's latency per outbound, trends
+over 5m-24h (traffic on a logarithmic axis), and the traffic/DNS-cache
 distribution; the log pages can follow the file over a streamed connection; the
-connections and dialers pages plot per-group trends; the config, redirects,
-static-DNS and priority pages edit the config with format-preserving patching.
-See `ui/README.md` for the file list and the conventions, and `make check-ui` to
-run the audits (dictionary, theme tokens, CSS variables, dynamic i18n) and the
-behaviour tests -- Node and Python 3 only, no packages.
+connections and dialers pages plot per-group trends; the DNS page reports query
+rate, cache hit rate, rejects and upstream latency; the config, redirects and
+static-DNS pages edit the config with format-preserving patching, and a dialer's
+priority is edited in place on the dialers page. See `ui/README.md` for the file
+list and the conventions, and `make check-ui` to run the audits (dictionary,
+theme tokens, CSS variables, dynamic i18n) and the behaviour tests -- Node and
+Python 3 only, no packages.
 
 ### Authentication
 
