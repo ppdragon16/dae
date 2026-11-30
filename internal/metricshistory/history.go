@@ -38,6 +38,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/common"
 	log "github.com/sirupsen/logrus"
@@ -49,10 +50,12 @@ const (
 	samplesMarker = "#samples"
 	fileSuffix    = ".mh"
 
-	// streamReadBuf is the reader size for either history file: one sample line of
-	// a few hundred columns fits comfortably, and a longer one is skipped rather
-	// than buffered without limit.
-	streamReadBuf  = 256 << 10
+	// streamReadBuf is the reader size for either history file: one sample line
+	// is ~7 bytes per column and the largest realistic schema is a few thousand
+	// columns, so 64 KiB covers it with room to spare; a longer line is skipped
+	// rather than buffered without limit. Kept small because a pool miss
+	// allocates the whole buffer.
+	streamReadBuf  = 64 << 10
 	streamWriteBuf = 64 << 10
 
 	// fileLimitBytes caps one file. At ~1 KiB per sample this is about 8.7 h,
@@ -98,6 +101,14 @@ type Recorder struct {
 	maxBytes     int64
 	names        map[string]struct{} // nil records every metric
 	beforeSample func()              // republishes scrape-time gauges
+
+	// dirCache holds the parsed, sorted file list keyed by the directory's
+	// mtime: creating or rotating a file bumps it, while the per-request
+	// history stream would otherwise re-scan (and re-stat) the whole directory
+	// on every poll.
+	dirMu    sync.Mutex
+	dirMtime time.Time
+	dirCache []historyFile
 
 	mu        sync.Mutex
 	schema    []string
@@ -445,30 +456,10 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	if r == nil || r.dir == "" {
 		return errors.New("metrics history is not configured")
 	}
-	entries, err := os.ReadDir(r.dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	files, err := r.listHistoryFiles()
+	if err != nil {
 		return err
 	}
-	type file struct {
-		path string
-		ts   int64
-	}
-	files := make([]file, 0, len(entries))
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), fileSuffix) {
-			continue
-		}
-		name := strings.TrimSuffix(e.Name(), fileSuffix)
-		if dash := strings.IndexByte(name, '-'); dash > 0 {
-			name = name[:dash]
-		}
-		ts, err := strconv.ParseInt(name, 10, 64)
-		if err != nil {
-			continue
-		}
-		files = append(files, file{filepath.Join(r.dir, e.Name()), ts})
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].ts < files[j].ts })
 
 	// The file that started just before the window may still contain samples
 	// inside it; everything from that file on is a candidate.
@@ -518,11 +509,15 @@ func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int
 	if len(rows) == 0 || len(schema) == 0 {
 		return nil
 	}
-	keep := keepColumns(schema, names)
+	var arena schemaArena
+	for _, name := range schema {
+		arena.appendString(name)
+	}
+	keep := keepColumns(&arena, names)
 	if len(keep) == 0 {
 		return nil
 	}
-	if err := writeBlockHeader(w, schema, keep); err != nil {
+	if err := writeBlockHeader(w, &arena, keep); err != nil {
 		return err
 	}
 	var buf []byte
@@ -548,12 +543,116 @@ func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int
 	return nil
 }
 
+// historyFile is one recorded file, sorted by its start timestamp.
+type historyFile struct {
+	path string
+	ts   int64
+}
+
+// listHistoryFiles returns the directory's history files sorted by start time,
+// reusing the previous scan while the directory's mtime is unchanged: creating
+// or rotating a file bumps it, and appends to existing files do not need a
+// re-scan because their contents are read anyway.
+func (r *Recorder) listHistoryFiles() ([]historyFile, error) {
+	st, err := os.Stat(r.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	r.dirMu.Lock()
+	defer r.dirMu.Unlock()
+	if len(r.dirCache) > 0 && r.dirMtime.Equal(st.ModTime()) {
+		return r.dirCache, nil
+	}
+	entries, err := os.ReadDir(r.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	files := make([]historyFile, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), fileSuffix) {
+			continue
+		}
+		name := strings.TrimSuffix(e.Name(), fileSuffix)
+		if dash := strings.IndexByte(name, '-'); dash > 0 {
+			name = name[:dash]
+		}
+		ts, err := strconv.ParseInt(name, 10, 64)
+		if err != nil {
+			continue
+		}
+		files = append(files, historyFile{filepath.Join(r.dir, e.Name()), ts})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].ts < files[j].ts })
+	r.dirCache, r.dirMtime = files, st.ModTime()
+	return files, nil
+}
+
+// schemaArena holds one #schema block as bytes plus per-name spans: the names
+// must survive the reused reader buffer, and one arena copy beats a string per
+// name (a 1h window carries hundreds of names per file).
+type schemaArena struct {
+	buf   []byte
+	spans []span
+}
+
+func (a *schemaArena) len() int { return len(a.spans) }
+
+func (a *schemaArena) reset() {
+	a.buf = a.buf[:0]
+	a.spans = a.spans[:0]
+}
+
+func (a *schemaArena) append(b []byte) {
+	start := len(a.buf)
+	a.buf = append(a.buf, b...)
+	a.spans = append(a.spans, span{start, len(a.buf)})
+}
+
+func (a *schemaArena) appendString(s string) {
+	start := len(a.buf)
+	a.buf = append(a.buf, s...)
+	a.spans = append(a.spans, span{start, len(a.buf)})
+}
+
+// hasNameBytes is hasName over arena bytes. The map lookup uses a zero-copy
+// view of the bytes: mapaccess never retains the key, so the string must not
+// escape this call.
+func hasNameBytes(ident []byte, names map[string]struct{}) bool {
+	if i := bytes.IndexByte(ident, '{'); i >= 0 {
+		ident = ident[:i]
+	}
+	if len(ident) == 0 {
+		_, ok := names[""]
+		return ok
+	}
+	_, ok := names[unsafe.String(unsafe.SliceData(ident), len(ident))]
+	return ok
+}
+
+// streamScratch is the per-request working set of streamFile: grown slices are
+// returned to the pool and reused by the next history request.
+type streamScratch struct {
+	schemaBuf   []byte
+	schemaSpans []span
+	rowBuf      []byte
+	spans       []span
+}
+
+var streamScratchPool = sync.Pool{New: func() any { return new(streamScratch) }}
+
 // keepColumns returns the schema indexes a request keeps: all of them when names
 // is nil, otherwise the ones whose metric name is selected.
-func keepColumns(schema []string, names map[string]struct{}) []int {
-	keep := make([]int, 0, len(schema))
-	for i, id := range schema {
-		if names == nil || hasName(id, names) {
+func keepColumns(schema *schemaArena, names map[string]struct{}) []int {
+	keep := make([]int, 0, schema.len())
+	for i := range schema.spans {
+		id := schema.buf[schema.spans[i].start:schema.spans[i].end]
+		if names == nil || hasNameBytes(id, names) {
 			keep = append(keep, i)
 		}
 	}
@@ -562,7 +661,7 @@ func keepColumns(schema []string, names map[string]struct{}) []int {
 
 // writeBlockHeader writes one "#schema N" block header followed by the selected
 // column names, the framing both the in-memory and the on-disk readers emit.
-func writeBlockHeader(w *bufio.Writer, schema []string, keep []int) error {
+func writeBlockHeader(w *bufio.Writer, schema *schemaArena, keep []int) error {
 	if _, err := w.Write(formatHeaderBytes); err != nil {
 		return err
 	}
@@ -580,7 +679,10 @@ func writeBlockHeader(w *bufio.Writer, schema []string, keep []int) error {
 		return err
 	}
 	for _, i := range keep {
-		if _, err := w.WriteString(schema[i] + "\n"); err != nil {
+		if _, err := w.Write(schema.buf[schema.spans[i].start:schema.spans[i].end]); err != nil {
+			return err
+		}
+		if err := w.WriteByte('\n'); err != nil {
 			return err
 		}
 	}
@@ -608,13 +710,21 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 	br.Reset(f)
 	defer streamReaderPool.Put(br)
 
+	scratch := streamScratchPool.Get().(*streamScratch)
+	defer streamScratchPool.Put(scratch)
+
 	var (
-		schema  []string
+		schema  schemaArena
 		keep    []int
 		writing bool
-		rowBuf  []byte
-		spans   []span
 	)
+	schema.buf, schema.spans = scratch.schemaBuf[:0], scratch.schemaSpans[:0]
+	rowBuf, spans := scratch.rowBuf[:0], scratch.spans[:0]
+	defer func() {
+		// Keep the grown backing arrays for the next request.
+		scratch.schemaBuf, scratch.schemaSpans = schema.buf[:0], schema.spans[:0]
+		scratch.rowBuf, scratch.spans = rowBuf[:0], spans[:0]
+	}()
 	expectSchema := 0
 	for {
 		line, readErr := br.ReadSlice('\n')
@@ -636,18 +746,20 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 
 		switch {
 		case expectSchema > 0:
-			schema = append(schema, string(line))
+			// The line points into the reused reader buffer, so the name is
+			// copied into the arena; spans index it without per-name strings.
+			schema.append(line)
 			expectSchema--
 			if expectSchema > 0 {
 				goto nextLine
 			}
 			// Schema complete: decide which columns this window keeps.
-			keep = keepColumns(schema, names)
+			keep = keepColumns(&schema, names)
 			if len(keep) == 0 {
 				return nil // nothing from this file is wanted
 			}
 			writing = true
-			if err := writeBlockHeader(w, schema, keep); err != nil {
+			if err := writeBlockHeader(w, &schema, keep); err != nil {
 				return err
 			}
 		case bytes.Equal(line, samplesMarkerBytes):
@@ -657,7 +769,7 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 			if err != nil || n < 0 {
 				return fmt.Errorf("%s: bad schema header %q", path, line)
 			}
-			schema = schema[:0]
+			schema.reset()
 			expectSchema = int(n)
 			if n == 0 {
 				writing = false

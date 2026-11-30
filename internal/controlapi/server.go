@@ -299,6 +299,11 @@ type Server struct {
 	ops   Ops
 	files Files
 
+	// endpoints is the static "METHOD /path" listing served by /api/status.
+	// The route table never changes after construction, so it is built once
+	// instead of once per poll.
+	endpoints []string
+
 	mu     sync.Mutex
 	srv    *http.Server
 	ln     net.Listener
@@ -311,7 +316,9 @@ func New(cfg Config, plane Plane, ops Ops, files Files) *Server {
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:0"
 	}
-	return &Server{cfg: cfg, plane: plane, ops: ops, files: files}
+	s := &Server{cfg: cfg, plane: plane, ops: ops, files: files}
+	s.endpoints = s.apiEndpoints()
+	return s
 }
 
 // Start begins serving. A config with an empty Token still serves, but only

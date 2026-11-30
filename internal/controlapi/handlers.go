@@ -140,7 +140,7 @@ func (s *Server) guardFiles(h http.HandlerFunc) http.HandlerFunc {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	body := map[string]any{
 		"service":   "dae-control-api",
-		"endpoints": s.apiEndpoints(),
+		"endpoints": s.endpoints,
 	}
 	// Uptime lets a dashboard write "since <start>" next to a cumulative total
 	// (traffic, the per-group pie) without guessing.
