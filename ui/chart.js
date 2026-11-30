@@ -235,6 +235,172 @@
 
   // ---------- 绘图 ----------
 
+  // ---- 折线图的悬停读数 ----
+  //
+  // 鼠标移到图上: 画一条竖线吸到最近的时间点, 并在提示框里列出该时刻每条线的
+  // 值 (触屏上点一下也能出)。所有节点都是第一次悬停时才创建, 所以不画图的时候
+  // 不会多出 <line>/<circle>, 也不会影响现有的 path 计数。
+
+  var TIP_STYLE_ID = 'chart-tip-style';
+
+  function injectTipStyle(doc) {
+    if (!doc || !doc.head || doc.getElementById(TIP_STYLE_ID)) return;
+    var css = ''
+      + '.chart-tip {'
+      + '  position: fixed; z-index: 400; pointer-events: none; display: none;'
+      + '  padding: 6px 8px; border-radius: 8px;'
+      + '  background: var(--elevated-bg); border: 1px solid var(--divider-color);'
+      + '  box-shadow: 0 6px 20px rgba(0, 0, 0, .18);'
+      + '  font-size: 11.5px; color: var(--text-color); white-space: nowrap;'
+      + '}'
+      + '.chart-tip .t { color: var(--grey); margin-bottom: 3px; font-variant-numeric: tabular-nums; }'
+      + '.chart-tip .r { display: flex; align-items: center; gap: 5px; line-height: 1.5; }'
+      + '.chart-tip .sw { width: 8px; height: 8px; border-radius: 50%; flex: none; }'
+      + '.chart-tip .nm { color: var(--grey); max-width: 140px; overflow: hidden; text-overflow: ellipsis; }'
+      + '.chart-tip .vv { margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums; }';
+    var style = doc.createElement('style');
+    style.id = TIP_STYLE_ID;
+    style.textContent = css;
+    doc.head.appendChild(style);
+  }
+
+  // 首次悬停时才建竖线与高亮点
+  function ensureHoverNodes(svg, colors, geom) {
+    if (svg._chGuide) return;
+    var doc = global.document;
+    var guide = svgEl('line', {
+      x1: 0, x2: 0, y1: geom.padT, y2: geom.padT + geom.plotH,
+      stroke: 'var(--grey)', 'stroke-width': 1, 'stroke-dasharray': '3 3',
+      'vector-effect': 'non-scaling-stroke',
+    });
+    guide.style.display = 'none';
+    svg.appendChild(guide);
+    var dots = colors.map(function (color) {
+      var dot = svgEl('circle', { cx: 0, cy: 0, r: 2.6, fill: color });
+      dot.style.display = 'none';
+      svg.appendChild(dot);
+      return dot;
+    });
+    svg._chGuide = guide;
+    svg._chDots = dots;
+  }
+
+  // 提示框内容: 时间 + 每条线的值
+  function fillTip(tip, t, seriesList, tmaps, geom, o) {
+    var doc = global.document;
+    tip.innerHTML = '';
+    var head = doc.createElement('div');
+    head.className = 't';
+    head.textContent = hhmm(t);
+    tip.appendChild(head);
+    for (var i = 0; i < seriesList.length; i++) {
+      var s = seriesList[i];
+      if (!s.points.length) continue;
+      var p = tmaps[i].get(t);
+      if (!p) continue;
+      var row = doc.createElement('div');
+      row.className = 'r';
+      var sw = doc.createElement('span');
+      sw.className = 'sw';
+      sw.style.background = s.color;
+      var nm = doc.createElement('span');
+      nm.className = 'nm';
+      nm.textContent = s.label || s.name || '';
+      var vv = doc.createElement('span');
+      vv.className = 'vv';
+      vv.textContent = (s.fmt || o.fmtY || fmtCount)(p.v);
+      row.appendChild(sw);
+      if (nm.textContent) row.appendChild(nm);
+      row.appendChild(vv);
+      tip.appendChild(row);
+    }
+    return tip;
+  }
+
+  // 把提示框挪到鼠标旁边, 贴边时翻到另一侧
+  function placeTip(tip, ev) {
+    var doc = global.document;
+    var pad = 14;
+    tip.style.display = 'block';
+    tip.style.left = '0px';
+    tip.style.top = '0px';
+    var box = tip.getBoundingClientRect ? tip.getBoundingClientRect() : { width: 0, height: 0 };
+    var x = ev.clientX + pad;
+    var y = ev.clientY + pad;
+    if (x + box.width > global.innerWidth - 8) x = ev.clientX - box.width - pad;
+    if (y + box.height > global.innerHeight - 8) y = ev.clientY - box.height - pad;
+    tip.style.left = Math.max(4, x) + 'px';
+    tip.style.top = Math.max(4, y) + 'px';
+  }
+
+  // 绑定悬停: 一个 svg 只绑一次, 重绘时更新几何信息
+  function bindHover(svg, seriesList, tmaps, geom, o) {
+    var doc = global.document;
+    if (!doc || !svg.addEventListener) return;
+    injectTipStyle(doc);
+    if (!svg._chTip) {
+      svg._chTip = doc.createElement('div');
+      svg._chTip.className = 'chart-tip';
+      svg._chTip.style.display = 'none';
+      if (doc.body && doc.body.appendChild) doc.body.appendChild(svg._chTip);
+    }
+    svg._chSeries = seriesList;
+    svg._chMaps = tmaps;
+    svg._chGeom = geom;
+    svg._chFmt = o;
+    if (svg._chBound) return;
+    svg._chBound = true;
+
+    var times = geom.times;   // 与几何一起更新
+    var nearest = function (x) {
+      var g = svg._chGeom;
+      var span = g.t1 - g.t0;
+      var target = g.t0 + (x - g.padL) / Math.max(1, g.plotW) * span;
+      var lo = 0, hi = g.times.length - 1;
+      if (hi < 0) return null;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (g.times[mid] < target) lo = mid + 1; else hi = mid;
+      }
+      var i = lo > 0 && Math.abs(g.times[lo - 1] - target) < Math.abs(g.times[lo] - target) ? lo - 1 : lo;
+      return g.times[i];
+    };
+    var show = function (ev, touch) {
+      var g = svg._chGeom;
+      var rect = svg.getBoundingClientRect();
+      var x = ev.clientX - rect.left;
+      if (x < g.padL || x > g.padL + g.plotW) { hide(); return; }
+      var t = nearest(x);
+      if (t === null) return;
+      ensureHoverNodes(svg, svg._chSeries.map(function (s) { return s.color; }), g);
+      var gx = g.x(t);
+      svg._chGuide.setAttribute('x1', gx.toFixed(1));
+      svg._chGuide.setAttribute('x2', gx.toFixed(1));
+      svg._chGuide.style.display = '';
+      for (var i = 0; i < svg._chSeries.length; i++) {
+        var dot = svg._chDots[i];
+        var p = svg._chMaps[i].get(t);
+        if (!p) { dot.style.display = 'none'; continue; }
+        dot.setAttribute('cx', gx.toFixed(1));
+        dot.setAttribute('cy', g.y(p.v).toFixed(1));
+        dot.style.display = '';
+      }
+      fillTip(svg._chTip, t, svg._chSeries, svg._chMaps, g, svg._chFmt);
+      placeTip(svg._chTip, ev);
+      if (touch) svg._chTip.style.display = 'block';
+    };
+    var hide = function () {
+      if (svg._chTip) svg._chTip.style.display = 'none';
+      if (svg._chGuide) svg._chGuide.style.display = 'none';
+      if (svg._chDots) for (var i = 0; i < svg._chDots.length; i++) svg._chDots[i].style.display = 'none';
+    };
+    svg.addEventListener('pointermove', function (ev) { show(ev, false); });
+    // 触屏没有 hover: 点一下出读数 (touch-action 保持默认, 不影响页面滚动)
+    svg.addEventListener('pointerdown', function (ev) { show(ev, true); });
+    svg.addEventListener('pointerleave', hide);
+    svg.addEventListener('pointercancel', hide);
+  }
+
   // 带纵横坐标的折线图. seriesList: [{points:[{t,v}], color}]
   // opts: {fmtY, zeroBased, height}
   function line(svg, seriesList, opts) {
@@ -246,6 +412,9 @@
       svg.clientWidth || (svg.parentElement && svg.parentElement.clientWidth) || 320));
     svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h);
     svg.innerHTML = '';
+    // 重绘会扔掉上一次的竖线/高亮点, 句柄要一起失效, 否则悬停时不会再建
+    svg._chGuide = null;
+    svg._chDots = null;
 
     const pts = [];
     for (const s of seriesList) for (const p of s.points) if (p.v != null) pts.push(p);
@@ -312,6 +481,15 @@
       }));
       const last = usable[usable.length - 1];
       svg.appendChild(svgEl('circle', { cx: x(last.t), cy: y(last.v), r: 2, fill: s.color }));
+    }
+
+    // 悬停读数: 记录几何 + 每个时间点的值, 鼠标移动时查最近的点
+    if (o.tip !== false) {
+      const times = [...new Set(pts.map(p => p.t))].sort((a, b) => a - b);
+      const tmaps = seriesList.map(s => new Map(s.points.map(p => [p.t, p])));
+      bindHover(svg, seriesList, tmaps, {
+        padL, padT, plotW, plotH, t0, t1, times, x, y,
+      }, o);
     }
     return true;
   }

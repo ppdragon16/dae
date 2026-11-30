@@ -436,7 +436,7 @@
         const hidden = hiddenOut.has(name);
         const last = points.length ? points[points.length - 1].v : 0;
         if (!hidden) {
-          seriesList.push({ points, color });
+          seriesList.push({ points, color, label: name });
           lastTotal += last;
           visible++;
         }

@@ -11,6 +11,7 @@ function el(tag) {
     removeAttribute(k) { delete this.attrs[k]; },
     appendChild(c) { this.children.push(c); return c; },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: this._width, height: this._height }; },
     get parentElement() { return { clientWidth: this._width }; },
     set innerHTML(v) { if (v === '') { this.children = []; } this._html = v; },
     get innerHTML() { return this._html; },
@@ -263,6 +264,43 @@ eq('无 value 时不渲染 .val', (() => {
   eq('空态类名', empty.children[0].className, 'empty');
   eq('空态文案', empty.children[0].textContent, '还没有流量');
 })();
+
+
+// ---- 折线悬停读数 ----
+{
+  const svg = el('svg');
+  svg._width = 400;
+  CHART.line(svg, [
+    { points: [{ t: 1000, v: 1 }, { t: 1030, v: 2 }], color: 'red', label: 'alpha' },
+    { points: [{ t: 1000, v: 3 }, { t: 1030, v: 4 }], color: 'blue', label: 'beta' },
+  ], { height: 120, fmtY: v => v + 'x' });
+  eq('悬停处理器已绑定', ['pointermove', 'pointerdown', 'pointerleave', 'pointercancel']
+    .every(ev => typeof svg._handlers[ev] === 'function'), true);
+  eq('未悬停时不额外画线', svg.children.filter(c => c.tagName === 'line').length, 3);
+
+  // plotW = 400-2-46 = 352, 最后一个点在 x = 2 + 352
+  svg._handlers['pointermove']({ clientX: 354, clientY: 40 });
+  const tip = svg._chTip;
+  eq('提示框显示', tip.style.display, 'block');
+  eq('提示框第一行是时间', tip.children[0].textContent, CHART.hhmm(1030));
+  eq('每个系列一行', tip.children.length, 3);
+  eq('系列名与值', tip.children.slice(1).map(r => [r.children[1].textContent, r.children[2].textContent]),
+     [['alpha', '2x'], ['beta', '4x']]);
+  eq('竖线出现', svg._chGuide.style.display, '');
+  eq('高亮点出现', svg._chDots.map(d => d.style.display), ['', '']);
+
+  svg._handlers['pointerleave']();
+  eq('离开后隐藏', [tip.style.display, svg._chGuide.style.display, svg._chDots[0].style.display],
+     ['none', 'none', 'none']);
+
+  // 重绘 (定时刷新) 后悬停仍要工作: 竖线句柄必须重建
+  CHART.line(svg, [
+    { points: [{ t: 1000, v: 1 }, { t: 1030, v: 2 }], color: 'red', label: 'alpha' },
+  ], { height: 120, fmtY: v => v + 'x' });
+  svg._handlers['pointermove']({ clientX: 354, clientY: 40 });
+  eq('重绘后竖线仍出现', svg._chGuide.style.display, '');
+  eq('重绘后高亮点仍出现', svg._chDots.length, 1);
+}
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

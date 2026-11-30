@@ -426,8 +426,9 @@
         points: hidden.has('rate:' + part.o.key) ? [] : part.pts,
         color: part.o.color,
         dash: true,
+        label: t(part.o.nameKey),
       }));
-      series.push({ points: totalHidden ? [] : totalPts, color: 'var(--chart-1)' });
+      series.push({ points: totalHidden ? [] : totalPts, color: 'var(--chart-1)', label: t('dns.total') });
 
       // 图例: 总量排第一; 各项数值之和就是右上角那个总量
       let lastTotal = 0;
@@ -508,7 +509,7 @@
       const items = [];
       for (const d of defs) {
         const last = d.pts.length ? d.pts[d.pts.length - 1].v : null;
-        series.push({ points: hidden.has('hit:' + d.key) ? [] : d.pts, color: d.color });
+        series.push({ points: hidden.has('hit:' + d.key) ? [] : d.pts, color: d.color, label: t(d.nameKey) });
         items.push({
           name: 'hit:' + d.key,
           label: t(d.nameKey),
@@ -574,6 +575,7 @@
         series.push({
           points: hidden.has(name) ? [] : pts,
           color: color,
+          label: nameOfKey ? nameOfKey(key) : key,
         });
         items.push({
           name: name,
@@ -627,7 +629,7 @@
         const last = pts.length ? pts[pts.length - 1].v : null;
         const color = 'var(--chart-' + ((i % 8) + 1) + ')';
         const name = 'lat:' + key;
-        series.push({ points: hidden.has(name) ? [] : pts, color: color });
+        series.push({ points: hidden.has(name) ? [] : pts, color: color, label: shortUpstream(key) });
         items.push({
           name: name,
           label: shortUpstream(key),

@@ -477,7 +477,7 @@
       const lastOf = pts => (pts.length ? pts[pts.length - 1].v : 0);
 
       const allVisible = !hiddenGroup.has(ALL_KEY);
-      if (allVisible) seriesList.push({ points: allPoints, color: 'var(--muted)' });
+      if (allVisible) seriesList.push({ points: allPoints, color: 'var(--muted)', label: t('conn.all') });
       items.push({
         name: ALL_KEY,
         label: t('conn.all'),
@@ -492,7 +492,7 @@
         const color = CHART.pieColor(i);
         const hidden = hiddenGroup.has(name);
         if (!hidden) {
-          seriesList.push({ points, color });
+          seriesList.push({ points, color, label: name });
           visibleGroupTotal += lastOf(points);
         }
         items.push({ name, color, value: lastOf(points), off: hidden });

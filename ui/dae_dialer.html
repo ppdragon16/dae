@@ -412,6 +412,7 @@
         seriesList.push({
           points: HIST.series(blocks, 'dae_check_latency', { match: { dialer: name } }),
           color,
+          label: name,
         });
         legendItems.push({ name, color });
       }
