@@ -1,0 +1,149 @@
+// index 的出口行: 每个出口显示"第一个被选中 dialer"的 current latency + network 覆盖
+const path = require('path');
+const fs = require('fs');
+const UI = path.join(__dirname, '..');
+
+function el(tag) {
+  const n = {
+    tagName: tag, children: [], attrs: {}, style: {}, textContent: '', className: '', id: '',
+    _width: 800, _height: 150,
+    setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    appendChild(c) { this.children.push(c); return c; },
+    removeChild(c) { this.children = this.children.filter(x => x !== c); },
+    get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
+    get parentElement() { return { clientWidth: this._width }; },
+    set innerHTML(v) { if (v === '') this.children = []; this._html = v; },
+    get innerHTML() { return this._html || ''; },
+    querySelector() { return this._q || (this._q = el('span')); },
+    querySelectorAll: () => [],
+    addEventListener() {},
+    classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+  };
+  Object.defineProperty(n, 'firstChild', { get() { return this.children[0] || null; } });
+  return n;
+}
+
+const gid = {};
+const doc = {
+  hidden: false,
+  documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
+  getElementById: id => (gid[id] = gid[id] || el('div')),
+  createElement: el, createElementNS: (_, t) => el(t), createTextNode: t => ({ t: t }),
+  addEventListener() {}, body: el('body'),
+  querySelector: () => null, querySelectorAll: () => [],
+};
+const store = {};
+const localStorage = { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
+const win = {
+  document: doc, localStorage,
+  location: { pathname: '/ui/index.html', search: '', href: '', reload() {} },
+  navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+  history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
+};
+win.window = win;
+for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
+  new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+    fs.readFileSync(UI + '/' + f, 'utf8'))(
+    win, doc, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
+}
+
+const src = fs.readFileSync(UI + '/index.html', 'utf8');
+const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
+const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','setInterval','clearInterval','console',
+  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
+  return { renderOutbounds, parseLatency, coverageOf, firstSelected, pollOutbounds, pollLive,
+    groups: () => outboundGroups };`);
+let prioritiesCalls = 0;
+const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N,
+  async () => metrics, async () => ({}), async () => { prioritiesCalls++; return groups; },
+  () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
+
+let fail = 0;
+const eq = (label, got, want) => {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (!ok) fail++;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
+};
+
+const metrics = [
+  'dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp4"} 45',
+  'dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp6"} 40',
+  'dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"} 120',
+  // v4 的 t4 dialer (A) 只有 udp4 的采样: 用来验证"没有对应 network 就兜底"
+  'dae_check_latency{outbound="v4",subtag="c",dialer="A",network="udp4"} 88',
+].join('\n');
+
+const groups = [
+  // t6/t4/u6/u4 全是同一个 dialer -> 覆盖 t64u64, 延迟取 t6
+  { outbound: 'mix', selected: { tcp4: 'evo', tcp6: 'evo', udp4: 'evo', udp6: 'evo' },
+    dialers: [{ name: 'evo', alive: true }] },
+  // 只有 t4: 取 t4 的延迟
+  { outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: true }] },
+  // t4 选中 A, u4 选中 B: 按顺序取 A, 覆盖 t4u4
+  { outbound: 'v4', selected: { tcp4: 'A', udp4: 'B' }, dialers: [{ name: 'A', alive: true }, { name: 'B', alive: true }] },
+  // direct 出口不显示
+  { outbound: 'work', selected: { tcp4: 'direct' }, dialers: [{ name: 'direct', alive: true }] },
+];
+
+mod.renderOutbounds(groups, mod.parseLatency(metrics));
+const rows = gid['v-outbounds'].children.map(c => ({ k: c.children[0].textContent, v: c.children[1].textContent, sub: c.children[2].textContent }));
+eq('三个真出口 (direct 不显示)', rows.map(r => r.k), ['MIX', 'US', 'V4']);
+eq('覆盖串 t64u64', rows[0].sub, 't64u64');
+eq('延迟取 t6 的那条', rows[0].v, '40ms');
+eq('只有 t4 时覆盖 t4', rows[1].sub, 't4');
+eq('t4 的延迟', rows[1].v, '120ms');
+eq('t4/u4 两个 dialer -> 覆盖 t4u4', rows[2].sub, 't4u4');
+// v4 的 A 没有 tcp4 采样: 兜底用该 dialer 的任意 network (udp4=88)
+eq('取 t4 选中的 dialer (没有对应采样则兜底)', rows[2].v, '88ms');
+
+// 偏好顺序: t6 > t4 > u6 > u4
+eq('t6 优先', mod.firstSelected({ tcp6: 'a', tcp4: 'b', udp6: 'c', udp4: 'd' }).net, 'tcp6');
+eq('没有 t6 取 t4', mod.firstSelected({ tcp4: 'b', udp6: 'c', udp4: 'd' }).net, 'tcp4');
+eq('没有 t64 取 u6', mod.firstSelected({ udp6: 'c', udp4: 'd' }).net, 'udp6');
+eq('只剩 u4', mod.firstSelected({ udp4: 'd' }).net, 'udp4');
+eq('全空', mod.firstSelected({}), null);
+
+// 覆盖串的拼法
+eq('t6', mod.coverageOf({ tcp6: 'x' }), 't6');
+eq('t64', mod.coverageOf({ tcp6: 'x', tcp4: 'y' }), 't64');
+eq('u4', mod.coverageOf({ udp4: 'y' }), 'u4');
+eq('t4u4', mod.coverageOf({ tcp4: 'x', udp4: 'y' }), 't4u4');
+eq('全空', mod.coverageOf({}), '');
+
+// 掉线 / 没有样本 -> 破折号
+mod.renderOutbounds([
+  { outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: false }] },
+  { outbound: 'v4', selected: { tcp4: 'hk04' }, dialers: [{ name: 'hk04', alive: true }] },
+], mod.parseLatency('dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"} 99'));
+const dead = gid['v-outbounds'].children.map(c => c.children[1].textContent);
+eq('掉线显示破折号, 没样本也显示', dead, ['—', '—']);
+
+// 一个都没有 -> 空态提示
+mod.renderOutbounds([], null);
+eq('空态', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSelection'));
+
+// 选中关系单独轮询: 取到后缓存下来, 供每秒的延迟刷新复用
+(async () => {
+  // 1) 10s 的 priorities 轮询: 此时还没有延迟样本 -> 先显示破折号
+  await mod.pollOutbounds();
+  eq('pollOutbounds 取了一次 priorities', prioritiesCalls, 1);
+  eq('缓存的选中关系', mod.groups().length, 4);
+  eq('刚取到选中关系时还没有延迟', gid['v-outbounds'].children.map(c => c.children[1].textContent),
+     ['—', '—', '—']);
+
+  // 2) 每秒的 metrics 轮询补上延迟
+  await mod.pollLive();
+  eq('每秒轮询后有延迟', gid['v-outbounds'].children.map(c => c.children[1].textContent),
+     ['40ms', '120ms', '88ms']);
+
+  // 3) 再过 10s 重取 priorities: 重画必须带上刚才的延迟, 不能先闪成 "—"
+  await mod.pollOutbounds();
+  eq('pollOutbounds 又取了一次', prioritiesCalls, 2);
+  eq('重画后延迟仍在 (不闪成 —)', gid['v-outbounds'].children.map(c => c.children[1].textContent),
+     ['40ms', '120ms', '88ms']);
+  eq('重画后顺序不变', gid['v-outbounds'].children.map(c => c.children[0].textContent),
+     ['MIX', 'US', 'V4']);
+
+  console.log(fail ? 'FAIL' : 'ok   全部通过');
+  process.exit(fail ? 1 : 0);
+})();

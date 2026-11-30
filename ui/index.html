@@ -200,6 +200,13 @@
     .live-item .v.up { color: var(--primary-color); }
     .live-item .v.down { color: var(--green); }
     .live-item .sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    /* 出口列表: 每个出口一个小块 (名字 / 延迟 / network 覆盖) */
+    .out-list { display: flex; flex-wrap: wrap; gap: 6px 18px; flex: 1 1 auto; min-width: 0; }
+    .out-item { display: flex; align-items: baseline; gap: 5px; }
+    .out-item .k { font-size: 11.5px; color: var(--grey); font-weight: 600; }
+    .out-item .v { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .out-item .v.none { color: var(--muted); font-weight: 400; }
+    .out-item .sub { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .live-card .err { font-size: 11px; color: var(--red); }
 
     /* 出站下载量饼图: 左环右图例, 与截图一致 */
@@ -327,6 +334,7 @@
       body { padding: 12px; }
       .act-card .act { flex: 1 1 46%; }
       .live-row { gap: 6px 16px; }
+      .out-list { flex: 1 1 100%; }
       .range-bar { flex-wrap: wrap; justify-content: flex-start; }
       .trend-bar { flex-wrap: wrap; }
       .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
@@ -380,6 +388,13 @@
           <span class="k" data-i18n="live.total">累计</span>
           <span class="sub" id="s-total">—</span>
         </div>
+      </div>
+      <!-- 第三行: 每个出口当前选中的 dialer 的延迟与 network 覆盖 -->
+      <div class="live-row">
+        <div class="live-item">
+          <span class="k" data-i18n="live.outbounds">出口</span>
+        </div>
+        <div class="out-list" id="v-outbounds"><span class="sub">—</span></div>
       </div>
       <div class="live-trends" id="liveTrends" hidden>
         <div class="trend-bar">
@@ -669,6 +684,7 @@
     // 三个端点都很小(内存 ~200B, 连接数是计数, 流量四个整数), 一次 1s 轮询
     // 在局域网上代价可以忽略; 页面切到后台时暂停, 回来立刻补一次。
     let liveTimer = null;
+    let outboundTimer = null;
     let liveBusy = false;
 
     // ---- 出站流量饼图: 选定窗口内, 按 outbound|subtag 的分布 ----
@@ -790,6 +806,111 @@
       }, PIE_POLL_MS);
     }
 
+    // ---- 出口: 当前选中的 dialer 的延迟 + network 覆盖 ----
+    //
+    // 一个出口可能按 network 选中不同 dialer (tcp6/tcp4/udp6/udp4 各一个)。展示时只取
+    // 一个延迟: 按 t6 -> t4 -> u6 -> u4 的顺序取第一个有选中 dialer 的槽位
+    // (和 formatNetworkMask 拼出来的 t64u4 顺序一致)。覆盖串也按这个顺序拼。
+
+    const OUT_SLOTS = [
+      ['tcp6', 't', '6'], ['tcp4', 't', '4'],
+      ['udp6', 'u', '6'], ['udp4', 'u', '4'],
+    ];
+
+    // dae_check_latency{outbound,subtag,dialer,network} -> 精确索引 + 按 outbound|dialer
+    // 的兜底 (选中 dialer 可能没有对应 network 的采样, 例如只探了 tcp4)。
+    function parseLatency(text) {
+      const exact = new Map();   // out\0dialer\0network
+      const any = new Map();     // out\0dialer -> 第一条
+      PROM.walk(text, (name, labels, v) => {
+        if (name !== 'dae_check_latency') return;
+        const get = k => (labels.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
+        const out = get('outbound'), dialer = get('dialer'), net = get('network');
+        if (!out || !dialer) return;
+        exact.set(out + '\u0000' + dialer + '\u0000' + net, v);
+        const key = out + '\u0000' + dialer;
+        if (!any.has(key)) any.set(key, v);
+      });
+      return { exact: exact, any: any };
+    }
+
+    function coverageOf(sel) {
+      let tcp = '', udp = '';
+      if (sel.tcp6) tcp += '6';
+      if (sel.tcp4) tcp += '4';
+      if (sel.udp6) udp += '6';
+      if (sel.udp4) udp += '4';
+      return (tcp ? 't' + tcp : '') + (udp ? 'u' + udp : '');
+    }
+
+    function firstSelected(sel) {
+      for (const slot of OUT_SLOTS) {
+        if (sel[slot[0]]) return { net: slot[0], name: sel[slot[0]] };
+      }
+      return null;
+    }
+
+    let outboundGroups = [];   // 最近一次 /api/priorities (选中关系变得慢, 10s 取一次)
+    let outboundLat = null;    // 最近一次解析的延迟, 10s 的重画也要用它
+    let outboundSig = '';      // 上一次渲染的内容, 没变就不动 DOM (这一段每秒刷新)
+
+    function renderOutbounds(groups, lat) {
+      const box = document.getElementById('v-outbounds');
+      if (!box) return;
+
+      const items = [];
+      for (const g of groups || []) {
+        const sel = g.selected || {};
+        const first = firstSelected(sel);
+        if (!first) continue;
+        // direct / block 是内置出口, 没有探测延迟; 列出来只是噪音
+        if (first.name === 'direct' || first.name === 'block') continue;
+
+        const d = (g.dialers || []).find(x => x.name === first.name) || {};
+        let v = lat ? lat.exact.get(g.outbound + '\u0000' + first.name + '\u0000' + first.net) : undefined;
+        if (v === undefined && lat) v = lat.any.get(g.outbound + '\u0000' + first.name);
+        // 没样本 / 不在线 / 0ms 都显示破折号 (0ms 是"还没测出来", 不是真延迟)
+        const text = d.alive === false || !v ? '—' : Math.round(v) + 'ms';
+        items.push({
+          name: String(g.outbound || '').toUpperCase(),
+          text: text,
+          cover: coverageOf(sel),
+          title: t('live.outboundTitle', { dialer: first.name, net: first.net }),
+        });
+      }
+
+      const sig = JSON.stringify(items);
+      if (sig === outboundSig) return;   // 每秒轮询, 内容没变就别重建节点
+      outboundSig = sig;
+      box.innerHTML = '';
+
+      if (!items.length) {
+        const none = document.createElement('span');
+        none.className = 'sub';
+        none.textContent = t('live.noSelection');
+        box.appendChild(none);
+        return;
+      }
+      for (const it of items) {
+        const item = document.createElement('span');
+        item.className = 'out-item';
+        item.title = it.title;
+        const name = document.createElement('span');
+        name.className = 'k';
+        name.textContent = it.name;
+        const value = document.createElement('span');
+        value.className = 'v' + (it.text === '—' ? ' none' : '');
+        value.textContent = it.text;
+        const cover = document.createElement('span');
+        cover.className = 'sub';
+        cover.textContent = it.cover;
+        item.appendChild(name);
+        item.appendChild(value);
+        item.appendChild(cover);
+        box.appendChild(item);
+      }
+    }
+
     function renderLive(m) {
       const upTotal = m.totals.up || 0;
       const downTotal = m.totals.down || 0;
@@ -833,6 +954,7 @@
     const LIVE_NAMES = [
       'dae_active_connections', 'dae_rss_kb', 'dae_heap_inuse_kb', 'dae_mem_limit_bytes',
       'dae_buffer_retained_bytes', 'dae_traffic_up_bytes', 'dae_traffic_down_bytes',
+      'dae_check_latency',
     ].join(',');
 
     // /api/metrics 的 Prometheus 文本 -> 当前值。按行遍历用的是 chart.js 的
@@ -859,12 +981,28 @@
       return out;
     }
 
+    async function pollOutbounds() {
+      try {
+        outboundGroups = await apiJSON('/api/priorities');
+        // 带上上一次的延迟重画: 这里传 null 会让整行先闪一下 "—", 等下一秒的
+        // metrics 轮询才恢复。签名比较会判断出选中关系是否真的变了。
+        renderOutbounds(outboundGroups, outboundLat);
+      } catch (err) {
+        // 瞬时失败保留上一次的选中关系, 出口行不闪空
+      }
+    }
+
     async function pollLive() {
       if (liveBusy) return;
       liveBusy = true;
       try {
-        const m = parseMetrics(await apiText('/api/metrics?names=' + LIVE_NAMES));
+        const text = await apiText('/api/metrics?names=' + LIVE_NAMES);
+        const m = parseMetrics(text);
         renderLive(m);
+        // 延迟在 metrics 里, 每秒都是新的; 选中关系 (priorities) 变化慢, 另用 10s 的
+        // 定时器取, 这里只拿缓存的那份重算一次。
+        outboundLat = parseLatency(text);
+        renderOutbounds(outboundGroups, outboundLat);
       } catch (err) {
         document.getElementById('liveErr').textContent = '实时数据获取失败: ' + err.message;
       } finally {
@@ -878,12 +1016,20 @@
       pollLive();
       startTrends();
       startPie();
+      pollOutbounds();
       liveTimer = setInterval(() => {
         if (document.hidden) return; // 后台标签页不必每秒打三个请求
         pollLive();
       }, 1000);
+      // 选中关系 (哪个 dialer 服务哪个 network) 只在健康检查后变化, 10s 足够
+      outboundTimer = setInterval(() => {
+        if (document.hidden) return;
+        pollOutbounds();
+      }, 10000);
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) pollLive(); // 回到前台立即刷新一次
+        if (document.hidden) return;
+        pollLive();      // 回到前台立即刷新一次
+        pollOutbounds();
       });
     }
 

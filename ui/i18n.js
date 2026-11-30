@@ -48,6 +48,9 @@
     'action.restartConfirm': '重启 dae 服务？（现有连接会断开）',
 
     'live.memory': '内存',
+    'live.outbounds': '出口',
+    'live.outboundTitle': '选中: {dialer}（{net}）',
+    'live.noSelection': '没有选中的 dialer',
     'live.trends': '趋势',
     'pie.title': '出站流量',
     'range.title': '时间范围',
@@ -305,6 +308,9 @@
     'action.restartConfirm': 'Restart the dae service? Existing connections will drop.',
 
     'live.memory': 'Memory',
+    'live.outbounds': 'Outbounds',
+    'live.outboundTitle': 'selected: {dialer} ({net})',
+    'live.noSelection': 'no dialer selected',
     'live.trends': 'Trends',
     'pie.title': 'Outbound traffic',
     'range.title': 'Range',
