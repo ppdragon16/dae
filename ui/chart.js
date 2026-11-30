@@ -666,6 +666,13 @@
 
   // 一个页面一个控件: 状态存在 localStorage['dae.rangeWindow'], 默认 1h。
   // init 之后调用 onChange 由页面自己取数。
+  // 延迟配色: <100ms 绿, <200ms 橙, 更高红。dialer 面板和总览的出口行共用,
+  // 免得两个地方对"什么叫慢"给出不同判断。
+  function latClass(ms) {
+    if (!(ms > 0)) return '';
+    return ms < 100 ? 'lat-good' : (ms < 200 ? 'lat-mid' : 'lat-bad');
+  }
+
   // ---- 流量趋势的纵轴刻度偏好 ----
   //
   // 流量是尖峰型的: 一次大下载就能让线性刻度的其余曲线全贴到底部, 所以默认用
@@ -924,7 +931,7 @@
   };
   global.CHART = {
     line, donut, legend, pieLegend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm,
-    logPref, setLogPref,
+    latClass, logPref, setLogPref,
   };
   global.PROM = { walk: promWalk, sum: promSum };
   global.RANGE = RANGE;

@@ -322,7 +322,7 @@
     const NET_ORDER = ['tcp6', 'tcp4', 'udp6', 'udp4'];
 
     const fmtMs = ms => (ms === undefined || ms === null) ? '—' : ms + 'ms';
-    const latClass = ms => ms < 100 ? 'lat-good' : (ms < 200 ? 'lat-mid' : 'lat-bad');
+    const latClass = ms => CHART.latClass(ms);   // 阈值与总览的出口行一致
     // 偏移在 moving 列里以 [..] 形式出现, 所以只显示带符号的毫秒值
     const fmtOffset = ms => (ms > 0 ? '+' : '') + ms + 'ms';
 

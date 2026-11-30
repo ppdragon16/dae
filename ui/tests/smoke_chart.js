@@ -339,6 +339,10 @@ eq('无 value 时不渲染 .val', (() => {
   eq('含 0 也不产生 NaN', /NaN/.test(zerosvg.children.filter(c => c.tagName === 'path')[1].attrs.d), false);
 })();
 
+// 延迟配色阈值 (总览与 dialer 面板共用)
+eq('latClass 阈值', [CHART.latClass(0), CHART.latClass(99), CHART.latClass(100), CHART.latClass(199), CHART.latClass(200), CHART.latClass(NaN)],
+   ['', 'lat-good', 'lat-mid', 'lat-mid', 'lat-bad', '']);
+
 // 偏好: 默认对数, 可关闭, 记在 localStorage
 eq('默认用对数', CHART.logPref(), true);
 CHART.setLogPref(false);

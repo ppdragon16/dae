@@ -207,6 +207,10 @@
     .out-item .v.none { color: var(--muted); font-weight: 400; }
     /* 全挂了 (没有任何被选中的 dialer) 的出口: 红色 + ⚠ */
     .out-item .v.broken { color: var(--red); font-weight: 600; }
+    /* 延迟配色与 dialer 面板一致: <100ms 绿, <200ms 橙, 更高红 */
+    .lat-good { color: var(--green); }
+    .lat-mid { color: var(--orange); }
+    .lat-bad { color: var(--red); }
     .out-item .sub { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     /* 趋势块与错误提示横跨两列 */
     .live-trends, .live-card .err { grid-column: 1 / -1; }
@@ -892,6 +896,7 @@
           items.push({
             name: String(g.outbound || '').toUpperCase(),
             text: t('live.outBroken'),
+            cls: 'broken',
             cover: '',
             title: t('live.outBrokenTitle', { names: dialers.map(d => d.name).join(', ') || '—' }),
             broken: true,
@@ -905,10 +910,13 @@
         let v = lat ? lat.exact.get(g.outbound + '\u0000' + first.name + '\u0000' + first.net) : undefined;
         if (v === undefined && lat) v = lat.any.get(g.outbound + '\u0000' + first.name);
         // 没样本 / 不在线 / 0ms 都显示破折号 (0ms 是"还没测出来", 不是真延迟)
-        const text = d.alive === false || !v ? '—' : Math.round(v) + 'ms';
+        const ok = d.alive !== false && v > 0;
+        const text = ok ? Math.round(v) + 'ms' : '—';
         items.push({
           name: String(g.outbound || '').toUpperCase(),
           text: text,
+          // 延迟按数值上色 (与 dialer 面板同一套阈值), 破折号保持灰色
+          cls: ok ? CHART.latClass(v) : 'none',
           cover: coverageOf(sel),
           title: t('live.outboundTitle', { dialer: first.name, net: first.net }),
         });
@@ -934,7 +942,7 @@
         name.className = 'k';
         name.textContent = it.name;
         const value = document.createElement('span');
-        value.className = 'v' + (it.broken ? ' broken' : (it.text === '—' ? ' none' : ''));
+        value.className = 'v' + (it.cls ? ' ' + it.cls : '');
         value.textContent = (it.broken ? '⚠ ' : '') + it.text;
         item.appendChild(name);
         item.appendChild(value);

@@ -86,7 +86,12 @@ const groups = [
 ];
 
 mod.renderOutbounds(groups, mod.parseLatency(metrics));
-const rows = gid['v-outbounds'].children.map(c => ({ k: c.children[0].textContent, v: c.children[1].textContent, sub: c.children[2].textContent }));
+const rows = gid['v-outbounds'].children.map(c => ({
+  k: c.children[0].textContent,
+  v: c.children[1].textContent,
+  cls: c.children[1].className,
+  sub: c.children[2].textContent,
+}));
 eq('三个真出口 (direct 不显示)', rows.map(r => r.k), ['MIX', 'US', 'V4']);
 eq('覆盖串 t64u64', rows[0].sub, 't64u64');
 eq('延迟取 t6 的那条', rows[0].v, '40ms');
@@ -95,6 +100,11 @@ eq('t4 的延迟', rows[1].v, '120ms');
 eq('t4/u4 两个 dialer -> 覆盖 t4u4', rows[2].sub, 't4u4');
 // v4 的 A 没有 tcp4 采样: 兜底用该 dialer 的任意 network (udp4=88)
 eq('取 t4 选中的 dialer (没有对应采样则兜底)', rows[2].v, '88ms');
+
+// 延迟配色与 dialer 面板一致: <100 绿, <200 橙, >=200 红
+eq('40ms 绿色', rows[0].cls, 'v lat-good');
+eq('120ms 橙色', rows[1].cls, 'v lat-mid');
+eq('88ms 绿色', rows[2].cls, 'v lat-good');
 
 // 偏好顺序: t6 > t4 > u6 > u4
 eq('t6 优先', mod.firstSelected({ tcp6: 'a', tcp4: 'b', udp6: 'c', udp4: 'd' }).net, 'tcp6');
@@ -117,6 +127,12 @@ mod.renderOutbounds([
 ], mod.parseLatency('dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"} 99'));
 const dead = gid['v-outbounds'].children.map(c => c.children[1].textContent);
 eq('掉线显示破折号, 没样本也显示', dead, ['—', '—']);
+eq('破折号不上色', gid['v-outbounds'].children.map(c => c.children[1].className), ['v none', 'v none']);
+
+// 230ms 属于"慢" (红)
+mod.renderOutbounds([{ outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: true }] }],
+  mod.parseLatency('dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"} 230'));
+eq('230ms 红色', gid['v-outbounds'].children[0].children[1].className, 'v lat-bad');
 
 // 全挂了: 显示 "故障" 而不是把出口整行藏起来
 mod.renderOutbounds([
