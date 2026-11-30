@@ -156,7 +156,9 @@
     .arrow { color: var(--muted); font-size: 12px; }
 
     select {
-      flex: 1;
+      /* 不撑满整行: 最多 260px, 剩下的空间留给右边的"已修改"标记 */
+      flex: 1 1 0;
+      max-width: 280px;
       min-width: 0;
       font-size: 12.5px;
       padding: 7px 10px;
@@ -194,6 +196,35 @@
       font-size: 11.5px; color: var(--grey); white-space: nowrap; cursor: pointer;
     }
     .persist input { margin: 0; }
+
+    /* 该行下拉框被改过、还没保存: 一个圆点 + "已修改"。
+       只放图标(铅笔)说不清是"未保存"还是"可编辑", 文字更明确。 */
+    .dirty {
+      /* 始终占位 (visibility 而非 display): 标记出现时下拉框不会跟着变窄。
+         宽度就是内容宽度, 紧跟在 dropdown 后面 (行 gap 负责间距)。 */
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--orange);
+      white-space: nowrap;
+      visibility: hidden;
+    }
+    .dirty.on { visibility: visible; }
+    .dirty .dot {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: currentColor;
+    }
+
+    /* 底部: 写回配置 + 保存 + 刷新 (保存是全局动作, 一次提交所有改动) */
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      justify-content: flex-end;
+      margin-top: 10px;
+    }
+    .actions .count { font-size: 11.5px; color: var(--orange); margin-right: auto; }
 
     .loading, .error { text-align: center; padding: 30px 10px; font-size: 13px; }
     .loading { color: var(--grey); }
@@ -234,33 +265,81 @@
     }
 
 
+    // 每行只改下拉框; 保存是全局的: 把所有"已修改"的行一次提交。
     // from = 配置文件里当前的值（面板加载时看到的），to = 新目标。
     // 服务端会先校验"文件里还是不是 from"，不是就拒绝（409），
     // 所以我们不会把别处未应用的改动覆盖掉。
-    async function updateRedirect(group, from, to, persist, btn, select) {
-      const original = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = '...';
+    let rowState = [];   // [{group, select, marker, original}]
+
+    function dirtyRows() {
+      return rowState.filter(r => r.select.value !== r.original);
+    }
+
+    // 刷新行的标记与保存按钮 (下拉框改一次就调一次)
+    function refreshDirty(saveBtn) {
+      const dirty = dirtyRows();
+      for (const r of rowState) r.marker.classList.toggle('on', r.select.value !== r.original);
+      if (saveBtn) {
+        saveBtn.disabled = dirty.length === 0;
+      }
+      const count = document.getElementById('dirtyCount');
+      if (count) count.textContent = dirty.length ? t('redir.pending', { n: dirty.length }) : '';
+    }
+
+    // 单条写回: persist=true 时带上 from (加载时的值) 做 CAS。
+    // 成功返回 {ok:true, res}, 失败返回 {ok:false, msg} 且不改基线。
+    async function saveRedirect(r, persist) {
       try {
-        const body = { to: to, persist: persist };
-        if (persist) body.from = from;
-        const res = await apiJSON(`/api/redirects/${encodeURIComponent(group)}`, {
+        const body = { to: r.select.value, persist: persist };
+        if (persist) body.from = r.original;
+        const res = await apiJSON(`/api/redirects/${encodeURIComponent(r.group)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
         });
-        if (res.persisted) {
-          alert(t('redir.savedPersisted', {file: res.persisted.file}));
-        } else {
-          alert(t('redir.saved'));
-        }
+        // 成功: 把这一行的基线挪到新值, 标记随之消失
+        r.original = r.select.value;
+        return { ok: true, res: res || {} };
       } catch (err) {
-        // 没写成功: 把下拉框退回保存前的值, 否则界面会显示一个并未生效的目标
-        if (select) select.value = from;
-        alert('❌ ' + t('persist.conflict', {msg: err.message}));
+        return { ok: false, msg: err.message };
+      }
+    }
+
+    async function saveAll(saveBtn, persistBox) {
+      const dirty = dirtyRows();
+      if (!dirty.length) return;
+      const persist = persistBox.checked;
+      const ok = [];
+      const failed = [];
+      const original = saveBtn.textContent;
+      saveBtn.disabled = true;
+      saveBtn.textContent = '...';
+      try {
+        for (const r of dirty) {
+          // 一条失败不影响其它行: 失败的行保留"已修改"和用户选的值
+          const res = await saveRedirect(r, persist);
+          if (res.ok) ok.push({ group: r.group, res: res.res });
+          else failed.push({ group: r.group, msg: res.msg });
+        }
       } finally {
-        btn.disabled = false;
-        btn.textContent = original;
+        saveBtn.disabled = false;
+        saveBtn.textContent = original;
+        refreshDirty(saveBtn);
+      }
+      // 全部成功: 重新拉一次, 让可选目标集合与服务器一致 (有失败就不刷新,
+      // 否则会把用户还没保存的选择一起冲掉)
+      if (!failed.length && ok.length) await load();
+      if (failed.length) {
+        alert(t('redir.saveFailed', {
+          ok: ok.length,
+          failed: failed.length,
+          msg: failed[0].msg,
+        }));
+      } else if (ok.length === 1) {
+        const p = ok[0].res.persisted;
+        alert(p ? t('redir.savedPersisted', { file: p.file }) : t('redir.saved'));
+      } else {
+        alert(t('redir.savedN', { n: ok.length }));
       }
     }
 
@@ -269,25 +348,25 @@
       main.innerHTML = '';
 
       const { fromMap, toSet } = buildModel(entries);
-      const rows = Object.keys(fromMap).filter(from => fromMap[from]);
+      const groups = Object.keys(fromMap).filter(g => fromMap[g]);
 
-      if (!rows.length) {
+      if (!groups.length) {
         main.innerHTML = '<div class="error">' + t('redir.empty') + '</div>';
         return;
       }
 
+      rowState = [];
       const card = document.createElement('div');
       card.className = 'card';
 
-      rows.forEach(from => {
-        const to = fromMap[from];
+      groups.forEach(group => {
         const row = document.createElement('div');
         row.className = 'row';
 
         const label = document.createElement('span');
         label.className = 'from';
-        label.textContent = from;
-        label.title = from;
+        label.textContent = group;
+        label.title = group;
         row.appendChild(label);
 
         const arrow = document.createElement('span');
@@ -300,36 +379,60 @@
           const option = document.createElement('option');
           option.value = opt;
           option.text = opt;
-          if (opt === to) option.selected = true;
+          if (opt === fromMap[group]) option.selected = true;
           select.appendChild(option);
         });
         row.appendChild(select);
 
-        const persistLabel = document.createElement('label');
-        persistLabel.className = 'persist';
-        const persistBox = document.createElement('input');
-        persistBox.type = 'checkbox';
-        persistBox.checked = true;
-        persistLabel.appendChild(persistBox);
-        persistLabel.appendChild(document.createTextNode(' ' + t('pri.persist')));
-        row.appendChild(persistLabel);
+        // 行尾标记: 下拉框改过、还没保存
+        const marker = document.createElement('span');
+        marker.className = 'dirty';
+        const dot = document.createElement('span');
+        dot.className = 'dot';
+        marker.appendChild(dot);
+        marker.appendChild(document.createTextNode(t('redir.modified')));
+        row.appendChild(marker);
 
-        const btn = document.createElement('button');
-        btn.textContent = t('redir.save');
-        // fromMap[from] 是配置/运行时里当前的目标；写回时作为 CAS 的期望值
-        btn.onclick = () => updateRedirect(from, fromMap[from] || '', select.value, persistBox.checked, btn, select);
-        row.appendChild(btn);
-
+        rowState.push({ group: group, select: select, marker: marker, original: fromMap[group] || '' });
         card.appendChild(row);
       });
 
       main.appendChild(card);
 
+      // 底部操作条: 待保存条数 · 写回配置 · 保存 · 刷新
+      const bar = document.createElement('div');
+      bar.className = 'actions';
+
+      const count = document.createElement('span');
+      count.className = 'count';
+      count.id = 'dirtyCount';
+
+      const persistLabel = document.createElement('label');
+      persistLabel.className = 'persist';
+      const persistBox = document.createElement('input');
+      persistBox.type = 'checkbox';
+      persistBox.checked = true;
+      persistLabel.appendChild(persistBox);
+      persistLabel.appendChild(document.createTextNode(' ' + t('pri.persist')));
+
+      const save = document.createElement('button');
+      save.textContent = t('common.save');
+      save.disabled = true;
+      save.onclick = () => saveAll(save, persistBox);
+
       const refresh = document.createElement('button');
       refresh.className = 'refresh';
       refresh.textContent = t('common.refresh');
       refresh.onclick = load;
-      main.appendChild(refresh);
+
+      bar.appendChild(count);
+      bar.appendChild(persistLabel);
+      bar.appendChild(save);
+      bar.appendChild(refresh);
+      main.appendChild(bar);
+
+      rowState.forEach(r => { r.select.onchange = () => refreshDirty(save); });
+      refreshDirty(save);
     }
 
     async function load() {

@@ -258,7 +258,10 @@
     'redir.saved': '✅ 已保存',
     'redir.savedPersisted': '✅ 已保存，并写回配置文件 {file}',
     'redir.empty': '当前没有任何 outbound 重定向',
-    'redir.save': '保存',
+    'redir.modified': '已修改',
+    'redir.pending': '{n} 条待保存',
+    'redir.savedN': '✅ 已保存 {n} 条',
+    'redir.saveFailed': '❌ {ok} 条已保存, {failed} 条失败: {msg}',
 
     'static.save': '保存',
     'static.new': '新建条目',
@@ -512,7 +515,10 @@
     'redir.saved': '✅ Saved',
     'redir.savedPersisted': '✅ Saved and written back to {file}',
     'redir.empty': 'No outbound redirects configured',
-    'redir.save': 'Save',
+    'redir.modified': 'modified',
+    'redir.pending': '{n} pending',
+    'redir.savedN': '✅ Saved {n} rows',
+    'redir.saveFailed': '❌ {ok} saved, {failed} failed: {msg}',
 
     'static.save': 'Save',
     'static.new': 'New entry',

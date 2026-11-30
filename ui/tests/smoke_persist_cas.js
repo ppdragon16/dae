@@ -58,7 +58,7 @@ function loadPanel(file, opts) {
       win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
   }
   const fn = new Function('window','document','t','I18N','apiJSON','apiText','alert','setInterval','console',
-    inline + '\nreturn { updateRedirect: typeof updateRedirect !== "undefined" ? updateRedirect : null,' +
+    inline + '\nreturn { saveRedirect: typeof saveRedirect !== "undefined" ? saveRedirect : null,' +
     ' savePriority: typeof savePriority !== "undefined" ? savePriority : null,' +
     ' putEntry: typeof putEntry !== "undefined" ? putEntry : null };');
   const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, apiJSON, apiText,
@@ -67,20 +67,25 @@ function loadPanel(file, opts) {
 }
 
 (async () => {
-  // ---- dae_redir: 带 from/to, 409 时提示且不重复提交 ----
+  // ---- dae_redir: 带 from/to, 409 时不改基线 (行保持"已修改") ----
   const r = loadPanel('dae_redir.html', { conflict: true });
-  const btn = { textContent: '', disabled: false };
-  const select = { value: 'us' };   // 用户选了 us
-  await r.mod.updateRedirect('fb', 'mix', 'us', true, btn, select);
+  const row = { group: 'fb', select: { value: 'us' }, original: 'mix' };   // 用户选了 us
+  const res = await r.mod.saveRedirect(row, true);
   eq('PUT 路径与 body', r.calls.map(c => [c.url.split('/').pop(), c.body]), [['fb', { to: 'us', persist: true, from: 'mix' }]]);
-  eq('冲突时提示写回被拒绝', /写回被拒绝/.test(r.alerts[0] || ''), true);
-  eq('下拉框退回保存前的值', select.value, 'mix');
-  eq('按钮恢复可用', btn.disabled, false);
+  eq('冲突返回失败原因', [res.ok, /conflict/.test(res.msg)], [false, true]);
+  eq('冲突后基线不变 (仍算已修改)', row.original, 'mix');
+
+  // 成功: 基线挪到新值 (标记随之消失)
+  const rOk = loadPanel('dae_redir.html', { reply: { persisted: { file: 'config.d/group.dae' } } });
+  const rowOk = { group: 'fb', select: { value: 'us' }, original: 'mix' };
+  const resOk = await rOk.mod.saveRedirect(rowOk, true);
+  eq('成功返回 persisted', [resOk.ok, resOk.res.persisted.file], [true, 'config.d/group.dae']);
+  eq('成功后基线更新', rowOk.original, 'us');
 
   // 勾掉写回: 不带 from (服务端跳过校验)
   const r2 = loadPanel('dae_redir.html', { reply: {} });
   r2.calls.length = 0;
-  await r2.mod.updateRedirect('fb', 'mix', 'us', false, { textContent: '', disabled: false });
+  await r2.mod.saveRedirect({ group: 'fb', select: { value: 'us' }, original: 'mix' }, false);
   eq('不写回时不发 from', r2.calls[0].body, { to: 'us', persist: false });
 
   // ---- dae_dialer (原 dae_pri): from 是该单元加载时的 spec ----
