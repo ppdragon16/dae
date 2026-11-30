@@ -29,8 +29,8 @@
   ];
 
   var HEIGHT = 44;
-  // 窄屏阈值: 手机竖屏的 CSS 宽度多在 360~430, 620 以下顶栏分两行
-  // (11 个导航项单行至少要 700px 才不滚动)。
+  // 窄屏阈值: 手机竖屏的 CSS 宽度多在 360~430, 620 以下顶栏分两行。
+  // 桌面宽度下若导航与右侧控件会撞上, 也分两行 (见 applyNarrow)。
   var NARROW_MAX = 620;
   var navEl = null;
 
@@ -94,33 +94,49 @@
     return w > 0 && w < NARROW_MAX;
   }
 
-  // 应用窄屏布局; 返回是否处于窄屏。
+  // 量一次"宽屏布局下"的横向需求。三个阈值, 从宽到窄:
+  //   centered: 导航 + 2*控件 都放得下 -> 三列 grid, 真正居中
+  //   tight:    居中放不下但导航 + 控件放得下 -> 单行, 导航靠左让位
+  //   twoRows:  连单行都放不下 -> 分两行
+  function measureWide() {
+    var items = null, controls = null;
+    for (var i = 0; i < navEl.children.length; i++) {
+      var c = navEl.children[i];
+      if (c.className === 'nav-items') items = c;
+      else if (c.className === 'nav-controls') controls = c;
+    }
+    var itemsW = (items && items.scrollWidth) || 0;
+    var controlsW = (controls && controls.offsetWidth) || 0;
+    var avail = (navEl.clientWidth || 0) - 20 /* 左右 padding */ - 12 /* 两个 6px gap */;
+    return {
+      avail: avail,
+      needCenter: itemsW + controlsW * 2 + 12,
+      needRow: itemsW + controlsW + 6,
+    };
+  }
+
+  // 应用布局; 返回是否处于两行状态。
   function applyNarrow() {
     if (!navEl) return false;
-    var narrow = isNarrow();
-    navEl.classList.toggle('nav-narrow', narrow);
 
-    // 宽屏时再判一次内容是否放得下: 按实际文字宽度算 (中英文差很多), 放不下就
-    // 退回 flex 布局, 否则 grid 的中间列会把两侧挤成 0, 控件压到导航上。
-    var tight = false;
-    if (!narrow) {
-      var items = null, controls = null;
-      for (var i = 0; i < navEl.children.length; i++) {
-        var c = navEl.children[i];
-        if (c.className === 'nav-items') items = c;
-        else if (c.className === 'nav-controls') controls = c;
-      }
-      var need = ((items && items.scrollWidth) || 0) + ((controls && controls.offsetWidth) || 0);
-      var avail = (navEl.clientWidth || 0) - 20 /* 左右 padding */ - 12 /* 两个 6px gap */;
-      tight = need > 0 && avail > 0 && need > avail;
-    }
+    // 先摘掉三种布局类, 按宽屏布局量一次 (否则量到的是当前布局的宽度, 会来回抖)
+    navEl.classList.remove('nav-narrow', 'nav-collide', 'nav-tight');
+    var m = measureWide();
+
+    var narrow = isNarrow();
+    var twoRows = !narrow && m.avail > 0 && m.needRow > m.avail;
+    var tight = !narrow && !twoRows && m.avail > 0 && m.needCenter > m.avail;
+
+    navEl.classList.toggle('nav-narrow', narrow);
+    navEl.classList.toggle('nav-collide', twoRows);
     navEl.classList.toggle('nav-tight', tight);
 
     // 固定定位的导航不参与页面流: 用内联 padding 让位。两行时高度变了,
     // 所以按实际高度算 (取不到时退回常量)。
-    var h = navEl.offsetHeight || (narrow ? HEIGHT * 2 : HEIGHT);
+    var rows = narrow || twoRows;
+    var h = navEl.offsetHeight || (rows ? HEIGHT * 2 : HEIGHT);
     document.body.style.paddingTop = (h + 12) + 'px';
-    return narrow;
+    return rows;
   }
 
   function injectStyle() {
@@ -149,10 +165,22 @@
       + '  grid-column: 3; grid-row: 1; justify-self: end;'
       + '  display: flex; align-items: center; gap: 6px; min-width: 0;'
       + '}'
-      // 导航比可用宽度还宽时: grid 的中间列会吃掉两侧, 控件就压到导航上了。
-      // 这时退回 flex, 导航 auto margin 居中 (溢出时自动变回左对齐并横向滚动)。
+      // 居中放不下、但单行还放得下: 放弃居中, 导航靠左给右侧控件让位 (不重叠不换行)。
       + '.topnav.nav-tight { display: flex; }'
-      + '.topnav.nav-tight .nav-items { margin: 0 auto; justify-content: flex-start; }'
+      // 导航占满控件左侧的空间, 控件才贴住右边缘 (不靠上来)
+      + '.topnav.nav-tight .nav-items { flex: 1 1 auto; min-width: 0; justify-content: flex-start; }'
+      + '.topnav.nav-tight .nav-controls { flex: 0 0 auto; }'
+      // 连单行都放不下 (导航 + 控件超过可用宽度): 才分两行。
+      // 这是桌面宽度下的两行, 标签保持图标+文字同一行, 只有窄屏才换成图标在上。
+      // 这是桌面宽度下的两行, 标签保持图标+文字同一行, 只有窄屏才换成图标在上。
+      + '.topnav.nav-collide {'
+      + '  display: flex; flex-direction: column; align-items: stretch;'
+      + '  height: auto; padding: 4px 10px 0; gap: 2px;'
+      + '}'
+      + '.topnav.nav-collide .nav-controls {'
+      + '  order: -1; justify-content: flex-end; width: 100%;'
+      + '}'
+      + '.topnav.nav-collide .nav-items { width: 100%; justify-content: flex-start; padding-bottom: 2px; }'
       + '.nav-seg { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 7px; overflow: hidden; }'
       + '.nav-seg button {'
       + '  font: inherit; font-size: 11.5px; font-weight: 600; line-height: 1.4;'
@@ -344,7 +372,7 @@
       resizeQueued = false;
       applyNarrow();
       // 两行模式下重新把当前项滚进视野: 行高变了, 滚动位置可能偏了
-      if (navEl && navEl.classList.contains('nav-narrow')) {
+      if (navEl && (navEl.classList.contains('nav-narrow') || navEl.classList.contains('nav-collide'))) {
         var cur = navEl.querySelector('[aria-current="page"]');
         if (cur && cur.scrollIntoView) {
           try { cur.scrollIntoView({ inline: 'center', block: 'nearest' }); } catch (_) {}

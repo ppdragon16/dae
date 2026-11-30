@@ -15,7 +15,10 @@ function makeEnv(pathname, search) {
       insertBefore(c) { this.children.unshift(c); return c; },
       set textContent(v) { this._text = v; }, get textContent() { return this._text; },
       scrollIntoView() {},
-      classList: { _s: new Set(), add(c) { this._s.add(c); }, toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); } },
+      classList: {
+        _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
+        toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); },
+      },
       addEventListener(_, fn) { this._click = fn; },
     };
   }

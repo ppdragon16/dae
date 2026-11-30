@@ -127,20 +127,46 @@ const eq = (label, got, want) => {
   eq('转屏同样重新判定', nav.classList.contains('nav-narrow'), true);
 }
 
-// 宽屏但内容放不下 (中英文标签宽度不同): 退回 flex, 控件不会压到导航上
+// 三档: 居中 -> 居左让位 -> 两行 (窗口缩小时按这个顺序退化)
 {
-  const { nav } = run(1100, 44);
+  const { env, nav } = run(1600, 44);
   const items = nav.children.find(c => c.className === 'nav-items');
   const controls = nav.children.find(c => c.className === 'nav-controls');
   items.scrollWidth = 700;
   controls.offsetWidth = 240;
-  nav.clientWidth = 1100;
+  const state = () => [nav.classList.contains('nav-tight'), nav.classList.contains('nav-collide'), nav.classList.contains('nav-narrow')];
+
+  // avail = 宽 - 32; 居中要 700+480+12=1192; 单行要 700+240+6=946
+  env_apply(nav, 1600);   // avail 1568
+  eq('1600px: 居中', state(), [false, false, false]);
+
+  nav.clientWidth = 1200; // avail 1168 < 1192, 但 > 946
+  env_apply(nav, 1200);
+  eq('1200px: 居中放不下 -> 居左让位', state(), [true, false, false]);
+
+  nav.clientWidth = 1100; // avail 1068
   env_apply(nav, 1100);
-  eq('放得下时仍是 grid', nav.classList.contains('nav-tight'), false);
-  items.scrollWidth = 1000;   // 1100 - 32 = 1068 < 1000 + 240
-  env_apply(nav, 1100);
-  eq('放不下时切 flex', nav.classList.contains('nav-tight'), true);
+  eq('1100px: 还是居左', state(), [true, false, false]);
+
+  nav.clientWidth = 940;  // avail 908 < 946
+  env_apply(nav, 940);
+  eq('940px: 单行放不下 -> 两行', state(), [false, true, false]);
+
+  // 收窄到手机宽度: 变成窄屏两行 (图标在上)
+  env.win.innerWidth = 390;
+  nav.clientWidth = 390;
+  nav.offsetHeight = 84;
+  env.win._handlers['resize']();
+  eq('390px -> 窄屏两行', state(), [false, false, true]);
+
+  // 放大回去: 类都清掉 (量的是宽屏布局, 不会来回抖)
+  env.win.innerWidth = 1600;
+  nav.clientWidth = 1600;
+  nav.offsetHeight = 44;
+  env.win._handlers['resize']();
+  eq('放大回居中', state(), [false, false, false]);
 }
+
 // 结构: 两行模式下 CSS 关键规则存在 (控件 order -1 排第一行, 导航项纵向排列)
 {
   const { env } = run(390, 84);
@@ -153,6 +179,14 @@ const eq = (label, got, want) => {
   eq('宽屏顶栏是 grid', /\.topnav\s*\{[^}]*display:\s*grid/.test(css), true);
   eq('两侧等宽 (1fr)', /\.topnav\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto minmax\(0, 1fr\)/.test(css), true);
   eq('导航在中间列且居中', /\.topnav \.nav-items\s*\{[^}]*grid-column:\s*2[^}]*justify-self:\s*center/.test(css), true);
+  // 桌面两行: 控件排第一行, 标签仍是图标+文字同一行 (不套 .nav-narrow 的紧凑样式)
+  eq('居左让位是单行且左对齐', /\.topnav\.nav-tight\s*\{[^}]*display:\s*flex/.test(css) &&
+     /\.topnav\.nav-tight \.nav-items\s*\{[^}]*justify-content:\s*flex-start/.test(css), true);
+  // 居左时导航撑满控件左侧的空间, 控件仍然贴右 (不能跟着导航往左跑)
+  eq('居左时控件仍靠右', /\.topnav\.nav-tight \.nav-items\s*\{[^}]*flex:\s*1 1 auto/.test(css) &&
+     /\.topnav\.nav-tight \.nav-controls\s*\{[^}]*flex:\s*0 0 auto/.test(css), true);
+  eq('桌面两行也有控件置顶', /\.topnav\.nav-collide \.nav-controls\s*\{[^}]*order:\s*-1/.test(css), true);
+  eq('桌面两行保持图标内联', /\.topnav\.nav-collide \.nav-items a\s*\{[^}]*flex-direction:\s*column/.test(css), false);
 }
 
 // 当前项在两行模式下仍会滚入视野

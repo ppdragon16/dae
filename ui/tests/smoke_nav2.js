@@ -14,7 +14,7 @@ function node(tag) {
     set textContent(v) { this._text = v; }, get textContent() { return this._text; },
     scrollIntoView() {},
     addEventListener(_, fn) { this._click = fn; },
-    classList: { _s: new Set(), add(c) { this._s.add(c); }, toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); } },
+    classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); } },
   };
   return n;
 }
