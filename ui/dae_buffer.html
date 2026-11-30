@@ -119,7 +119,7 @@
 
     #main {
       width: 100%;
-      max-width: 640px;
+      max-width: 860px;
       display: flex;
       flex-direction: column;
       gap: 12px;
@@ -136,6 +136,10 @@
       margin: 0 0 10px;
       font-size: 15px;
     }
+
+    /* 表宽可能超过卡片 (11 列 + nowrap 表头), 让它在卡片里横向滚动,
+       而不是溢出到卡片外面 (macOS 的字体更宽, 更容易触发)。 */
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 
     table {
       width: 100%;
@@ -187,9 +191,9 @@
     /* 窄屏: 11 列统计表在卡片内横向滚动, 而不是把数字挤成竖排 */
     @media (max-width: 620px) {
       body { padding: 12px; }
-      .card { padding: 13px; overflow-x: auto; }
+      .card { padding: 13px; }
       /* 11 列: 数字要能整段显示, 不给到 ~720px 就会被折行 */
-      table { min-width: 720px; }
+      .table-wrap table { min-width: 720px; }
       .metric-row { gap: 6px; }
       .metric { padding: 6px 0; }
     }
@@ -256,13 +260,15 @@
         card.className = 'card';
         card.innerHTML = `
           <h3>${t('buffer.transit')}</h3>
+          <div class="table-wrap">
           <table>
             <thead><tr>
               <th>${t('buffer.col.class')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
               <th>${t('buffer.col.hit')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.resident')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th>
             </tr></thead>
             <tbody></tbody>
-          </table>`;
+          </table>
+          </div>`;
         const tbody = card.querySelector('tbody');
         pools.forEach(p => {
           const tr = document.createElement('tr');
@@ -291,13 +297,15 @@
         card.className = 'card';
         card.innerHTML = `
           <h3>${t('buffer.quic')}</h3>
+          <div class="table-wrap">
           <table>
             <thead><tr>
               <th>${t('buffer.col.name')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
               <th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th><th>${t('buffer.col.bytes')}</th>
             </tr></thead>
             <tbody></tbody>
-          </table>`;
+          </table>
+          </div>`;
         const tbody = card.querySelector('tbody');
         quic.forEach(q => {
           const st = q.stats || {};
