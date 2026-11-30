@@ -9,6 +9,7 @@ function el(tag) {
     dataset: {}, _width: 800, _height: 150, value: '', selectionStart: 0,
     focus() { this._focused = true; }, setSelectionRange() {}, select() {},
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    removeAttribute(k) { delete this.attrs[k]; }, focus() {},
     appendChild(c) { this.children.push(c); return c; },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
     get parentElement() { return { clientWidth: this._width }; },

@@ -6,30 +6,41 @@ const fs = require('fs');
 function el(tag) {
   const n = {
     tagName: tag, children: [], attrs: {}, style: {}, textContent: '', className: '', _html: '',
-    _width: 400, _height: 120,
+    _width: 400, _height: 120, hidden: false, tabIndex: 0,
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    removeAttribute(k) { delete this.attrs[k]; },
     appendChild(c) { this.children.push(c); return c; },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
     get parentElement() { return { clientWidth: this._width }; },
     set innerHTML(v) { if (v === '') { this.children = []; } this._html = v; },
     get innerHTML() { return this._html; },
     querySelector() { return this._q || (this._q = el('span')); },
-    addEventListener(_, fn) { this._click = fn; },
+    querySelectorAll(sel) {
+      if (sel === 'button[data-window]') return this.children.filter(c => c.getAttribute('data-window'));
+      return [];
+    },
+    addEventListener(ev, fn) { this._handlers = this._handlers || {}; this._handlers[ev] = fn; this._click = fn; },
+    removeEventListener() {},
+    focus() { document.activeElement = this; },
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
+      toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); },
+    },
   };
   return n;
 }
 const store = {};
-const buttons = ['10m', '1h', '6h'].map(w => {
-  const b = el('button');
-  b.dataset = { window: w };
-  b.classList = { _s: new Set(), toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); } };
-  b.addEventListener = (_, fn) => { b._click = fn; };
-  return b;
-});
+const gid = {};
 const document = {
+  head: el('head'),
+  activeElement: null,
   createElement: el,
   createElementNS: (_, tag) => el(tag),
-  querySelectorAll: sel => (sel === '#seg button' ? buttons : []),
+  getElementById: id => (gid[id] = gid[id] || el('div')),
+  addEventListener() {},
+  removeEventListener() {},
+  querySelectorAll: () => [],
 };
 const win = {
   document,
@@ -117,14 +128,40 @@ const circ = 2 * Math.PI * 54;
 eq('首段占 3/4', Math.round(parseFloat(dsvg.children[1].attrs['stroke-dasharray'].split(' ')[0])), Math.round(circ * 0.75));
 eq('中心文字', dsvg.children.find(c => c.tagName === 'text').textContent, '4 B');
 
-// ---- RANGE ----
+// ---- RANGE: Grafana 风格下拉 ----
 eq('默认 1h', RANGE.init('seg', null), '1h');
-eq('高亮 1h', buttons.map(b => b.classList.contains('on')), [false, true, false]);
+const box = gid['seg'];
+const btn = box.children.find(c => c.className === 'range-dd-btn');
+const menu = box.children.find(c => c.className === 'range-dd-menu');
+const opts = menu.children;
+eq('窗口列表 8 档, 最大 24h', RANGE.windows, ['5m', '15m', '30m', '1h', '3h', '6h', '12h', '24h']);
+eq('菜单 = 8 个选项', opts.map(o => o.getAttribute('data-window')), RANGE.windows);
+eq('菜单初始收起', menu.hidden, true);
+eq('每个选项都有文案', opts.map(o => o.textContent === 'range.label'), RANGE.windows.map(() => true));
+eq('按钮文案 = 当前范围', btn.children[1].textContent, 'range.label');
+eq('选中项唯一', opts.map(o => o.getAttribute('aria-selected')), ['false', 'false', 'false', 'true', 'false', 'false', 'false', 'false']);
+
+// 点按钮 -> 展开; 再点 -> 收起
+btn._handlers.click({ stopPropagation() {} });
+eq('展开', [menu.hidden, btn.getAttribute('aria-expanded')], [false, 'true']);
+btn._handlers.click({ stopPropagation() {} });
+eq('收起', [menu.hidden, btn.getAttribute('aria-expanded')], [true, 'false']);
+
+// 选一个 -> 收起 + 持久化 + 回调 + 高亮
 let changed = null;
 RANGE.init('seg', w => { changed = w; });
-buttons[2]._click();
+const opts2 = gid['seg'].children.find(c => c.className === 'range-dd-menu').children;
+const opt6h = opts2.find(o => o.getAttribute('data-window') === '6h');
+gid['seg'].children.find(c => c.className === 'range-dd-menu')._handlers.click({
+  stopPropagation() {}, target: { closest: () => opt6h },
+});
 eq('切到 6h', [RANGE.current, changed, store['dae.rangeWindow']], ['6h', '6h', '6h']);
-eq('高亮跟随', buttons.map(b => b.classList.contains('on')), [false, false, true]);
+eq('菜单收起', gid['seg'].children.find(c => c.className === 'range-dd-menu').hidden, true);
+eq('选项文案非空', gid['seg'].children.find(c => c.className === 'range-dd-menu').children
+  .every(o => o.textContent.length > 0), true);
+eq('高亮跟随', gid['seg'].children.find(c => c.className === 'range-dd-menu').children
+  .map(o => o.getAttribute('aria-selected')),
+  ['false', 'false', 'false', 'false', 'false', 'true', 'false', 'false']);
 eq('label()', RANGE.label(), 'range.label');
 
 // ---- groupedSeries / steps / medianInterval ----

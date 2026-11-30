@@ -412,42 +412,234 @@
 
   // 一个页面一个控件: 状态存在 localStorage['dae.rangeWindow'], 默认 1h。
   // init 之后调用 onChange 由页面自己取数。
+  // ---- 时间范围: Grafana 风格的快捷范围下拉 ----
+  //
+  // 是下拉而不是分段按钮: 范围从 5 分钟到 24 小时共 8 档, 分段按钮在手机上放不下,
+  // 而下拉只占一个按钮的宽度。窗口字符串会原样进 /api/metrics/history?window=,
+  // 服务端接受任意 Go duration 但上限 24h, 这里的列表与那个上限对齐。
+
+  var RANGE_STYLE_ID = 'range-dd-style';
+
+  function injectRangeStyle() {
+    var doc = global.document;
+    if (!doc || !doc.head || doc.getElementById(RANGE_STYLE_ID)) return;
+    var css = ''
+      + '.range-dd { position: relative; display: inline-flex; }'
+      + '.range-dd-btn {'
+      + '  display: inline-flex; align-items: center; gap: 6px;'
+      + '  font: inherit; font-size: 12px; font-weight: 600; line-height: 1.4;'
+      + '  padding: 4px 9px; border: 1px solid var(--divider-color); border-radius: 8px;'
+      + '  background: var(--card-bg); color: var(--text-color); cursor: pointer;'
+      + '}'
+      + '.range-dd-btn:hover { border-color: var(--primary-color); }'
+      + '.range-dd-btn:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 1px; }'
+      + '.range-dd-icon { font-size: 12px; opacity: .85; }'
+      + '.range-dd-text { white-space: nowrap; }'
+      + '.range-dd-caret { color: var(--grey); font-size: 10px; }'
+      + '.range-dd-menu {'
+      + '  position: absolute; top: calc(100% + 4px); right: 0; z-index: 60;'
+      + '  min-width: 100%; margin: 0; padding: 4px;'
+      + '  list-style: none; border: 1px solid var(--divider-color); border-radius: 10px;'
+      + '  background: var(--elevated-bg); box-shadow: 0 8px 24px rgba(0, 0, 0, .18);'
+      + '  max-height: 60vh; overflow-y: auto;'
+      + '}'
+      + '.range-dd-menu[hidden] { display: none; }'
+      + '.range-dd-menu button {'
+      + '  display: block; width: 100%; text-align: left;'
+      + '  font: inherit; font-size: 12.5px; padding: 6px 9px; border: none; border-radius: 7px;'
+      + '  background: transparent; color: var(--text-color); cursor: pointer; white-space: nowrap;'
+      + '}'
+      + '.range-dd-menu button:hover { background: var(--row-hover); }'
+      + '.range-dd-menu button[aria-selected="true"] {'
+      + '  background: var(--primary-color); color: #fff; font-weight: 600;'
+      + '}'
+      + '.range-dd-menu button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }'
+      // 窄屏: 控件靠左, 菜单也跟着从左边展开 (靠右会滑出屏幕)
+      + '@media (max-width: 620px) {'
+      + '  .range-dd-menu { left: 0; right: auto; max-width: calc(100vw - 24px); }'
+      + '}';
+    var style = global.document.createElement('style');
+    style.id = RANGE_STYLE_ID;
+    style.textContent = css;
+    doc.head.appendChild(style);
+  }
+
   const RANGE = {
-    windows: ['10m', '1h', '6h'],
+    // 与服务端 /api/metrics/history 的上限 (24h) 对齐
+    windows: ['5m', '15m', '30m', '1h', '3h', '6h', '12h', '24h'],
     current: null,
     onChange: null,
+    _els: null,
+    _docClick: null,
 
-    init(segId, onChange) {
+    init(containerId, onChange) {
       const saved = global.localStorage && global.localStorage.getItem('dae.rangeWindow');
       this.current = this.windows.indexOf(saved) >= 0 ? saved : '1h';
       this.onChange = onChange || null;
-      if (global.document) {
-        const buttons = global.document.querySelectorAll('#' + segId + ' button');
-        for (let i = 0; i < buttons.length; i++) {
-          buttons[i].addEventListener('click', () => {
-            this.current = buttons[i].dataset.window;
-            if (global.localStorage) global.localStorage.setItem('dae.rangeWindow', this.current);
-            this.sync(segId);
-            if (this.onChange) this.onChange(this.current);
-          });
-        }
-        this.sync(segId);
+      const doc = global.document;
+      const box = doc && doc.getElementById ? doc.getElementById(containerId) : null;
+      if (box) {
+        this._build(box);
+        this._bind();
+        this.sync();
       }
       return this.current;
     },
 
-    sync(segId) {
-      const buttons = global.document.querySelectorAll('#' + segId + ' button');
-      for (let i = 0; i < buttons.length; i++) {
-        buttons[i].classList.toggle('on', buttons[i].dataset.window === this.current);
+    // 按钮 + 菜单只建一次; 重复 init 会重建 (页面可能重复调用)
+    _build(box) {
+      const doc = global.document;
+      injectRangeStyle();
+      box.classList.add('range-dd');
+      box.innerHTML = '';
+
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'range-dd-btn';
+      btn.setAttribute('aria-haspopup', 'true');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.setAttribute('aria-label', this._t('range.title'));
+      const icon = doc.createElement('span');
+      icon.className = 'range-dd-icon';
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = '🕘';
+      const text = doc.createElement('span');
+      text.className = 'range-dd-text';
+      const caret = doc.createElement('span');
+      caret.className = 'range-dd-caret';
+      caret.setAttribute('aria-hidden', 'true');
+      caret.textContent = '▾';
+      btn.appendChild(icon);
+      btn.appendChild(text);
+      btn.appendChild(caret);
+
+      const menu = doc.createElement('div');
+      menu.className = 'range-dd-menu';
+      menu.setAttribute('role', 'listbox');
+      menu.hidden = true;
+      for (let i = 0; i < this.windows.length; i++) {
+        const w = this.windows[i];
+        const opt = doc.createElement('button');
+        opt.type = 'button';
+        opt.setAttribute('role', 'option');
+        opt.setAttribute('data-window', w);
+        opt.textContent = this.optionLabel(w);
+        if (i === 0) opt.tabIndex = 0;
+        menu.appendChild(opt);
+      }
+
+      box.appendChild(btn);
+      box.appendChild(menu);
+      this._els = { box: box, btn: btn, menu: menu, text: text };
+    },
+
+    _bind() {
+      const els = this._els;
+      const doc = global.document;
+      els.btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.toggle();
+      });
+      els.menu.addEventListener('click', (e) => {
+        const opt = e.target && e.target.closest ? e.target.closest('button[data-window]') : null;
+        if (!opt) return;
+        e.stopPropagation();
+        this.select(opt.getAttribute('data-window'));
+      });
+      els.btn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown' || e.key === 'Down') {
+          e.preventDefault();
+          this.open();
+          this._focusOption(0);
+        }
+      });
+      els.menu.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' || e.key === 'Esc') {
+          e.preventDefault();
+          this.close();
+          return;
+        }
+        const step = e.key === 'ArrowDown' || e.key === 'Down' ? 1
+          : e.key === 'ArrowUp' || e.key === 'Up' ? -1 : 0;
+        if (!step) return;
+        e.preventDefault();
+        const opts = els.menu.querySelectorAll('button[data-window]');
+        let idx = -1;
+        for (let i = 0; i < opts.length; i++) if (opts[i] === doc.activeElement) idx = i;
+        const next = Math.min(opts.length - 1, Math.max(0, (idx < 0 ? 0 : idx + step)));
+        this._focusOption(step > 0 && idx < 0 ? 0 : next);
+      });
+    },
+
+    _focusOption(i) {
+      const opts = this._els.menu.querySelectorAll('button[data-window]');
+      if (opts[i]) opts[i].focus();
+    },
+
+    _t(key, vars) {
+      return typeof global.t === 'function' ? global.t(key, vars) : key;
+    },
+
+    optionLabel(w) {
+      return this._t('range.label', { range: this._t('range.' + w) });
+    },
+
+    open() {
+      if (!this._els) return;
+      this._els.menu.hidden = false;
+      this._els.btn.setAttribute('aria-expanded', 'true');
+      const doc = global.document;
+      if (!this._docClick && doc && doc.addEventListener) {
+        this._docClick = () => this.close();
+        doc.addEventListener('click', this._docClick);
+      }
+    },
+
+    close() {
+      if (!this._els) return;
+      this._els.menu.hidden = true;
+      this._els.btn.setAttribute('aria-expanded', 'false');
+      const doc = global.document;
+      if (this._docClick && doc && doc.removeEventListener) {
+        doc.removeEventListener('click', this._docClick);
+      }
+      this._docClick = null;
+    },
+
+    toggle() {
+      if (!this._els) return;
+      if (this._els.menu.hidden) this.open();
+      else this.close();
+    },
+
+    select(w) {
+      if (this.windows.indexOf(w) < 0) return;
+      this.current = w;
+      if (global.localStorage) global.localStorage.setItem('dae.rangeWindow', w);
+      this.sync();
+      this.close();
+      if (this.onChange) this.onChange(w);
+    },
+
+    // 按钮文案 + 菜单的选中态
+    sync() {
+      if (!this._els) return;
+      const doc = global.document;
+      this._els.text.textContent = this.optionLabel(this.current);
+      const opts = this._els.menu.querySelectorAll('button[data-window]');
+      for (let i = 0; i < opts.length; i++) {
+        const w = opts[i].getAttribute('data-window');
+        opts[i].textContent = this.optionLabel(w);
+        const on = w === this.current;
+        opts[i].setAttribute('aria-selected', on ? 'true' : 'false');
+        if (on) opts[i].setAttribute('tabindex', '0');
+        else opts[i].removeAttribute('tabindex');
       }
     },
 
     // "最近 1 小时"; 页面自己拼到标题/副标题里
     label() {
-      const t = global.t;
-      if (typeof t !== 'function') return this.current;
-      return t('range.label', { range: t('range.' + this.current) });
+      return this.optionLabel(this.current);
     },
   };
 

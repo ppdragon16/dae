@@ -1,4 +1,12 @@
 const fs = require('fs');
+const path = require('path');
+
+// 窗口列表从 chart.js 里读, 免得词典和控件对不上
+const RANGE_WINDOWS = (() => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'chart.js'), 'utf8');
+  const m = /windows:\s*\[([^\]]+)\]/.exec(src);
+  return m ? [...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]) : [];
+})();
 const { zh, en } = require('./check_i18n.js');
 const pages = ['index.html','dae_conf.html','dae_log.html','dae_log_raw.html','dae_conn.html',
                'dae_traffic.html','dae_dialer.html','dae_buffer.html','dae_pri.html','dae_redir.html','dae_static.html',
@@ -8,11 +16,12 @@ const used = new Set();
 for (const p of pages) {
   const s = fs.readFileSync(p, 'utf8');
   for (const m of s.matchAll(/data-i18n(?:-placeholder|-title)?="([^"]+)"/g)) used.add(m[1]);
-  for (const m of s.matchAll(/\bt\(\s*['"]([^'"]+)['"]/g)) used.add(m[1]);
+  // _t 是 chart.js 里的本地别名 (this._t(...))
+  for (const m of s.matchAll(/\b_?t\(\s*['"]([^'"]+)['"]/g)) used.add(m[1]);
   // index 的磁贴把 key 存在数据里 (nameKey/descKey), 单独抽
   for (const m of s.matchAll(/(?:nameKey|descKey):\s*'([^']+)'/g)) used.add(m[1]);
-  // index 的饼图用 t('range.' + window) 拼 key
-  if (/t\('range\.' \+/.test(s)) { ['range.10m','range.1h','range.6h'].forEach(k => used.add(k)); }
+  // RANGE 用 t('range.' + window) 拼 key: 窗口列表以 chart.js 为准
+  if (/t\('range\.' \+/.test(s)) { RANGE_WINDOWS.forEach(k => used.add('range.' + k)); }
   // theme.js 用 t('theme.' + mode) 拼 key
   if (/t\('theme\.' \+/.test(s)) { ['theme.auto','theme.light','theme.dark'].forEach(k => used.add(k)); }
   // nav.js 把 key 存在数据里 (nameKey)

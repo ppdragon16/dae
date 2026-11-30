@@ -7,6 +7,7 @@ function el(tag) {
   const n = {
     tagName: tag, children: [], attrs: {}, style: {}, textContent: '', _html: '', _width: 300, _height: 150,
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    removeAttribute(k) { delete this.attrs[k]; }, focus() {},
     appendChild(c) { this.children.push(c); return c; },
     removeChild(c) { this.children = this.children.filter(x => x !== c); },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
@@ -14,6 +15,10 @@ function el(tag) {
     set innerHTML(v) { if (v === '') { this.children = []; this._html = ''; } this._html = v; },
     get innerHTML() { return this._html; },
     querySelector() { return el('span'); },
+    querySelectorAll(sel) {
+      if (sel === 'button[data-window]') return this.children.filter(c => c.getAttribute && c.getAttribute('data-window'));
+      return [];
+    },
     addEventListener() {}, classList: { add() {}, toggle() {}, remove() {} },
   };
   Object.defineProperty(n, 'firstChild', { get() { return this.children[0] || null; } });

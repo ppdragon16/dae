@@ -1,21 +1,34 @@
-// 唯一的窗口控件: 三个取数函数都用同一个窗口, 标签同步, 高亮唯一
+// 唯一的时间范围控件: 三个取数函数都用同一个窗口, 标签同步, 下拉只有一项选中
 const path = require('path');
 const UI = path.join(__dirname, '..');
 
 const fs = require('fs');
 function el(tag) {
   const n = {
-    tagName: tag, children: [], attrs: {}, style: {}, textContent: '', _html: '', _width: 300, _height: 150,
+    tagName: tag, children: [], attrs: {}, style: {}, textContent: '', className: '', _html: '',
+    _width: 300, _height: 150, hidden: false, tabIndex: 0,
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    removeAttribute(k) { delete this.attrs[k]; }, focus() {},
     appendChild(c) { this.children.push(c); return c; },
     removeChild(c) { this.children = this.children.filter(x => x !== c); },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
     get parentElement() { return { clientWidth: this._width }; },
     set innerHTML(v) { if (v === '') { this.children = []; this._html = ''; } this._html = v; },
     get innerHTML() { return this._html; },
-    querySelector() { return el('span'); },
-    addEventListener(_, fn) { this._click = fn; },
-    classList: { _s: new Set(), add(c) { this._s.add(c); }, toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+    querySelector(sel) {
+      if (sel === 'button[data-window]') return this.children.find(c => c.getAttribute('data-window'));
+      return el('span');
+    },
+    querySelectorAll(sel) {
+      if (sel === 'button[data-window]') return this.children.filter(c => c.getAttribute && c.getAttribute('data-window'));
+      return [];
+    },
+    addEventListener(ev, fn) { this._handlers = this._handlers || {}; this._handlers[ev] = fn; this._click = fn; },
+    removeEventListener() {},
+    classList: {
+      _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
+      toggle(c, on) { on ? this._s.add(c) : this._s.delete(c); }, contains(c) { return this._s.has(c); },
+    },
   };
   Object.defineProperty(n, 'firstChild', { get() { return this.children[0] || null; } });
   return n;
@@ -23,24 +36,22 @@ function el(tag) {
 const src = fs.readFileSync(UI + '/index.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 
-// 控件按钮
-const buttons = ['10m', '1h', '6h'].map(w => { const b = el('button'); b.dataset = { window: w }; return b; });
 const gid = {};
 const urls = [];
 const document = {
   hidden: false,
+  head: el('head'),
+  activeElement: null,
   documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {}, toggle() {} } },
   getElementById: id => (gid[id] = gid[id] || el('div')),
   createElement: el, createElementNS: (_, tag) => el(tag),
-  addEventListener() {}, body: el('body'),
-  querySelector: () => null,
-  querySelectorAll: sel => (sel === '#rangeWindow button' ? buttons : []),
+  addEventListener() {}, removeEventListener() {}, body: el('body'),
+  querySelector: () => null, querySelectorAll: () => [],
 };
 const noop = () => {};
 const store = {};
-const localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+const localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); } };
 const apiText = async url => { urls.push(url); return ''; };
-// 先加载主题与词典, 拿到真实的 t()
 const winForI18n = {
   document, localStorage,
   location: { pathname: '/ui/', search: '', href: '', reload() {} },
@@ -52,8 +63,8 @@ const winForI18n = {
 };
 winForI18n.window = winForI18n;
 for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
-  const code = fs.readFileSync(UI + '/' + f, 'utf8');
-  new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia', code)(
+  new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+    fs.readFileSync(UI + '/' + f, 'utf8'))(
     winForI18n, document, winForI18n.navigator, localStorage, winForI18n.location,
     winForI18n.history, URL, URLSearchParams, winForI18n.matchMedia);
 }
@@ -77,25 +88,54 @@ const eq = (label, got, want) => {
   mod.startPie();
   await new Promise(r => setTimeout(r, 0));
 
+  const box = gid['rangeWindow'];
+  const btn = box.children.find(c => c.className === 'range-dd-btn');
+  const menu = box.children.find(c => c.className === 'range-dd-menu');
+
   eq('默认窗口 1h', mod.current(), '1h');
   eq('先取数也不会发出 window=null', urls.some(u => /window=null/.test(u)), false);
   eq('三个请求都用 1h', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['1h', '1h', '1h']);
   eq('饼图标题范围', gid['pieRange'].textContent, '最近 1 小时 · 上下行合计');
   eq('DNS 范围', gid['dnsRange'].textContent, '最近 1 小时');
   eq('趋势范围', gid['trendRange'].textContent, '最近 1 小时');
-  eq('高亮唯一且是 1h', buttons.map(b => b.classList.contains('on')), [false, true, false]);
-  eq('同一控件绑定了事件', buttons.every(b => typeof b._click === 'function'), true);
+  eq('按钮文案 = 当前范围', btn.children[1].textContent, '最近 1 小时');
+  eq('最大到 24h', winForI18n.RANGE.windows[winForI18n.RANGE.windows.length - 1], '24h');
+  eq('选中项唯一', menu.children.map(o => o.getAttribute('aria-selected')),
+     ['false', 'false', 'false', 'true', 'false', 'false', 'false', 'false']);
+  eq('菜单默认收起', menu.hidden, true);
+  eq('选项文案与按钮一致', menu.children.map(o => o.textContent),
+     ['最近 5 分钟', '最近 15 分钟', '最近 30 分钟', '最近 1 小时', '最近 3 小时', '最近 6 小时', '最近 12 小时', '最近 24 小时']);
 
-  // 切到 10m: 三个图一起请求, 状态持久化
+  // 打开下拉, 选 30 分钟: 三个图一起请求, 状态持久化
+  btn._handlers.click({ stopPropagation() {} });
+  eq('点按钮展开', [menu.hidden, btn.getAttribute('aria-expanded')], [false, 'true']);
   urls.length = 0;
-  buttons[0]._click();
+  const opt30 = menu.children.find(o => o.getAttribute('data-window') === '30m');
+  menu._handlers.click({ stopPropagation() {}, target: { closest: () => opt30 } });
   await new Promise(r => setTimeout(r, 0));
-  eq('切换后窗口 10m', mod.current(), '10m');
-  eq('切换后三个请求都是 10m', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['10m', '10m', '10m']);
-  eq('持久化到 localStorage', store['dae.rangeWindow'], '10m');
+
+  eq('切换后窗口 30m', mod.current(), '30m');
+  eq('切换后三个请求都是 30m', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['30m', '30m', '30m']);
+  eq('持久化到 localStorage', store['dae.rangeWindow'], '30m');
+  eq('选完自动收起', menu.hidden, true);
+  eq('按钮文案跟随', btn.children[1].textContent, '最近 30 分钟');
   eq('标签随之更新', [gid['pieRange'].textContent, gid['dnsRange'].textContent, gid['trendRange'].textContent],
-     ['最近 10 分钟 · 上下行合计', '最近 10 分钟', '最近 10 分钟']);
-  eq('高亮切到 10m', buttons.map(b => b.classList.contains('on')), [true, false, false]);
+     ['最近 30 分钟 · 上下行合计', '最近 30 分钟', '最近 30 分钟']);
+  eq('选中项切到 30m', menu.children.map(o => o.getAttribute('aria-selected')),
+     ['false', 'false', 'true', 'false', 'false', 'false', 'false', 'false']);
+
+  // 24h 也能选 (服务端上限)
+  urls.length = 0;
+  const opt24 = menu.children.find(o => o.getAttribute('data-window') === '24h');
+  menu._handlers.click({ stopPropagation() {}, target: { closest: () => opt24 } });
+  await new Promise(r => setTimeout(r, 0));
+  eq('切到 24h', mod.current(), '24h');
+  eq('24h 请求用 window=24h', urls.every(u => /window=24h/.test(u)), true);
+
+  // Escape 关闭
+  btn._handlers.click({ stopPropagation() {} });
+  menu._handlers.keydown({ key: 'Escape', preventDefault() {} });
+  eq('Escape 关闭', menu.hidden, true);
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

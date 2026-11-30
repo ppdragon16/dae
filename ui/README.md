@@ -47,8 +47,10 @@ Conventions worth keeping:
   must define every variable it uses, including the `--chart-1..8` palette.
 - Text goes through `data-i18n*` attributes or `t()`. Markup that a script inserts
   needs its own `I18N.apply(root)`.
-- Pages with a time range use `RANGE.init(segId, onChange)` and one
-  `range.label` line, so a single control drives every chart on the page.
+- Pages with a time range call `RANGE.init(containerId, onChange)` on an empty
+  element and get the shared dropdown back (Grafana-style quick ranges, 5m to 24h --
+  the server caps `?window=` at 24h). One control drives every chart on the page, the
+  choice is remembered in `dae.rangeWindow`, and `RANGE.label()` renders the text.
 - Every page ends its `<style>` with an `@media (max-width: 620px)` block (the same
   threshold nav.js uses for its two-row bar): toolbars wrap, form rows stack, and
   wide tables get a `min-width` so they scroll inside their card instead of

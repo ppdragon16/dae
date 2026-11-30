@@ -8,6 +8,7 @@ function el(tag) {
     tagName: tag, children: [], attrs: {}, style: {}, textContent: '', className: '', _html: '', id: '',
     dataset: {}, _width: 400, _height: 150,
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
+    removeAttribute(k) { delete this.attrs[k]; }, focus() {},
     appendChild(c) { this.children.push(c); return c; },
     insertBefore(c) { this.children.unshift(c); return c; },
     removeChild(c) { this.children = this.children.filter(x => x !== c); },

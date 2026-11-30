@@ -213,23 +213,6 @@
     /* 顶部连接数趋势: 与其它页面一致的时间范围控件 + 图例 */
     .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
     .range-bar .k { font-size: 11.5px; color: var(--grey); }
-    .seg {
-      display: inline-flex;
-      border: 1px solid var(--divider-color);
-      border-radius: 7px;
-      overflow: hidden;
-    }
-    .seg button {
-      font-size: 11px;
-      font-weight: 600;
-      padding: 3px 9px;
-      border: none;
-      background: transparent;
-      color: var(--grey);
-      cursor: pointer;
-    }
-    .seg button + button { border-left: 1px solid var(--divider-color); }
-    .seg button.on { background: var(--primary-color); color: #fff; }
     .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
     .hd .k { font-size: 12.5px; font-weight: 700; }
     .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -311,11 +294,7 @@
       trend.innerHTML = `
         <div class="range-bar">
           <span class="k" data-i18n="range.title">时间范围</span>
-          <div class="seg" id="rangeWindow">
-            <button type="button" data-window="10m">10m</button>
-            <button type="button" data-window="1h" class="on">1h</button>
-            <button type="button" data-window="6h">6h</button>
-          </div>
+          <div class="range-dd" id="rangeWindow"></div>
         </div>
         <div class="hd"><span class="k" data-i18n="conn.trendTitle">连接数趋势</span><span class="now" id="trend-now"></span></div>
         <div class="meta" id="trend-range"></div>
