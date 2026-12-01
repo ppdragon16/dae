@@ -423,7 +423,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/confi
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/system/restart
 ```
 
-写入都会先**校验**再落盘，并保留上一版为 `.bak`。`update-sub` 引用的分片写错
+写入都会先**校验**再落盘，并保留上一版为 `.bak`。`dae update sub` 引用的分片写错
 （比如 `dns` 段语法错误）会返回 400 并把文件**回滚**到旧内容。分片单独无法
 校验（一个片段没有 `global` 段），所以服务端是把候选内容装上去、再用入口配置
 整体重新解析。

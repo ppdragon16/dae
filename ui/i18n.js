@@ -46,6 +46,9 @@
     'action.restarting': 'restarting…',
     'action.restartSent': 'restart 已发出, 等待重连…',
     'action.restartConfirm': '重启 dae 服务？（现有连接会断开）',
+    'cmd.menu': '命令',
+    'cmd.running': '执行中…',
+    'cmd.failed': '失败: {msg}',
 
     'live.memory': '内存',
     'live.outbounds': '出口',
@@ -312,6 +315,9 @@
     'action.restarting': 'restarting…',
     'action.restartSent': 'restart requested, waiting to reconnect…',
     'action.restartConfirm': 'Restart the dae service? Existing connections will drop.',
+    'cmd.menu': 'Commands',
+    'cmd.running': 'running…',
+    'cmd.failed': 'failed: {msg}',
 
     'live.memory': 'Memory',
     'live.outbounds': 'Outbounds',

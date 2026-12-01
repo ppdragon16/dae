@@ -142,33 +142,7 @@
 
 
     /* 操作卡片: 面板级动作按钮 + 一行结果反馈 */
-    .act-card {
-      background: var(--card-bg);
-      padding: 10px 12px;
-      border-radius: var(--border-radius);
-      box-shadow: var(--shadow);
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-      margin-bottom: 12px;
-    }
-    .act {
-      font-size: 12px;
-      font-weight: 600;
-      padding: 6px 11px;
-      border-radius: 8px;
-      border: none;
-      background: var(--primary-color);
-      color: var(--card-bg);
-      cursor: pointer;
-      transition: opacity .15s ease;
-    }
-    .act:hover { opacity: .88; }
-    .act:disabled { opacity: .5; cursor: not-allowed; }
-    .act.danger { background: var(--red); }
 
-    .act-status { font-size: 11.5px; color: var(--grey); }
     .act-status.ok { color: var(--green); }
     .act-status.bad { color: var(--red); }
 
@@ -343,10 +317,9 @@
       text-align: center;
     }
 
-    /* 窄屏 (与顶栏同一阈值 620px): 操作按钮两列排, 饼图缩小给图例让位 */
+    /* 窄屏 (与顶栏同一阈值 620px): 饼图缩小给图例让位, 趋势图的图例折行 */
     @media (max-width: 620px) {
       body { padding: 12px; }
-      .act-card .act { flex: 1 1 46%; }
       /* 窄屏仍是两列: 标签列很窄 (两三个字), 内容列自己折行 */
       .live-key { padding-right: 10px; }
       .live-vals { gap: 4px 14px; }
@@ -362,15 +335,6 @@
 <body>
   <div id="main">
 
-    <!-- 面板级操作: 原来在 dae_conf 工具栏里 -->
-    <div class="card act-card" id="actCard">
-      <button id="reloadBtn" class="act" title="reload config.dae">dae reload</button>
-      <button id="updateSubBtn" class="act" title="update subscriptions">dae update-sub</button>
-      <button id="updateDnsBtn" class="act" title="update DNS cache">dae update-dns</button>
-      <button id="updateRoutingBtn" class="act" title="update routing assets">dae update-routing</button>
-      <button id="restartBtn" class="act danger" title="service dae restart" data-i18n="action.restart">restart</button>
-      <span class="act-status" id="actStatus"></span>
-    </div>
     <!-- 页面级时间范围: 下面所有图 (趋势 / 出站流量 / DNS 缓存) 共用 -->
     <div class="range-bar">
       <span class="k" data-i18n="range.title">时间范围</span>
@@ -464,102 +428,16 @@
     // 所有容量/速率走 chart.js 的 CHART.fmtBytes / fmtRate (binary 单位),
     // 面板之间不再各写一套 "MB" / "M"。
 
-    // 状态点: /api/status 只要认证通过就是活的。没存 token 时显示"未认证",
-    // 不弹输入框——进具体页面时再问。
-    async function checkStatus(retried) {
-      const dot = document.getElementById('dot');
-      const text = document.getElementById('statusText');
-      const footer = document.getElementById('footer');
-      try {
-        // cookie 会话（api.js 的 ensureSession 建立）自动随请求携带; 没有会话时
-        // 下面会直接弹登录框 (新浏览器第一次访问), 而不是让人自己去找入口。
-        const resp = await fetch('/api/status');
-        if (resp.ok) {
-          dot.className = 'dot ok';
-          text.textContent = t('status.connected');
-          try {
-            const st = await resp.json();
-            NAV.setStartedAt(st.started_at);
-          } catch (_) { /* 老服务端没有该字段: 顶栏不显示运行时长 */ }
-          startLive();
-        } else if (resp.status === 401) {
-          NAV.setStartedAt(0);
-          text.textContent = t('status.needToken');
-          // 新浏览器第一次访问: 直接弹 token 输入框 (与其它页面一致), 而不是只
-          // 显示"需要 Token"让用户自己找。取消/失败就保持提示。
-          // 只重试一次: 万一登录后仍是 401 (cookie 被拒), 也不能无限递归
-          if (retried) return;
-          try {
-            await ensureSession();
-          } catch (_) {
-            dot.className = 'dot bad';
-            return;
-          }
-          return checkStatus(true);   // 登录成功: 重新检查 (会走到 ok 分支并 startLive)
-        } else {
-          text.textContent = t('status.apiError', {status: resp.status});
-        }
-      } catch (e) {
-        dot.className = 'dot bad';
-        NAV.setStartedAt(0);
-        text.textContent = t('status.unreachable');
-        footer.textContent = t('footer.apiUnreachable', {msg: e.message});
+    // 顶栏的状态点/运行时长/登录提示都由 nav.js 统一处理 (顶栏是共享代码),
+    // 页面只关心两件事: 连上了就开始轮询, 连不上就在页脚说明原因。
+    document.addEventListener('dae-status', (e) => {
+      const st = e.detail || {};
+      if (st.state === 'ok') {
+        startLive();
+      } else if (st.state === 'unreachable') {
+        const footer = document.getElementById('footer');
+        if (footer) footer.textContent = t('footer.apiUnreachable', { msg: st.error });
       }
-    }
-    // ---- 面板级操作 (原 dae_conf 工具栏) ----
-    // 每个动作都是一次 POST; 忙碌时禁用按钮, 结果写在操作卡片右侧。
-    // restart 特殊: 守护进程会退出重启, 请求可能拿不到响应, 所以单独处理。
-    const actStatus = () => document.getElementById('actStatus');
-
-    function setActStatus(msg, kind) {
-      const el = actStatus();
-      el.textContent = msg;
-      el.className = 'act-status' + (kind ? ' ' + kind : '');
-      if (kind === 'ok') {
-        setTimeout(() => { if (el.textContent === msg) { el.textContent = ''; el.className = 'act-status'; } }, 4000);
-      }
-    }
-
-    async function runAction(btn, path, busyText, okText) {
-      const original = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = busyText;
-      setActStatus(busyText + '…');
-      try {
-        await api(path, { method: 'POST' });
-        setActStatus(okText, 'ok');
-      } catch (err) {
-        setActStatus(okText + ' 失败: ' + err.message, 'bad');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = original;
-      }
-    }
-
-    document.addEventListener('DOMContentLoaded', () => {
-      document.getElementById('reloadBtn').addEventListener('click', (e) =>
-        runAction(e.currentTarget, '/api/config/reload', '...', 'reload OK'));
-      document.getElementById('updateSubBtn').addEventListener('click', (e) =>
-        runAction(e.currentTarget, '/api/config/update/sub', '...', 'update-sub OK'));
-      document.getElementById('updateDnsBtn').addEventListener('click', (e) =>
-        runAction(e.currentTarget, '/api/config/update/dns', '...', 'update-dns OK'));
-      document.getElementById('updateRoutingBtn').addEventListener('click', (e) =>
-        runAction(e.currentTarget, '/api/config/update/routing', '...', 'update-routing OK'));
-
-      // restart: 202 表示已受理, 之后进程重启、连接可能直接断, 这不算失败。
-      document.getElementById('restartBtn').addEventListener('click', async (e) => {
-        const btn = e.currentTarget;
-        if (!confirm(t('action.restartConfirm'))) return;
-        btn.disabled = true;
-        setActStatus(t('action.restarting'));
-        try {
-          await api('/api/system/restart', { method: 'POST' });
-        } catch (_) {
-          // 预期之内: 进程正在退出
-        }
-        setActStatus(t('action.restartSent'), 'ok');
-        setTimeout(() => { btn.disabled = false; }, 8000);
-      });
     });
 
     // ---- 迷你趋势: 最近 10 分钟的 metrics history ----
@@ -1085,7 +963,7 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
       initLogToggle();   // 对数开关的初始状态来自共享偏好
-      checkStatus();
+      // 轮询由 nav.js 的 dae-status 事件启动 (见文件上方的监听)
     });
   </script>
 </body>

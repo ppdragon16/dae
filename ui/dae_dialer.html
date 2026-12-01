@@ -195,9 +195,10 @@
 
     /* 固定列宽下, 过长的 dialer 名换行而不是撑开列 */
     td.dialer { white-space: normal; overflow-wrap: anywhere; }
-    .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; }
-    .dot.on { background: var(--green); }
-    .dot.off { background: var(--grey); }
+    /* 收进 #main: 顶栏的状态点也叫 .dot, 别被这条页面规则改掉间距 */
+    #main .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; }
+    #main .dot.on { background: var(--green); }
+    #main .dot.off { background: var(--grey); }
     tr.dead td { color: var(--grey); }
 
     .star { color: var(--yellow); margin-left: 4px; }

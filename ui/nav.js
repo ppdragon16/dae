@@ -205,10 +205,46 @@
       + '.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;'
       + '  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }'
       + '.nav-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--grey); white-space: nowrap; }'
-      + '.nav-status .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--muted); }'
+      + '.nav-status .dot { width: 8px; height: 8px; margin: 0; border-radius: 50%; display: inline-block; background: var(--muted); }'
       + '.nav-status .dot.ok { background: var(--green); }'
       + '.nav-status .dot.bad { background: var(--red); }'
       + '.nav-uptime { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }'
+      // 命令菜单: 小按钮 + 下拉面板
+      + '.topnav .nav-cmd { position: relative; display: inline-flex; align-items: center; }'
+      + '.topnav .nav-cmd-btn {'
+      + '  font: inherit; font-size: 12.5px; line-height: 1; padding: 3px 7px;'
+      + '  border: 1px solid var(--divider-color); border-radius: 7px;'
+      + '  background: var(--card-bg); color: var(--grey); cursor: pointer;'
+      + '}'
+      + '.topnav .nav-cmd-btn:hover { color: var(--text-color); background: var(--row-hover); }'
+      + '.topnav .nav-cmd-menu {'
+      + '  position: absolute; top: calc(100% + 6px); right: 0; z-index: 500;'
+      + '  display: flex; flex-direction: column; gap: 2px; min-width: 180px; padding: 5px;'
+      // 底色用 --card-bg: 深色主题下 --elevated-bg 恰好等于 --row-hover, 悬停就
+      // 看不出来了 (面板和项同色)。
+      + '  background: var(--card-bg); border: 1px solid var(--divider-color);'
+      + '  border-radius: 10px; box-shadow: var(--shadow-pop);'
+      + '}'
+      + '.topnav .nav-cmd-menu[hidden] { display: none; }'
+      + '.topnav .nav-cmd-item {'
+      + '  font: inherit; font-size: 12px; text-align: left; padding: 6px 8px;'
+      + '  border: 0; border-radius: 7px; background: transparent;'
+      + '  color: var(--text-color); cursor: pointer; white-space: nowrap;'
+      + '}'
+      + '.topnav .nav-cmd-item:hover { background: var(--row-hover); }'
+      // 浅色主题里 --row-hover 只比白底深一点点 (对比 1.06), 菜单项再多给一层主色
+      // 淡淡的底色; 不支持的浏览器保留上面的 --row-hover。
+      + '@supports (background: color-mix(in srgb, red 10%, blue)) {'
+      + '  .topnav .nav-cmd-item:hover {'
+      + '    background: color-mix(in srgb, var(--primary-color) 10%, var(--card-bg));'
+      + '  }'
+      + '}'
+      + '.topnav .nav-cmd-item:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }'
+      + '.topnav .nav-cmd-item.danger { color: var(--red); }'
+      + '.topnav .nav-cmd-item:disabled { opacity: .5; cursor: not-allowed; }'
+      + '.topnav .nav-cmd-status { padding: 3px 8px 1px; font-size: 10.5px; color: var(--muted); }'
+      + '.topnav .nav-cmd-status.ok { color: var(--green); }'
+      + '.topnav .nav-cmd-status.bad { color: var(--red); }'
       // theme.js 生成的开关沿用 .theme-switch 类名, 在导航里也套用分段样式
       + '.topnav .theme-switch { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 7px; overflow: hidden; }'
       + '.topnav .theme-switch button {'
@@ -285,10 +321,203 @@
     return box;
   }
 
-  function buildControls(isIndex) {
+  // ---- 顶栏命令菜单 ----
+  //
+  // 这几个动作 (reload / update-* / restart) 原来占着总览页的第一行, 一排大按钮把
+  // 内容整体往下推. 现在收进右侧一个小按钮里, 点开才是菜单; 动作本身都是全局的,
+  // 反馈 (执行中/结果) 写在菜单底部, 菜单收起后也能看到.
+  var COMMANDS = [
+    { cmd: 'reload',   path: '/api/config/reload',         label: 'dae reload' },
+    // 与 CLI 一致: `dae update` 的子命令是 sub / dns / routing (空格, 不是连字符)
+    { cmd: 'update-sub',     path: '/api/config/update/sub',     label: 'dae update sub' },
+    { cmd: 'update-dns',     path: '/api/config/update/dns',     label: 'dae update dns' },
+    { cmd: 'update-routing', path: '/api/config/update/routing', label: 'dae update routing' },
+    { cmd: 'restart',  path: '/api/system/restart',        labelKey: 'action.restart', danger: true }
+  ];
+
+  // ---- 状态探测 (所有页面共用) ----
+  //
+  // 顶栏在所有页面都有状态点, 探测就放在这里: 页面不需要各写一份, 需要知道结果
+  // 的页面 (总览要据此开始轮询) 监听 document 上的 dae-status 事件:
+  //   { state: 'ok' | 'needToken' | 'apiError' | 'unreachable', status, error }
+  var statusProbed = false;
+
+  function emitStatus(detail) {
+    if (typeof global.CustomEvent !== 'function') return;
+    try {
+      document.dispatchEvent(new global.CustomEvent('dae-status', { detail: detail }));
+    } catch (_) {
+      /* 老浏览器: 页面退化成不监听 */
+    }
+  }
+
+  function statusEls() {
+    return {
+      dot: document.getElementById('dot'),
+      text: document.getElementById('statusText')
+    };
+  }
+
+  function probeStatus(retried) {
+    if (typeof global.fetch !== 'function') return;
+    var els = statusEls();
+    global.fetch('/api/status').then(function (resp) {
+      if (resp.ok) {
+        if (els.dot) els.dot.className = 'dot ok';
+        if (els.text) els.text.textContent = t('status.connected');
+        var started = 0;
+        return Promise.resolve(resp.json ? resp.json() : null).then(function (st) {
+          if (st && st.started_at) started = st.started_at;
+          setStartedAt(started);
+          emitStatus({ state: 'ok' });
+        });
+      }
+      if (resp.status === 401) {
+        setStartedAt(0);
+        if (els.dot) els.dot.className = 'dot';
+        if (els.text) els.text.textContent = t('status.needToken');
+        // 新浏览器: 直接弹 token 输入框; 只重试一次, 登录后仍 401 就停在提示上
+        if (!retried && typeof global.ensureSession === 'function') {
+          return global.ensureSession().then(function () {
+            return probeStatus(true);
+          }).catch(function () {
+            if (els.dot) els.dot.className = 'dot bad';
+            emitStatus({ state: 'needToken' });
+          });
+        }
+        emitStatus({ state: 'needToken' });
+        return;
+      }
+      if (els.dot) els.dot.className = 'dot bad';
+      if (els.text) els.text.textContent = t('status.apiError', { status: resp.status });
+      emitStatus({ state: 'apiError', status: resp.status });
+    }).catch(function (err) {
+      if (els.dot) els.dot.className = 'dot bad';
+      if (els.text) els.text.textContent = t('status.unreachable');
+      setStartedAt(0);
+      emitStatus({ state: 'unreachable', error: err && err.message ? err.message : String(err) });
+    });
+  }
+
+  function startStatusProbe() {
+    if (statusProbed) return;
+    statusProbed = true;
+    probeStatus(false);
+    if (typeof global.setInterval === 'function') {
+      global.setInterval(function () {
+        if (document.hidden) return;
+        probeStatus(false);
+      }, 30000);
+    }
+  }
+
+  function buildCommands() {
+    var box = document.createElement('span');
+    box.className = 'nav-cmd';
+
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nav-cmd-btn';
+    btn.setAttribute('aria-haspopup', 'true');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('data-i18n-title', 'cmd.menu');
+    btn.title = t('cmd.menu');
+    btn.textContent = '⚡';
+
+    var menu = document.createElement('div');
+    menu.className = 'nav-cmd-menu';
+    menu.hidden = true;
+    menu.setAttribute('role', 'menu');
+
+    var status = document.createElement('span');
+    status.className = 'nav-cmd-status';
+
+    function setStatus(msg, kind) {
+      status.textContent = msg || '';
+      status.className = 'nav-cmd-status' + (kind ? ' ' + kind : '');
+    }
+    function close() {
+      menu.hidden = true;
+      btn.setAttribute('aria-expanded', 'false');
+    }
+    function open() {
+      menu.hidden = false;
+      btn.setAttribute('aria-expanded', 'true');
+    }
+
+    async function run(c, item) {
+      var apiFn = global.api;
+      if (typeof apiFn !== 'function') return;
+      if (c.danger && typeof global.confirm === 'function' &&
+          !global.confirm(t('action.restartConfirm'))) return;
+      var label = item.textContent;
+      item.disabled = true;
+      item.textContent = t('cmd.running');
+      setStatus(c.danger ? t('action.restarting') : label + ' …');
+      try {
+        await apiFn(c.path, { method: 'POST' });
+        setStatus(label + ' ✓', 'ok');
+        close();
+      } catch (err) {
+        // restart 的请求常常收不到响应 (进程正在退出重启), 这不算失败
+        if (c.danger) {
+          setStatus(t('action.restartSent'), 'ok');
+          close();
+        } else {
+          setStatus(label + ' ✗ ' + t('cmd.failed', { msg: err && err.message ? err.message : err }), 'bad');
+        }
+      } finally {
+        item.disabled = false;
+        item.textContent = label;
+      }
+    }
+
+    COMMANDS.forEach(function (c) {
+      var item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'nav-cmd-item' + (c.danger ? ' danger' : '');
+      item.setAttribute('role', 'menuitem');
+      item.setAttribute('data-cmd', c.cmd);
+      // restart 用词典里的动作名 (其余四个是原样执行的 dae 子命令, 不翻译)
+      if (c.cmd === 'restart') {
+        item.setAttribute('data-i18n', 'action.restart');
+        item.textContent = t('action.restart');
+      } else {
+        item.textContent = c.label;
+      }
+      item.addEventListener('click', function () { run(c, item); });
+      menu.appendChild(item);
+    });
+    menu.appendChild(status);
+
+    btn.addEventListener('click', function (e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      if (menu.hidden) open(); else close();
+    });
+    // 点别处/按 Esc 收起 (document 上只绑一次, 导航只构建一次)
+    if (document.addEventListener) {
+      document.addEventListener('click', function (e) {
+        if (menu.hidden) return;
+        if (box.contains && e && e.target && box.contains(e.target)) return;
+        close();
+      });
+      document.addEventListener('keydown', function (e) {
+        if (e && e.key === 'Escape') close();
+      });
+    }
+
+    box.appendChild(btn);
+    box.appendChild(menu);
+    return box;
+  }
+
+  function buildControls() {
     var controls = document.createElement('div');
     controls.className = 'nav-controls';
-    if (isIndex) controls.appendChild(buildStatus());
+    // 顶栏是共享代码: 状态、命令菜单、主题、语言在每一页都一样。
+    // 状态探测由这里统一做, 页面只监听 dae-status 事件 (见 probeStatus)。
+    controls.appendChild(buildStatus());
+    controls.appendChild(buildCommands());
     if (global.THEME && global.THEME.createSwitch) {
       global.THEME.createSwitch(controls);
     }
@@ -329,7 +558,7 @@
     });
 
     nav.appendChild(items);
-    nav.appendChild(buildControls(current === 'index.html'));
+    nav.appendChild(buildControls());
 
     hideEmptyRedirectEntry(items);
 
@@ -388,6 +617,7 @@
     if (document.querySelector('.topnav')) return;
     injectStyle();
     build();
+    startStatusProbe();
     if (global.addEventListener) global.addEventListener('resize', onResize);
     if (global.addEventListener) global.addEventListener('orientationchange', onResize);
   }
@@ -433,6 +663,7 @@
   document.addEventListener('DOMContentLoaded', init);
   global.NAV = {
     items: NAV, currentHref: currentHref, setStartedAt: setStartedAt, fmtUptime: fmtUptime,
+    probeStatus: probeStatus,
     // 窄屏布局: applyNarrow 供窗口尺寸变化与测试调用
     NARROW_MAX: NARROW_MAX, applyNarrow: applyNarrow, isNarrow: isNarrow,
     nav: function () { return navEl; }

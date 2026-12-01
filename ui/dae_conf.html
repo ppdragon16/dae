@@ -135,7 +135,7 @@
     }
 
     /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
-    button, input, select, textarea { font-family: var(--font-ui); }
+    #main button, #main input, #main select, #main textarea { font-family: var(--font-ui); }
 
     #main {
       width: 100%;
@@ -155,7 +155,7 @@
     h2 { font-size: 15px; margin: 0; }
 
 
-    button {
+    #main button {
       font-size: 13px;
       font-weight: 600;
       padding: 8px 14px;
@@ -166,11 +166,11 @@
       cursor: pointer;
       transition: opacity .15s ease;
     }
-    button:hover { opacity: .88; }
-    button:disabled { opacity: .5; cursor: not-allowed; }
-    button.save { background: var(--green); }
-    button.danger { background: var(--red); }
-    button.ghost {
+    #main button:hover { opacity: .88; }
+    #main button:disabled { opacity: .5; cursor: not-allowed; }
+    #main button.save { background: var(--green); }
+    #main button.danger { background: var(--red); }
+    #main button.ghost {
       background: var(--card-bg);
       color: var(--text-color);
       border: 1px solid var(--divider-color);

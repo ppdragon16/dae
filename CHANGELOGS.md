@@ -87,6 +87,14 @@ Worth calling out:
 - Narrow screens: the top bar degrades in three steps as the window shrinks (centred tabs,
   then left-aligned, then two rows) and every panel wraps its toolbars and scrolls its
   wide tables instead of painting outside the card
+- The command row (`dae reload`, `dae update sub|dns|routing`, restart) lives in the top bar as a small
+  button that opens a menu -- on every page, not just the overview -- so a page starts with
+  its data and the actions are one click away wherever you are. The connected/uptime
+  cluster moved into the top bar for the same reason; both are part of the shared nav, and
+  the status probe (including the token prompt on a fresh browser) now runs there once,
+  with pages listening for a `dae-status` event. Pages that styled bare `button` (config,
+  raw log, redirects, static DNS, dialers' `.dot`) scoped those rules to `#main` so the
+  shared top bar looks identical everywhere
 - Every page shares one title icon
 
 ### Performance

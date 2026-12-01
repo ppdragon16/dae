@@ -114,7 +114,7 @@
       display: flex;
       justify-content: center;
     }
-    button, input, select, textarea { font-family: var(--font-ui); }
+    #main button, #main input, #main select, #main textarea { font-family: var(--font-ui); }
 
     #main {
       width: 100%;
@@ -176,7 +176,7 @@
     .entry-grid input:focus { border-color: var(--primary-color); }
     .entry-grid input.ttl { width: 110px; }
 
-    button {
+    #main button {
       font-size: 12.5px;
       font-weight: 600;
       padding: 7px 14px;
@@ -187,15 +187,15 @@
       cursor: pointer;
       white-space: nowrap;
     }
-    button:hover { opacity: .88; }
-    button:disabled { opacity: .5; cursor: not-allowed; }
-    button.ghost {
+    #main button:hover { opacity: .88; }
+    #main button:disabled { opacity: .5; cursor: not-allowed; }
+    #main button.ghost {
       background: transparent;
       color: var(--grey);
       border: 1px solid var(--divider-color);
     }
-    button.ghost:hover { color: var(--text-color); background: var(--row-hover); }
-    button.danger { background: var(--red); }
+    #main button.ghost:hover { color: var(--text-color); background: var(--row-hover); }
+    #main button.danger { background: var(--red); }
     .refresh {
       align-self: flex-end;
       background: var(--primary-color);

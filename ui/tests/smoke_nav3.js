@@ -64,9 +64,11 @@ for (const [pathname, wantIndex] of [['/ui/', true], ['/ui/dae_conn.html', false
   const h1 = env.document.body.children.find(c => c.className === 'sr-only');
   const controls = nav.children.find(c => c.className === 'nav-controls');
   const hasStatus = controls.children.some(c => c.className === 'nav-status');
-  const ok = h1 && h1.tagName === 'h1' && h1._text && hasStatus === wantIndex;
+  const hasCmd = controls.children.some(c => c.className === 'nav-cmd');
+  // 顶栏共享: 状态与命令菜单每页都有 (wantIndex 仅用于 h1 的期望)
+  const ok = h1 && h1.tagName === 'h1' && h1._text && hasStatus && hasCmd;
   if (!ok) fail++;
-  console.log(`${ok ? 'ok  ' : 'FAIL'} ${pathname}: sr-only h1=${JSON.stringify(h1 && h1._text)} 状态指示=${hasStatus} (期望 ${wantIndex})`);
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${pathname}: sr-only h1=${JSON.stringify(h1 && h1._text)} 状态指示=${hasStatus} 命令菜单=${hasCmd}`);
 }
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

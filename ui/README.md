@@ -44,7 +44,7 @@ Shared scripts (loaded by every page):
 | `api.js` | token/cookie session, `api()`/`apiText()`/`apiJSON()`, `apiStream()` for NDJSON |
 | `i18n.js` | zh (source) + en dictionary, `t()`, `I18N.apply()` |
 | `theme.js` | auto/light/dark, `?theme=` and localStorage |
-| `nav.js` | top navigation, language/theme switches, uptime in the status cluster |
+| `nav.js` | top navigation (shared by every page): status/uptime probe, command menu (reload / update-* / restart), language/theme switches |
 | `chart.js` | metrics-history parser, SVG line/donut, toggleable legend, `RANGE` control, and `fmtBytes`/`fmtRate` (the only place sizes and rates are formatted) |
 
 Conventions worth keeping:

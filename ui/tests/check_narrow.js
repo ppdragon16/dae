@@ -10,7 +10,7 @@ const bad = (msg) => { fail++; console.log('  FAIL ' + msg); };
 
 // 每页必需的窄屏规则
 const required = {
-  'index.html':        [/\.act-card \.act/, /\.pie-body svg/],
+  'index.html':        [/\.pie-body svg/],
   'dae_conn.html':     [/\.scroll table\s*\{[^}]*min-width/, /\.toolbar\s*\{[^}]*flex-wrap/],
   'dae_log.html':      [/\.table-wrap table\s*\{[^}]*min-width/, /\.toolbar \.right\s*\{[^}]*flex-wrap/],
   'dae_log_raw.html':  [/input\[type="text"\]/],

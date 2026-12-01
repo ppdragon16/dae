@@ -28,16 +28,21 @@ function el(tag) {
 const gid = {};
 const doc = {
   hidden: false,
+  _handlers: {},
+  dispatchEvent(ev) { const fn = this._handlers[ev.type]; if (fn) fn(ev); return true; },
+  addEventListener(type, fn) { this._handlers[type] = fn; },
   documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
   getElementById: id => (gid[id] = gid[id] || el('div')),
   createElement: el, createElementNS: (_, t) => el(t), createTextNode: t => ({ textContent: t }),
-  addEventListener() {}, body: el('body'),
+  body: el('body'),
   querySelector: () => null, querySelectorAll: () => [],
 };
 const store = {};
 const localStorage = { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } };
 const win = {
-  document: doc, localStorage,
+  document: doc,
+  CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init && init.detail; } },
+  localStorage,
   location: { pathname: '/ui/', search: '', href: '', reload() {} },
   navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
   history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
@@ -59,74 +64,45 @@ const eq = (label, got, want) => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
 };
 
-// 每次"打开页面"都重新加载脚本; status 依次返回 pending 里的状态码
-function loadPage(statuses, opts) {
-  opts = opts || {};
-  const calls = { fetch: [], ensure: 0, apiText: [] };
-  const status = statuses.slice();
-  const fetchStub = async url => {
-    calls.fetch.push(String(url));
-    if (String(url) !== '/api/status') return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
-    const code = status.length > 1 ? status.shift() : status[0];
-    if (code === 200) return { ok: true, status: 200, json: async () => ({ started_at: 111 }), text: async () => '' };
-    return { ok: false, status: code, json: async () => ({}), text: async () => '' };
-  };
-  const ensureSession = async () => {
-    calls.ensure++;
-    if (opts.ensureFails) throw new Error('需要 API Token');
-  };
-  const apiText = async url => { calls.apiText.push(String(url)); return ''; };
-  const nav = { started: [], setStartedAt(v) { this.started.push(v); } };
-  const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','fetch','ensureSession','NAV',
-    'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM',
-    inline + `return { checkStatus };`);
-  const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, apiText, async () => ({}), async () => [],
-    fetchStub, ensureSession, nav, () => 0, () => {}, console, () => {}, () => {}, localStorage,
-    win.HIST, win.CHART, win.RANGE, win.PROM);
-  return { mod, calls, nav };
-}
 const t = (k, v) => win.I18N.t(k, v);
 
+// 每次"打开页面"都重新加载脚本; 页面只负责消费 nav.js 派发的事件
+function loadPage() {
+  const calls = { apiText: [] };
+  const apiText = async url => { calls.apiText.push(String(url)); return ''; };
+  const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','fetch','ensureSession','NAV',
+    'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM',
+    inline + `return { onStatus: (detail) => document.dispatchEvent(new window.CustomEvent('dae-status', { detail })) };`);
+  const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, apiText, async () => ({}), async () => [],
+    async () => ({ ok: false, status: 401 }), async () => {}, { setStartedAt() {} },
+    () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
+  return { mod, calls };
+}
 (async () => {
-  // ---- 新浏览器: 401 -> 弹框登录 -> 重新检查通过 ----
+  // ---- 连上之后: 开始轮询 ----
   {
-    const { mod, calls, nav } = loadPage([401, 200]);
-    await mod.checkStatus();
-    eq('401 时弹了一次登录框', calls.ensure, 1);
-    eq('/api/status 探了两次 (登录前/后)', calls.fetch.filter(u => u === '/api/status').length, 2);
-    eq('登录后状态变已连接', gid['statusText'].textContent, t('status.connected'));
-    eq('状态点变绿', gid['dot'].className, 'dot ok');
-    // 401 时先把运行时长清掉 (隐藏), 登录成功后再回填
-    eq('运行时长先清后回填', nav.started, [0, 111]);
-    // 登录成功后 startLive 会开始取数 (至少一次 /api/metrics)
-    eq('登录后开始拉数据', calls.apiText.some(u => u.indexOf('/api/metrics') === 0), true);
+    const { mod, calls } = loadPage();
+    mod.onStatus({ state: 'ok' });
+    await new Promise(r => setTimeout(r, 10));
+    eq('收到 ok 后开始拉实时数据', calls.apiText.some(u => u.indexOf('/api/metrics') === 0), true);
   }
 
-  // ---- 用户取消输入: 保持"需要 Token", 不再重试 ----
+  // ---- 连不上: 页脚给原因 ----
   {
-    const { mod, calls } = loadPage([401], { ensureFails: true });
-    await mod.checkStatus();
-    eq('取消后只弹一次', calls.ensure, 1);
-    eq('取消后不再重探', calls.fetch.filter(u => u === '/api/status').length, 1);
-    eq('提示仍然是需要 Token', gid['statusText'].textContent, t('status.needToken'));
-    eq('状态点是灰/红, 不是绿', /dot ok/.test(gid['dot'].className), false);
+    const { mod } = loadPage();
+    mod.onStatus({ state: 'unreachable', error: 'Failed to fetch' });
+    eq('页脚显示无法连接', gid['footer'].textContent, t('footer.apiUnreachable', { msg: 'Failed to fetch' }));
   }
 
-  // ---- 已有会话: 不弹框 ----
+  // ---- 未登录/接口错误: 不开始轮询, 也不写页脚 ----
   {
-    const { mod, calls } = loadPage([200]);
-    await mod.checkStatus();
-    eq('已登录时不弹框', calls.ensure, 0);
-    eq('直接已连接', gid['statusText'].textContent, t('status.connected'));
-  }
-
-  // ---- 登录后仍然 401 (cookie 被拒): 只重试一次, 不无限递归 ----
-  {
-    const { mod, calls } = loadPage([401, 401]);
-    await mod.checkStatus();
-    eq('只弹一次框', calls.ensure, 1);
-    eq('最多重探两次', calls.fetch.filter(u => u === '/api/status').length, 2);
-    eq('仍然显示需要 Token', gid['statusText'].textContent, t('status.needToken'));
+    gid['footer'].textContent = '';   // 上一块写过页脚
+    const { mod, calls } = loadPage();
+    mod.onStatus({ state: 'needToken' });
+    mod.onStatus({ state: 'apiError', status: 500 });
+    await new Promise(r => setTimeout(r, 10));
+    eq('未登录时不拉数据', calls.apiText.length, 0);
+    eq('页脚不误报', gid['footer'].textContent, '');
   }
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');

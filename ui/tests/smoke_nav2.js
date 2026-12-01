@@ -64,10 +64,16 @@ let fail = 0;
 const env = load(makeEnv('/ui/dae_conn.html', '', { 'dae.lang': 'zh', 'dae.theme': 'dark' }));
 const nav = env.document.body.children.find(c => c.className === 'topnav');
 const controls = nav.children.find(c => c.className === 'nav-controls');
-const themeBox = controls.children[0];
-const langBox = controls.children[1];
-console.log('控件数:', controls.children.length, '| theme buttons:', themeBox.children.length, '| lang buttons:', langBox.children.length);
-if (controls.children.length !== 2) fail++;
+// 顶栏是共享的: 状态簇 + 命令菜单 + 主题 + 语言, 每页都一样
+const byClass = cls => controls.children.find(c => c.className === cls);
+const themeBox = byClass('theme-switch');
+const langBox = byClass('nav-seg');
+const hasStatus = !!byClass('nav-status');
+const hasCmd = !!byClass('nav-cmd');
+console.log('控件数:', controls.children.length, '| theme buttons:', themeBox.children.length,
+            '| lang buttons:', langBox.children.length, '| 状态:', hasStatus, '| 命令菜单:', hasCmd);
+if (controls.children.length !== 4) fail++;
+if (!hasStatus || !hasCmd) fail++;
 if (themeBox.children.length !== 3) fail++;
 // 主题: dark 应高亮
 const themeOn = themeBox.children.filter(b => b.classList._s.has('on')).map(b => b.attrs['data-theme-mode']);

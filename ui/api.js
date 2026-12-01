@@ -4,20 +4,32 @@
 // 认证走 cookie 会话: 第一次调用时若还没有会话, 用输入的 token 调
 // POST /api/auth/login 换一个 HttpOnly cookie; 之后浏览器对每个 /api 请求
 // 自动附带, 脚本本身不再接触 token (HttpOnly 也读不到)。
+let sessionPending = null;
+
+// 多个调用方同时发现"没有会话"时只登录一次: 顶栏的状态探测和页面第一次 api()
+// 会在加载时几乎同时触发, 否则会连着弹两个输入框。
 async function ensureSession() {
-  const probe = await fetch('/api/status');
-  if (probe.ok) return; // 已有有效会话
-  const token = prompt('请输入 API Token（api_token，将与服务端换取 HttpOnly 会话 cookie）:');
-  if (!token) throw new Error('需要 API Token');
-  const resp = await fetch('/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token })
-  });
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`;
-    try { const b = await resp.json(); if (b && b.message) msg = b.message; } catch (_) {}
-    throw new Error('登录失败: ' + msg);
+  if (sessionPending) return sessionPending;
+  sessionPending = (async () => {
+    const probe = await fetch('/api/status');
+    if (probe.ok) return; // 已有有效会话
+    const token = prompt('请输入 API Token（api_token，将与服务端换取 HttpOnly 会话 cookie）:');
+    if (!token) throw new Error('需要 API Token');
+    const resp = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token })
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try { const b = await resp.json(); if (b && b.message) msg = b.message; } catch (_) {}
+      throw new Error('登录失败: ' + msg);
+    }
+  })();
+  try {
+    return await sessionPending;
+  } finally {
+    sessionPending = null;
   }
 }
 
