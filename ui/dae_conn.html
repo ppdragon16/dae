@@ -548,8 +548,9 @@
         ? t('conn.closeFiltered', {n: visible.length})
         : t('conn.closeAll');
       syncRows(visible);
-
-      renderTrend();
+      // 趋势图不跟列表一起刷新: 它只在 refreshTrend (60s) / 图例点击 / 换时间范围
+      // 时重画。以前这里每秒调一次 renderTrend, 图例节点被反复重建, 用户按下和抬起
+      // 落在不同节点上, click 就不触发了 ("图例有时候点不动")。
       startTrend();
     }
 

@@ -10,6 +10,7 @@ function el(tag) {
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
     removeAttribute(k) { delete this.attrs[k]; },
     appendChild(c) { this.children.push(c); return c; },
+    removeChild(c) { this.children = this.children.filter(x => x !== c); },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
     getBoundingClientRect() {
       return this._rect || { left: 0, top: 0, width: this._width, height: this._height };
@@ -22,7 +23,10 @@ function el(tag) {
     get parentElement() { return { clientWidth: this._width }; },
     set innerHTML(v) { if (v === '') { this.children = []; } this._html = v; },
     get innerHTML() { return this._html; },
-    querySelector() { return this._q || (this._q = el('span')); },
+    querySelector(sel) {
+      this._q = this._q || {};
+      return this._q[sel] = this._q[sel] || el('span');
+    },
     querySelectorAll(sel) {
       if (sel === 'button[data-window]') return this.children.filter(c => c.getAttribute('data-window'));
       return [];
@@ -245,11 +249,33 @@ eq('点击回调: 隐藏项 -> 显示', (container.children[1]._click(), toggled
 const withLabel = el('div');
 CHART.legend(withLabel, [{ name: '__all__', label: '全部', color: 'grey' }], {});
 eq('label 用于显示, name 用于 key', withLabel.children[0].querySelector('.name').textContent, '全部');
-eq('无 value 时不渲染 .val', (() => {
+eq('无 value 时数值列隐藏 (节点保留, 便于就地更新)', (() => {
   const c2 = el('div');
   CHART.legend(c2, [{ name: 'x', color: 'red' }], {});
-  return /class="val"/.test(c2.children[0].innerHTML) || c2.children[0].children.length;
-})(), 0);
+  const v = c2.children[0].querySelector('.val');
+  return [v.textContent, v.style.display];
+})(), ['', 'none']);
+
+// 同一个容器重画: 复用节点 (否则点击会落在被替换掉的节点上, click 不触发)
+(function () {
+  const box = el('div');
+  let toggled = 0;
+  const draw = (off, value) => CHART.legend(box, [
+    { name: 'a', color: 'red', value: value, off: off },
+    { name: 'b', color: 'blue', value: value },
+  ], { fmt: v => String(v), onToggle: () => { toggled++; } });
+  draw(false, 1);
+  const first = box.children[0];
+  draw(true, 2);                       // 值变了、状态变了, 但节点不动
+  eq('重画复用同一个节点', box.children[0] === first, true);
+  eq('重画后状态与数值更新', [first.className.indexOf('off') >= 0, first.querySelector('.val').textContent], [true, '2']);
+  first.querySelector('.name').textContent === '';
+  first._click();
+  eq('复用后点击仍然生效', toggled, 1);
+  // 项变少: 多余的行移除
+  CHART.legend(box, [{ name: 'a', color: 'red' }], {});
+  eq('项减少后移除多余行', box.children.length, 1);
+})();
 
 // pieLegend: 四列行 (色块/名称/数值/占比), 空态一个 .empty
 (function () {

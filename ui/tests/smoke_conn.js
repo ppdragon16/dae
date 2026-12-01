@@ -149,6 +149,18 @@ setTimeout(async () => {
   eq('关掉 all 后右上角是该组末值', byId['trend-now'].textContent, '14');
   eq('all 的图例项带 off', /\boff\b/.test(byId['trend-legend'].children[0].className), true);
 
+  // ---- 每秒的列表刷新不该重建趋势图/图例 (否则点图例会"点不动") ----
+  const legendNode = byId['trend-legend'].children[1];
+  const svgNode = byId['trend-chart'];
+  mod.render();            // 模拟 1s 一次的列表刷新
+  mod.render();
+  eq('图例节点跨刷新保持不变', byId['trend-legend'].children[1] === legendNode, true);
+  eq('趋势图节点也保持不变', byId['trend-chart'] === svgNode, true);
+  await mod.refreshTrend();   // 真正的新数据到了才重画
+  eq('刷新数据后仍复用图例节点', byId['trend-legend'].children[1] === legendNode, true);
+  legendNode._click();   // 第 2 项是 mix|evo: 点它 = 打开
+  eq('刷新之后点击仍然生效', mod.hidden().sort(), ['__all__']);
+
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 }, 20);

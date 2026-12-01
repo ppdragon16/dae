@@ -690,25 +690,64 @@
   // name 是切换用的 key, label 是显示文案 (缺省用 name)。
   // opts: {title, fmt, onToggle(name, nextHidden)}
   // 三个页面共用同一种"点图例显示/隐藏"交互, 样式由各页面的 .trend-legend 提供。
+  // 图例: 按 name 就地更新, 不重建整块。
+  //
+  // 页面会定期重画 (连接页每秒刷新一次列表并顺带重画趋势), 重建会把用户正按着的
+  // 节点换成新节点: mousedown 落在旧节点、mouseup 落在新节点, click 事件根本不会
+  // 触发 —— 表现就是"图例有时候点不动"。
   function legend(container, items, opts) {
     const o = opts || {};
-    container.innerHTML = '';
-    for (const it of items) {
-      const span = document.createElement('span');
-      span.className = 'item' + (it.off ? ' off' : '');
-      // 单项说明优先于整条图例的说明 (例如每个拒绝原因各自的含义)
-      if (it.title) span.title = it.title;
-      else if (o.title) span.title = o.title;
-      const hasValue = it.value !== undefined && it.value !== null;
-      span.innerHTML = '<span class="swatch"></span><span class="name"></span>' +
-        (hasValue ? '<span class="val"></span>' : '');
-      span.querySelector('.swatch').style.background = it.color;
-      span.querySelector('.name').textContent = it.label || it.name;
-      if (hasValue) span.querySelector('.val').textContent = (o.fmt || fmtBytes)(it.value);
-      if (o.onToggle) {
-        span.addEventListener('click', () => o.onToggle(it.name, !it.off));
+    const doc = global.document;
+    const keep = container._chLegend || (container._chLegend = { rows: new Map(), opts: null });
+    const rows = keep.rows;
+    keep.opts = o;
+    const seen = new Set();
+
+    items.forEach((it, i) => {
+      let row = rows.get(it.name);
+      if (!row) {
+        const span = doc.createElement('span');
+        span.innerHTML = '<span class="swatch"></span><span class="name"></span><span class="val"></span>';
+        row = {
+          span,
+          swatch: span.querySelector('.swatch'),
+          name: span.querySelector('.name'),
+          val: span.querySelector('.val'),
+          item: it,
+        };
+        // 处理函数只绑一次, 具体是哪个项/回调走 row.item 与容器上的最新 opts
+        span.addEventListener('click', () => {
+          const cur = row.item;
+          const curOpts = container._chLegend && container._chLegend.opts;
+          if (cur && curOpts && curOpts.onToggle) curOpts.onToggle(cur.name, !cur.off);
+        });
+        rows.set(it.name, row);
+        container.appendChild(span);
       }
-      container.appendChild(span);
+      row.item = it;
+      row.span.className = 'item' + (it.off ? ' off' : '');
+      // 单项说明优先于整条图例的说明 (例如每个拒绝原因各自的含义)
+      const title = it.title || o.title || '';
+      if (title) row.span.title = title;
+      else if (row.span.removeAttribute) row.span.removeAttribute('title');
+      row.swatch.style.background = it.color;
+      row.name.textContent = it.label || it.name;
+      const hasValue = it.value !== undefined && it.value !== null;
+      row.val.textContent = hasValue ? (o.fmt || fmtBytes)(it.value) : '';
+      row.val.style.display = hasValue ? '' : 'none';
+      // 顺序: 已有的行可能因为排序变化挪位置
+      if (container.insertBefore && container.children && container.children[i] !== row.span) {
+        container.insertBefore(row.span, container.children[i] || null);
+      }
+      seen.add(it.name);
+    });
+
+    for (const [name, row] of rows) {
+      if (seen.has(name)) continue;
+      if (container.children && container.children.indexOf(row.span) >= 0 && container.removeChild) {
+        container.removeChild(row.span);
+      }
+      rows.delete(name);
     }
   }
 
