@@ -114,7 +114,7 @@
       display: flex;
       justify-content: center;
     }
-    #main button, #main input, #main select, #main textarea { font-family: var(--font-ui); }
+    :where(#main) button, :where(#main) input, :where(#main) select, :where(#main) textarea { font-family: var(--font-ui); }
 
     #main {
       width: 100%;
@@ -176,7 +176,7 @@
     .entry-grid input:focus { border-color: var(--primary-color); }
     .entry-grid input.ttl { width: 110px; }
 
-    #main button {
+    :where(#main) button {
       font-size: 12.5px;
       font-weight: 600;
       padding: 7px 14px;
@@ -187,15 +187,15 @@
       cursor: pointer;
       white-space: nowrap;
     }
-    #main button:hover { opacity: .88; }
-    #main button:disabled { opacity: .5; cursor: not-allowed; }
-    #main button.ghost {
+    :where(#main) button:hover { opacity: .88; }
+    :where(#main) button:disabled { opacity: .5; cursor: not-allowed; }
+    :where(#main) button.ghost {
       background: transparent;
       color: var(--grey);
       border: 1px solid var(--divider-color);
     }
-    #main button.ghost:hover { color: var(--text-color); background: var(--row-hover); }
-    #main button.danger { background: var(--red); }
+    :where(#main) button.ghost:hover { color: var(--text-color); background: var(--row-hover); }
+    :where(#main) button.danger { background: var(--red); }
     .refresh {
       align-self: flex-end;
       background: var(--primary-color);

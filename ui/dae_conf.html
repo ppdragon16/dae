@@ -135,7 +135,7 @@
     }
 
     /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
-    #main button, #main input, #main select, #main textarea { font-family: var(--font-ui); }
+    :where(#main) button, :where(#main) input, :where(#main) select, :where(#main) textarea { font-family: var(--font-ui); }
 
     #main {
       width: 100%;
@@ -155,7 +155,7 @@
     h2 { font-size: 15px; margin: 0; }
 
 
-    #main button {
+    :where(#main) button {
       font-size: 13px;
       font-weight: 600;
       padding: 8px 14px;
@@ -166,11 +166,11 @@
       cursor: pointer;
       transition: opacity .15s ease;
     }
-    #main button:hover { opacity: .88; }
-    #main button:disabled { opacity: .5; cursor: not-allowed; }
-    #main button.save { background: var(--green); }
-    #main button.danger { background: var(--red); }
-    #main button.ghost {
+    :where(#main) button:hover { opacity: .88; }
+    :where(#main) button:disabled { opacity: .5; cursor: not-allowed; }
+    :where(#main) button.save { background: var(--green); }
+    :where(#main) button.danger { background: var(--red); }
+    :where(#main) button.ghost {
       background: var(--card-bg);
       color: var(--text-color);
       border: 1px solid var(--divider-color);

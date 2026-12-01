@@ -46,5 +46,14 @@ for p in sorted(glob.glob('*.html')):
         if dark_missing:
             print(f'{p}: 深色缺 {", ".join(dark_missing)}')
 
+# 给通用元素 (button/input/...) 限定作用域时必须用 :where(#main):
+# 带 ID 的选择器是 (1,0,1), 会盖掉组件自己的类规则 —— conf 的文件列表就这样变成
+# 白字白底 (现在用 :where 把特异性降回元素级)。
+generic = re.compile(r'#main\s+(button|input|select|textarea|a)\b')
+for p in sorted(glob.glob('*.html')):
+    for m in generic.finditer(open(p).read()):
+        problems += 1
+        print(f'{p}: 用 :where(#main) 代替 #main {m.group(1)} (否则会盖掉组件类规则)')
+
 print('问题:', problems)
 sys.exit(1 if problems else 0)
