@@ -56,7 +56,7 @@ const (
 	// rather than buffered without limit. Kept small because a pool miss
 	// allocates the whole buffer.
 	streamReadBuf  = 64 << 10
-	streamWriteBuf = 64 << 10
+	streamWriteBuf = 16 << 10
 
 	// fileLimitBytes caps one file. At ~1 KiB per sample this is about 8.7 h,
 	// so a one-hour window reads one or two files and a reader never has to
@@ -530,7 +530,7 @@ func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int
 	for _, name := range schema {
 		arena.appendString(name)
 	}
-	keep := keepColumns(&arena, names)
+	keep := keepColumns(&arena, names, nil)
 	if len(keep) == 0 {
 		return nil
 	}
@@ -618,8 +618,6 @@ type schemaArena struct {
 	spans []span
 }
 
-func (a *schemaArena) len() int { return len(a.spans) }
-
 func (a *schemaArena) reset() {
 	a.buf = a.buf[:0]
 	a.spans = a.spans[:0]
@@ -659,14 +657,15 @@ type streamScratch struct {
 	schemaSpans []span
 	rowBuf      []byte
 	spans       []span
+	keep        []int
 }
 
 var streamScratchPool = sync.Pool{New: func() any { return new(streamScratch) }}
 
 // keepColumns returns the schema indexes a request keeps: all of them when names
 // is nil, otherwise the ones whose metric name is selected.
-func keepColumns(schema *schemaArena, names map[string]struct{}) []int {
-	keep := make([]int, 0, schema.len())
+func keepColumns(schema *schemaArena, names map[string]struct{}, keep []int) []int {
+	keep = keep[:0]
 	for i := range schema.spans {
 		id := schema.buf[schema.spans[i].start:schema.spans[i].end]
 		if names == nil || hasNameBytes(id, names) {
@@ -732,15 +731,16 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 
 	var (
 		schema  schemaArena
-		keep    []int
 		writing bool
 	)
 	schema.buf, schema.spans = scratch.schemaBuf[:0], scratch.schemaSpans[:0]
 	rowBuf, spans := scratch.rowBuf[:0], scratch.spans[:0]
+	keep := scratch.keep[:0]
 	defer func() {
 		// Keep the grown backing arrays for the next request.
 		scratch.schemaBuf, scratch.schemaSpans = schema.buf[:0], schema.spans[:0]
 		scratch.rowBuf, scratch.spans = rowBuf[:0], spans[:0]
+		scratch.keep = keep[:0]
 	}()
 	expectSchema := 0
 	for {
@@ -771,7 +771,7 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 				goto nextLine
 			}
 			// Schema complete: decide which columns this window keeps.
-			keep = keepColumns(&schema, names)
+			keep = keepColumns(&schema, names, keep)
 			if len(keep) == 0 {
 				return nil // nothing from this file is wanted
 			}

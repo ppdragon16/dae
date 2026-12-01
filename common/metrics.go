@@ -249,29 +249,43 @@ func GatherAll(w io.Writer, only map[string]struct{}) error {
 // this is the column-oriented view the metrics history writes, where the
 // identifier is stored once and samples are just values.
 func Snapshot() (idents []string, values []int64) {
-	type pair struct {
-		id string
-		v  int64
-	}
 	registryMu.RLock()
-	pairs := make([]pair, 0, len(globalRegistry)*8)
+	pooled := snapshotPairsPool.Get().(*[]snapshotPair)
+	pairs := (*pooled)[:0]
 	for _, g := range globalRegistry {
 		g.series.Range(func(_, v any) bool {
 			s := v.(*Series)
-			pairs = append(pairs, pair{id: s.ident, v: s.value.Load()})
+			pairs = append(pairs, snapshotPair{id: s.ident, v: s.value.Load()})
 			return true
 		})
 	}
 	registryMu.RUnlock()
 
-	slices.SortFunc(pairs, func(a, b pair) int { return strings.Compare(a.id, b.id) })
+	slices.SortFunc(pairs, func(a, b snapshotPair) int { return strings.Compare(a.id, b.id) })
 	idents = make([]string, len(pairs))
 	values = make([]int64, len(pairs))
 	for i, p := range pairs {
 		idents[i], values[i] = p.id, p.v
 	}
+	// Hand the grown array back for the next sample; the strings it points to
+	// are the series' own idents, so retaining the capacity retains nothing
+	// per-sample beyond the slice header.
+	*pooled = pairs
+	snapshotPairsPool.Put(pooled)
 	return idents, values
 }
+
+// snapshotPair is one (ident, value) pair during a Snapshot; the slice is
+// pooled because every sample builds the same fleet-sized list.
+type snapshotPair struct {
+	id string
+	v  int64
+}
+
+var snapshotPairsPool = sync.Pool{New: func() any {
+	p := make([]snapshotPair, 0, 1024)
+	return &p
+}}
 
 // parseMetricsNames turns "a,b" into a set, or nil for "everything" (no filter).
 func parseMetricsNames(csv string) map[string]struct{} {

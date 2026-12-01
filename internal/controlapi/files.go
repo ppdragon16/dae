@@ -39,6 +39,15 @@ type FilesImpl struct {
 	cfgPath  string
 	logPath  string
 	validate func(content []byte) error
+
+	// includeCache caches the entry file's include patterns keyed by the
+	// entry's mtime+size: listing the editable files is a polled operation,
+	// and re-parsing the whole entry config for it is the expensive part.
+	incMu       sync.Mutex
+	incMtime    time.Time
+	incSize     int64
+	incPatterns []string
+	incCachedOk bool
 }
 
 // NewFilesImpl builds a Files implementation. validate may be nil (writes
@@ -531,6 +540,12 @@ type ConfigFile struct {
 // name. Relative patterns are resolved against the entry's directory, exactly
 // like dae's config merger does.
 func (f *FilesImpl) includePatterns() []string {
+	st, statErr := os.Stat(f.cfgPath)
+	f.incMu.Lock()
+	defer f.incMu.Unlock()
+	if f.incCachedOk && statErr == nil && f.incMtime.Equal(st.ModTime()) && f.incSize == st.Size() {
+		return f.incPatterns
+	}
 	b, err := os.ReadFile(f.cfgPath)
 	if err != nil {
 		return nil
@@ -552,6 +567,9 @@ func (f *FilesImpl) includePatterns() []string {
 			}
 			out = append(out, filepath.Join(dir, p.Val))
 		}
+	}
+	if statErr == nil {
+		f.incMtime, f.incSize, f.incPatterns, f.incCachedOk = st.ModTime(), st.Size(), out, true
 	}
 	return out
 }
