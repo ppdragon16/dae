@@ -796,6 +796,12 @@
 
       fileSelect.addEventListener('change', () => loadFile(fileSelect.value));
 
+      // 手机: 点保存时不让编辑框失焦。失焦会收键盘、文件卡回位, 保存按钮正好被挤走,
+      // 那一下 tap 就丢了。阻止 pointerdown 的默认行为即可保住焦点, 桌面无影响。
+      saveBtn.addEventListener('pointerdown', (e) => {
+        if (e && e.cancelable !== false && typeof e.preventDefault === 'function') e.preventDefault();
+      });
+
       saveBtn.addEventListener('click', async () => {
         if (!current) {
           showStatus(t('conf.noFile'), 'warning');
@@ -850,12 +856,33 @@
       }
 
       // 触屏上键盘弹起时收起文件卡 (桌面不动: 媒体查询限定在触屏布局里)
-      function syncTypingMode() {
-        const on = keyboardOpen() && document.activeElement === contentArea;
+      let typingRestoreTimer = null;
+
+      function setTyping(on) {
         if (document.body && document.body.classList) {
           document.body.classList.toggle('conf-typing', on);
         }
         syncEditorMaxHeight();
+      }
+
+      function syncTypingMode() {
+        const on = keyboardOpen() && document.activeElement === contentArea;
+        if (on) {
+          if (typingRestoreTimer) { clearTimeout(typingRestoreTimer); typingRestoreTimer = null; }
+          setTyping(true);
+          return;
+        }
+        // 键盘收起/失焦: 高度上限立即更新 (可视区变大了), 但文件卡晚 300ms 再回来
+        syncEditorMaxHeight();
+        // 退出时晚一点再把文件卡放回来: 点保存/按钮会让编辑框失焦, 卡片立刻出现
+        // 会把按钮挤走, 这一下 tap 就落在别的元素上了 (看起来像"没点上")。
+        if (!typingRestoreTimer) {
+          typingRestoreTimer = setTimeout(() => {
+            typingRestoreTimer = null;
+            if (keyboardOpen()) return;   // 键盘又弹起来了 (那次 resize 已经重置过)
+            setTyping(false);
+          }, 300);
+        }
       }
 
       contentArea.addEventListener('focus', syncTypingMode);

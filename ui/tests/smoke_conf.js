@@ -184,7 +184,7 @@ const opts = () => gid['fileSelect'].children;
     vv.height = 800;
     fire(vv, 'resize');
   }
-  // ---- 触屏编辑时收起文件卡, 但只在键盘真的弹起时 ----
+  // ---- 触屏编辑时收起文件卡, 但只在键盘真的弹起时; 收起后延迟 300ms 才回来 ----
   {
     const ta3 = gid['contentArea'];
     doc.activeElement = ta3;
@@ -193,14 +193,15 @@ const opts = () => gid['fileSelect'].children;
 
     // 键盘弹起 (Chrome resizes-content: 布局视口从 800 缩到 420)
     win.innerHeight = 420;
-    doc.documentElement.style.height = '420px';
     fire(win, 'resize');
     eq('键盘弹起 -> 收起文件卡', doc.body.classList.contains('conf-typing'), true);
 
     // 按键盘上的"收起": 焦点还在, 布局视口恢复
     win.innerHeight = 800;
     fire(win, 'resize');
-    eq('键盘收起但焦点还在 -> 文件卡回来', doc.body.classList.contains('conf-typing'), false);
+    eq('刚收起时先不回来 (避开按钮被挤走)', doc.body.classList.contains('conf-typing'), true);
+    await new Promise(r => setTimeout(r, 340));
+    eq('300ms 后文件卡回来', doc.body.classList.contains('conf-typing'), false);
 
     // 老浏览器: 布局视口不变, 只有可视视口缩 (iOS 式)
     win.visualViewport.height = 300;
@@ -208,10 +209,20 @@ const opts = () => gid['fileSelect'].children;
     eq('可视视口变小 -> 也判定键盘弹起', doc.body.classList.contains('conf-typing'), true);
     win.visualViewport.height = 800;
     fire(win.visualViewport, 'resize');
+    await new Promise(r => setTimeout(r, 340));
     eq('可视视口恢复 -> 文件卡回来', doc.body.classList.contains('conf-typing'), false);
 
     doc.activeElement = null;
     fire(ta3, 'blur');
+    await new Promise(r => setTimeout(r, 340));
+  }
+
+  // ---- 点保存不让编辑框失焦 (否则键盘收起、按钮被挤走) ----
+  {
+    const btn = gid['saveBtn'];
+    let prevented = 0;
+    fire(btn, 'pointerdown', { cancelable: true, preventDefault() { prevented++; } });
+    eq('保存按钮的 pointerdown 被阻止 (保住焦点)', prevented, 1);
   }
 
   // 触屏上的内滚判定: 内容比可视高度高时, 行号跟着滚动
