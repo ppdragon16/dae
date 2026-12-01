@@ -284,7 +284,14 @@
       + '.chart-tip .r { display: flex; align-items: center; gap: 5px; line-height: 1.5; }'
       + '.chart-tip .sw { width: 8px; height: 8px; border-radius: 50%; flex: none; }'
       + '.chart-tip .nm { color: var(--grey); max-width: 140px; overflow: hidden; text-overflow: ellipsis; }'
-      + '.chart-tip .vv { margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums; }';
+      + '.chart-tip .vv { margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums; }'
+      // 手机上: 长按不要触发放大镜/选择 (touch-callout + user-select), 也不要
+      // 高亮闪一下; touch-action: pan-y 让竖向滑动仍然滚页面, 横向滑动由我们做
+      // 游标拖动 (touch-action: none 会把页面滚动也吃掉)。
+      + 'svg[data-chart] {'
+      + '  -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;'
+      + '  -webkit-tap-highlight-color: transparent; touch-action: pan-y;'
+      + '}';
     var style = doc.createElement('style');
     style.id = TIP_STYLE_ID;
     style.textContent = css;
@@ -345,17 +352,28 @@
   }
 
   // 把提示框挪到鼠标旁边, 贴边时翻到另一侧
-  function placeTip(tip, ev) {
-    var doc = global.document;
+  // touch=true: 手指就在触点下方, 气泡放到上方并水平居中; 鼠标悬停放右下 (保持原样)。
+  function placeTip(tip, ev, touch) {
     var pad = 14;
     tip.style.display = 'block';
     tip.style.left = '0px';
     tip.style.top = '0px';
     var box = tip.getBoundingClientRect ? tip.getBoundingClientRect() : { width: 0, height: 0 };
-    var x = ev.clientX + pad;
-    var y = ev.clientY + pad;
-    if (x + box.width > global.innerWidth - 8) x = ev.clientX - box.width - pad;
-    if (y + box.height > global.innerHeight - 8) y = ev.clientY - box.height - pad;
+    var vw = global.innerWidth || 0;
+    var vh = global.innerHeight || 0;
+    var x, y;
+    if (touch) {
+      x = ev.clientX - box.width / 2;
+      y = ev.clientY - box.height - 28;   // 28px 让开指尖
+      if (y < 8) y = ev.clientY + 28;     // 贴近顶部时退回手指下方
+    } else {
+      x = ev.clientX + pad;
+      y = ev.clientY + pad;
+      if (vh && y + box.height > vh - 8) y = ev.clientY - box.height - pad;
+      if (vw && x + box.width > vw - 8) x = ev.clientX - box.width - pad;
+    }
+    if (vw) x = Math.min(x, vw - box.width - 4);
+    if (vh) y = Math.min(y, vh - box.height - 4);
     tip.style.left = Math.max(4, x) + 'px';
     tip.style.top = Math.max(4, y) + 'px';
   }
@@ -403,7 +421,12 @@
       var offX = (rect.width - vb.width * scale) / 2;   // meet 时水平居中
       return (x - offX) / scale;
     };
-    var show = function (ev, touch) {
+    var hideTimer = null;
+    var show = function (ev, forceTouch) {
+      // 触摸/触控笔: 拖动时也要按"手指在下面"布局, 不能因为走的是 pointermove
+      // 就退回鼠标的右下放置。
+      var touch = !!forceTouch || ev.pointerType === 'touch' || ev.pointerType === 'pen';
+      if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
       var g = svg._chGeom;
       var rect = svg.getBoundingClientRect();
       var x = toViewX(ev.clientX, rect);
@@ -424,19 +447,32 @@
         dot.style.display = '';
       }
       fillTip(svg._chTip, t, svg._chSeries, svg._chMaps, g, svg._chFmt);
-      placeTip(svg._chTip, ev);
+      placeTip(svg._chTip, ev, touch);
       if (touch) svg._chTip.style.display = 'block';
     };
     var hide = function () {
+      if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
       if (svg._chTip) svg._chTip.style.display = 'none';
       if (svg._chGuide) svg._chGuide.style.display = 'none';
       if (svg._chDots) for (var i = 0; i < svg._chDots.length; i++) svg._chDots[i].style.display = 'none';
     };
     svg.addEventListener('pointermove', function (ev) { show(ev, false); });
-    // 触屏没有 hover: 点一下出读数 (touch-action 保持默认, 不影响页面滚动)
+    // 触屏: 按下就是 hover, 拖动就是 mousemove (竖向滑动仍能滚页面, 见注入的
+    // touch-action: pan-y)
     svg.addEventListener('pointerdown', function (ev) { show(ev, true); });
+    svg.addEventListener('pointerup', function (ev) {
+      // 抬手后先留着读数 (否则拖到目标点松手就看不见了), 1.5 秒后自动收起
+      if (ev.pointerType === 'touch' || ev.pointerType === 'pen') {
+        if (hideTimer) clearTimeout(hideTimer);
+        hideTimer = setTimeout(hide, 1500);
+      }
+    });
     svg.addEventListener('pointerleave', hide);
     svg.addEventListener('pointercancel', hide);
+    // 长按在部分浏览器会弹右键菜单/放大镜, 趋势图上不需要
+    svg.addEventListener('contextmenu', function (ev) {
+      if (ev && ev.preventDefault) ev.preventDefault();
+    });
   }
 
   // 带纵横坐标的折线图. seriesList: [{points:[{t,v}], color}]
@@ -451,6 +487,7 @@
     const zeroBased = !!o.zeroBased;
     const width = Math.max(200, Math.round(
       svg.clientWidth || (svg.parentElement && svg.parentElement.clientWidth) || 320));
+    svg.setAttribute('data-chart', '1');
     svg.setAttribute('viewBox', '0 0 ' + width + ' ' + h);
     svg.innerHTML = '';
     // 重绘会扔掉上一次的竖线/高亮点, 句柄要一起失效, 否则悬停时不会再建

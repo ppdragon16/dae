@@ -45,13 +45,15 @@ const document = {
   activeElement: null,
   createElement: el,
   createElementNS: (_, tag) => el(tag),
-  getElementById: id => (gid[id] = gid[id] || el('div')),
+  getElementById: id => (id === 'chart-tip-style' ? null : (gid[id] = gid[id] || el('div'))),
   addEventListener() {},
   removeEventListener() {},
   querySelectorAll: () => [],
 };
 const win = {
   document,
+  innerWidth: 1000,
+  innerHeight: 800,
   localStorage: { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } },
   t: (k, vars) => { let s = k; if (vars) for (const kk in vars) s = s.replaceAll('{' + kk + '}', vars[kk]); return s; },
 };
@@ -350,6 +352,51 @@ eq('无 value 时不渲染 .val', (() => {
 // 延迟配色阈值 (总览与 dialer 面板共用)
 eq('latClass 阈值', [CHART.latClass(0), CHART.latClass(99), CHART.latClass(100), CHART.latClass(199), CHART.latClass(200), CHART.latClass(NaN)],
    ['', 'lat-good', 'lat-mid', 'lat-mid', 'lat-bad', '']);
+
+// ---- 触屏: 按下=hover, 拖动=mousemove, 气泡在手指上方, 长按菜单被屏蔽 ----
+(function () {
+  const svg = el('svg');
+  svg._width = 400;
+  svg._height = 120;
+  CHART.line(svg, [{ points: [{ t: 1000, v: 1 }, { t: 1030, v: 3 }], color: 'red', label: 'a' }],
+    { fmtY: v => v + 'x' });
+
+  eq('图表带 data-chart 标记', svg.attrs['data-chart'], '1');
+  const styleEl = document.head.children.find(c => c.tagName === 'style');
+  const css = styleEl ? styleEl.textContent : '';
+  eq('注入的样式禁用长按放大镜', /-webkit-touch-callout:\s*none/.test(css) && /-webkit-user-select:\s*none/.test(css), true);
+  eq('横向滑动交给图表, 竖向仍可滚页面', /touch-action:\s*pan-y/.test(css), true);
+  eq('绑定了 contextmenu (长按菜单) 与 pointerup', typeof svg._handlers.contextmenu === 'function' &&
+     typeof svg._handlers.pointerup === 'function', true);
+  let prevented = 0;
+  svg._handlers.contextmenu({ preventDefault() { prevented++; } });
+  eq('长按菜单被拦下', prevented, 1);
+
+  // 鼠标: 气泡在右下
+  svg._handlers.pointermove({ clientX: 178, clientY: 60 });
+  const tip = svg._chTip;
+  tip._width = 120; tip._height = 40;   // 真实气泡比图表小
+  const box = tip.getBoundingClientRect();
+  eq('鼠标: 气泡在触点下方', Number(parseFloat(tip.style.top)) >= 60, true);
+  eq('鼠标: 气泡在触点右侧', Number(parseFloat(tip.style.left)) >= 178, true);
+
+  // 触摸: 气泡在手指上方
+  svg._handlers.pointerdown({ clientX: 178, clientY: 300, pointerType: 'touch' });
+  eq('触摸: 气泡在手指上方', parseFloat(tip.style.top) < 300, true);
+  eq('触摸: 气泡高度仍在视口内', parseFloat(tip.style.top) >= 4, true);
+  eq('触摸: 水平居中', Math.abs(parseFloat(tip.style.left) + box.width / 2 - 178) < 1, true);
+
+  // 拖动时仍按触摸布局 (pointermove 带 pointerType)
+  svg._handlers.pointermove({ clientX: 240, clientY: 300, pointerType: 'touch' });
+  eq('拖动后仍在上方', parseFloat(tip.style.top) < 300, true);
+  eq('拖动后跟随触点', Math.abs(parseFloat(tip.style.left) + box.width / 2 - 240) < 2, true);
+
+  // 抬手: 先留着读数, 不立刻收起
+  svg._handlers.pointerup({ clientX: 240, clientY: 300, pointerType: 'touch' });
+  eq('抬手后气泡仍在', tip.style.display, 'block');
+  svg._handlers.pointercancel();
+  eq('取消 (页面开始滚动) 时收起', tip.style.display, 'none');
+})();
 
 // ---- viewBox 必须等于渲染尺寸 (否则浏览器等比缩放+居中, 图变窄且 hover 偏) ----
 (function () {
