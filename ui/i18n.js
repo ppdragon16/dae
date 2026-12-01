@@ -233,8 +233,9 @@
     'dialer.priShared': '{group} · {n} 个 dialer 共享这条 annotation',
 
     // ---- 缓冲池页 ----
+    'buffer.summary': '缓冲池总览',
     'buffer.retained': 'Retained（当前驻留）',
-    'buffer.memory': '内存',
+    'buffer.inUse': 'In use（借用中）',
     'buffer.split': '中转池 {userspace} · QUIC 池 {quic}',
     'buffer.total': '总计',
     'buffer.ringPoolHit': 'ring 命中 {ring} · pool 命中 {pool}',
@@ -247,11 +248,12 @@
     'buffer.col.poolHit': 'pool命中',
     'buffer.col.hit': '命中',
     'buffer.col.alloc': 'alloc',
-    'buffer.col.occupancy': '占用',
+    'buffer.col.inUse': '在用',
+    'buffer.col.occupancy': '缓存',
+    'buffer.col.blockSize': '块大小',
     'buffer.col.resident': '驻留',
     'buffer.col.max': '上限',
     'buffer.col.demoted': '降级',
-    'buffer.col.bytes': '字节',
 
     // ---- 优先级页 ----
     'pri.saved': '✅ 已保存',
@@ -500,8 +502,9 @@
     'dialer.priTitle': 'priority',
     'dialer.priShared': '{group} · {n} dialers share this annotation',
 
+    'buffer.summary': 'Buffer pools',
     'buffer.retained': 'Retained (currently held)',
-    'buffer.memory': 'Memory',
+    'buffer.inUse': 'In use (borrowed)',
     'buffer.split': 'Relay pool {userspace} · QUIC pool {quic}',
     'buffer.total': 'Total',
     'buffer.ringPoolHit': 'ring hits {ring} · pool hits {pool}',
@@ -514,11 +517,12 @@
     'buffer.col.poolHit': 'pool hit',
     'buffer.col.hit': 'hit',
     'buffer.col.alloc': 'alloc',
-    'buffer.col.occupancy': 'in use',
+    'buffer.col.inUse': 'in use',
+    'buffer.col.occupancy': 'cached',
+    'buffer.col.blockSize': 'block size',
     'buffer.col.resident': 'resident',
     'buffer.col.max': 'max',
     'buffer.col.demoted': 'demoted',
-    'buffer.col.bytes': 'bytes',
 
     'pri.saved': '✅ Saved',
     'pri.savedPersisted': '✅ Saved and written back to {file} (that line covers {n} dialers)',

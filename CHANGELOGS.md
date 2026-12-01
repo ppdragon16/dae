@@ -156,6 +156,12 @@ Worth calling out:
   "no data yet"
 - Buffer pool tables stay inside their card on macOS, where the wider fallback font made an
   eleven-column table paint over the rounded corner
+- The buffer-pool panel stops calling the ring's idle cache "in use": that column (and the
+  QUIC one) is `cached` now, and a new `in use` column reports buffers borrowed and not yet
+  returned, derived in the page from the get/put counters it already receives
+  (`max(0, gets - puts)`; puts can exceed gets when a caller pools a buffer it allocated
+  itself, which is fine and is clamped). The summary card shows both totals as counts and
+  bytes, and the QUIC table's last column shows the block size, not a mislabelled total
 - Every size and rate in the dashboard uses one set of units now (`CHART.fmtBytes`, 1024
   based: B/KiB/MiB/GiB). The overview printed cumulative traffic as `1197.9M` while the
   traffic page printed `1.46 GiB`, and memory used a decimal-looking `MB`; both read the

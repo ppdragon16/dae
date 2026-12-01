@@ -184,6 +184,14 @@
       margin-top: 6px;
     }
 
+    .summary-row { align-items: stretch; }
+    .metric-summary { flex: 1 1 0; min-width: 0; padding: 4px 2px; }
+    .metric-summary + .metric-summary { border-left: 1px solid var(--divider-color); padding-left: 14px; }
+    .summary-title { font-size: 12px; font-weight: 700; margin-bottom: 4px; }
+    .summary-values { display: flex; align-items: baseline; gap: 6px; }
+    .summary-values .value { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .summary-values .label { font-size: 11px; color: var(--grey); }
+    .summary-values .sep { color: var(--muted); }
     .metric-row { display: flex; gap: 12px; }
     .metric { flex: 1; text-align: center; padding: 8px 0; }
     .metric .value { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -230,23 +238,62 @@
     // 容量统一走 CHART.fmtBytes (二进制单位, 与总览/流量页一致)。
     const fmtBytesHuman = CHART.fmtBytes;
 
+    // 在用 = 借出去还没归还的缓冲数。API 只给累计的 gets/puts, 由这里求差:
+    // 调用方可能把自建的字节入池 (能提高复用率), 所以 puts 可能大于 gets,
+    // 这种情况钳到 0 而不是报负数。
+    const inUseOf = (gets, puts) => Math.max(0, (gets || 0) - (puts || 0));
+    const classSize = name => parseInt(name, 10) || 0;
+
     function render(data) {
       const main = document.getElementById('main');
       main.innerHTML = '';
 
-      // retained = 环里现在活着的缓冲（按档位字节计值），即"池当前占多少内存"
-      // 的答案；同一数值也出现在 /api/metrics 的 dae_buffer_retained_bytes。
+      // 两个汇总口径:
+      //   retained = 环里闲置的缓冲（可复用），即"池当前占多少内存"
+      //   in_use   = 借出去还没还的估算值（gets - puts，按档位钳到 0）
+      // retained 的同一数值也出现在 /api/metrics 的 dae_buffer_retained_bytes。
       const retained = data.retained || {};
-      const retainedCard = document.createElement('div');
-      retainedCard.className = 'card';
-      retainedCard.innerHTML = `
-        <h3>${t('buffer.retained')}</h3>
-        <div class="metric-row">
-          <div class="metric"><div class="value" style="color:var(--primary-color)">${fmt(retained.buffers)}</div><div class="label">buffers</div></div>
-          <div class="metric"><div class="value">${fmtBytesHuman(retained.bytes)}</div><div class="label">${t('buffer.memory')}</div></div>
-        </div>
-        <div class="meta" style="text-align:center">${t('buffer.split', {userspace: fmtBytesHuman(retained.userspace_bytes), quic: fmtBytesHuman(retained.quic_bytes)})}</div>`;
-      main.appendChild(retainedCard);
+      // 汇总"在用": 中转池每档 + QUIC 三个池, 都从各自的 gets/puts 求差
+      const inUse = { buffers: 0, bytes: 0, userspace_bytes: 0, quic_bytes: 0 };
+      (data.pools || []).forEach(p => {
+        const n = inUseOf(p.gets, p.puts);
+        inUse.buffers += n;
+        inUse.userspace_bytes += n * classSize(p.class);
+      });
+      (data.quic || []).forEach(q => {
+        const st = q.stats || {};
+        const n = inUseOf(st.Gets, st.Puts);
+        inUse.buffers += n;
+        inUse.quic_bytes += n * (st.ByteSize || 0);
+      });
+      inUse.bytes = inUse.userspace_bytes + inUse.quic_bytes;
+      const summaryCard = document.createElement('div');
+      summaryCard.className = 'card';
+      summaryCard.innerHTML = `
+        <h3>${t('buffer.summary')}</h3>
+        <div class="metric-row summary-row">
+          <div class="metric-summary">
+            <div class="summary-title">${t('buffer.retained')}</div>
+            <div class="summary-values">
+              <span class="value" style="color:var(--primary-color)">${fmt(retained.buffers)}</span>
+              <span class="label">buffers</span>
+              <span class="sep">·</span>
+              <span class="value">${fmtBytesHuman(retained.bytes)}</span>
+            </div>
+            <div class="meta">${t('buffer.split', {userspace: fmtBytesHuman(retained.userspace_bytes), quic: fmtBytesHuman(retained.quic_bytes)})}</div>
+          </div>
+          <div class="metric-summary">
+            <div class="summary-title">${t('buffer.inUse')}</div>
+            <div class="summary-values">
+              <span class="value" style="color:var(--orange)">${fmt(inUse.buffers)}</span>
+              <span class="label">buffers</span>
+              <span class="sep">·</span>
+              <span class="value">${fmtBytesHuman(inUse.bytes)}</span>
+            </div>
+            <div class="meta">${t('buffer.split', {userspace: fmtBytesHuman(inUse.userspace_bytes), quic: fmtBytesHuman(inUse.quic_bytes)})}</div>
+          </div>
+        </div>`;
+      main.appendChild(summaryCard);
 
       const total = data.total || {};
       const totalCard = document.createElement('div');
@@ -272,7 +319,7 @@
           <table>
             <thead><tr>
               <th>${t('buffer.col.class')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
-              <th>${t('buffer.col.hit')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.resident')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th>
+              <th>${t('buffer.col.hit')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.resident')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th>
             </tr></thead>
             <tbody></tbody>
           </table>
@@ -281,6 +328,7 @@
         pools.forEach(p => {
           const tr = document.createElement('tr');
           const hit = pct((p.ring_hit || 0) + (p.pool_hit || 0), p.gets);
+          const inUse = inUseOf(p.gets, p.puts);
           tr.innerHTML = `
             <td>${p.class}</td>
             <td>${fmt(p.gets)}</td>
@@ -289,6 +337,7 @@
             <td>${fmt(p.pool_hit)}</td>
             <td class="${p.gets > 0 && (p.ring_hit + p.pool_hit) / p.gets < 0.9 ? 'warn' : 'hit'}">${hit}</td>
             <td>${fmt(p.alloc)}</td>
+            <td>${inUse ? `<span style="color:var(--orange)">${fmt(inUse)}</span>` : '0'}</td>
             <td>${fmt(p.occupancy)}</td>
             <td>${fmtBytesHuman(p.bytes)}</td>
             <td>${fmt(p.max)}</td>
@@ -309,7 +358,7 @@
           <table>
             <thead><tr>
               <th>${t('buffer.col.name')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
-              <th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th><th>${t('buffer.col.bytes')}</th>
+              <th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th><th>${t('buffer.col.blockSize')}</th>
             </tr></thead>
             <tbody></tbody>
           </table>
@@ -317,6 +366,7 @@
         const tbody = card.querySelector('tbody');
         quic.forEach(q => {
           const st = q.stats || {};
+          const inUse = inUseOf(st.Gets, st.Puts);
           const tr = document.createElement('tr');
           tr.innerHTML = `
             <td>${q.name}</td>
@@ -325,6 +375,7 @@
             <td>${fmt(st.RingHit)}</td>
             <td>${fmt(st.PoolHit)}</td>
             <td>${fmt(st.Alloc)}</td>
+            <td>${inUse ? `<span style="color:var(--orange)">${fmt(inUse)}</span>` : '0'}</td>
             <td>${fmt(st.Occupancy)}</td>
             <td>${fmt(st.Max)}</td>
             <td>${st.Demoted ? `<span class="warn">${fmt(st.Demoted)}</span>` : '0'}</td>
