@@ -756,9 +756,9 @@
 
     for (const [name, row] of rows) {
       if (seen.has(name)) continue;
-      if (container.children && container.children.indexOf(row.span) >= 0 && container.removeChild) {
-        container.removeChild(row.span);
-      }
+      // 注意 container.children 在浏览器里是 HTMLCollection (没有 indexOf)
+      const at = Array.prototype.indexOf.call(container.children || [], row.span);
+      if (at >= 0 && container.removeChild) container.removeChild(row.span);
       rows.delete(name);
     }
   }

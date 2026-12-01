@@ -277,6 +277,37 @@ eq('无 value 时数值列隐藏 (节点保留, 便于就地更新)', (() => {
   eq('项减少后移除多余行', box.children.length, 1);
 })();
 
+// 浏览器里 container.children 是 HTMLCollection, 没有 indexOf/map 这些数组方法。
+// 桩用数组会掩盖这类错误 (曾导致 dae_dialer 整页报 "children.indexOf is not a function"),
+// 所以这里用一个隐藏了数组方法的 array-like 容器再跑一遍增删。
+(function () {
+  const arr = [];
+  const box = el('div');
+  box.children = new Proxy(arr, {
+    get(t, k) {
+      if (['indexOf', 'map', 'filter', 'slice', 'includes', 'forEach', 'some', 'reduce'].includes(k)) return undefined;
+      return Reflect.get(t, k);
+    },
+  });
+  box.appendChild = c => { arr.push(c); return c; };
+  box.removeChild = c => { const i = arr.indexOf(c); if (i >= 0) arr.splice(i, 1); };
+  box.insertBefore = (c, ref) => {
+    // 真 DOM 的 insertBefore 是"移动": 节点已在别处会先被摘下来
+    const old = arr.indexOf(c);
+    if (old >= 0) arr.splice(old, 1);
+    const at = ref ? arr.indexOf(ref) : arr.length;
+    arr.splice(at < 0 ? arr.length : at, 0, c);
+    return c;
+  };
+  CHART.legend(box, [{ name: 'a', color: 'red', value: 1 }, { name: 'b', color: 'blue' }], {});
+  CHART.legend(box, [{ name: 'a', color: 'red', value: 2 }], {});
+  eq('HTMLCollection 般的 children 也能用 (移除多余行)', arr.length, 1);
+  eq('移除后剩下的是 a', arr[0].querySelector('.name').textContent, 'a');
+  // 顺序: 倒序传入时应重排
+  CHART.legend(box, [{ name: 'b', color: 'blue' }, { name: 'a', color: 'red' }], {});
+  eq('重排后顺序正确', arr.map(c => c.querySelector('.name').textContent), ['b', 'a']);
+})();
+
 // pieLegend: 四列行 (色块/名称/数值/占比), 空态一个 .empty
 (function () {
   const box = el('div');
