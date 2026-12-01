@@ -431,11 +431,15 @@ eq('latClass 阈值', [CHART.latClass(0), CHART.latClass(99), CHART.latClass(100
 })();
 
 // 偏好: 默认对数, 可关闭, 记在 localStorage
-eq('默认用对数', CHART.logPref(), true);
-CHART.setLogPref(false);
-eq('关掉后记住', [CHART.logPref(), store['dae.logTraffic']], [false, '0']);
-CHART.setLogPref(true);
-eq('再打开', CHART.logPref(), true);
+eq('默认用对数', [CHART.logPref('traffic'), CHART.logPref('latency')], [true, true]);
+CHART.setLogPref('traffic', false);
+eq('关掉后记住 (只影响流量)', [CHART.logPref('traffic'), store['dae.logTraffic'], CHART.logPref('latency')],
+   [false, '0', true]);
+CHART.setLogPref('latency', false);
+eq('延迟单独关', [CHART.logPref('latency'), store['dae.logLatency']], [false, '0']);
+CHART.setLogPref('traffic', true);
+CHART.setLogPref('latency', true);
+eq('再打开', [CHART.logPref('traffic'), CHART.logPref('latency')], [true, true]);
 
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

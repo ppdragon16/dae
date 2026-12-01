@@ -75,9 +75,11 @@ the audits and behaviour tests.
 Worth calling out:
 
 - `chart.js` owns the time-range dropdown (5m-24h), the metrics-history parser, SVG
-  line/donut charts, toggleable legends and the value under the pointer. Traffic trends
-  use a logarithmic axis, because one large download otherwise flattens every other line;
-  the switch is on the chart and the preference is shared by both pages
+  line/donut charts, toggleable legends and the value under the pointer. Traffic and
+  latency trends can use a logarithmic axis, because one large download -- or one slow
+  node -- otherwise flattens every other line; each chart carries its own switch and the
+  preference is shared per kind (traffic across the overview and traffic page, latency
+  across the dialers and DNS pages)
 - Dialers: every row shows the `priority:` annotation from the config, and one editor
   covers all dialers that share a `filter:` line (the standalone priorities page is gone)
 - Redirects: rows are edited freely and saved in one batch; an edited row carries a mark

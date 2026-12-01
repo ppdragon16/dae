@@ -416,7 +416,7 @@
             <span><span data-i18n="live.trendTraffic">流量</span>
               <label class="log-inline" title="">
                 <input type="checkbox" id="logToggle">
-                <span data-i18n="traffic.logScale">对数</span>
+                <span data-i18n="chart.logScale">对数</span>
               </label>
             </span>
             <span class="now" id="now-traffic"></span>
@@ -607,9 +607,9 @@
     function initLogToggle() {
       const box = document.getElementById('logToggle');
       if (!box) return;
-      box.checked = CHART.logPref();
+      box.checked = CHART.logPref('traffic');
       box.onchange = () => {
-        CHART.setLogPref(box.checked);
+        CHART.setLogPref('traffic', box.checked);
         renderTrends(lastTrendRows);   // 立即按新刻度重画
       };
     }
@@ -644,7 +644,7 @@
       if (!trendHidden.down) trafficSeries.push({ points: downPts, color: downColor });
       // 对数刻度: 一次大下载的尖峰不会把其余曲线压扁 (偏好与流量面板共享)
       CHART.line(document.getElementById('spark-traffic'), trafficSeries,
-        { fmtY: CHART.fmtRate, zeroBased: true, logY: CHART.logPref() });
+        { fmtY: CHART.fmtRate, zeroBased: true, logY: CHART.logPref('traffic') });
       CHART.legend(document.getElementById('legend-traffic'), [
         { name: t('traffic.up'), color: upColor, off: trendHidden.up },
         { name: t('traffic.down'), color: downColor, off: trendHidden.down },

@@ -102,7 +102,7 @@ const src = fs.readFileSync(UI + '/dae_dns.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','PROM','apiText','api',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-  inline + `return { renderLive, renderAll, refreshHistory, pollLive, startHistory, parseLive,
+  inline + `return { renderLive, renderAll, refreshHistory, pollLive, startHistory, parseLive, renderLatency, initLogToggle,
     shortUpstream, blocks: () => blocks };`);
 let historyCalls = 0;
 let liveCalls = 0;
@@ -216,6 +216,19 @@ const eq = (label, got, want) => {
   eq('延迟显示 ms', latRows.map(c => c.value), ['4.1ms', '117ms']);
   eq('最快延迟', gid['lat-now'].textContent, '最快 4.1ms');
   eq('延迟画出来了', gid['lat-chart'].children.filter(c => c.tagName === 'path').length, 4);
+
+  // 上游延迟的对数开关 (4.1ms 与 117ms 跨两个数量级)
+  gid['logToggle'] = el('input');
+  store['dae.logLatency'] = '1';
+  mod.initLogToggle();
+  eq('延迟开关初始勾选', gid['logToggle'].checked, true);
+  mod.renderLatency(win.HIST.blocks(historyText));
+  const latLogGrid = gid['lat-chart'].children.filter(c => c.tagName === 'line').length;
+  gid['logToggle'].checked = false;
+  gid['logToggle'].onchange();
+  const latLinGrid = gid['lat-chart'].children.filter(c => c.tagName === 'line').length;
+  eq('延迟用对数刻度', [latLogGrid, latLinGrid], [4, 3]);
+  eq('换算偏好写入', store['dae.logLatency'], '0');
 
   // 上游: 请求数 = ok+error, 错误数来自 result="error"
   // 8.8.8.8: ok +60 / err +15 -> 75; 223.5.5.5: ok +30 / err +2 -> 32

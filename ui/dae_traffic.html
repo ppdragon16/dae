@@ -372,7 +372,7 @@
                 <span class="k" data-i18n="traffic.historyTitle">流量趋势</span>
                 <label class="log-switch" title="">
                   <input type="checkbox" id="logToggle">
-                  <span data-i18n="traffic.logScale">对数</span>
+                  <span data-i18n="chart.logScale">对数</span>
                 </label>
               </span>
               <span class="now" id="rate-now"></span>
@@ -429,9 +429,9 @@
     function initLogToggle() {
       const box = document.getElementById('logToggle');
       if (!box) return;
-      box.checked = CHART.logPref();
+      box.checked = CHART.logPref('traffic');
       box.onchange = () => {
-        CHART.setLogPref(box.checked);
+        CHART.setLogPref('traffic', box.checked);
         renderRateChart(rateBlocks || []);
       };
     }
@@ -492,7 +492,7 @@
       const drawn = CHART.line(svg, seriesList, {
         fmtY: v => CHART.fmtRate(v),
         zeroBased: true,
-        logY: CHART.logPref(),
+        logY: CHART.logPref('traffic'),
         // 不传 height: 用 .chart 的真实高度, viewBox 才和渲染尺寸一致
       });
       if (!drawn) svg.innerHTML = '';

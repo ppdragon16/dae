@@ -86,7 +86,8 @@ const src = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
   'apiJSON','apiText','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-  inline + `return { render, ensureLayout, picked, RANGE, renderTrend, refreshTrend, load, blocks: () => trendBlocks, started: () => trendStarted };`);
+  inline + `return { render, ensureLayout, picked, RANGE, renderTrend, refreshTrend, load, initLogToggle,
+    blocks: () => trendBlocks, started: () => trendStarted };`);
 const apiText = async url => (String(url).includes('/api/metrics/history') ? historyText : metricsText);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
   async () => priorities, apiText, () => 0, () => {}, console, () => {}, () => {}, localStorage);
@@ -130,6 +131,19 @@ setTimeout(async () => {
   await mod.refreshTrend();
   // 只画 current: 一个 dialer = 面积 + 描边 = 2 条 path (moving 那条已移除)
   eq('单条线 = 2 个 path', gid['trend-chart'].children.filter(c => c.tagName === 'path').length, 2);
+
+  // ---- 时延趋势的对数开关 (与 DNS 页共用 dae.logLatency) ----
+  gid['logToggle'] = el('input');
+  store['dae.logLatency'] = '1';
+  mod.initLogToggle();
+  eq('开关初始勾选', gid['logToggle'].checked, true);
+  await mod.refreshTrend();
+  const logGrid = gid['trend-chart'].children.filter(c => c.tagName === 'line').length;
+  gid['logToggle'].checked = false;
+  gid['logToggle'].onchange();
+  const linGrid = gid['trend-chart'].children.filter(c => c.tagName === 'line').length;
+  // 121/130ms 这类值落在 10..100 之外: 对数取 100/200/500/1000 四档, 线性三条
+  eq('勾选状态改变刻度', [logGrid > linGrid, store['dae.logLatency']], [true, '0']);
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 }, 20);

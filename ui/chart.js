@@ -723,24 +723,27 @@
     return ms < 100 ? 'lat-good' : (ms < 200 ? 'lat-mid' : 'lat-bad');
   }
 
-  // ---- 流量趋势的纵轴刻度偏好 ----
+  // ---- 趋势图的纵轴刻度偏好 ----
   //
-  // 流量是尖峰型的: 一次大下载就能让线性刻度的其余曲线全贴到底部, 所以默认用
-  // 对数。选择记在 localStorage 里, 总览和流量面板共用同一个开关。
-  var TRAFFIC_LOG_KEY = 'dae.logTraffic';
+  // 按"量"分开记: 流量是尖峰型的 (一次大下载就能把其余曲线压到底), 延迟常年在
+  // 几十到几百毫秒, 用户可能只想对其中一个用对数。同一类的图共用一把开关
+  // (总览与流量页共用 traffic, 拨号器与 DNS 页共用 latency)。
+  var LOG_PREF_KEYS = { traffic: 'dae.logTraffic', latency: 'dae.logLatency' };
 
-  function logPref() {
+  function logPref(kind) {
+    const key = LOG_PREF_KEYS[kind] || LOG_PREF_KEYS.traffic;
     try {
-      const v = global.localStorage && global.localStorage.getItem(TRAFFIC_LOG_KEY);
+      const v = global.localStorage && global.localStorage.getItem(key);
       return v !== '0';
     } catch (_) {
       return true;
     }
   }
 
-  function setLogPref(on) {
+  function setLogPref(kind, on) {
+    const key = LOG_PREF_KEYS[kind] || LOG_PREF_KEYS.traffic;
     try {
-      if (global.localStorage) global.localStorage.setItem(TRAFFIC_LOG_KEY, on ? '1' : '0');
+      if (global.localStorage) global.localStorage.setItem(key, on ? '1' : '0');
     } catch (_) {}
   }
 

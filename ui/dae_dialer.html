@@ -276,6 +276,13 @@
 
     /* 时延趋势卡片 */
     .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 2px; }
+    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; }
+    /* 时延趋势的"对数"开关 (与 DNS 页共用偏好) */
+    .log-switch {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 11px; color: var(--grey); cursor: pointer; white-space: nowrap;
+    }
+    .log-switch input { margin: 0; }
     .hd .k { font-size: 12.5px; font-weight: 700; }
     .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .meta { font-size: 11px; color: var(--grey); }
@@ -423,9 +430,21 @@
       const drawn = CHART.line(svg, seriesList, {
         fmtY: v => Math.round(v) + 'ms',
         zeroBased: false,
+        logY: CHART.logPref('latency'),
         height: 150,
       });
       if (!drawn) hint.textContent = t('dialer.trendNoData');
+    }
+
+    // "对数"开关: 时延从几十毫秒到几秒时, 线性刻度会把好的节点压成一条线
+    function initLogToggle() {
+      const box = document.getElementById('logToggle');
+      if (!box) return;
+      box.checked = CHART.logPref('latency');
+      box.onchange = () => {
+        CHART.setLogPref('latency', box.checked);
+        renderTrend();
+      };
     }
 
     async function refreshTrend() {
@@ -482,13 +501,23 @@
           <span class="k" data-i18n="range.title">时间范围</span>
           <div class="range-dd" id="rangeWindow"></div>
         </div>
-        <div class="hd"><span class="k" data-i18n="dialer.trendTitle">时延趋势</span><span class="now" id="range-label"></span></div>
+        <div class="hd">
+          <span class="hd-left">
+            <span class="k" data-i18n="dialer.trendTitle">时延趋势</span>
+            <label class="log-switch">
+              <input type="checkbox" id="logToggle">
+              <span data-i18n="chart.logScale">对数</span>
+            </label>
+          </span>
+          <span class="now" id="range-label"></span>
+        </div>
         <div class="meta" id="trend-hint"></div>
         <svg id="trend-chart" class="chart"></svg>
         <div class="trend-legend" id="trend-legend"></div>`;
       main.appendChild(trendCard);
       // 卡片是脚本里生成的, 插入后要再翻译一次 (DOMContentLoaded 时的 apply 早于它)
       I18N.apply(trendCard);
+      initLogToggle();
       const body = document.createElement('div');
       body.id = 'groups';
       main.appendChild(body);

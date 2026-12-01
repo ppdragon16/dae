@@ -156,6 +156,13 @@
     .range-bar .k { font-size: 11.5px; color: var(--grey); }
 
     .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; }
+    /* 上游延迟的"对数"开关 (与拨号器页共用偏好) */
+    .log-switch {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 11px; color: var(--grey); cursor: pointer; white-space: nowrap;
+    }
+    .log-switch input { margin: 0; }
     .hd .k { font-size: 12px; font-weight: 600; color: var(--text-color); }
     .hd .now { font-size: 11.5px; color: var(--grey); font-variant-numeric: tabular-nums; text-align: right; }
     .hd .now .sub { margin-left: 6px; font-size: 10.5px; color: var(--muted); }
@@ -303,7 +310,13 @@
 
     <div class="card">
       <div class="hd">
-        <span class="k" data-i18n="dns.upstreamLatency">上游延迟</span>
+        <span class="hd-left">
+          <span class="k" data-i18n="dns.upstreamLatency">上游延迟</span>
+          <label class="log-switch">
+            <input type="checkbox" id="logToggle">
+            <span data-i18n="chart.logScale">对数</span>
+          </label>
+        </span>
         <span class="now" id="lat-now"></span>
       </div>
       <svg class="chart" id="lat-chart"></svg>
@@ -446,6 +459,7 @@
       const drawn = CHART.line(document.getElementById(o.chartId), series, {
         height: o.height || 130,
         fmtY: o.fmtY,
+        logY: !!o.logY,
       });
       if (o.emptyId) {
         const empty = document.getElementById(o.emptyId);
@@ -631,6 +645,7 @@
         prefix: 'lat:', chartId: 'lat-chart', legendId: 'lat-legend', emptyId: 'lat-empty',
         nowId: 'lat-now',
         fmt: fmtMs, fmtY: fmtMs,
+        logY: CHART.logPref('latency'),
         onToggle: () => renderLatency(blocks),
         // 右上角取当前最快的那条 (最小的最近值)
         nowText: items => {
@@ -746,6 +761,17 @@
       }, 150);
     });
 
+    // 上游延迟的"对数"开关
+    function initLogToggle() {
+      const box = document.getElementById('logToggle');
+      if (!box) return;
+      box.checked = CHART.logPref('latency');
+      box.onchange = () => {
+        CHART.setLogPref('latency', box.checked);
+        if (blocks.length) renderLatency(blocks);
+      };
+    }
+
     function startHistory() {
       if (historyStarted) return;
       historyStarted = true;
@@ -757,6 +783,7 @@
 
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
+      initLogToggle();
       pollLive();
       setInterval(() => { if (!document.hidden) pollLive(); }, 10000);
       startHistory();
