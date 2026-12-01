@@ -28,6 +28,11 @@ for (const page of pages) {
   const style = (src.match(/<style>([\s\S]*?)<\/style>/) || [])[1] || '';
 
   if (!/name="viewport"/.test(src)) bad(`${page}: 缺 viewport meta`);
+  // Chrome Android 默认只缩可视视口: 键盘弹起时 fixed 顶栏会被顶出去。
+  // resizes-content 让布局视口一起缩, 顶栏保持可见, vh 计算也与实际一致。
+  if (!/name="viewport"[^>]*interactive-widget=resizes-content/.test(src)) {
+    bad(`${page}: viewport 缺 interactive-widget=resizes-content`);
+  }
   const media = style.match(/@media \(max-width: 620px\)\s*\{([\s\S]*)$/);
   if (!media) { bad(`${page}: 缺 @media (max-width: 620px) 块`); continue; }
 

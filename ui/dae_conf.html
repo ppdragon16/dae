@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="theme-color" content="#f5f5f7">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <title>配置 · dae</title>
   <script src="theme.js"></script>
@@ -380,7 +380,10 @@
     /* 隐藏镜像: 与 textarea 同宽同字体, 用来量每个逻辑行的真实高度 (含折行) */
     .mirror {
       position: absolute;
-      inset: 0;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: auto;
       z-index: 0;
       visibility: hidden;
       pointer-events: none;
@@ -408,6 +411,20 @@
       #statusText { display: none; }    /* 只留彩色点 */
       .kbd-hint { display: none; }      /* Ctrl+S 是桌面快捷键 */
       #contentArea { min-height: 220px; }
+    }
+
+    /* 触屏/手机: 编辑框限制在可视区域内、内容超出时框内滚动 (桌面仍是自动高度 +
+       单滚动条)。手机浏览器在键盘弹起时会"把光标滚回视野", 如果光标是页面坐标,
+       它就会去滚页面、把用户拖着看的位置拽回去; 光标落在编辑框自己的滚动区里时,
+       它只会滚编辑框内部, 不碰页面。 */
+    @media (max-width: 620px), (hover: none) and (pointer: coarse) {
+      #contentArea {
+        max-height: var(--editor-max-h, 55vh);
+        overflow: auto;
+      }
+      /* 编辑中 (键盘弹起) 收起文件选择卡: 它多半只露出半截压在顶栏下, 还占着
+         本来可以给编辑框的高度; 收起后编辑框顶到上面, 高度上限会重算 */
+      body.conf-typing .file-pane { display: none; }
     }
   </style>
 </head>
@@ -473,6 +490,7 @@
       const mirror = document.getElementById('mirror');
 
       let statusTimer = null;
+      let lastWidth = 0;
       let files = [];        // [{name, kind, included, size}]
       let current = null;    // 当前编辑的文件名
 
@@ -632,6 +650,10 @@
           const r = el.getBoundingClientRect();
           return { top: r.top - base, height: r.height };
         });
+        // 内容总高度: 直接量镜像 (它在文档流外), 不再把 textarea 高度清成 auto
+        // 再读 scrollHeight —— 那一下会把整页高度瞬间抽掉, 滚动中会被浏览器夹回去。
+        const box = mirror.getBoundingClientRect();
+        return { total: Math.ceil(box.height) };
       }
 
       let lnNodes = [];
@@ -675,36 +697,58 @@
         for (let i = 0; i < lnNodes.length; i++) lnNodes[i].classList.toggle('on', i === idx);
       }
 
-      function applyHeight() {
-        const lines = contentArea.value.split('\n').length;
-        const long = lines > AUTO_HEIGHT_MAX_LINES;
-        contentArea.classList.toggle('long', long);
-        if (long) {
-          // 固定高度模式: 内部滚动, 行号跟着滚
-          contentArea.style.height = '';
-        } else {
-          contentArea.style.height = 'auto';
-          contentArea.style.height = contentArea.scrollHeight + 'px';
+      // 是否超过 500 行 (超过就固定高度 + 内部滚动)
+      function isLong() {
+        return contentArea.value.split('\n').length > AUTO_HEIGHT_MAX_LINES;
+      }
+
+      // 触屏上编辑框的高度上限: 跟随可视视口 (键盘弹起时 visualViewport 会缩)。
+      // 桌面同样执行, 只是键盘不出现、值不变 —— 不需要嗅探 UA 判断"是不是手机"。
+      function syncEditorMaxHeight() {
+        const vv = window.visualViewport;
+        if (!vv || !vv.height) return;
+        // 按实际剩余空间算: 可视区底边 - 编辑框顶部 - 一点呼吸。别再固定扣 200px
+        // —— 键盘弹起后可视区本来就只有 350 左右, 一扣就只剩 10 行。
+        const bottom = (vv.offsetTop || 0) + vv.height;
+        const top = contentArea.getBoundingClientRect().top;
+        const room = bottom - top - 10;
+        const cap = Math.max(160, Math.min(room, vv.height));
+        const root = document.documentElement;
+        if (root && root.style && typeof root.style.setProperty === 'function') {
+          root.style.setProperty('--editor-max-h', Math.round(cap) + 'px');
         }
-        return long;
       }
 
       // 重排: 先定高度 (影响折行宽度无关) → 量行 → 行号 → 当前行
       function refreshEditor() {
-        const long = applyHeight();
-        measureLines();
+        const long = isLong();
+        contentArea.classList.toggle('long', long);
+        lastWidth = window.innerWidth;
+        const info = measureLines();
+        if (long) {
+          // 固定高度模式: 内部滚动, 行号跟着滚
+          contentArea.style.height = '';
+        } else if (info.total > 0) {
+          // 一次性写到目标高度 (不再先清成 auto), 页面高度不会抖
+          contentArea.style.height = info.total + 'px';
+        }
         renderGutter();
         renderCurLine();
-        if (long) syncScroll();
+        if (isScrollable()) syncScroll();
         else {
           gutter.style.transform = '';
           curLine.style.transform = '';
         }
       }
 
+      // 编辑框自己能不能滚 (长文件固定高度, 或手机上被 max-height 压住)
+      function isScrollable() {
+        return contentArea.scrollHeight > contentArea.clientHeight + 1;
+      }
+
       // 内部滚动时行号/高亮跟着文本走
       function syncScroll() {
-        if (!contentArea.classList.contains('long')) return;
+        if (!isScrollable()) return;
         const off = -contentArea.scrollTop + 'px';
         gutter.style.transform = `translateY(${off})`;
         curLine.style.transform = `translateY(${off})`;
@@ -785,6 +829,37 @@
         updateStats();
         scheduleRefresh();
       });
+      // 键盘是否真的弹起。光有焦点不等于键盘开着 —— 用户按键盘上的"收起"时焦点
+      // 仍在编辑框里, 文件卡不该一直藏着。
+      // 两个信号取或:
+      //   1) 布局视口比"无键盘时的基线"矮一截 (Chrome Android + resizes-content)
+      //   2) 可视视口明显小于布局视口 (iOS / 没缩布局视口的浏览器)
+      let baseHeight = 0;
+      let baseWidth = 0;
+
+      function keyboardOpen() {
+        const h = window.innerHeight || 0;
+        const w = window.innerWidth || 0;
+        if (!h) return false;
+        // 旋转/分屏会改宽度: 基线跟着重设
+        if (w !== baseWidth) { baseWidth = w; baseHeight = h; }
+        if (h > baseHeight) baseHeight = h;      // 记住无键盘时的高度
+        if (baseHeight - h > 140) return true;
+        const vv = window.visualViewport;
+        return !!(vv && vv.height && h - vv.height > 140);
+      }
+
+      // 触屏上键盘弹起时收起文件卡 (桌面不动: 媒体查询限定在触屏布局里)
+      function syncTypingMode() {
+        const on = keyboardOpen() && document.activeElement === contentArea;
+        if (document.body && document.body.classList) {
+          document.body.classList.toggle('conf-typing', on);
+        }
+        syncEditorMaxHeight();
+      }
+
+      contentArea.addEventListener('focus', syncTypingMode);
+      contentArea.addEventListener('blur', syncTypingMode);
       contentArea.addEventListener('click', renderCurLine);
       contentArea.addEventListener('keyup', renderCurLine);
       contentArea.addEventListener('scroll', syncScroll);
@@ -794,11 +869,25 @@
       });
       // 窗口宽度变化 -> 折行变了, 重新量
       let resizeTimer = null;
+      // 键盘弹起/收起、地址栏展开: visualViewport 的 resize 比 window.resize 可靠
+      if (window.visualViewport && window.visualViewport.addEventListener) {
+        window.visualViewport.addEventListener('resize', syncTypingMode);
+      }
+      syncTypingMode();
+
+      // 键盘弹起会让布局视口一起缩 (viewport meta 的 resizes-content), 但宽度不变:
+      // 手机浏览器收起/展开地址栏、键盘收放都只改高度, 宽度不变时折行
+      // 不变, 重排没有意义, 反而会在滚动过程中改页面高度 (Chrome 会把滚动位置夹
+      // 回去, 看起来就是"已经滚出去的顶部区域突然跳回来")。
       window.addEventListener('resize', () => {
+        // 键盘收放 / 地址栏伸缩都会来这里: 先同步"打字态"与高度上限
+        syncTypingMode();
         if (resizeTimer) return;
         resizeTimer = setTimeout(() => {
           resizeTimer = null;
-          if (current) refreshEditor();
+          if (!current) return;
+          if (window.innerWidth === lastWidth) return;
+          refreshEditor();
         }, 150);
       });
 

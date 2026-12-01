@@ -11,6 +11,7 @@ function el(tag) {
     tagName: tag, children: [], attrs: {}, style: {}, textContent: '', className: '', id: '',
     hidden: false, disabled: false, value: '', selectionStart: 0, scrollTop: 0, scrollHeight: 0,
     _parent: null, _classes: new Set(),
+    get parentNode() { return this._parent; },
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
     removeAttribute(k) { delete this.attrs[k]; },
     appendChild(c) { c._parent = n; n.children.push(c); return c; },
@@ -18,11 +19,12 @@ function el(tag) {
     insertBefore(c) { c._parent = n; n.children.unshift(c); return c; },
     get clientWidth() { return 600; }, get clientHeight() { return 400; },
     getBoundingClientRect() {
-      // 只有镜像里的行有纵向位置; 容器 (editorBody 等) 的 top 视为 0
+      // 只有镜像里的行有纵向位置; 编辑框本身在 120px 处 (标题行 + 卡片内边距)
       const isLine = n.className === 'mline' || n._classes.has('mline');
       const parent = n._parent;
       const idx = parent ? parent.children.indexOf(n) : 0;
-      return { left: 0, top: isLine ? PAD + idx * LH : 0, width: 600, height: LH };
+      const top = isLine ? PAD + idx * LH : (n.id === 'contentArea' ? 120 : 0);
+      return { left: 0, top, width: 600, height: LH };
     },
     querySelector(sel) { this._q = this._q || {}; return this._q[sel] = this._q[sel] || el(sel); },
     querySelectorAll: () => [],
@@ -40,7 +42,10 @@ function el(tag) {
 const gid = {};
 const doc = {
   hidden: false, head: el('head'), body: el('body'), activeElement: null,
-  documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
+  documentElement: {
+    style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; this[k] = v; }, getPropertyValue(k) { return this._vars[k] || ''; } },
+    setAttribute() {}, classList: { add() {}, remove() {} },
+  },
   getElementById: id => (gid[id] = gid[id] || el('div')),
   createElement: el, createElementNS: (_, t) => el(t), createTextNode: t => ({ textContent: t }),
   // 片段: 把子节点直接收进一个临时容器 (appendChild 时再挂到真实父节点)
@@ -66,7 +71,10 @@ const win = {
   localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
   location: { pathname: '/ui/dae_conf.html', search: '', href: '', reload() {} },
   navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
-  history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
+  history: { replaceState() {} }, URLSearchParams, URL, innerWidth: 1000, innerHeight: 800,
+  // 手机键盘弹起时可视高度会缩: 页面的编辑框上限跟着它走
+  visualViewport: { height: 800, addEventListener(ev, fn) { this._handlers = this._handlers || {}; this._handlers[ev] = fn; } },
+  addEventListener(ev, fn) { win._handlers = win._handlers || {}; win._handlers[ev] = fn; },
 };
 win.window = win;
 for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
@@ -162,6 +170,79 @@ const opts = () => gid['fileSelect'].children;
   // ---- 自动高度: 短文件按内容长高 ----
   eq('短文件不用固定高度', ta.classList.contains('long'), false);
 
+  // ---- 触屏: 编辑框高度上限跟随 visualViewport (键盘弹起时缩) ----
+  {
+    const vv = win.visualViewport;
+    // 剩余空间 = 可视底边 - 编辑框顶部(120) - 10
+    eq('无键盘时上限 (800px)', doc.documentElement.style._vars['--editor-max-h'], '670px');
+    vv.height = 420;                  // 键盘弹起
+    fire(vv, 'resize');
+    eq('键盘弹起后按剩余空间收缩 (420px)', doc.documentElement.style._vars['--editor-max-h'], '290px');
+    vv.height = 200;                  // 极矮的可视区
+    fire(vv, 'resize');
+    eq('再矮也有下限 160px', doc.documentElement.style._vars['--editor-max-h'], '160px');
+    vv.height = 800;
+    fire(vv, 'resize');
+  }
+  // ---- 触屏编辑时收起文件卡, 但只在键盘真的弹起时 ----
+  {
+    const ta3 = gid['contentArea'];
+    doc.activeElement = ta3;
+    fire(ta3, 'focus');
+    eq('只有焦点、没有键盘 -> 不收起', doc.body.classList.contains('conf-typing'), false);
+
+    // 键盘弹起 (Chrome resizes-content: 布局视口从 800 缩到 420)
+    win.innerHeight = 420;
+    doc.documentElement.style.height = '420px';
+    fire(win, 'resize');
+    eq('键盘弹起 -> 收起文件卡', doc.body.classList.contains('conf-typing'), true);
+
+    // 按键盘上的"收起": 焦点还在, 布局视口恢复
+    win.innerHeight = 800;
+    fire(win, 'resize');
+    eq('键盘收起但焦点还在 -> 文件卡回来', doc.body.classList.contains('conf-typing'), false);
+
+    // 老浏览器: 布局视口不变, 只有可视视口缩 (iOS 式)
+    win.visualViewport.height = 300;
+    fire(win.visualViewport, 'resize');
+    eq('可视视口变小 -> 也判定键盘弹起', doc.body.classList.contains('conf-typing'), true);
+    win.visualViewport.height = 800;
+    fire(win.visualViewport, 'resize');
+    eq('可视视口恢复 -> 文件卡回来', doc.body.classList.contains('conf-typing'), false);
+
+    doc.activeElement = null;
+    fire(ta3, 'blur');
+  }
+
+  // 触屏上的内滚判定: 内容比可视高度高时, 行号跟着滚动
+  {
+    const ta2 = gid['contentArea'];
+    ta2.value = 'a\nb\nc';
+    ta2.scrollHeight = 900;           // 内容 900 > clientHeight 400
+    ta2.scrollTop = 120;
+    fire(ta2, 'input');
+    await new Promise(r => setTimeout(r, 120));
+    fire(ta2, 'scroll');
+    eq('内滚时行号跟着平移', gid['gutter'].style.transform, 'translateY(-120px)');
+    eq('当前行也平移', gid['curLine'].style.transform, 'translateY(-120px)');
+  }
+
+  // ---- 高度来自镜像测量, 不再先把 textarea 清成 auto (那一下会让页面高度抖动) ----
+  eq('高度取自镜像 (19.4 向上取整)', ta.style.height, '20px');
+  eq('没有用 scrollHeight 当高度', ta.style.height === String(ta.scrollHeight) + 'px', false);
+
+  // ---- 手机地址栏收起/展开: 只有高度变化时不该重排 ----
+  const beforeGutter = gid['gutter'].children.length;
+  ta.value = 'a\nb\nc\nd';
+  win.innerWidth = 1000;              // 宽度没变
+  fire(win, 'resize');
+  await new Promise(r => setTimeout(r, 200));
+  eq('宽度不变的 resize 不重排行号', gid['gutter'].children.length, beforeGutter);
+  win.innerWidth = 700;               // 真变了宽度才重排
+  fire(win, 'resize');
+  await new Promise(r => setTimeout(r, 200));
+  eq('宽度变化后重排', gid['gutter'].children.length, 4);
+
   // ---- 超过 500 行: 退回固定高度 ----
   ta.value = Array.from({ length: 501 }, (_, i) => 'line ' + (i + 1)).join('\n');
   ta.scrollHeight = 9000;
@@ -199,6 +280,8 @@ const opts = () => gid['fileSelect'].children;
     eq('编辑区标题吸顶', /\.editor-head\s*\{[^}]*position:\s*sticky/.test(src), true);
     eq('吸顶位置跟随顶栏高度', /\.editor-head\s*\{[^}]*top:\s*var\(--nav-h/.test(src), true);
     eq('文件栏吸顶也跟随顶栏高度', /\.file-pane\s*\{[^}]*top:\s*calc\(var\(--nav-h/.test(src), true);
+    eq('触屏: 编辑框限制在可视高度内', /@media \(max-width: 620px\), \(hover: none\) and \(pointer: coarse\)/.test(src) &&
+       /max-height:\s*var\(--editor-max-h/.test(src), true);
   }
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
