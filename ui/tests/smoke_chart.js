@@ -111,10 +111,11 @@ const per = HIST.perLabelDeltas(tBl, 'dae_traffic_bytes', 'dialer');
 eq('按 dialer 增量', [per.get('d1').bytes, per.get('d1').group, per.get('d2').bytes], [200, 'us|ddo', 200]);
 
 // ---- 格式化 ----
-eq('fmtBytes 十进制', CHART.fmtBytes(1.9e12), '1.90 TB');
-eq('fmtBytes 二进制', CHART.fmtBytes(1073741824, { binary: true }), '1.00 GiB');
-eq('fmtBytes 小值', CHART.fmtBytes(900), '900 B');
-eq('fmtRate', CHART.fmtRate(2048, { binary: true }), '2.00 KiB/s');
+// 字节/速率一律二进制单位 (面板之间统一)
+eq('fmtBytes 以 1024 进位', [CHART.fmtBytes(1.9e12), CHART.fmtBytes(1073741824), CHART.fmtBytes(900)],
+   ['1.73 TiB', '1.00 GiB', '900 B']);
+eq('fmtBytes KiB/MiB', [CHART.fmtBytes(1024), CHART.fmtBytes(76546048)], ['1.00 KiB', '73.0 MiB']);
+eq('fmtRate', CHART.fmtRate(2048), '2.00 KiB/s');
 eq('fmtPct', [CHART.fmtPct(47.3), CHART.fmtPct(6.24)], ['47%', '6.2%']);
 
 // ---- line ----
@@ -233,7 +234,7 @@ let toggled = null;
 CHART.legend(container, [
   { name: 'us', color: 'red', value: 1024 },
   { name: 'mix', color: 'blue', off: true },
-], { title: 'tip', fmt: v => CHART.fmtBytes(v, { binary: true }), onToggle: (n, next) => { toggled = [n, next]; } });
+], { title: 'tip', fmt: v => CHART.fmtBytes(v), onToggle: (n, next) => { toggled = [n, next]; } });
 eq('图例 2 项', container.children.length, 2);
 eq('隐藏项带 off', /\boff\b/.test(container.children[1].className), true);
 eq('可见项无 off', /\boff\b/.test(container.children[0].className), false);

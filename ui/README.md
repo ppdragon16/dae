@@ -19,7 +19,7 @@ api {
 
 | File | Purpose |
 |---|---|
-| `index.html` | overview: live counters, 10m/1h/6h trends, outbound traffic pie, DNS cache trend |
+| `index.html` | overview: live counters, per-outbound latency, 5m-24h trends, outbound traffic pie, DNS cache trend |
 | `dae_log.html` | parsed log table (client-side search + pagination, follow toggle) |
 | `dae_log_raw.html` | whole raw log with regex find, filter and follow |
 | `dae_conn.html` | live connections (streamed deltas) + per-group connection trend |
@@ -45,12 +45,16 @@ Shared scripts (loaded by every page):
 | `i18n.js` | zh (source) + en dictionary, `t()`, `I18N.apply()` |
 | `theme.js` | auto/light/dark, `?theme=` and localStorage |
 | `nav.js` | top navigation, language/theme switches, uptime in the status cluster |
-| `chart.js` | metrics-history parser, SVG line/donut, toggleable legend, `RANGE` control |
+| `chart.js` | metrics-history parser, SVG line/donut, toggleable legend, `RANGE` control, and `fmtBytes`/`fmtRate` (the only place sizes and rates are formatted) |
 
 Conventions worth keeping:
 
 - One `:root` token block per page (light) plus `:root[data-theme="dark"]`; a page
   must define every variable it uses, including the `--chart-1..8` palette.
+- Byte sizes and rates go through `CHART.fmtBytes` / `CHART.fmtRate`, which are
+  1024-based (B, KiB, MiB, GiB, TiB). Pages must not format these themselves: memory,
+  traffic, buffer pools and config sizes read the same way everywhere, and
+  `tests/check_units.js` fails on a hand-rolled "MB"/"M" suffix.
 - Text goes through `data-i18n*` attributes or `t()`. Markup that a script inserts
   needs its own `I18N.apply(root)`.
 - Pages with a time range call `RANGE.init(containerId, onChange)` on an empty
@@ -73,7 +77,8 @@ Three kinds of checks, all dependency-free (Node + Python 3):
 
 - **audits**: dictionary parity and placeholders (`check_i18n`, `check_keys`), theme
   token parity and contrast (`check_theme`), CSS variables each page uses
-  (`check_vars`), and dynamically inserted `data-i18n` markup (`check_dynamic_i18n`)
+  (`check_vars`), dynamically inserted `data-i18n` markup (`check_dynamic_i18n`), and
+  the shared byte units (`check_units`)
 - **smoke tests**: the page scripts run under small Node stubs, asserting behaviour
   such as the language/theme switches, the metrics-history parsing, the pie
   window selection, legend toggling, follow state persistence and the log stream

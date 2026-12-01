@@ -389,8 +389,8 @@
       dst.title = c.dst;
       out.textContent = c.outbound || '';
       dialer.textContent = c.dialer || '';
-      up.textContent = CHART.fmtBytes(c.up, { binary: true });
-      down.textContent = CHART.fmtBytes(c.down, { binary: true });
+      up.textContent = CHART.fmtBytes(c.up);
+      down.textContent = CHART.fmtBytes(c.down);
       age.textContent = c.start_unix_ms ? fmtDur(Date.now() - c.start_unix_ms) : '-';
     }
 

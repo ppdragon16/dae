@@ -109,8 +109,8 @@ eq('空态提示', gid['pieLegend'].children[0].textContent, win.t('pie.empty'))
 eq('空态清空环形', gid['pie'].children.length, 0);
 
 // 格式 (来自 chart.js)
-eq('fmtBytes TB', win.CHART.fmtBytes(1.9e12), '1.90 TB');
-eq('fmtBytes GB', win.CHART.fmtBytes(879e9), '879 GB');
+eq('fmtBytes TiB', win.CHART.fmtBytes(1.9e12), '1.73 TiB');
+eq('fmtBytes GiB', win.CHART.fmtBytes(879e9), '819 GiB');
 eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

@@ -10,6 +10,7 @@
   <script src="theme.js"></script>
   <script src="i18n.js"></script>
   <script src="api.js"></script>
+  <script src="chart.js"></script>
   <script src="nav.js"></script>
   <style>
 
@@ -55,6 +56,14 @@
       --warn-fg: #9a5b00;
       --info-bg: #f0f6ff;
       --info-fg: #0058b3;
+      --chart-1: #0071e3;
+      --chart-2: #30b0c7;
+      --chart-3: #5e5ce6;
+      --chart-4: #af52de;
+      --chart-5: #ff9500;
+      --chart-6: #ffcc00;
+      --chart-7: #34c759;
+      --chart-8: #8e8e93;
       --shadow: 0 4px 6px rgba(0,0,0,0.05);
       --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
       --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
@@ -99,6 +108,14 @@
       --warn-fg: #ffd60a;
       --info-bg: #0d2540;
       --info-fg: #64b5ff;
+      --chart-1: #0a84ff;
+      --chart-2: #40c8e0;
+      --chart-3: #7d7aff;
+      --chart-4: #bf5af2;
+      --chart-5: #ff9f0a;
+      --chart-6: #ffd60a;
+      --chart-7: #30d158;
+      --chart-8: #98989d;
       --shadow: 0 4px 10px rgba(0,0,0,0.45);
       --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
       --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
@@ -210,17 +227,8 @@
     // 命中率的分母是 Gets；Gets=0 的类显示为 "-"
     const pct = (hit, gets) => gets > 0 ? ((hit / gets) * 100).toFixed(1) + '%' : '-';
 
-    // 单位与数值必须同步: 先除 1024 再对照单位, 否则 KiB 数值会被标成 MiB
-    // (494896 B 曾显示成 "483 MiB", 实际 483 KiB)。
-    const fmtBytesHuman = n => {
-      if (!n) return '0 B';
-      let v = n;
-      for (const u of ['B', 'KiB', 'MiB', 'GiB']) {
-        if (v < 1024) return v.toFixed(v < 10 && u !== 'B' ? 1 : 0) + ' ' + u;
-        v /= 1024;
-      }
-      return v.toFixed(0) + ' TiB';
-    };
+    // 容量统一走 CHART.fmtBytes (二进制单位, 与总览/流量页一致)。
+    const fmtBytesHuman = CHART.fmtBytes;
 
     function render(data) {
       const main = document.getElementById('main');

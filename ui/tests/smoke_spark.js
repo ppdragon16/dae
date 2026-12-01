@@ -95,8 +95,9 @@ eq('内存图有内容', gid['spark-mem'].children.length > 0, true);
 eq('连接图有内容', gid['spark-conn'].children.length > 0, true);
 eq('流量图两条线 (面积+描边+点 各 2)', gid['spark-traffic'].children.filter(c => c.tagName === 'path').length, 4);
 const memLabels = gid['spark-mem'].children.filter(c => c.tagName === 'text').slice(0, 3).map(t => t.textContent);
-eq('内存轴用 MB/KB 格式', memLabels.every(s => /MB$|KB$/.test(s)), true);
-eq('当前内存值', gid['now-mem'].textContent, '41 MB');
+// 纵轴刻度与当前值都用二进制单位 (KiB/MiB/GiB), 与其它面板一致
+eq('内存轴用二进制单位', memLabels.every(s => /(KiB|MiB|GiB)$/.test(s)), true);
+eq('当前内存值', gid['now-mem'].textContent, '41.0 MiB');
 eq('当前连接数', gid['now-conn'].textContent, '7');
 eq('当前速率含上下行', /↑/.test(gid['now-traffic'].textContent) && /↓/.test(gid['now-traffic'].textContent), true);
 
@@ -105,8 +106,9 @@ mod.renderTrends([{ t: 1, rss: 1, conn: 1, up: 1, down: 1 }]);
 eq('数据不足时隐藏趋势', gid['liveTrends'].hidden, true);
 
 // 格式化
-eq('fmtMemKb 小值', mod.fmtMemKb(820), '820 KB');
-eq('fmtMemKb 大值', mod.fmtMemKb(46080), '45 MB');
+// 趋势纵轴的值是 KB, 格式化后与其它面板同一套二进制单位
+eq('fmtMemKb 小值', mod.fmtMemKb(820), '820 KiB');
+eq('fmtMemKb 大值', mod.fmtMemKb(46080), '45.0 MiB');
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

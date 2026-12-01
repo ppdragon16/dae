@@ -257,8 +257,9 @@
   <script>
     // 字节/速率的格式化统一用 chart.js 的 (binary = KiB/MiB, 与饼图/趋势同一口径)。
     // 单位曾因标签滞后一位把 KiB 标成 MiB, 所以只留一个实现。
-    const fmtBytes = n => CHART.fmtBytes(n, { binary: true });
-    const fmtRate = n => CHART.fmtRate(n, { binary: true });
+    // 容量/速率统一用 chart.js 的二进制单位 (与其它面板同一套)
+    const fmtBytes = CHART.fmtBytes;
+    const fmtRate = CHART.fmtRate;
     const MAX_POINTS = 120; // 2 分钟的 1s 采样
 
     const history = { up: [], down: [] };
@@ -473,7 +474,7 @@
 
       CHART.legend(legend, items, {
         title: t('trend.toggleHint'),
-        fmt: v => CHART.fmtRate(v, { binary: true }),
+        fmt: v => CHART.fmtRate(v),
         onToggle: (name) => {
           if (hiddenOut.has(name)) hiddenOut.delete(name); else hiddenOut.add(name);
           renderRateChart(rateBlocks || []);
@@ -481,7 +482,7 @@
       });
 
       hint.textContent = t('traffic.rateHint');
-      now.textContent = visible ? CHART.fmtRate(lastTotal, { binary: true }) : '';
+      now.textContent = visible ? CHART.fmtRate(lastTotal) : '';
 
       if (!visible) {
         svg.innerHTML = ''; // 全隐藏: 清空画布, 图例仍可点回来
@@ -489,7 +490,7 @@
       }
       // 纵轴只统计可见线: 隐藏掉一条大流量的线后, 其余线会自动放大
       const drawn = CHART.line(svg, seriesList, {
-        fmtY: v => CHART.fmtRate(v, { binary: true }),
+        fmtY: v => CHART.fmtRate(v),
         zeroBased: true,
         logY: CHART.logPref(),
         // 不传 height: 用 .chart 的真实高度, viewBox 才和渲染尺寸一致
@@ -518,11 +519,11 @@
       const rest = rows.slice(6).reduce((s, g) => s + g.bytes, 0);
       if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: CHART.pieColor(slices.length) });
 
-      CHART.donut(document.getElementById('pie'), slices, total, { fmt: v => CHART.fmtBytes(v, { binary: true }) });
+      CHART.donut(document.getElementById('pie'), slices, total, { fmt: v => CHART.fmtBytes(v) });
       CHART.pieLegend(legend, slices, {
         total: total,
         empty: t('pie.empty'),
-        fmt: v => CHART.fmtBytes(v, { binary: true }),
+        fmt: v => CHART.fmtBytes(v),
       });
     }
 
@@ -545,7 +546,7 @@
         const name = tr.querySelector('.name');
         name.textContent = r.dialer;
         name.title = r.dialer + ' · ' + r.group;
-        tr.querySelector('.num').textContent = CHART.fmtBytes(r.bytes, { binary: true });
+        tr.querySelector('.num').textContent = CHART.fmtBytes(r.bytes);
         tr.querySelector('.pct').textContent = CHART.fmtPct(r.bytes / total * 100);
         tbody.appendChild(tr);
       }

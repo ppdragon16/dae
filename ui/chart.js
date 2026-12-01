@@ -29,21 +29,20 @@
 
   // 默认十进制 (TB/GB/MB, 与面板截图一致); binary:true 用 KiB/MiB/GiB,
   // 与 dae 日志和 dae_traffic 页原有的写法一致。
-  function fmtBytes(n, opts) {
+  // 字节一律按 1024 进制: 内存、流量、缓冲池、配置大小共用这一套单位
+  // (B / KiB / MiB / GiB ...), 不再混用十进制记法的 "MB"。
+  const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+
+  function fmtBytes(n) {
     if (n === undefined || n === null || !Number.isFinite(n)) return '—';
-    const binary = !!(opts && opts.binary);
-    const step = binary ? 1024 : 1000;
-    const units = binary
-      ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB']
-      : ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
     let v = Math.abs(n);
     let i = 0;
-    while (v >= step && i < units.length - 1) { v /= step; i++; }
+    while (v >= 1024 && i < BYTE_UNITS.length - 1) { v /= 1024; i++; }
     const digits = i === 0 ? 0 : (v < 10 ? 2 : (v < 100 ? 1 : 0));
-    return (n < 0 ? '-' : '') + v.toFixed(digits) + ' ' + units[i];
+    return (n < 0 ? '-' : '') + v.toFixed(digits) + ' ' + BYTE_UNITS[i];
   }
 
-  function fmtRate(n, opts) { return fmtBytes(n, opts) + '/s'; }
+  function fmtRate(n) { return fmtBytes(n) + '/s'; }
   function fmtPct(p) { return (p >= 10 ? p.toFixed(0) : p.toFixed(1)) + '%'; }
   function fmtCount(v) { return String(Math.round(v)); }
 

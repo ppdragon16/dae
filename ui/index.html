@@ -461,14 +461,8 @@
     // 速率由两次采样求差 / 实际间隔算出 (服务端只给累计值)
     let prevTotals = null;   // {up, down, at}
 
-    const fmtShort = n => {
-      if (n >= 1048576) return (n / 1048576).toFixed(1) + 'M';
-      if (n >= 1024) return (n / 1024).toFixed(0) + 'K';
-      return String(n ?? 0);
-    };
-    // KB -> "12.3 MB"
-    const fmtKb = kb => (kb / 1024).toFixed(kb / 1024 < 10 ? 1 : 0) + ' MB';
-    const fmtMB = bytes => (bytes / 1048576).toFixed(1) + ' MB';
+    // 所有容量/速率走 chart.js 的 CHART.fmtBytes / fmtRate (binary 单位),
+    // 面板之间不再各写一套 "MB" / "M"。
 
     // 状态点: /api/status 只要认证通过就是活的。没存 token 时显示"未认证",
     // 不弹输入框——进具体页面时再问。
@@ -606,9 +600,8 @@
     }
 
     // 内存的纵轴刻度: KB -> "45 MB"
-    function fmtMemKb(kb) {
-      return kb >= 1024 ? (kb / 1024).toFixed(0) + ' MB' : Math.round(kb) + ' KB';
-    }
+    // 趋势图纵轴的值是 KB, 交给统一的字节格式化 (会自己选 KiB/MiB/GiB)
+    const fmtMemKb = kb => CHART.fmtBytes(kb * 1024);
 
     // 流量趋势的对数开关: 布局是静态的, 这里直接按偏好初始化
     function initLogToggle() {
@@ -752,11 +745,11 @@
 
       // 与流量面板同一套单位 (binary) 和同一套图例行, 两页看起来一致
       CHART.donut(document.getElementById('pie'), slices, total,
-        { fmt: v => CHART.fmtBytes(v, { binary: true }) });
+        { fmt: v => CHART.fmtBytes(v) });
       CHART.pieLegend(document.getElementById('pieLegend'), slices, {
         total: total,
         empty: t('pie.empty'),
-        fmt: v => CHART.fmtBytes(v, { binary: true }),
+        fmt: v => CHART.fmtBytes(v),
       });
     }
 
@@ -986,19 +979,19 @@
       lastTraffic.downTotal = downTotal;
       lastConnCount = m.connections || 0;
 
-      document.getElementById('v-rss').textContent = m.rssKb ? fmtKb(m.rssKb) : '—';
+      document.getElementById('v-rss').textContent = m.rssKb ? CHART.fmtBytes(m.rssKb * 1024) : '—';
       // 细分: 堆 / 缓冲池驻留 / Go 软上限
       const parts = [];
-      if (m.heapKb) parts.push(t('live.heap') + ' ' + fmtKb(m.heapKb));
-      if (m.retained) parts.push(t('live.buffer') + ' ' + fmtMB(m.retained));
-      if (m.memLimit > 0) parts.push(t('live.limit') + ' ' + fmtMB(m.memLimit));
+      if (m.heapKb) parts.push(t('live.heap') + ' ' + CHART.fmtBytes(m.heapKb * 1024));
+      if (m.retained) parts.push(t('live.buffer') + ' ' + CHART.fmtBytes(m.retained));
+      if (m.memLimit > 0) parts.push(t('live.limit') + ' ' + CHART.fmtBytes(m.memLimit));
       document.getElementById('s-mem').textContent = parts.join(' · ');
 
       document.getElementById('v-conn').textContent = lastConnCount;
-      document.getElementById('v-up').textContent = fmtShort(lastTraffic.up) + '/s';
-      document.getElementById('v-down').textContent = fmtShort(lastTraffic.down) + '/s';
+      document.getElementById('v-up').textContent = CHART.fmtRate(lastTraffic.up);
+      document.getElementById('v-down').textContent = CHART.fmtRate(lastTraffic.down);
       document.getElementById('s-total').textContent =
-        '↑' + fmtShort(lastTraffic.upTotal) + ' ↓' + fmtShort(lastTraffic.downTotal);
+        '↑' + CHART.fmtBytes(lastTraffic.upTotal) + ' ↓' + CHART.fmtBytes(lastTraffic.downTotal);
       document.getElementById('liveErr').textContent = '';
     }
 

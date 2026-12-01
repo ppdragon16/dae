@@ -133,6 +133,10 @@ Worth calling out:
   "no data yet"
 - Buffer pool tables stay inside their card on macOS, where the wider fallback font made an
   eleven-column table paint over the rounded corner
+- Every size and rate in the dashboard uses one set of units now (`CHART.fmtBytes`, 1024
+  based: B/KiB/MiB/GiB). The overview printed cumulative traffic as `1197.9M` while the
+  traffic page printed `1.46 GiB`, and memory used a decimal-looking `MB`; both read the
+  same everywhere and `tests/check_units.js` keeps it that way
 
 ### Dependencies
 
