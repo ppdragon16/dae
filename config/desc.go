@@ -43,7 +43,6 @@ var ApiDesc = Desc{
 	"metrics_history_dir":         "Directory of the internal metrics time series behind GET /api/metrics/history. Empty (default) disables the collector. Put it on a tmpfs if you want to spare the flash: the history is a dashboard cache, not durable data.",
 	"metrics_history_step":        "Sampling interval, e.g. '30s'; must be positive when metrics_history_dir is set. One sample costs about 1 KiB (every series' value on one line).",
 	"metrics_history_max_size_mb": "Total size budget of the history directory in MB; the oldest files are dropped first. Zero or negative falls back to 64.",
-	"metrics_history_names":       "Metrics to record, matched on the metric name (everything before '{'), so 'dae_active_connections' covers all of its label combinations. Empty records every metric.",
 }
 
 var GlobalDesc = Desc{

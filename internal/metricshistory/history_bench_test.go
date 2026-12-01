@@ -46,7 +46,7 @@ func BenchmarkStreamHistory(b *testing.B) {
 	common.InitMetrics()
 	dir := b.TempDir()
 	makeHistory(b, dir)
-	r := New(dir, time.Minute, 64, nil)
+	r := New(dir, time.Minute, 64)
 	names := map[string]struct{}{"dae_metric_1": {}, "dae_metric_2": {}}
 	from := time.Now().Add(-2 * time.Hour)
 	b.ReportAllocs()
@@ -62,7 +62,7 @@ func BenchmarkStreamHistoryAllColumns(b *testing.B) {
 	common.InitMetrics()
 	dir := b.TempDir()
 	makeHistory(b, dir)
-	r := New(dir, time.Minute, 64, nil)
+	r := New(dir, time.Minute, 64)
 	from := time.Now().Add(-2 * time.Hour)
 	b.ReportAllocs()
 	b.ResetTimer()

@@ -201,7 +201,7 @@ api {
     metrics_history_dir: '/var/run/dae-metrics'  # empty disables it
     metrics_history_step: 30s
     metrics_history_max_size_mb: 64              # total budget, oldest dropped first
-    # metrics_history_names: 'dae_rss_kb,dae_active_connections'  # empty = all
+    # every series is recorded; the read side can still ask for a subset with ?names=
 }
 ```
 

@@ -48,9 +48,11 @@ func TestRecorderFormat(t *testing.T) {
 	a, b := gauges(t)
 	a.With0().Set(11)
 	b.With0().Set(22)
+	// 记录全部指标: 期望的 schema 就是此刻的快照 (按 id 排序)
+	idents, _ := common.Snapshot()
 
 	dir := t.TempDir()
-	rec := New(dir, time.Second, 64, []string{"test_hist_a", "test_hist_b"})
+	rec := New(dir, time.Second, 64)
 	base := time.Unix(1795927744, 0)
 	// The first file is buffered until bufferSamples; drive it to a flush.
 	for i := 0; i < bufferSamples; i++ {
@@ -73,19 +75,42 @@ func TestRecorderFormat(t *testing.T) {
 	if !strings.HasPrefix(text, formatHeader+"\n") {
 		t.Fatalf("missing format header: %q", text[:min(len(text), 80)])
 	}
-	if !strings.Contains(text, schemaMarker+"2\n") {
-		t.Fatalf("want 2 columns: %q", text)
+	// 现在记录全部指标, schema 就是采样那一刻的快照(已排序): 按它构造期望块
+	if !strings.Contains(text, schemaMarker+strconv.Itoa(len(idents))+"\n") {
+		t.Fatalf("schema count mismatch: %q", text[:min(len(text), 200)])
 	}
-	// Sorted schema: a before b.
-	if !strings.Contains(text, "#schema 2\ntest_hist_a\ntest_hist_b\n"+samplesMarker+"\n") {
-		t.Fatalf("schema block not as expected: %q", text)
+	var want strings.Builder
+	want.WriteString(schemaMarker + strconv.Itoa(len(idents)) + "\n")
+	for _, id := range idents {
+		want.WriteString(id + "\n")
+	}
+	want.WriteString(samplesMarker + "\n")
+	if !strings.Contains(text, want.String()) {
+		t.Fatalf("schema block not as expected: %q", text[:min(len(text), 400)])
 	}
 	rows := strings.Split(strings.TrimSpace(text[strings.Index(text, samplesMarker+"\n")+len(samplesMarker)+1:]), "\n")
 	if len(rows) != bufferSamples {
 		t.Fatalf("rows = %d, want %d", len(rows), bufferSamples)
 	}
-	if got, want := rows[0], "1795927744 11 22"; got != want {
-		t.Fatalf("first row = %q, want %q", got, want)
+	// 第一行: 时间戳 + 各列的值 (按 schema 顺序), 断言我们关心的两列
+	f := strings.Fields(rows[0])
+	if len(f) != len(idents)+1 {
+		t.Fatalf("first row has %d fields, want %d", len(f), len(idents)+1)
+	}
+	if got, want := f[0], "1795927744"; got != want {
+		t.Fatalf("first row ts = %q, want %q", got, want)
+	}
+	for i, id := range idents {
+		switch id {
+		case "test_hist_a":
+			if f[i+1] != "11" {
+				t.Fatalf("%s = %q, want 11", id, f[i+1])
+			}
+		case "test_hist_b":
+			if f[i+1] != "22" {
+				t.Fatalf("%s = %q, want 22", id, f[i+1])
+			}
+		}
 	}
 }
 
@@ -97,7 +122,7 @@ func TestRecorderSchemaChangeStartsNewFile(t *testing.T) {
 	b.With0().Set(2)
 
 	dir := t.TempDir()
-	rec := New(dir, time.Second, 64, nil) // record everything, so a new gauge shows up
+	rec := New(dir, time.Second, 64) // record everything, so a new gauge shows up
 	base := time.Unix(1795927744, 0)
 	for i := 0; i < bufferSamples; i++ {
 		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
@@ -134,9 +159,11 @@ func TestRecorderSchemaChangeStartsNewFile(t *testing.T) {
 	}
 }
 
-// TestRecorderNamesFilter pins that only the configured metrics are recorded and
-// that a bare metric name covers every label combination.
-func TestRecorderNamesFilter(t *testing.T) {
+// TestRecorderRecordsEveryMetric pins that the writer no longer filters by name:
+// the old api.metrics_history_names knob made a typo look like "the dashboard has
+// no history", so every series a sample carries lands on disk. The read side still
+// filters (see TestStreamFiltersAndBlocks).
+func TestRecorderRecordsEveryMetric(t *testing.T) {
 	keep := common.NewGauge("test_hist_keep", "x")
 	keep.With1("one").Set(7)
 	keep.With1("two").Set(9)
@@ -144,7 +171,7 @@ func TestRecorderNamesFilter(t *testing.T) {
 	drop.With0().Set(100)
 
 	dir := t.TempDir()
-	rec := New(dir, time.Second, 64, []string{"test_hist_keep"})
+	rec := New(dir, time.Second, 64)
 	base := time.Unix(1795927744, 0)
 	for i := 0; i < bufferSamples; i++ {
 		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
@@ -160,9 +187,10 @@ func TestRecorderNamesFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	if strings.Contains(text, "test_hist_drop") {
-		t.Fatalf("filtered metric was recorded: %q", text)
+	if !strings.Contains(text, "test_hist_drop") {
+		t.Fatalf("every metric should be recorded: %q", text)
 	}
+	// 一个裸名字覆盖它的所有标签组合
 	if got := strings.Count(text, "test_hist_keep{"); got != 2 {
 		t.Fatalf("label combinations = %d, want 2: %q", got, text)
 	}
@@ -176,7 +204,7 @@ func TestStreamFiltersAndBlocks(t *testing.T) {
 	b.With0().Set(6)
 
 	dir := t.TempDir()
-	rec := New(dir, time.Second, 64, nil)
+	rec := New(dir, time.Second, 64)
 	base := time.Unix(1795927744, 0)
 	// Enough samples to flush the first file and then append a few more.
 	total := 2 * bufferSamples
@@ -216,7 +244,7 @@ func TestStreamFiltersAndBlocks(t *testing.T) {
 // TestRetentionDropsOldest pins the byte budget: the oldest files go first.
 func TestRetentionDropsOldest(t *testing.T) {
 	dir := t.TempDir()
-	rec := New(dir, time.Second, 1, nil) // 1 MiB budget
+	rec := New(dir, time.Second, 1) // 1 MiB budget
 	rec.maxBytes = 2500
 
 	for i := 0; i < 4; i++ {
@@ -255,7 +283,7 @@ func min(a, b int) int {
 func TestSamplesAppendToTheOpenFile(t *testing.T) {
 	common.NewGauge("test_hist_append").With0().Set(1)
 	dir := t.TempDir()
-	rec := New(dir, time.Second, 64, []string{"test_hist_append"})
+	rec := New(dir, time.Second, 64)
 	base := time.Unix(1795927744, 0)
 	total := 3 * bufferSamples
 	for i := 0; i < total; i++ {
@@ -287,7 +315,7 @@ func TestSamplesAppendToTheOpenFile(t *testing.T) {
 func TestStreamIncludesBufferedSamples(t *testing.T) {
 	common.NewGauge("test_hist_buf").With0().Set(7)
 	dir := t.TempDir()
-	rec := New(dir, time.Second, 64, []string{"test_hist_buf"})
+	rec := New(dir, time.Second, 64)
 	base := time.Unix(1795927744, 0)
 	// Fewer than bufferSamples: nothing is flushed to disk yet.
 	for i := 0; i < 3; i++ {
@@ -324,7 +352,7 @@ func TestStreamIncludesBufferedSamples(t *testing.T) {
 func TestBufferRemapKeepsValuesAligned(t *testing.T) {
 	first := common.NewGauge("test_hist_first")
 	dir := t.TempDir()
-	rec := New(dir, time.Second, 64, []string{"test_hist_first", "test_hist_second"})
+	rec := New(dir, time.Second, 64)
 	base := time.Unix(1795927744, 0)
 
 	first.With0().Set(11)
@@ -342,7 +370,9 @@ func TestBufferRemapKeepsValuesAligned(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := rec.Stream(&buf, base.Add(-time.Minute), nil); err != nil {
+	// 只读这两个指标: 现在记录的是全部指标, 不过滤的话每行会有几十列
+	only := map[string]struct{}{"test_hist_first": {}, "test_hist_second": {}}
+	if err := rec.Stream(&buf, base.Add(-time.Minute), only); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -374,7 +404,7 @@ func TestLastErrorSurfacesAndClears(t *testing.T) {
 	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	bad := New(filepath.Join(blocked, "mh"), time.Nanosecond, 64, nil)
+	bad := New(filepath.Join(blocked, "mh"), time.Nanosecond, 64)
 	for i := 0; i < 20 && bad.LastError() == nil; i++ {
 		bad.MaybeSampleNow(0)
 	}
@@ -382,7 +412,7 @@ func TestLastErrorSurfacesAndClears(t *testing.T) {
 		t.Fatal("unwritable directory should be reported")
 	}
 
-	good := New(t.TempDir(), time.Nanosecond, 64, nil)
+	good := New(t.TempDir(), time.Nanosecond, 64)
 	for i := 0; i < 20; i++ {
 		good.MaybeSampleNow(0)
 	}

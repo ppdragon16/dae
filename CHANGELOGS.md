@@ -122,6 +122,12 @@ Worth calling out:
 - `global.command_port` (text control server) and `global.metrics_port` -- both folded into `api`
 - `global.api_listen` / `global.api_token` / `global.api_ui_dir` -- moved into the `api` section; there is no compatibility fallback
 - `dial_mode` -- split into `dial_target_override`, `reroute_mode` and `sniff_verify_mode`
+- `api.metrics_history_names` -- the recorder always writes every series now. The filter's
+  failure mode was bad: one typo (or a metric renamed in a later release) left the history
+  empty, and the dashboard showed "no data" with nothing pointing at the config. Full
+  records cost about 1 KiB per sample (~2.9 MiB/day at the default 30s), which the existing
+  size budget already covers, and `?names=` on the read side still lets a page fetch a
+  subset
 
 ### Fixes
 

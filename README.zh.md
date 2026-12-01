@@ -195,7 +195,7 @@ api {
     metrics_history_dir: '/var/run/dae-metrics'  # 空 = 不记录
     metrics_history_step: 30s
     metrics_history_max_size_mb: 64              # 目录总预算, 超了删最旧
-    # metrics_history_names: 'dae_rss_kb,dae_active_connections'  # 空 = 全部
+    # 记录全部指标（读的时候仍可用 ?names= 只取子集）
 }
 ```
 

@@ -1370,7 +1370,7 @@ func TestMetricsHistoryEndpoint(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, strconv.FormatInt(old, 10)+".mh"), []byte(content), 0640); err != nil {
 		t.Fatal(err)
 	}
-	rec := metricshistory.New(dir, 30*time.Second, 64, nil)
+	rec := metricshistory.New(dir, 30*time.Second, 64)
 	hs := New(Config{Listen: "127.0.0.1:0", Token: "k", History: rec}, nil, nil, nil)
 
 	// A one-hour window drops the two-hour-old sample.
@@ -1737,7 +1737,7 @@ func (r *flushingRecorder) Flush() {
 // panel draw "no data yet" forever with no hint.
 func TestMetricsHistoryReportsUnusableRecorder(t *testing.T) {
 	// 非正步长 -> Enabled() false
-	disabled := metricshistory.New(t.TempDir(), 0, 64, nil)
+	disabled := metricshistory.New(t.TempDir(), 0, 64)
 	s := New(Config{Listen: "127.0.0.1:0", Token: "k", History: disabled}, nil, nil, nil)
 	rec := do(t, s, "GET", "/api/metrics/history?window=1h", "k", "")
 	if rec.Code != http.StatusServiceUnavailable {
@@ -1753,7 +1753,7 @@ func TestMetricsHistoryReportsUnusableRecorder(t *testing.T) {
 	// 所以多采几次让它真的去建文件; 至少得有一个序列, 否则 sampleLocked 直接返回。
 	common.InitMetrics()
 	common.Metrics.RssKb.With0().Set(1024)
-	rec2 := metricshistory.New(filepath.Join(blocked, "mh"), time.Nanosecond, 64, nil)
+	rec2 := metricshistory.New(filepath.Join(blocked, "mh"), time.Nanosecond, 64)
 	for i := 0; i < 20 && rec2.LastError() == nil; i++ {
 		rec2.MaybeSampleNow(0)
 	}

@@ -207,7 +207,7 @@ func startMetricsHistory(apiCfg config.Api) *metricshistory.Recorder {
 		return nil
 	}
 	rec := metricshistory.New(apiCfg.MetricsHistoryDir, apiCfg.MetricsHistoryStep,
-		apiCfg.MetricsHistoryMaxSizeMB, apiCfg.MetricsHistoryNames)
+		apiCfg.MetricsHistoryMaxSizeMB)
 	// The history sample must carry the same traffic totals a scrape would
 	// publish, otherwise the curve is flat between scrapes.
 	rec.SetBeforeSample(control.RefreshTrafficGauges)

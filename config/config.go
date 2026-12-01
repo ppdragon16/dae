@@ -184,7 +184,6 @@ type Api struct {
 	MetricsHistoryDir       string        `mapstructure:"metrics_history_dir" default:""`
 	MetricsHistoryStep      time.Duration `mapstructure:"metrics_history_step" default:"30s"`
 	MetricsHistoryMaxSizeMB int           `mapstructure:"metrics_history_max_size_mb" default:"64"`
-	MetricsHistoryNames     []string      `mapstructure:"metrics_history_names"`
 }
 
 type Config struct {

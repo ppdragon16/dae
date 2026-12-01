@@ -99,8 +99,7 @@ type Recorder struct {
 	dir          string
 	step         time.Duration
 	maxBytes     int64
-	names        map[string]struct{} // nil records every metric
-	beforeSample func()              // republishes scrape-time gauges
+	beforeSample func() // republishes scrape-time gauges
 
 	// dirCache holds the parsed, sorted file list keyed by the directory's
 	// mtime: creating or rotating a file bumps it, while the per-request
@@ -136,16 +135,8 @@ type sample struct {
 
 // New builds a recorder. Empty dir (or a non-positive step) disables it, which
 // is how the config expresses "no history".
-func New(dir string, step time.Duration, maxSizeMB int, names []string) *Recorder {
+func New(dir string, step time.Duration, maxSizeMB int) *Recorder {
 	r := &Recorder{dir: dir, step: step, maxBytes: int64(maxSizeMB) << 20}
-	if len(names) > 0 {
-		r.names = make(map[string]struct{}, len(names))
-		for _, n := range names {
-			if n = strings.TrimSpace(n); n != "" {
-				r.names[n] = struct{}{}
-			}
-		}
-	}
 	if r.maxBytes <= 0 {
 		r.maxBytes = 64 << 20
 	}
@@ -271,9 +262,6 @@ func (r *Recorder) sampleLocked(now time.Time) error {
 		r.beforeSample()
 	}
 	idents, values := common.Snapshot()
-	if r.names != nil {
-		idents, values = filterByName(idents, values, r.names)
-	}
 	if len(idents) == 0 {
 		return nil
 	}
@@ -871,27 +859,7 @@ func parseIntBytes(b []byte) (int64, error) {
 	return n, nil
 }
 
-func hasName(ident string, names map[string]struct{}) bool {
-	if i := strings.IndexByte(ident, '{'); i >= 0 {
-		ident = ident[:i]
-	}
-	_, ok := names[ident]
-	return ok
-}
-
 // --- helpers ---
-
-func filterByName(idents []string, values []int64, names map[string]struct{}) ([]string, []int64) {
-	outI := make([]string, 0, len(idents))
-	outV := make([]int64, 0, len(values))
-	for i, id := range idents {
-		if hasName(id, names) {
-			outI = append(outI, id)
-			outV = append(outV, values[i])
-		}
-	}
-	return outI, outV
-}
 
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
