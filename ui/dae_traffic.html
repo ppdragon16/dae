@@ -440,6 +440,9 @@
       rateBlocks = blocks;
       const per = HIST.groupedSeries(blocks, 'dae_traffic_bytes', 'outbound');
       const names = [...per.keys()].sort();
+      // 某个出站不再有流量后, 它的累计值就不再出现在采样里: 补尾零, 否则图例还挂着
+      // 最后一次看到的速率 (与连接页同一个问题)。
+      const times = HIST.series(blocks, 'dae_traffic_bytes', { sum: true }).map(p => p.t);
       const svg = document.getElementById('rate-chart');
       const legend = document.getElementById('rate-legend');
       const now = document.getElementById('rate-now');
@@ -460,7 +463,7 @@
 
       names.forEach((name, i) => {
         // rate() = (本点累计 - 上一点累计) / 实际间隔秒数, 负值钳 0 (重启回绕)
-        const points = HIST.rate(per.get(name));
+        const points = HIST.fillTail(HIST.rate(per.get(name)), times);
         const color = CHART.pieColor(i);
         const hidden = hiddenOut.has(name);
         const last = points.length ? points[points.length - 1].v : 0;

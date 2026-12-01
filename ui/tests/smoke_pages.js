@@ -15,7 +15,10 @@ function el(tag) {
     get parentElement() { return { clientWidth: this._width }; },
     set innerHTML(v) { if (v === '') this.children = []; this._html = v; if (v) this._html = v; },
     get innerHTML() { return this._html; },
-    querySelector(sel) { return this._q || (this._q = el(sel)); },
+    querySelector(sel) {
+      this._q = this._q || {};
+      return this._q[sel] = this._q[sel] || el(sel);
+    },
     querySelectorAll() { return []; },
     addEventListener(_, fn) { this._click = fn; },
     classList: {
@@ -101,6 +104,12 @@ eq('按 outbound 的线数', [...byOut.keys()].sort(), ['mix', 'us']);
 eq('us 首个速率值', Math.round(win.HIST.rate(byOut.get('us'))[0].v * 100) / 100, 6.67);
 eq('图例 2 条', gid['rate-legend'].children.length, 2);
 eq('当前值是速率格式', /\/s$/.test(gid['rate-now'].textContent), true);
+
+// 某个出站在最后的采样里消失 (不再有流量): 图例不能挂着最后一次的速率
+const tailText = historyText + '#schema 1\ndae_traffic_bytes{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}\n#samples\n1090 5600\n';
+mod.renderRateChart(win.HIST.blocks(tailText));
+const mixRow = gid['rate-legend'].children.find(c => (c._q['.name'] || {}).textContent === 'mix');
+eq('消失的出站速率归零', [gid['rate-legend'].children.length, mixRow._q['.val'].textContent], [2, '0 B/s']);
 
 // ---- "对数"开关: 布局是 render() 注入的, 开关必须在那之后才绑得上 ----
 gid['logToggle'] = el('input');

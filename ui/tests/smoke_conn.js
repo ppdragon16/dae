@@ -78,7 +78,7 @@ const apiJSON = async url => (String(url).includes('/api/connections') && !Strin
 const apiText = async () => historyText;
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
   'apiJSON','apiText','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-  inline + `return { render, ensureLayout, refreshTrend, renderTrend, load,
+  inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; } };`);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
@@ -160,6 +160,29 @@ setTimeout(async () => {
   eq('刷新数据后仍复用图例节点', byId['trend-legend'].children[1] === legendNode, true);
   legendNode._click();   // 第 2 项是 mix|evo: 点它 = 打开
   eq('刷新之后点击仍然生效', mod.hidden().sort(), ['__all__']);
+
+  // ---- 某组在最后的采样里消失 (连接归零) ----
+  // 换成一份最后一段没有 us|ddo 的历史: 图例不能还挂着 14, 而要归零
+  const tailText = [
+    '#schema 3',
+    'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+    'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp6"}',
+    'dae_active_connections{outbound="mix",subtag="evo",dialer="d2",network="tcp4"}',
+    '#samples', '1000 3 4 7', '1030 5 6 9', '1060 6 8 11',
+    '#schema 1',
+    'dae_active_connections{outbound="mix",subtag="evo",dialer="d2",network="tcp4"}',
+    '#samples', '1090 12',
+  ].join('\n');
+  mod.setBlocks(win.HIST.blocks(tailText));
+  mod.renderTrend();
+  const rows2 = byId['trend-legend'].children;
+  const valueOf = n => {
+    const row = rows2.find(c => c.querySelector('.name').textContent === n);
+    return row ? row.querySelector('.val').textContent : null;
+  };
+  eq('消失的组读数归零 (不是 14)', valueOf('us|ddo'), '0');
+  eq('仍在的组照常', valueOf('mix|evo'), '12');
+  eq('右上角仍是总数 (12 + 0)', byId['trend-now'].textContent, '12');
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

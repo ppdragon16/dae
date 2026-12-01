@@ -173,6 +173,18 @@
     return out;
   }
 
+  // 某条 series 在后面的采样里消失 = 该指标不再输出它 (连接数或流量归零、出口被
+  // 移除)。给它补 0 点, 否则线停在消失那一刻, 而图例/右上角的"当前值"还挂着最后
+  // 一次看到的值 (连接数归零后仍显示 43)。
+  // times 是该指标的完整时间轴 (通常是同一指标 sum 序列的 ts)。
+  function fillTail(points, times) {
+    if (!points.length || !times.length) return points;
+    const lastT = points[points.length - 1].t;
+    const out = points.slice();
+    for (const t of times) if (t > lastT) out.push({ t, v: 0 });
+    return out;
+  }
+
   // 每个 series 的窗口增量, 按分组键 (outbound|subtag) 汇总
   function groupDeltas(bl, name) {
     const perId = new Map();
@@ -1018,6 +1030,7 @@
   };
 
   global.HIST = {
+    fillTail,
     blocks, series, rate, delta, groupedSeries,
     groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey,
   };

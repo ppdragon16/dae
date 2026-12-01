@@ -458,6 +458,11 @@
       // all = 所有标签组合求和, 即当前连接总数
       const allPoints = HIST.series(blocks, 'dae_active_connections', { sum: true });
       const names = [...per.keys()].sort();
+      // 连接数归零后 exporter 就不再输出这条 series: 图上线停在消失那一刻, 但图例
+      // 和右上角读的是"最后一个点", 会一直挂着旧值 (us|btf 43 而实际已是 0)。
+      // 用 all 的时间轴给它们补尾零, 线和读数一起归零。
+      const times = allPoints.map(p => p.t);
+      const seriesOf = name => HIST.fillTail(per.get(name), times);
 
       if (!names.length && !allPoints.length) {
         svg.innerHTML = '';
@@ -488,7 +493,7 @@
 
       let visibleGroupTotal = 0;
       names.forEach((name, i) => {
-        const points = per.get(name);
+        const points = seriesOf(name);
         const color = CHART.pieColor(i);
         const hidden = hiddenGroup.has(name);
         if (!hidden) {
