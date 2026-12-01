@@ -139,7 +139,7 @@
 
     #main {
       width: 100%;
-      max-width: 1100px;
+      max-width: 1240px;   /* 比其它页宽: 左侧文件栏 + 编辑区并排 */
       display: flex;
       flex-direction: column;
       gap: 12px;
@@ -176,69 +176,56 @@
       border: 1px solid var(--divider-color);
     }
 
-    /* 状态条: 取代旧面板的浮动提示, 固定高度避免布局跳动 */
-    #statusBar {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      flex: 0 1 auto;
-      min-width: 0;
-      padding: 4px 9px;
-      border-radius: 8px;
-      font-size: 12.5px;
-      background: var(--info-bg);
-      color: var(--info-fg);
-    }
-    #statusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #statusBar.success { background: var(--ok-bg); color: var(--ok-fg); }
-    #statusBar.error   { background: var(--err-bg); color: var(--err-fg); }
-    #statusBar.warning { background: var(--warn-bg); color: var(--warn-fg); }
-    #statusBar .dot {
-      width: 7px; height: 7px; border-radius: 50%;
-      background: currentColor; flex: 0 0 auto;
-    }
-
-    #contentArea {
-      font-family: var(--font-mono);
-      width: 100%;
-      min-height: 320px;
-      height: calc(100vh - 300px);
-      padding: 14px;
-      border: 1px solid var(--divider-color);
-      border-radius: 10px;
-      font-size: 12.5px;
-      line-height: 1.55;
-      color: var(--text-color);
-      background: var(--editor-bg);
-      resize: vertical;
-      outline: none;
-      tab-size: 2;
-    }
-    #contentArea:focus { border-color: var(--primary-color); background: var(--card-bg); }
-
-    .editor-meta {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
+    /* ---- 布局: 桌面左侧文件栏 + 右侧编辑区; 窄屏文件栏折叠成下拉 ---- */
+    .conf-layout {
+      display: grid;
+      grid-template-columns: 240px minmax(0, 1fr);
       gap: 12px;
-      margin-bottom: 10px;
-      font-size: 12px;
-      color: var(--grey);
+      align-items: start;
     }
-    /* 右侧一整排: 文件名 / 统计 / 快捷键 / 状态 / 保存 */
-    .editor-controls {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      min-width: 0;
-      flex: 1;
-      justify-content: flex-end;
-    }
-    .editor-meta .warn { color: var(--orange); }
-    .hint { font-size: 11px; color: var(--muted); }
+    /* 只有一个入口文件时不需要文件栏: 单列, 编辑区占满宽度 */
+    .conf-layout.solo { grid-template-columns: minmax(0, 1fr); }
 
-    /* 文件列表: 每个文件一个可点击的条目 */
-    .file-list { display: flex; flex-direction: column; gap: 2px; }
+    /* 页面够宽时把文件栏加宽: 文件名不必被 "..." 截断, 编辑区宽度基本不变 */
+    @media (min-width: 1180px) {
+      .conf-layout { grid-template-columns: 300px minmax(0, 1fr); }
+    }
+    @media (min-width: 1440px) {
+      .conf-layout { grid-template-columns: 340px minmax(0, 1fr); }
+    }
+    .file-pane {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      position: sticky;
+      top: calc(var(--nav-h, 44px) + 8px);   /* 顶栏下面一点, 长文件滚动时文件栏跟随 */
+      max-height: calc(100vh - var(--nav-h, 44px) - 28px);
+    }
+    .pane-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .pane-title { font-size: 13px; font-weight: 700; }
+    .file-list { display: flex; flex-direction: column; gap: 2px; overflow: auto; min-height: 0; }
+    /* 子目录抬头: 目录名单独一行, 下面的文件缩进 (文件名不再带 config.d/ 前缀) */
+    .dir-head {
+      margin-top: 4px;
+      padding: 2px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.2px;
+    }
+    .file-item.in-dir { padding-left: 22px; }
+    .file-select {
+      display: none;
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--divider-color);
+      background: var(--card-bg);
+      color: var(--text-color);
+      font-size: 12.5px;
+    }
+
+    /* 文件项: 入口用蓝标签, include 用灰标签, 未启用用橙标签 */
     .file-item {
       display: flex;
       align-items: center;
@@ -275,64 +262,193 @@
     .file-item .tag.entry { background: var(--tag-entry-bg); color: var(--tag-entry-fg); }
     .file-item .tag.unused { background: var(--warn-bg); color: var(--warn-fg); }
     .file-item .meta { font-size: 11px; color: var(--muted); flex: 0 0 auto; }
+
+    /* ---- 编辑区标题: 标题 / 文件名 / 状态 / 统计 / 保存, 桌面一行 ---- */
+    .editor-pane { min-width: 0; }
+    /* 标题行吸顶: 滚到文件末尾改完配置, 保存按钮仍在手边 (桌面与手机同样) */
+    .editor-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      position: sticky;
+      top: var(--nav-h, 44px);
+      z-index: 3;
+      /* 卡片是 --card-bg, 吸住时用它盖住滚过去的内容; 左右各补回卡片内边距 */
+      background: var(--card-bg);
+      margin: 0 -16px;
+      padding: 6px 16px 8px;
+      border-radius: 10px 10px 0 0;
+    }
+    .editor-head .spacer { flex: 1 1 auto; }
     .editing-name {
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 12px;
       color: var(--primary-color);
-      margin-right: 8px;
-      /* 分片名可以很长: 让它缩, 别把工具栏顶出屏幕 */
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    #statsText { flex: 0 0 auto; }
+    #statsText { flex: 0 0 auto; font-size: 11.5px; color: var(--muted); }
+    .kbd-hint { flex: 0 0 auto; font-size: 11px; color: var(--muted); }
     kbd {
-            background: var(--chip-bg);
+      background: var(--chip-bg);
       border: 1px solid var(--divider-color);
       border-radius: 4px;
       padding: 1px 5px;
       font-size: 10.5px;
     }
 
-    /* 窄屏: 编辑器工具栏折行, 状态条独占一行, 编辑区按视口高度给足 */
+    /* 状态: 彩色点 + 短标签 (状态语义), 完整消息在 title 里; 失败另起一条 */
+    .status { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--grey); }
+    .status .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
+    .status.info { color: var(--primary-color); }
+    .status.success { color: var(--green); }
+    .status.error { color: var(--red); }
+    .status.warning { color: var(--orange); }
+    #statusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+    .err-line {
+      display: none;
+      margin-top: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: var(--err-bg);
+      color: var(--err-fg);
+      font-size: 11.5px;
+      white-space: pre-wrap;
+    }
+    .err-line.on { display: block; }
+
+    /* ---- 编辑器: 行号 + 当前行高亮 + 按内容自动高度 ---- */
+    .editor-wrap {
+      position: relative;
+      display: flex;
+      margin-top: 10px;
+      border: 1px solid var(--divider-color);
+      border-radius: 10px;
+      background: var(--editor-bg);
+      overflow: hidden;
+    }
+    .editor-wrap:focus-within { border-color: var(--primary-color); background: var(--card-bg); }
+    .gutter {
+      position: relative;
+      flex: 0 0 auto;
+      width: 3.2em;
+      padding: 12px 0;
+      overflow: hidden;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--muted);
+      text-align: right;
+      user-select: none;
+    }
+    .gutter .ln { position: absolute; right: 8px; left: 0; text-align: right; }
+    .gutter .ln.on { color: var(--primary-color); font-weight: 600; }
+    .editor-body { position: relative; flex: 1 1 auto; min-width: 0; }
+    .cur-line {
+      position: absolute;
+      left: 0; right: 0; top: 0; height: 0;
+      background: var(--row-hover);
+      pointer-events: none;
+      display: none;
+    }
+    .cur-line.on { display: block; }
+    #contentArea {
+      position: relative;
+      z-index: 1;
+      display: block;
+      width: 100%;
+      margin: 0;
+      padding: 12px;
+      border: 0;
+      outline: none;
+      resize: none;                    /* 高度由内容决定, 不再手动拖动 */
+      background: transparent;         /* 让下面的当前行高亮透出来 */
+      color: var(--text-color);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
+      overflow: hidden;
+      tab-size: 2;
+    }
+    /* 超过 500 行: 退回固定高度 + 内部滚动 (一次粘贴几万行不会把页面撑爆) */
+    #contentArea.long { height: 70vh; overflow: auto; }
+    /* 隐藏镜像: 与 textarea 同宽同字体, 用来量每个逻辑行的真实高度 (含折行) */
+    .mirror {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      visibility: hidden;
+      pointer-events: none;
+      padding: 12px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
+    }
+    .mirror .mline { white-space: pre-wrap; overflow-wrap: break-word; }
+
+    /* 窄屏 (文件栏折叠成下拉) */
+    @media (max-width: 860px) {
+      .conf-layout { grid-template-columns: minmax(0, 1fr); }
+      .file-pane { position: static; max-height: none; }
+      .file-list { display: none; }
+      .file-select { display: block; }
+    }
+    /* 手机: 标题行只留文件名 + 状态点, 其余折到第二行 */
     @media (max-width: 620px) {
       body { padding: 12px; }
       .card { padding: 13px; }
-      .editor-meta { flex-wrap: wrap; align-items: flex-start; }
-      .editor-controls { flex-wrap: wrap; justify-content: flex-start; width: 100%; }
-      #statusBar { flex: 1 1 100%; }
-      #contentArea { height: 60vh; min-height: 220px; }
+      .editor-head { gap: 6px 8px; margin: 0 -13px; padding: 5px 13px 7px; }
+      #statusText { display: none; }    /* 只留彩色点 */
+      .kbd-hint { display: none; }      /* Ctrl+S 是桌面快捷键 */
+      #contentArea { min-height: 220px; }
     }
   </style>
 </head>
 <body>
   <div id="main">
-    <!-- 文件列表: config.dae + include 进来的分片, 点击切换编辑目标 -->
-    <div class="card">
-      <div class="editor-meta" style="margin-bottom:8px">
-        <h2 data-i18n="conf.files">配置文件</h2>
-        <span class="hint" id="filesHint" data-i18n="common.loading">加载中…</span>
-      </div>
-      <div class="file-list" id="fileList"></div>
-    </div>
+    <div class="conf-layout" id="confLayout">
+      <!-- 左栏: 文件列表 (窄屏折叠成下拉) -->
+      <aside class="card file-pane" id="filePane">
+        <div class="pane-head">
+          <span class="pane-title" data-i18n="conf.files">配置文件</span>
+          <span class="hint" id="filesHint" data-i18n="common.loading">加载中…</span>
+        </div>
+        <div class="file-list" id="fileList"></div>
+        <select class="file-select" id="fileSelect" data-i18n-title="conf.files"></select>
+      </aside>
 
-    <!-- 编辑区 -->
-    <div class="card">
-      <div class="editor-meta">
-        <h2 data-i18n="conf.editor">编辑区域</h2>
-        <div class="editor-controls">
+      <!-- 右栏: 编辑区 -->
+      <section class="card editor-pane">
+        <div class="editor-head">
+          <span class="pane-title" data-i18n="conf.editor">编辑区域</span>
           <span id="editingName" class="editing-name"></span>
-          <span id="statsText"></span>
-          <span class="hint">
-            <kbd>Ctrl</kbd>+<kbd>S</kbd> <span data-i18n="common.save">保存</span>
+          <span class="status" id="statusBar" title="">
+            <span class="dot"></span>
+            <span id="statusText" data-i18n="conf.state.ready">就绪</span>
           </span>
-          <div id="statusBar"><span class="dot"></span><span id="statusText" data-i18n="common.ready">准备就绪</span></div>
+          <span class="spacer"></span>
+          <span id="statsText"></span>
+          <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>S</kbd> <span data-i18n="common.save">保存</span></span>
           <button id="saveBtn" class="save" data-i18n="common.save">保存</button>
         </div>
-      </div>
-      <textarea id="contentArea" spellcheck="false"
-        placeholder="在此输入或编辑 config.dae 内容..." data-i18n-placeholder="conf.placeholder"></textarea>
+        <div class="err-line" id="errLine"></div>
+        <div class="editor-wrap" id="editorWrap">
+          <div class="gutter" id="gutter" aria-hidden="true"></div>
+          <div class="editor-body" id="editorBody">
+            <div class="cur-line" id="curLine"></div>
+            <div class="mirror" id="mirror" aria-hidden="true"></div>
+            <textarea id="contentArea" spellcheck="false"
+              placeholder="在此输入或编辑 config.dae 内容..." data-i18n-placeholder="conf.placeholder"></textarea>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 
@@ -344,23 +460,52 @@
       const statusBar = document.getElementById('statusBar');
       const statusText = document.getElementById('statusText');
       const statsText = document.getElementById('statsText');
+      const confLayout = document.getElementById('confLayout');
+      const filePane = document.getElementById('filePane');
       const fileList = document.getElementById('fileList');
+      const fileSelect = document.getElementById('fileSelect');
       const filesHint = document.getElementById('filesHint');
       const editingName = document.getElementById('editingName');
+      const errLine = document.getElementById('errLine');
+      const gutter = document.getElementById('gutter');
+      const curLine = document.getElementById('curLine');
+      const editorBody = document.getElementById('editorBody');
+      const mirror = document.getElementById('mirror');
 
       let statusTimer = null;
       let files = [];        // [{name, kind, included, size}]
       let current = null;    // 当前编辑的文件名
 
+      // 超过这个行数就不自动长高 (退回固定高度 + 内部滚动)
+      const AUTO_HEIGHT_MAX_LINES = 500;
+
+      // ---- 状态: 彩色点 + 短标签, 完整消息放 title, 失败另起一条 ----
+      // 状态名用字面量 key (i18n 审计按字面量统计)
+      function stateLabel(type) {
+        if (type === 'info') return t('conf.state.busy');
+        if (type === 'success') return t('conf.state.saved');
+        if (type === 'error') return t('conf.state.failed');
+        if (type === 'warning') return t('conf.state.warn');
+        return t('conf.state.ready');
+      }
+
+      function setState(type, message) {
+        statusBar.className = 'status' + (type ? ' ' + type : '');
+        statusText.textContent = stateLabel(type);
+        // 悬停/长按能看到完整消息; 读屏也走这里
+        statusBar.title = message || '';
+        statusBar.setAttribute('aria-label', message || '');
+        errLine.textContent = type === 'error' ? (message || '') : '';
+        errLine.classList.toggle('on', type === 'error');
+      }
+
       function showStatus(message, type = 'info') {
-        statusText.textContent = message;
-        statusBar.className = '';
-        statusBar.classList.add(type);
+        setState(type, message);
         if (statusTimer) clearTimeout(statusTimer);
+        // 成功/进行中的提示 3 秒后回到"就绪"; 失败与警告留在原地, 直到下一次操作
         if (type === 'success' || type === 'info') {
           statusTimer = setTimeout(() => {
-            statusBar.className = '';
-            statusText.textContent = '准备就绪';
+            setState('', '');
           }, 3000);
         }
       }
@@ -375,25 +520,203 @@
 
       const fmtSize = n => CHART.fmtBytes(n);
 
-      // 文件列表: 入口 config.dae 用蓝标签, include 进来的分片用灰标签,
-      // 存在于 include 目录但没被 include 的用橙色"未启用"标签。
+      function tagOf(f) {
+        if (f.kind === 'entry') return { text: t('conf.tag.entry'), cls: 'entry' };
+        if (f.included) return { text: 'include', cls: '' };
+        return { text: t('conf.tag.unused'), cls: 'unused' };
+      }
+
+      // 文件按子目录分组: 目录名单独一行抬头, 里面的文件只显示文件名 (不显示
+      // config.d/xxx 这种长路径)。下拉里用 <optgroup> 表达同样的分组。
+      function fileGroups() {
+        const groups = new Map();   // '' = 入口配置所在目录
+        files.forEach(f => {
+          const slash = f.name.lastIndexOf('/');
+          const dir = slash >= 0 ? f.name.slice(0, slash) : '';
+          if (!groups.has(dir)) groups.set(dir, []);
+          groups.get(dir).push(f);
+        });
+        return [...groups.entries()].sort((a, b) => {
+          if (a[0] === '' || b[0] === '') return a[0] === '' ? -1 : 1;
+          return a[0].localeCompare(b[0]);
+        });
+      }
+      const baseName = name => name.slice(name.lastIndexOf('/') + 1);
+
+      function fileButton(f, indented) {
+        const tag = tagOf(f);
+        const btn = document.createElement('button');
+        btn.className = 'file-item' + (indented ? ' in-dir' : '') + (f.name === current ? ' active' : '');
+        // 文件名只显示 basename (目录已经在抬头里), 完整路径放 title
+        const name = document.createElement('span');
+        name.className = 'name';
+        name.title = f.name;
+        name.textContent = baseName(f.name);
+        const pill = document.createElement('span');
+        pill.className = 'tag ' + tag.cls;
+        pill.textContent = tag.text;
+        const meta = document.createElement('span');
+        meta.className = 'meta';
+        meta.textContent = fmtSize(f.size);
+        btn.title = `${f.name} · ${tag.text} · ${fmtSize(f.size)}`;
+        btn.appendChild(name);
+        btn.appendChild(pill);
+        btn.appendChild(meta);
+        btn.onclick = () => loadFile(f.name);
+        return btn;
+      }
+
+      function fileOption(f, parent) {
+        const tag = tagOf(f);
+        const opt = document.createElement('option');
+        opt.value = f.name;
+        opt.textContent = `${baseName(f.name)} · ${tag.text} · ${fmtSize(f.size)}`;
+        if (f.name === current) opt.selected = true;
+        (parent || fileSelect).appendChild(opt);
+        return opt;
+      }
+
+      // 文件列表: 桌面左栏 (按目录分组) + 窄屏下拉 (optgroup 分组)
       function renderFiles() {
         fileList.innerHTML = '';
-        files.forEach(f => {
-          const btn = document.createElement('button');
-          btn.className = 'file-item' + (f.name === current ? ' active' : '');
-          const tag = f.kind === 'entry' ? t('conf.tag.entry')
-            : (f.included ? 'include' : t('conf.tag.unused'));
-          const tagClass = f.kind === 'entry' ? 'entry' : (f.included ? '' : 'unused');
-          btn.innerHTML =
-            `<span class="name" title="${f.name}">${f.name}</span>` +
-            `<span class="tag ${tagClass}">${tag}</span>` +
-            `<span class="meta">${fmtSize(f.size)}</span>`;
-          btn.onclick = () => loadFile(f.name);
-          fileList.appendChild(btn);
+        fileSelect.innerHTML = '';
+        fileGroups().forEach(([dir, list]) => {
+          if (dir) {
+            const head = document.createElement('div');
+            head.className = 'dir-head';
+            head.textContent = dir + '/';
+            fileList.appendChild(head);
+          }
+          const group = dir ? document.createElement('optgroup') : null;
+          if (group) {
+            group.label = dir + '/';
+            fileSelect.appendChild(group);
+          }
+          list.forEach(f => {
+            fileList.appendChild(fileButton(f, !!dir));
+            fileOption(f, group);
+          });
         });
         const included = files.filter(f => f.included).length;
         filesHint.textContent = t('conf.filesSummary', {files: files.length, included: included});
+        // 只有一个入口文件时没有"选文件"这回事: 收起整栏, 编辑区占满
+        const solo = files.length === 1;
+        filePane.hidden = solo;
+        confLayout.classList.toggle('solo', solo);
+      }
+
+      // ---- 行号 / 当前行 / 自动高度 ----
+      //
+      // 行号与高亮都要"每个逻辑行在屏幕上占多高", 而 textarea 自己量不出来
+      // (一行折行后占两行高度)。所以用隐藏镜像渲染同样的文本, 每个逻辑行一个
+      // 块, 量出它的 top 与 height: 折行时这个块自然更高, 行号和高亮就对得上。
+      let lineHeights = [];   // [{top, height}]
+
+      function measureLines() {
+        const lines = contentArea.value.split('\n');
+        const frag = document.createDocumentFragment();
+        const els = [];
+        for (let i = 0; i < lines.length; i++) {
+          const div = document.createElement('div');
+          div.className = 'mline';
+          // 空行也要占一个行高: 用零宽字符撑开
+          div.textContent = lines[i] === '' ? '\u200b' : lines[i];
+          els.push(div);
+          frag.appendChild(div);
+        }
+        mirror.innerHTML = '';
+        mirror.appendChild(frag);
+
+        const base = editorBody.getBoundingClientRect().top;
+        lineHeights = els.map(el => {
+          const r = el.getBoundingClientRect();
+          return { top: r.top - base, height: r.height };
+        });
+      }
+
+      let lnNodes = [];
+      function renderGutter() {
+        const total = lineHeights.length;
+        const digits = String(total).length;
+        // 2ch 给左右留白, 位数变了宽度跟着变
+        gutter.style.width = (digits + 1.6) + 'ch';
+        while (lnNodes.length < total) {
+          const n = document.createElement('span');
+          n.className = 'ln';
+          lnNodes.push(n);
+          gutter.appendChild(n);
+        }
+        while (lnNodes.length > total) {
+          const n = lnNodes.pop();
+          if (n.parentNode) n.parentNode.removeChild(n);
+        }
+        for (let i = 0; i < total; i++) {
+          const n = lnNodes[i];
+          n.textContent = String(i + 1);
+          n.style.top = lineHeights[i].top + 'px';
+        }
+      }
+
+      function currentLineIndex() {
+        const before = contentArea.value.slice(0, contentArea.selectionStart);
+        return before.split('\n').length - 1;
+      }
+
+      function renderCurLine() {
+        const idx = currentLineIndex();
+        const info = lineHeights[idx];
+        if (!info) {
+          curLine.classList.remove('on');
+          return;
+        }
+        curLine.style.top = info.top + 'px';
+        curLine.style.height = Math.max(info.height, 1) + 'px';
+        curLine.classList.add('on');
+        for (let i = 0; i < lnNodes.length; i++) lnNodes[i].classList.toggle('on', i === idx);
+      }
+
+      function applyHeight() {
+        const lines = contentArea.value.split('\n').length;
+        const long = lines > AUTO_HEIGHT_MAX_LINES;
+        contentArea.classList.toggle('long', long);
+        if (long) {
+          // 固定高度模式: 内部滚动, 行号跟着滚
+          contentArea.style.height = '';
+        } else {
+          contentArea.style.height = 'auto';
+          contentArea.style.height = contentArea.scrollHeight + 'px';
+        }
+        return long;
+      }
+
+      // 重排: 先定高度 (影响折行宽度无关) → 量行 → 行号 → 当前行
+      function refreshEditor() {
+        const long = applyHeight();
+        measureLines();
+        renderGutter();
+        renderCurLine();
+        if (long) syncScroll();
+        else {
+          gutter.style.transform = '';
+          curLine.style.transform = '';
+        }
+      }
+
+      // 内部滚动时行号/高亮跟着文本走
+      function syncScroll() {
+        if (!contentArea.classList.contains('long')) return;
+        const off = -contentArea.scrollTop + 'px';
+        gutter.style.transform = `translateY(${off})`;
+        curLine.style.transform = `translateY(${off})`;
+      }
+
+      let refreshTimer = null;
+      function scheduleRefresh() {
+        if (refreshTimer) return;
+        refreshTimer = setTimeout(() => {
+          refreshTimer = null;
+          refreshEditor();
+        }, 60);
       }
 
       async function loadFiles() {
@@ -420,11 +743,14 @@
           editingName.textContent = name;
           renderFiles();
           updateStats();
+          refreshEditor();
           showStatus(t('conf.loaded', {name: name, chars: data.content.length, lines: data.content.split('\n').length}), 'success');
         } catch (err) {
           showStatus(t('conf.loadFileFailed', {name: name, msg: err.message}), 'error');
         }
       }
+
+      fileSelect.addEventListener('change', () => loadFile(fileSelect.value));
 
       saveBtn.addEventListener('click', async () => {
         if (!current) {
@@ -438,7 +764,7 @@
         }
         const original = saveBtn.textContent;
         saveBtn.disabled = true;
-        saveBtn.textContent = '保存中...';
+        saveBtn.textContent = t('conf.state.busy');
         showStatus(t('conf.saving', {name: current}), 'info');
         try {
           await api('/api/config/file?name=' + encodeURIComponent(current), {
@@ -455,7 +781,26 @@
         }
       });
 
-      contentArea.addEventListener('input', updateStats);
+      contentArea.addEventListener('input', () => {
+        updateStats();
+        scheduleRefresh();
+      });
+      contentArea.addEventListener('click', renderCurLine);
+      contentArea.addEventListener('keyup', renderCurLine);
+      contentArea.addEventListener('scroll', syncScroll);
+      // 键盘移动光标 (方向键/Home/End) 时 select/keyup 不一定都触发
+      document.addEventListener('selectionchange', () => {
+        if (document.activeElement === contentArea) renderCurLine();
+      });
+      // 窗口宽度变化 -> 折行变了, 重新量
+      let resizeTimer = null;
+      window.addEventListener('resize', () => {
+        if (resizeTimer) return;
+        resizeTimer = setTimeout(() => {
+          resizeTimer = null;
+          if (current) refreshEditor();
+        }, 150);
+      });
 
       document.addEventListener('keydown', (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 's') {

@@ -18,7 +18,7 @@ const required = {
   'dae_buffer.html':   [/\.table-wrap table\s*\{[^}]*min-width/],
   'dae_redir.html':    [/\.row\s*\{[^}]*flex-wrap/],
   'dae_static.html':   [/\.entry-head\s*\{[^}]*flex-wrap/],
-  'dae_conf.html':     [/\.editor-controls\s*\{[^}]*flex-wrap/],
+  'dae_conf.html':     [/\.conf-layout\s*\{[^}]*grid-template-columns/, /#statusText\s*\{[^}]*display:\s*none/],
   'dae_traffic.html':  [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/],
   'dae_dns.html':      [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 100%/],
 };
@@ -41,8 +41,22 @@ for (const page of pages) {
   if (depth !== 0) bad(`${page}: 媒体查询花括号不配平`);
   if (block.trim().length < 20) bad(`${page}: 窄屏块是空的`);
 
+  // 页面可能有多级断点 (例如 config 页 860px 折叠成下拉 + 620px 精简标题),
+  // 规则出现在哪个窄屏块里都算数
+  const narrowBlocks = [...style.matchAll(/@media \(max-width: \d+px\)\s*\{/g)].map(m => {
+    // 从该 @media 的左花括号起配平, 取出整块
+    let i = m.index + m[0].length, depth = 1, out = '';
+    while (i < style.length && depth > 0) {
+      const ch = style[i++];
+      if (ch === '{') depth++;
+      else if (ch === '}') { depth--; if (depth === 0) break; }
+      out += ch;
+    }
+    return out;
+  }).join('\n');
+
   for (const re of required[page] || []) {
-    if (!re.test(block)) bad(`${page}: 窄屏块缺少 ${re}`);
+    if (!re.test(block) && !re.test(narrowBlocks)) bad(`${page}: 窄屏块缺少 ${re}`);
   }
 }
 

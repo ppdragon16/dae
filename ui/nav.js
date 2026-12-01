@@ -137,7 +137,19 @@
     var rows = narrow || twoRows;
     var h = navEl.offsetHeight || (rows ? HEIGHT * 2 : HEIGHT);
     document.body.style.paddingTop = (h + 12) + 'px';
+    publishNavHeight(h);
     return rows;
+  }
+
+  // 顶栏高度对外可用: 页面的 sticky 元素要钉在它下面 (top: var(--nav-h))。
+  // 单行/两行模式切换时同步更新, 否则吸顶元素会压住导航或留一条缝。
+  function publishNavHeight(h) {
+    var root = document.documentElement;
+    if (!root || !root.style) return;
+    var value = (h || 0) + 'px';
+    if (typeof root.style.setProperty === 'function') root.style.setProperty('--nav-h', value);
+    else root.style['--nav-h'] = value;
+    if (document.body && document.body.style) document.body.style['--nav-h'] = value;
   }
 
   function injectStyle() {

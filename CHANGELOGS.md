@@ -96,6 +96,13 @@ Worth calling out:
   raw log, redirects, static DNS, dialers' `.dot`) scoped those rules to `#main` so the
   shared top bar looks identical everywhere
 - Every page shares one title icon
+- The config editor got the layout it needed on a phone: the file list is a sticky left
+  column on desktop and a single dropdown (with the entry/include/unused markers) below
+  860px, the status shrank to a coloured dot plus a short label (the full message lives in
+  the tooltip, and a failure also gets an inline line), the textarea grows to its content
+  up to 500 lines so only the page scrolls, and it has a line-number gutter plus a
+  highlighted current line (measured through a hidden mirror, so wrapped lines still
+  line up)
 
 ### Performance
 

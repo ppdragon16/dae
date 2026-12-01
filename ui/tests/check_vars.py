@@ -20,9 +20,14 @@ def blocks(s):
             light |= names
     return light, dark
 
-# nav.js 注入的样式也吃页面的 token
+# nav.js 注入的样式也吃页面的 token; 注释里提到的变量不算"用到"
 nav = open('nav.js').read()
+nav = re.sub(r'/\*[\s\S]*?\*/', '', nav)
+nav = re.sub(r'(^|[^:])//[^\n]*', r'\1', nav, flags=re.M)
 nav_used = set(re.findall(r'var\((--[a-z0-9-]+)\)', nav))
+
+# 由脚本在运行时写到 :root 的变量 (不是页面里静态定义的)
+RUNTIME_VARS = {'--nav-h'}
 
 problems = 0
 for p in sorted(glob.glob('*.html')):
@@ -35,7 +40,7 @@ for p in sorted(glob.glob('*.html')):
     if not light and not dark:
         continue
     # 结构性变量 (字体/圆角) 只在 :root 定义一次即可; 关键是"用了但两套都没定义"
-    missing = sorted(used - light - dark)
+    missing = sorted(used - light - dark - RUNTIME_VARS)
     # 颜色类 token 必须两套都有, 否则深色模式下掉色 (结构性变量只需定义一次)
     colorish = {t for t in used if t.startswith('--chart-') or t in ('--primary-color', '--green', '--red')}
     dark_missing = sorted(colorish - dark)

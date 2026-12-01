@@ -65,10 +65,13 @@ for (const [pathname, wantIndex] of [['/ui/', true], ['/ui/dae_conn.html', false
   const controls = nav.children.find(c => c.className === 'nav-controls');
   const hasStatus = controls.children.some(c => c.className === 'nav-status');
   const hasCmd = controls.children.some(c => c.className === 'nav-cmd');
+  // 顶栏高度对外暴露: 页面的 sticky 元素 (config 编辑区标题) 要用
+  const navH = env.document.documentElement.style['--nav-h'];
+  const navHOk = typeof navH === 'string' && /^\d+px$/.test(navH);
   // 顶栏共享: 状态与命令菜单每页都有 (wantIndex 仅用于 h1 的期望)
-  const ok = h1 && h1.tagName === 'h1' && h1._text && hasStatus && hasCmd;
+  const ok = h1 && h1.tagName === 'h1' && h1._text && hasStatus && hasCmd && navHOk;
   if (!ok) fail++;
-  console.log(`${ok ? 'ok  ' : 'FAIL'} ${pathname}: sr-only h1=${JSON.stringify(h1 && h1._text)} 状态指示=${hasStatus} 命令菜单=${hasCmd}`);
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${pathname}: sr-only h1=${JSON.stringify(h1 && h1._text)} 状态指示=${hasStatus} 命令菜单=${hasCmd} --nav-h=${navH}`);
 }
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);
