@@ -513,6 +513,13 @@ type ndjsonStream struct {
 func newNDJSONStream(w http.ResponseWriter) *ndjsonStream {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-cache")
+	// A reverse proxy (nginx and friends) buffers upstream responses by default,
+	// which turns a live stream into bursts: nothing for seconds, then a batch
+	// when a buffer fills. This header is the standard way to ask for no
+	// buffering on this response, and it works without touching the proxy's
+	// config -- which matters when the panel is reached through a host we do not
+	// manage.
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	f, _ := w.(http.Flusher)
 	enc := json.NewEncoder(w)

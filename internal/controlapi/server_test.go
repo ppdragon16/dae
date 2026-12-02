@@ -1486,6 +1486,10 @@ func TestLogRawStreamPushesAppends(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "ndjson") {
 		t.Fatalf("content type = %q", ct)
 	}
+	// A proxied deployment must not buffer the stream into bursts.
+	if got := resp.Header.Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want no", got)
+	}
 
 	dec := json.NewDecoder(resp.Body)
 	var first map[string]any
