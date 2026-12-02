@@ -205,6 +205,21 @@
 
     .empty-state { font-size: 12px; color: var(--muted); padding: 10px 0; }
 
+    /* 域名排行 */
+    table.rank { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; table-layout: fixed; }
+    table.rank th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11px; padding: 0 6px 6px; }
+    table.rank td { padding: 5px 6px; border-bottom: 1px solid var(--grid-line); }
+    table.rank tr:last-child td { border-bottom: none; }
+    table.rank th.num, table.rank td.num { text-align: right; white-space: nowrap; }
+    table.rank th.pct, table.rank td.pct { text-align: right; white-space: nowrap; color: var(--muted); }
+    table.rank td.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    table.rank td.rej { color: var(--red); }
+    table.rank .empty { color: var(--muted); text-align: center; }
+    /* 排行卡的窗口: 1h/6h/24h (接口只接受整小时) */
+    .seg { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 6px; overflow: hidden; }
+    .seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 11px; padding: 2px 8px; cursor: pointer; }
+    .seg button.on { background: var(--elevated-bg); color: var(--text-color); font-weight: 600; }
+
     /* 窄屏 (与顶栏同一阈值): 工具栏折行, 分栏改单列, 饼图缩小并让图例占满整行 */
     @media (max-width: 620px) {
       body { padding: 12px; }
@@ -324,6 +339,33 @@
       <div class="empty-state" id="lat-empty" hidden></div>
     </div>
 
+    <!-- 域名排行: 唯一不是来自 /api/metrics 的卡片, 数据源是 /api/dns
+         (daemon 里按可注册域合并、1 小时一档), 所以窗口只有整小时可选。 -->
+    <div class="card">
+      <div class="hd">
+        <span class="hd-left">
+          <span class="k" data-i18n="dns.topDomains">域名排行</span>
+          <span class="seg" id="top-range">
+            <button type="button" data-top-window="1h" class="on">1h</button>
+            <button type="button" data-top-window="6h">6h</button>
+            <button type="button" data-top-window="24h">24h</button>
+          </span>
+        </span>
+        <span class="now" id="top-now"></span>
+      </div>
+      <table class="rank">
+        <thead>
+          <tr>
+            <th class="name" data-i18n="dns.topDomain">域名</th>
+            <th class="num" data-i18n="dns.topQueries">查询</th>
+            <th class="pct" data-i18n="dns.topShare">占比</th>
+            <th class="num" data-i18n="dns.topBlocked">被拦</th>
+          </tr>
+        </thead>
+        <tbody id="top-body"></tbody>
+      </table>
+    </div>
+
   </div>
 
   <script>
@@ -337,6 +379,13 @@
       'dae_dns_upstream_latency_us',
       'dae_dns_cache_size',
     ].join(',');
+
+    // 域名排行的状态 (数据来自 /api/dns, 不是 /api/metrics)
+    const TOP_N = 20;
+    const TOP_WINDOWS = ['1h', '6h', '24h'];
+    let topWindow = '1h';
+    let topReport = null;
+    let topBusy = false;
 
     // 缓存结果 -> 颜色与文案。命中是好的(绿), 过期是"还能用但该刷新"(橙),
     // 未命中就是真的去问了(灰)。
@@ -743,6 +792,102 @@
       }
     }
 
+    // ---- 域名排行 (GET /api/dns) ----
+    // 窗口只有整小时可选: 接口按 1 小时一档聚合, 比 1 小时短会变成
+    // "这个小时到目前为止", 服务端直接拒绝, 所以这里也不提供 5m/15m。
+    function topRows() {
+      return (topReport && topReport.domains) || [];
+    }
+
+    function renderTop(report) {
+      topReport = report;
+      const body = document.getElementById('top-body');
+      body.innerHTML = '';
+      const rows = topRows();
+      let summary = report ? t('dns.topSummary', { n: CHART.fmtCount(report.tracked || 0) }) : '';
+      if (report && report.truncated) {
+        summary += ' · ' + t('dns.topTruncated', { n: CHART.fmtCount(report.max_domains || 0) });
+      }
+      if (report && report.dropped) {
+        // 队列满丢掉的观测: 数字偏低时能看出来
+        summary += ' · ' + t('dns.topDropped', { n: CHART.fmtCount(report.dropped) });
+      }
+      setText('top-now', summary);
+      if (!rows.length) {
+        body.innerHTML = '<tr><td class="empty" colspan="4">' + t('dns.topEmpty') + '</td></tr>';
+        return;
+      }
+      for (const d of rows) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = '<td class="name"></td><td class="num"></td><td class="pct"></td><td class="num rej"></td>';
+        const name = tr.querySelector('.name');
+        name.textContent = d.name;
+        name.title = d.name;
+        tr.querySelector('.num').textContent = CHART.fmtCount(d.queries);
+        tr.querySelector('.pct').textContent = CHART.fmtPct((d.share || 0) * 100);
+        const rej = tr.querySelector('.rej');
+        rej.textContent = d.rejected ? CHART.fmtCount(d.rejected) : '';
+        body.appendChild(tr);
+      }
+    }
+
+    // 文案在调用处翻译: 传变量 key 的话, 检查脚本扫不到字面量, 会报缺失
+    function renderTopMessage(text) {
+      const body = document.getElementById('top-body');
+      topReport = null;
+      body.innerHTML = '<tr><td class="empty" colspan="4">' + text + '</td></tr>';
+      setText('top-now', '');
+    }
+
+    function setTopWindow(win) {
+      topWindow = win;
+      try { localStorage.setItem('topWindow', win); } catch (_) {}
+      const box = document.getElementById('top-range');
+      if (box && box.children) {
+        for (const b of box.children) {
+          const w = b.getAttribute && b.getAttribute('data-top-window');
+          if (w) b.classList.toggle('on', w === win);
+        }
+      }
+      return refreshTop();
+    }
+
+    async function refreshTop() {
+      if (topBusy) return;
+      topBusy = true;
+      try {
+        const resp = await api('/api/dns?window=' + topWindow + '&top=' + TOP_N);
+        if (resp.status === 503) {
+          // 服务端没配置 api.dns_top_dir: 说清楚, 不然看起来像坏了
+          renderTopMessage(t('dns.topDisabled'));
+          return;
+        }
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        renderTop(await resp.json());
+      } catch (err) {
+        renderTopMessage(t('dns.topError', { msg: err.message }));
+      } finally {
+        topBusy = false;
+      }
+    }
+
+    function initTop() {
+      try { topWindow = localStorage.getItem('topWindow') || topWindow; } catch (_) {}
+      if (!TOP_WINDOWS.includes(topWindow)) topWindow = '1h';
+      const box = document.getElementById('top-range');
+      if (box && box.children) {
+        for (const b of box.children) {
+          const w = b.getAttribute && b.getAttribute('data-top-window');
+          if (w) b.classList.toggle('on', w === topWindow);
+        }
+        box.addEventListener('click', (ev) => {
+          const w = ev.target && ev.target.dataset && ev.target.dataset.topWindow;
+          if (w && w !== topWindow) setTopWindow(w);
+        });
+      }
+      refreshTop();
+    }
+
     async function pollLive() {
       try {
         renderLive(await apiText('/api/metrics?names=' + LIVE_NAMES));
@@ -787,12 +932,16 @@
       pollLive();
       setInterval(() => { if (!document.hidden) pollLive(); }, 10000);
       startHistory();
+      initTop();
+      // 排行变化慢, 一分钟一次就够
+      setInterval(() => { if (!document.hidden) refreshTop(); }, 60000);
       // 标签页在后台时上面两个定时器都是跳过的: 切回前台立刻补一次,
       // 否则最多要等 10s (数字) / 60s (图表) 才更新, 看起来像卡住了。
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) return;
         pollLive();
         refreshHistory();
+        refreshTop();
       });
     });
   </script>

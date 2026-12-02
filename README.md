@@ -260,7 +260,8 @@ cp -r ui /etc/dae/ui
 over 5m-24h (traffic on a logarithmic axis), and the traffic/DNS-cache
 distribution; the log pages can follow the file over a streamed connection; the
 connections and dialers pages plot per-group trends; the DNS page reports query
-rate, cache hit rate, rejects and upstream latency; the config, redirects and
+rate, cache hit rate, rejects, upstream share and latency, and ranks the top
+domains over the last hour, 6 or 24 hours; the config, redirects and
 static-DNS pages edit the config with format-preserving patching, and a dialer's
 priority is edited in place on the dialers page. See `ui/README.md` for the file
 list and the conventions, and `make check-ui` to run the audits (dictionary,
@@ -388,7 +389,8 @@ Answers "who is being looked up": queries counted per registrable domain
 (eTLD+1), so `a1.douyin.com` and `x9.douyin.com` share one row. Reverse lookups
 (`.in-addr.arpa` / `.ip6.arpa`) are not ranked; they are reported as `reverse`.
 Hourly slots, 24 hours kept, at most 500 domains (the least queried are folded
-into `evicted` and the report's `truncated` turns true).
+into `evicted` and the report's `truncated` turns true). The panel's "Top
+domains" card reads it.
 
 ```json
 {"window_seconds":3600,"bucket_seconds":3600,"slots":24,"max_domains":500,

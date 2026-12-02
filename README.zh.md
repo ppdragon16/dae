@@ -247,10 +247,11 @@ cp -r ui /etc/dae/ui
 
 `总览` 是实时数字 + 每个出口选中拨号器的延迟 + 5m–24h 的趋势（流量用对数纵轴）+
 流量/缓存分布；日志页可以跟随（服务端长连接推送新行）；连接与拨号器页有按组的趋势
-图；DNS 页给出查询速率、缓存命中率、拒绝与上游延迟；配置、映射、静态 DNS 页在改配置
-时用保格式的补丁写回，拨号器的优先级直接在拨号器页里改。文件清单与约定见
-`ui/README.md`；`make check-ui` 会跑一致性审计（词典、主题 token、CSS 变量、动态
-i18n）与行为测试，只需要 Node 与 Python 3，无依赖。
+图；DNS 页给出查询速率、缓存命中率、拒绝、上游份额与延迟，并列出近 1/6/24 小时的
+域名排行。配置、映射、静态 DNS 页在改配置时用保格式的补丁写回，拨号器的优先级直接
+在拨号器页里改。文件清单与约定见 `ui/README.md`；`make check-ui` 会跑一致性审计
+（词典、主题 token、CSS 变量、动态 i18n）与行为测试，只需要 Node 与 Python 3，无
+依赖。
 
 ### 认证
 
@@ -361,7 +362,14 @@ curl -H "Authorization: Bearer $TOKEN" \
 回答"谁在被查"：按**可注册域（eTLD+1）**统计，`a1.douyin.com` 和 `x9.douyin.com`
 合并成 `douyin.com` 一行。反向查询（`.in-addr.arpa` / `.ip6.arpa`）不参与排名，
 单独放在 `reverse` 里。1 小时一档、保留 24 档、最多 500 个域名（更少的会合并进
-`evicted`，此时 `truncated` 为 true）。
+`evicted`，此时 `truncated` 为 true）。面板上的「域名排行」卡片读的就是它。
+
+```json
+{"window_seconds":3600,"bucket_seconds":3600,"slots":24,"max_domains":500,
+ "since":1796020800,"until":1796024400,"tracked":123,"truncated":false,
+ "domains":[{"name":"douyin.com","queries":1520,"rejected":0,"share":0.61}],
+ "reverse":{"queries":321,"rejected":0},"evicted":{"queries":0,"rejected":0}}
+```
 
 - `window` 必须是整数小时，`1h`~`24h`（默认 `1h`）；比 1 小时短会变成"当前这个
   小时到目前为止"，所以直接拒绝

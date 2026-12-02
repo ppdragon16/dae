@@ -103,7 +103,8 @@ const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','PROM','apiText','api',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { renderLive, renderAll, refreshHistory, pollLive, startHistory, parseLive, renderLatency, initLogToggle,
-    shortUpstream, blocks: () => blocks };`);
+    renderTop, refreshTop, setTopWindow, initTop,
+    shortUpstream, blocks: () => blocks, top: () => ({ report: topReport, window: topWindow }) };`);
 let historyCalls = 0;
 let liveCalls = 0;
 const liveUrls = [];
@@ -113,8 +114,26 @@ const apiText = async url => {
   liveUrls.push(String(url));
   return metricsText;
 };
+// /api/dns 的桩: 可切换 200 / 503 / 500, 并记录请求过的 URL
+const topReport = {
+  window_seconds: 3600, bucket_seconds: 3600, slots: 24, max_domains: 500,
+  since: 1796020800, until: 1796024400, tracked: 42, truncated: false, dropped: 0,
+  domains: [
+    { name: 'douyin.com', queries: 1520, rejected: 12, share: 0.61 },
+    { name: 'example.com', queries: 900, rejected: 0, share: 0.36 },
+  ],
+  reverse: { queries: 3, rejected: 0 }, evicted: { queries: 0, rejected: 0 },
+};
+let topMode = 'ok';     // ok | disabled | broken
+const dnsUrls = [];
+const apiStub = async url => {
+  dnsUrls.push(String(url));
+  if (topMode === 'disabled') return { ok: false, status: 503, json: async () => ({ error: 'dns_top_unavailable' }) };
+  if (topMode === 'broken') return { ok: false, status: 500, json: async () => ({}) };
+  return { ok: true, status: 200, json: async () => topReport };
+};
 const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
-  apiText, async () => ({}), () => 0, () => {}, console, () => {}, () => {}, localStorage);
+  apiText, apiStub, () => 0, () => {}, console, () => {}, () => {}, localStorage);
 const t = (k, v) => win.I18N.t(k, v);
 
 // CHART.legend 用 innerHTML 建骨架再 querySelector 填字, 桩里字落在 querySelector 缓存上
@@ -303,6 +322,49 @@ const eq = (label, got, want) => {
   eq('空数据: 速率图清空', gid['rate-chart'].innerHTML, '');
   eq('空数据: 拦截率清空', gid['reject-ratio'].textContent, '');
   eq('空数据: 上游卡片清空', gid['upq-legend'].children[0].className, 'empty');
+
+  // ---- 域名排行 (GET /api/dns) ----
+  const topRowsOf = () => gid['top-body'].children.map(tr => ({
+    name: tr._q && tr._q['.name'] ? tr._q['.name'].textContent : null,
+    queries: tr._q && tr._q['.num'] ? tr._q['.num'].textContent : null,
+    share: tr._q && tr._q['.pct'] ? tr._q['.pct'].textContent : null,
+    rejected: tr._q && tr._q['.rej'] ? tr._q['.rej'].textContent : null,
+  }));
+
+  mod.renderTop(topReport);
+  eq('排行: 两行', topRowsOf().map(r => r.name), ['douyin.com', 'example.com']);
+  eq('排行: 查询数', topRowsOf().map(r => r.queries), ['1520', '900']);
+  eq('排行: 占比', topRowsOf().map(r => r.share), ['61%', '36%']);
+  eq('排行: 被拦 (0 不显示)', topRowsOf().map(r => r.rejected), ['12', '']);
+  eq('排行: 头部总数', gid['top-now'].textContent, '共 42 个域名');
+
+  // 截断与丢弃会写在头部
+  mod.renderTop({ ...topReport, truncated: true, dropped: 7 });
+  eq('排行: 截断与丢弃', gid['top-now'].textContent, '共 42 个域名 · 仅前 500 个 · 丢弃 7');
+
+  // 空窗口
+  mod.renderTop({ ...topReport, domains: [] });
+  eq('排行: 空状态', gid['top-body']._html.includes('还没有数据'), true);
+
+  // 正常请求
+  topMode = 'ok';
+  dnsUrls.length = 0;
+  await mod.refreshTop();
+  eq('排行: 请求 URL', dnsUrls, ['/api/dns?window=1h&top=20']);
+  eq('排行: 请求后有两行', topRowsOf().length, 2);
+
+  // 切窗口: 1h -> 6h
+  await mod.setTopWindow('6h');
+  eq('排行: 切窗口后的 URL', dnsUrls[dnsUrls.length - 1], '/api/dns?window=6h&top=20');
+  eq('排行: 记住窗口', localStorage.getItem('topWindow'), '6h');
+
+  // 未配置 / 失败
+  topMode = 'disabled';
+  await mod.refreshTop();
+  eq('排行: 未启用提示', gid['top-body']._html.includes('api.dns_top_dir'), true);
+  topMode = 'broken';
+  await mod.refreshTop();
+  eq('排行: 失败提示', gid['top-body']._html.includes('加载失败'), true);
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
