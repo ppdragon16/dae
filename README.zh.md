@@ -571,6 +571,13 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
 任意 qtype 的应答都会缓存，条目生命周期取应答区中最长的 TTL（A/AAAA、HTTPS/SVCB、TXT……），
 因此 `qtype=65` 的应答同样命中缓存。条目过期后仍会以陈旧应答返回，同时后台刷新（每个上游一条 flight）。
 
+### ECH（Encrypted Client Hello）
+
+启用 ECH 时 TLS ClientHello 只带一个"公开名"（public_name）作外层 SNI，真实 SNI 被加密、无法嗅探。
+dae 会从它转发的 HTTPS/SVCB 应答的 `ech` 参数中学习这些 public_name（这类应答一定先于客户端建连到达）；
+当 ClientHello 携带 ECH 扩展**且**外层 SNI 命中这些名字时，该连接被视为"域名未知"，按 IP 规则路由，
+而不是被外层伪装名误导。保留真实 SNI 的 GREASE ECH 仍可正常嗅探。
+
 ### `dns_cache_tag`（`-l` 标注）
 
 共享相同 `-l` 标签的节点使用共享的 DNS 缓存域。当多个节点位于同一 VPS 的同一地区时，它们可以安全地共享缓存的 DNS 结果，减少上游查询：

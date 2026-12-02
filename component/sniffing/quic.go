@@ -71,7 +71,12 @@ func (s *Sniffer) SniffQuic() (d string, err error) {
 	} else {
 		s.quicLocator.Reset(s.quicCryptos)
 	}
-	sni, err := extractSniFromTls(s.quicLocator)
+	sni, ech, err := extractSniFromTls(s.quicLocator)
+	if ech && err == nil && IsECHPublicName(sni) {
+		// The outer SNI is an ECH public name; the real destination is inside
+		// the encrypted inner ClientHello. No domain is known.
+		return "", ErrEncryptedClientHello
+	}
 	if err != nil {
 		// Determine whether more data might help.
 		if errors.Is(err, quicutils.ErrMissingCrypto) {

@@ -616,6 +616,16 @@ A response of any qtype is cached for the longest TTL among its answer records
 too. Once an entry passes its TTL it is still served as a stale answer while a
 background refresh runs, one flight per upstream.
 
+### ECH (Encrypted Client Hello)
+
+With ECH the TLS ClientHello carries only a decoy public name and the real SNI
+travels encrypted, so it cannot be sniffed. dae learns the public names from the
+`ech` parameter of the HTTPS/SVCB answers it forwards (they always arrive before
+the client connects); when a ClientHello carries the ECH extension **and** its
+outer SNI is one of those names, the connection is treated as having no domain
+and is routed by the IP rules instead of being misrouted under the decoy.
+GREASE ECH, which keeps the real SNI, still sniffs normally.
+
 ### `dns_cache_tag` (`-l` annotation)
 
 Dialers sharing the same `-l` tag use a shared DNS cache domain. This is useful when multiple dialers reside on the same VPS in the same region — they can safely share cached DNS results, reducing upstream queries:

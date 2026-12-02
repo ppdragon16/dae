@@ -1,0 +1,172 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ */
+
+package sniffing
+
+import (
+	"encoding/binary"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ECH (Encrypted Client Hello) hides the real SNI: the ClientHello carries a
+// decoy public name, and the inner ClientHello is HPKE-encrypted with a key the
+// sniffer does not have. The extension alone is not enough to tell a real ECH
+// from a GREASE extension - Chrome sends the latter with the real SNI - so the
+// discriminator is the outer name itself: a real ECH outer SNI is a public_name
+// advertised by the server's ech SvcParam, while GREASE keeps the real name.
+//
+// Those public names are learned from the HTTPS/SVCB answers the DNS pipeline
+// forwards (control calls RegisterECHConfigList), which always arrive before
+// the client can use them.
+const echPublicNameTTL = time.Hour
+
+type echRegistry struct {
+	mu    sync.Mutex
+	names map[string]time.Time
+}
+
+var echPublicNames = &echRegistry{names: make(map[string]time.Time)}
+
+// RegisterECHConfigList parses one ech SvcParam value (an ECHConfigList in wire
+// format, RFC 9460 section 7.5) and remembers every public_name it advertises.
+// It does not retain the input: the caller's buffer may be recycled.
+func RegisterECHConfigList(raw []byte) {
+	for _, name := range echConfigListPublicNames(raw) {
+		registerECHPublicName(name)
+	}
+}
+
+func registerECHPublicName(name string) {
+	name = normalizeECHName(name)
+	if name == "" {
+		return
+	}
+	now := time.Now()
+	echPublicNames.mu.Lock()
+	if len(echPublicNames.names) > 1024 {
+		for n, expiry := range echPublicNames.names {
+			if now.After(expiry) {
+				delete(echPublicNames.names, n)
+			}
+		}
+	}
+	echPublicNames.names[name] = now.Add(echPublicNameTTL)
+	echPublicNames.mu.Unlock()
+}
+
+// IsECHPublicName reports whether name was advertised as an ECH public_name.
+// Such an outer SNI is a decoy, not the real destination.
+func IsECHPublicName(name string) bool {
+	name = normalizeECHName(name)
+	if name == "" {
+		return false
+	}
+	now := time.Now()
+	echPublicNames.mu.Lock()
+	expiry, ok := echPublicNames.names[name]
+	if ok && now.After(expiry) {
+		delete(echPublicNames.names, name)
+		ok = false
+	}
+	echPublicNames.mu.Unlock()
+	return ok
+}
+
+// resetECHPublicNames drops all learned names. Test-only.
+func resetECHPublicNames() {
+	echPublicNames.mu.Lock()
+	echPublicNames.names = make(map[string]time.Time)
+	echPublicNames.mu.Unlock()
+}
+
+func normalizeECHName(name string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+}
+
+// echConfigListPublicNames returns the public_name of every ECHConfig in an
+// ECHConfigList. Malformed input yields no names.
+func echConfigListPublicNames(raw []byte) (names []string) {
+	if len(raw) < 2 {
+		return nil
+	}
+	listLen := int(binary.BigEndian.Uint16(raw[:2]))
+	buf := raw[2:]
+	if listLen < len(buf) {
+		buf = buf[:listLen]
+	}
+	for len(buf) >= 4 {
+		version := binary.BigEndian.Uint16(buf[:2])
+		contentsLen := int(binary.BigEndian.Uint16(buf[2:4]))
+		buf = buf[4:]
+		if contentsLen > len(buf) {
+			return names
+		}
+		contents := buf[:contentsLen]
+		buf = buf[contentsLen:]
+		// Only the version this implementation knows (0xfe0d) is parsed; future
+		// versions are skipped rather than guessed at.
+		if version != echConfigVersion {
+			continue
+		}
+		if name, ok := echConfigContentsPublicName(contents); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+const echConfigVersion uint16 = 0xfe0d
+
+// echConfigContentsPublicName walks one ECHConfigContents (RFC 9849) up to the
+// public_name field:
+//
+//	config_id(1) kem_id(2) public_key(2+n) cipher_suites(2+m)
+//	maximum_name_length(1) public_name(1+n) extensions(2+m)
+func echConfigContentsPublicName(c []byte) (string, bool) {
+	off := 0
+	skip := func(n int) bool {
+		if n < 0 || off+n > len(c) {
+			return false
+		}
+		off += n
+		return true
+	}
+	skip(1) // config_id
+	skip(2) // kem_id
+	if off+2 > len(c) {
+		return "", false
+	}
+	publicKeyLen := int(binary.BigEndian.Uint16(c[off:]))
+	off += 2
+	if !skip(publicKeyLen) {
+		return "", false
+	}
+	if off+2 > len(c) {
+		return "", false
+	}
+	cipherSuitesLen := int(binary.BigEndian.Uint16(c[off:]))
+	off += 2
+	if !skip(cipherSuitesLen) {
+		return "", false
+	}
+	if !skip(1) { // maximum_name_length
+		return "", false
+	}
+	if off+1 > len(c) {
+		return "", false
+	}
+	nameLen := int(c[off])
+	off++
+	if off+nameLen > len(c) {
+		return "", false
+	}
+	name := string(c[off : off+nameLen])
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}

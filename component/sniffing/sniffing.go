@@ -17,6 +17,10 @@ var (
 	ErrNotApplicable = fmt.Errorf("%w: not applicable", Error)
 	ErrNeedMore      = fmt.Errorf("%w: need more", Error)
 	ErrNotFound      = fmt.Errorf("%w: not found", Error)
+	// ErrEncryptedClientHello reports a real ECH ClientHello: the outer SNI is
+	// a public name and the real destination only exists inside the encrypted
+	// inner ClientHello, so no domain can be sniffed.
+	ErrEncryptedClientHello = fmt.Errorf("%w: encrypted client hello", Error)
 )
 
 func IsSniffingError(err error) bool {

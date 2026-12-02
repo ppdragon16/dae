@@ -25,6 +25,7 @@ import (
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/internal/dnstop"
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
@@ -676,6 +677,14 @@ Dial:
 			// Answered without forwarding (an AAAA reject). As before, that
 			// bypasses response routing and the lookup-cache update.
 			return nil
+		}
+		// Learn the ECH public names this answer advertises before the client
+		// can use them: the sniffer needs them to tell a real ECH ClientHello
+		// (outer SNI = public name) from GREASE ECH (outer SNI = real name).
+		if qtype := queryInfo.qtype; qtype == uint16(dnsmessage.TypeSVCB) || qtype == uint16(dnsmessage.TypeHTTPS) || qtype == uint16(dnsmessage.TypeANY) {
+			for _, list := range dnsECHConfigLists(dnsResp.respData) {
+				sniffing.RegisterECHConfigList(list)
+			}
 		}
 		upstream = winner
 		// ---- response phase ----

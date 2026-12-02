@@ -387,10 +387,11 @@ func isDnsResponseValid(resp []byte) bool {
 // rules such as ip(...) and the domain lookup cache should see them just like
 // A/AAAA records. A record without hints (the common case, including NODATA)
 // contributes no addresses.
-func dnsSVCBHints(rdata []byte, ips []netip.Addr) []netip.Addr {
+// walkSVCBParams calls fn for every SvcParam of an SVCB/HTTPS RDATA.
+func walkSVCBParams(rdata []byte, fn func(key uint16, value []byte)) {
 	// RDATA layout: SvcPriority(2) TargetName(wire format) SvcParams*.
 	if len(rdata) < 2 {
-		return ips
+		return
 	}
 	off := 2
 	for off < len(rdata) {
@@ -411,21 +412,54 @@ func dnsSVCBHints(rdata []byte, ips []netip.Addr) []netip.Addr {
 		vlen := int(binary.BigEndian.Uint16(rdata[off+2 : off+4]))
 		off += 4
 		if off+vlen > len(rdata) {
-			break
+			return
 		}
-		switch key {
-		case 4: // ipv4hint
-			for i := 0; i+4 <= vlen; i += 4 {
-				ips = append(ips, netip.AddrFrom4([4]byte(rdata[off+i:off+i+4])))
-			}
-		case 6: // ipv6hint
-			for i := 0; i+16 <= vlen; i += 16 {
-				ips = append(ips, netip.AddrFrom16([16]byte(rdata[off+i:off+i+16])).Unmap())
-			}
-		}
+		fn(key, rdata[off:off+vlen])
 		off += vlen
 	}
+}
+
+func dnsSVCBHints(rdata []byte, ips []netip.Addr) []netip.Addr {
+	walkSVCBParams(rdata, func(key uint16, value []byte) {
+		switch key {
+		case 4: // ipv4hint
+			for i := 0; i+4 <= len(value); i += 4 {
+				ips = append(ips, netip.AddrFrom4([4]byte(value[i:i+4])))
+			}
+		case 6: // ipv6hint
+			for i := 0; i+16 <= len(value); i += 16 {
+				ips = append(ips, netip.AddrFrom16([16]byte(value[i:i+16])).Unmap())
+			}
+		}
+	})
 	return ips
+}
+
+// dnsECHConfigLists returns the raw ECHConfigList of every ech SvcParam (key 5)
+// carried by the SVCB/HTTPS answers of a response. The returned slices point
+// into data; the caller must consume them before the buffer is recycled.
+func dnsECHConfigLists(data []byte) (lists [][]byte) {
+	it, ok := newDNSRRIterator(data)
+	if !ok {
+		return nil
+	}
+	for off, ok := it.Next(); ok; off, ok = it.Next() {
+		rtype := binary.BigEndian.Uint16(data[off : off+2])
+		if rtype != 64 && rtype != 65 { // SVCB, HTTPS
+			continue
+		}
+		rdataOff := int(off) + 10
+		rdLen := int(binary.BigEndian.Uint16(data[off+8 : off+10]))
+		if rdLen <= 0 || rdataOff+rdLen > len(data) {
+			continue
+		}
+		walkSVCBParams(data[rdataOff:rdataOff+rdLen], func(key uint16, value []byte) {
+			if key == 5 && len(value) > 0 { // ech
+				lists = append(lists, value)
+			}
+		})
+	}
+	return lists
 }
 
 func dnsAnswers(data []byte) (ips []netip.Addr, minTTL uint32) {

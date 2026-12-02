@@ -66,7 +66,7 @@ func TestSniffTlsServerNameExtensionTooShort(t *testing.T) {
 	// extension header. The buffer ends exactly at the block.
 	buf := []byte{0x00, 0x00, 0x00, 0x00, 0xff}
 	locator := quicutils.BuiltinBytesLocator(buf)
-	_, err := findSniExtension(locator, 0, len(buf))
+	_, _, err := findSniExtension(locator, 0, len(buf))
 	if err == nil {
 		t.Fatal("a server_name extension shorter than its SNI-list length field must be rejected")
 	}

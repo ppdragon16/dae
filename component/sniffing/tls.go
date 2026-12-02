@@ -18,6 +18,9 @@ const (
 	HandShakeType_Hello                  byte   = 1
 	TlsExtension_ServerName              uint16 = 0
 	TlsExtension_ServerNameType_HostName byte   = 0
+	// TlsExtension_EncryptedClientHello is the encrypted_client_hello extension
+	// (RFC 9849). Its payload is HPKE-encrypted; only its presence is useful.
+	TlsExtension_EncryptedClientHello uint16 = 0xfe0d
 
 	AssumedTlsClientHelloMaxLength = 4096
 )
@@ -53,22 +56,32 @@ func sniffTlsBuffer(b []byte) (d string, err error) {
 	if len(search) < length {
 		return "", ErrNeedMore
 	}
-	return extractSniFromTls(quicutils.BuiltinBytesLocator(search[:length]))
+	sni, ech, err := extractSniFromTls(quicutils.BuiltinBytesLocator(search[:length]))
+	if err != nil {
+		return "", err
+	}
+	if ech && IsECHPublicName(sni) {
+		// The outer SNI is an ECH public name: the real destination is inside
+		// the encrypted inner ClientHello. Report "domain unknown" so routing
+		// falls back to the IP rules instead of trusting the decoy name.
+		return "", ErrEncryptedClientHello
+	}
+	return sni, nil
 }
 
-func extractSniFromTls(search quicutils.Locator) (sni string, err error) {
+func extractSniFromTls(search quicutils.Locator) (sni string, ech bool, err error) {
 	boundary := 39
 	if search.Len() < boundary {
-		return "", ErrNotApplicable
+		return "", false, ErrNotApplicable
 	}
 	// Transport Layer Security (TLS) Extensions: Extension Definitions
 	// https://www.rfc-editor.org/rfc/rfc6066#page-5
 	b, err := search.Range(0, 6)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if b[0] != HandShakeType_Hello {
-		return "", ErrNotApplicable
+		return "", false, ErrNotApplicable
 	}
 
 	// Three bytes length (unused — we rely on the individual field parsing
@@ -76,47 +89,47 @@ func extractSniFromTls(search quicutils.Locator) (sni string, err error) {
 	// incorrectly rejected QUIC CRYPTO frames with trailing data).
 
 	if !bytes.Equal(b[4:], Version_Tls1_2) {
-		return "", ErrNotApplicable
+		return "", false, ErrNotApplicable
 	}
 
 	// Skip 32 bytes random.
 
 	sessionIdLength, err := search.At(boundary - 1)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	boundary += int(sessionIdLength) + 2 // +2 because the next field has 2B length
 	if search.Len() < boundary {
-		return "", ErrNotApplicable
+		return "", false, ErrNotApplicable
 	}
 
 	b, err = search.Range(boundary-2, boundary)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	cipherSuiteLength := int(binary.BigEndian.Uint16(b))
 	boundary += int(cipherSuiteLength) + 1 // +1 because the next field has 1B length
 	if search.Len() < boundary {
-		return "", ErrNotApplicable
+		return "", false, ErrNotApplicable
 	}
 
 	compressMethodsLength, err := search.At(boundary - 1)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	boundary += int(compressMethodsLength) + 2 // +2 because the next field has 2B length
 	if search.Len() < boundary {
-		return "", ErrNotApplicable
+		return "", false, ErrNotApplicable
 	}
 
 	b, err = search.Range(boundary-2, boundary)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	extensionsLength := int(binary.BigEndian.Uint16(b))
 	boundary += extensionsLength + 0 // +0 because our search ends
 	if search.Len() < boundary {
-		return "", ErrNotApplicable
+		return "", false, ErrNotApplicable
 	}
 	// Search SNI. Operate over the extensions region with absolute indices
 	// (base + length) instead of slicing the locator: the Locator interface's
@@ -127,25 +140,35 @@ func extractSniFromTls(search quicutils.Locator) (sni string, err error) {
 	return findSniExtension(search, base, extensionsLength)
 }
 
-func findSniExtension(search quicutils.Locator, base, length int) (d string, err error) {
+func findSniExtension(search quicutils.Locator, base, length int) (d string, ech bool, err error) {
 	i := 0
 	var b []byte
 	for {
 		if i+4 >= length {
-			return "", ErrNotFound
+			break
 		}
 		b, err = search.Range(base+i, base+i+4)
 		if err != nil {
-			return "", err
+			return "", ech, err
 		}
 		typ := binary.BigEndian.Uint16(b)
 		extLength := int(binary.BigEndian.Uint16(b[2:]))
 
 		iNextField := i + 4 + extLength
 		if iNextField > length {
-			return "", ErrNotApplicable
+			return "", ech, ErrNotApplicable
 		}
-		if typ == TlsExtension_ServerName {
+		switch typ {
+		case TlsExtension_EncryptedClientHello:
+			// Only presence matters: the payload is HPKE-encrypted. Whether it
+			// is a real ECH or a GREASE probe is decided from the outer SNI,
+			// which is why the scan cannot stop at the first extension.
+			ech = true
+		case TlsExtension_ServerName:
+			if d != "" {
+				// Keep the first SNI seen; a duplicate extension is invalid.
+				break
+			}
 			if extLength < 2 {
 				// A server_name extension shorter than its own SNI-list
 				// length field cannot carry a name. Reject before reading
@@ -153,39 +176,43 @@ func findSniExtension(search quicutils.Locator, base, length int) (d string, err
 				// buffer, the read would slice past it (BuiltinBytesLocator
 				// does raw slicing, so this is a panic, not an error).
 				// (Port of kdae 24487b43.)
-				return "", ErrNotApplicable
+				return "", ech, ErrNotApplicable
 			}
 			b, err = search.Range(base+i+4, base+i+6)
 			if err != nil {
-				return "", err
+				return "", ech, err
 			}
 			sniLen := int(binary.BigEndian.Uint16(b))
 			if extLength < sniLen+2 {
-				return "", ErrNotApplicable
+				return "", ech, ErrNotApplicable
 			}
 			// Search HostName type SNI.
 			for j, indicatorLen := i+6, 0; j+3 <= iNextField; j += indicatorLen {
 				b, err = search.Range(base+j, base+j+3)
 				if err != nil {
-					return "", err
+					return "", ech, err
 				}
 				indicatorLen = int(binary.BigEndian.Uint16(b[1:]))
 				if b[0] != TlsExtension_ServerNameType_HostName {
 					continue
 				}
 				if j+3+indicatorLen > iNextField {
-					return "", ErrNotApplicable
+					return "", ech, ErrNotApplicable
 				}
 				b, err = search.Range(base+j+3, base+j+3+indicatorLen)
 				if err != nil {
-					return "", err
+					return "", ech, err
 				}
 				// An SNI value may not include a trailing dot.
 				// https://tools.ietf.org/html/rfc6066#section-3
 				// But we accept it here.
-				return strings.TrimSuffix(string(b), "."), nil
+				d = strings.TrimSuffix(string(b), ".")
 			}
 		}
 		i = iNextField
 	}
+	if d == "" {
+		return "", ech, ErrNotFound
+	}
+	return d, ech, nil
 }

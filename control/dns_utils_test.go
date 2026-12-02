@@ -6,10 +6,12 @@
 package control
 
 import (
+	"bytes"
 	"net"
 	"net/netip"
 	"testing"
 
+	"github.com/daeuniverse/dae/component/sniffing"
 	dnsmessage "github.com/miekg/dns"
 )
 
@@ -114,5 +116,63 @@ func TestDnsAnswersStillReadsAAndAAAA(t *testing.T) {
 	}
 	if ttl != 30 {
 		t.Fatalf("minTTL = %d, want 30 (the AAA record)", ttl)
+	}
+}
+
+// buildECHConfigListBytes builds an ECHConfigList whose only ECHConfig carries
+// publicName as its public_name. The key material is filler.
+func buildECHConfigListBytes(publicName string) []byte {
+	contents := []byte{0x2a}                            // config_id
+	contents = append(contents, 0x00, 0x20)             // kem_id
+	contents = append(contents, 0x00, 0x04)             // public_key length
+	contents = append(contents, 0x01, 0x02, 0x03, 0x04) // public_key
+	contents = append(contents, 0x00, 0x04)             // cipher_suites length
+	contents = append(contents, 0x00, 0x01, 0x00, 0x01) // kdf_id, aead_id
+	contents = append(contents, 0x00)                   // maximum_name_length
+	contents = append(contents, byte(len(publicName)))
+	contents = append(contents, publicName...)
+	contents = append(contents, 0x00, 0x00) // extensions length
+
+	config := []byte{0xfe, 0x0d, byte(len(contents) >> 8), byte(len(contents))}
+	config = append(config, contents...)
+	list := []byte{byte(len(config) >> 8), byte(len(config))}
+	return append(list, config...)
+}
+
+// TestDnsECHConfigLists pins that the ech SvcParam of an HTTPS answer is
+// extracted and reaches the sniffer's public-name registry, which is what lets
+// the sniffer recognise a real ECH ClientHello later.
+func TestDnsECHConfigLists(t *testing.T) {
+	echRaw := buildECHConfigListBytes("public.example.net")
+	msg := &dnsmessage.Msg{}
+	msg.SetQuestion("www.example.com.", dnsmessage.TypeHTTPS)
+	msg.Response = true
+	msg.Answer = append(msg.Answer, &dnsmessage.HTTPS{SVCB: dnsmessage.SVCB{
+		Hdr:      dnsmessage.RR_Header{Name: "www.example.com.", Rrtype: dnsmessage.TypeHTTPS, Class: dnsmessage.ClassINET, Ttl: 300},
+		Priority: 1,
+		Target:   ".",
+		Value:    []dnsmessage.SVCBKeyValue{&dnsmessage.SVCBECHConfig{ECH: echRaw}},
+	}})
+	data, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+	lists := dnsECHConfigLists(data)
+	if len(lists) != 1 {
+		t.Fatalf("got %d ech lists, want 1", len(lists))
+	}
+	if !bytes.Equal(lists[0], echRaw) {
+		t.Fatalf("ech list mismatch: %x", lists[0])
+	}
+
+	sniffing.RegisterECHConfigList(lists[0])
+	if !sniffing.IsECHPublicName("public.example.net") {
+		t.Fatal("public_name did not reach the sniffer registry")
+	}
+
+	// Answers without SVCB/HTTPS records contribute nothing.
+	plain := raceTestAnswer(t, "www.example.com", netip.MustParseAddr("203.0.113.7"))
+	if lists := dnsECHConfigLists(plain); len(lists) != 0 {
+		t.Fatalf("plain A answer yielded %d ech lists", len(lists))
 	}
 }
