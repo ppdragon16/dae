@@ -867,20 +867,35 @@
       if (err) err.textContent = '';
       try {
         const persist = persistBox.checked;
-        const body = {
-          dialer: first.name,
-          subtag: first.subtag || '',
-          priority: inputPri.value.trim(),
-          persist: persist
-        };
-        if (persist) body.from = unit.set ? (unit.spec || '') : '';
-        const res = await apiJSON('/api/priorities/' + encodeURIComponent(outbound), {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
-        });
-        // 服务端已接受: 记下新的配置值, 供下一次 CAS 与按钮状态使用
         const next = inputPri.value.trim();
+        // 一个 unit 里的 dialer 共享同一条 filter 行: 配置那行只改一次
+        // (写回带 CAS 的 from, 改完文件里就是新值, 再来一次会 409), 但运行时
+        // 优先级是按 dialer 存的, 所以每个兄弟都要单独 PUT 一次。
+        const url = '/api/priorities/' + encodeURIComponent(outbound);
+        const failed = [];
+        let res = null;
+        for (let i = 0; i < unit.dialers.length; i++) {
+          const d = unit.dialers[i];
+          const body = {
+            dialer: d.name,
+            subtag: d.subtag || '',
+            priority: next,
+            persist: persist && i === 0
+          };
+          if (body.persist) body.from = unit.set ? (unit.spec || '') : '';
+          try {
+            const r = await apiJSON(url, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body)
+            });
+            if (i === 0) res = r;
+          } catch (e) {
+            if (i === 0) throw e;   // 写回失败: 文件没动, 整个保存算失败
+            failed.push(d.name + ': ' + e.message);
+          }
+        }
+        // 服务端已接受: 记下新的配置值, 供下一次 CAS 与按钮状态使用
         unit.set = next !== '';
         unit.spec = next;
         originalValue = next;
@@ -890,6 +905,10 @@
           alert(t('pri.savedPersisted', { file: p.file, n: p.dialers_on_line || unit.dialers.length }));
         } else {
           alert(t('pri.saved'));
+        }
+        if (failed.length) {
+          // 配置已写回, 只是个别 dialer 的运行时值没跟上: 如实报出来
+          alert(t('pri.partialRuntime', { names: failed.join('; ') }));
         }
         closePriEditor();
         load();   // 刷新小字 (配置值变了)

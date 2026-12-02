@@ -274,6 +274,7 @@
 
     // ---- 优先级页 ----
     'pri.saved': '✅ 已保存',
+    'pri.partialRuntime': '配置已写回，但这些 dialer 的运行时优先级没跟上: {names}',
     'pri.savedPersisted': '✅ 已保存，并写回配置文件 {file}（该行覆盖 {n} 个 dialer）',
     'pri.persist': '写回配置',
     'pri.specHint': '配置格式，如 0 或 0,2(,300ms)；留空保存 = 删除 priority 注解',
@@ -559,6 +560,7 @@
     'buffer.col.demoted': 'demoted',
 
     'pri.saved': '✅ Saved',
+    'pri.partialRuntime': 'Config was written back, but these dialers did not take the runtime priority: {names}',
     'pri.savedPersisted': '✅ Saved and written back to {file} (that line covers {n} dialers)',
     'pri.persist': 'write config',
     'pri.specHint': 'Config syntax, e.g. 0 or 0,2(,300ms); save empty to remove the annotation',

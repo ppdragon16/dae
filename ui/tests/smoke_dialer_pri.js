@@ -181,8 +181,13 @@ const flush = () => new Promise(r => setTimeout(r, 0));
   calls.length = 0;
   m.save.onclick();
   await flush();
-  eq('PUT 路径', calls[0].url, '/api/priorities/us');
-  eq('PUT body 带 from', calls[0].body, { dialer: 'b1', subtag: 'btf', priority: '2', persist: true, from: '1,2(,150ms)' });
+  const puts = calls.filter(c => c.method === 'PUT');
+  eq('同 unit 的每个 dialer 都 PUT 一次', puts.map(c => c.body.dialer), ['b1', 'b2']);
+  eq('PUT 路径', puts[0].url, '/api/priorities/us');
+  eq('只有第一个带写回和 from', [puts[0].body, puts[1].body], [
+    { dialer: 'b1', subtag: 'btf', priority: '2', persist: true, from: '1,2(,150ms)' },
+    { dialer: 'b2', subtag: 'btf2', priority: '2', persist: false },
+  ]);
   eq('成功后关闭弹窗', mod.modal(), null);
   eq('成功后 unit 记录新值', [u12.spec, u12.set], ['2', true]);
   eq('成功后有提示', alerts.length > 0, true);
