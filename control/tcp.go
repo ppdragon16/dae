@@ -289,6 +289,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		connEntry.detailPtr.Store(&connectionDetail{
 			Network:  prev.Network,
 			Src:      prev.Src,
+			Mac:      formatClientMac(routingResult.Mac),
 			Dst:      dialOption.DialTarget,
 			Outbound: dialOption.Outbound.Name,
 			Dialer:   dialOption.Dialer.Name,

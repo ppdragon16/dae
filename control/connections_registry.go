@@ -3,6 +3,7 @@
 package control
 
 import (
+	"net"
 	"net/netip"
 	"sort"
 	"strings"
@@ -35,9 +36,10 @@ type connectionEntry struct {
 // always published fully constructed (write-then-publish), so a snapshot that
 // reads it through the atomic pointer sees a consistent set.
 type connectionDetail struct {
-	Network  string `json:"network"` // "tcp" or "udp"
-	Src      string `json:"src"`     // client side (from the tproxy listener)
-	Dst      string `json:"dst"`     // dial target (domain if known, else ip:port)
+	Network  string `json:"network"`       // "tcp" or "udp"
+	Src      string `json:"src"`           // client side (from the tproxy listener)
+	Mac      string `json:"mac,omitempty"` // client NIC, from the routing result
+	Dst      string `json:"dst"`           // dial target (domain if known, else ip:port)
 	Outbound string `json:"outbound"`
 	Dialer   string `json:"dialer,omitempty"`
 	Domain   string `json:"domain,omitempty"` // sniffed, when routing used it
@@ -68,6 +70,7 @@ func (e *connectionEntry) setDomain(domain string) {
 	e.detailPtr.Store(&connectionDetail{
 		Network:  prev.Network,
 		Src:      prev.Src,
+		Mac:      prev.Mac,
 		Dst:      prev.Dst,
 		Outbound: prev.Outbound,
 		Dialer:   prev.Dialer,
@@ -177,6 +180,7 @@ func connectionEntries(entries []*connectionEntry) []controlapi.ConnectionEntry 
 			ID:       e.ID,
 			Network:  d.Network,
 			Src:      d.Src,
+			Mac:      d.Mac,
 			Dst:      d.Dst,
 			Outbound: d.Outbound,
 			Dialer:   d.Dialer,
@@ -270,4 +274,14 @@ func srcMatches(entrySrc, addr string) bool {
 	// Fall back to a prefix check so a malformed registry value still matches
 	// its own address rather than never matching at all.
 	return strings.HasPrefix(entrySrc, addr+":") || strings.HasPrefix(entrySrc, "["+addr+"]:")
+}
+
+// formatClientMac renders the routing result's source MAC for the connection
+// table. All-zero means the routing result never carried one (a locally
+// generated flow), which is not worth showing.
+func formatClientMac(mac [6]uint8) string {
+	if mac == [6]uint8{} {
+		return ""
+	}
+	return net.HardwareAddr(mac[:]).String()
 }

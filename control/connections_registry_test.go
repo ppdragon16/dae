@@ -326,3 +326,34 @@ func TestCloseConnectionsByIDs(t *testing.T) {
 		t.Fatal("an id outside the set was closed")
 	}
 }
+
+// TestConnectionEntryCarriesMac pins the client NIC on the API row: the panels
+// name a device by it when its address alone cannot (an IPv6 privacy address).
+func TestConnectionEntryCarriesMac(t *testing.T) {
+	if got := formatClientMac([6]uint8{}); got != "" {
+		t.Errorf("zero MAC = %q, want empty", got)
+	}
+	if got := formatClientMac([6]uint8{0xbc, 0x24, 0x11, 0xb9, 0xed, 0x4e}); got != "bc:24:11:b9:ed:4e" {
+		t.Errorf("MAC = %q", got)
+	}
+
+	entry := &connectionEntry{Start: 1}
+	entry.detailPtr.Store(&connectionDetail{
+		Network: "tcp", Src: "192.168.16.180:1", Dst: "x:443", Mac: "c0:1c:6a:79:06:11",
+	})
+	entry.ID = registerConnection(entry)
+	defer unregisterConnection(entry.ID)
+
+	var found bool
+	for _, e := range connectionEntries(connectionsSnapshot()) {
+		if e.ID == entry.ID {
+			found = true
+			if e.Mac != "c0:1c:6a:79:06:11" {
+				t.Errorf("row MAC = %q", e.Mac)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("entry missing from the snapshot")
+	}
+}

@@ -178,6 +178,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	ue.connEntry.detailPtr.Store(&connectionDetail{
 		Network:  "udp",
 		Src:      ueKey.Src.String(),
+		Mac:      formatClientMac(routingResult.Mac),
 		Dst:      dialOption.DialTarget,
 		Outbound: dialOption.Outbound.Name,
 		Dialer:   dialOption.Dialer.Name,

@@ -181,6 +181,19 @@ type Api struct {
 	// MaxSizeMB in total. Names limits which metrics are recorded (a name
 	// covers every label combination of that metric); empty records all of
 	// them. Dir empty disables the collector.
+	// ClientsFile names the dashboard's client labels: one "IP-or-MAC name"
+	// per line, '#' for comments. It is a fallback for addresses the host
+	// cannot identify itself -- a WireGuard peer on 10.0.0.3 has no DHCP lease
+	// and a zero MAC, but the operator knows what to call it. Empty disables it.
+	ClientsFile string `mapstructure:"clients_file" default:""`
+	// ClientsLeases is the dnsmasq lease file the labels are read from. Empty
+	// probes the usual locations: /tmp/dhcp.leases (OpenWrt), then
+	// /var/lib/misc/dnsmasq.leases and friends.
+	ClientsLeases string `mapstructure:"clients_leases" default:""`
+	// ClientsHosts is the fixed name/mac/ip file: OpenWrt's UCI
+	// /etc/config/dhcp (the default) or an ethers-style file.
+	ClientsHosts string `mapstructure:"clients_hosts" default:""`
+
 	MetricsHistoryDir       string        `mapstructure:"metrics_history_dir" default:""`
 	MetricsHistoryStep      time.Duration `mapstructure:"metrics_history_step" default:"30s"`
 	MetricsHistoryMaxSizeMB int           `mapstructure:"metrics_history_max_size_mb" default:"64"`

@@ -72,9 +72,13 @@ type RedirectEntry struct {
 // ConnectionEntry is one live proxied flow as seen by the control API: a TCP
 // relay or a UDP endpoint (Network says which).
 type ConnectionEntry struct {
-	ID       uint64 `json:"id"`
-	Network  string `json:"network"` // "tcp" or "udp"
-	Src      string `json:"src"`
+	ID      uint64 `json:"id"`
+	Network string `json:"network"` // "tcp" or "udp"
+	Src     string `json:"src"`
+	// Mac is the client's NIC as the datapath saw it. It is what the panels use
+	// to name a device when the address alone says nothing (an IPv6 privacy
+	// address has no lease), and it is the same value the log line carries.
+	Mac      string `json:"mac,omitempty"`
 	Dst      string `json:"dst"`
 	Outbound string `json:"outbound"`
 	Dialer   string `json:"dialer,omitempty"`
@@ -290,14 +294,30 @@ type Config struct {
 	// LogStreamInterval is the tick of the streaming log tail (default 1s).
 	// Tests shorten it; the daemon leaves it zero.
 	LogStreamInterval time.Duration
+	// ClientsFile is an optional "IP-or-MAC name" file for the dashboard's
+	// client labels: names the host itself cannot resolve (a WireGuard peer on
+	// 10.0.0.3 has no lease and a zero MAC, but the operator knows its name).
+	ClientsFile string
+	// ClientsLeases overrides the dnsmasq lease file the labels are read from.
+	// Empty probes the common locations (/tmp/dhcp.leases on OpenWrt,
+	// /var/lib/misc/dnsmasq.leases on the distributions).
+	ClientsLeases string
+	// ClientsHosts overrides the fixed name/mac/ip file (UCI "config host"
+	// blocks or ethers-style lines). Empty uses /etc/config/dhcp.
+	ClientsHosts string
+	// Clients overrides the address -> name resolver. Tests inject a table; the
+	// daemon leaves it nil and the resolver reads the host's lease/neighbour
+	// tables.
+	Clients func() map[string]ClientName
 }
 
 // Server is the control API HTTP server.
 type Server struct {
-	cfg   Config
-	plane Plane
-	ops   Ops
-	files Files
+	cfg     Config
+	plane   Plane
+	ops     Ops
+	files   Files
+	clients *clientsResolver // address -> name for the panels
 
 	// endpoints is the static "METHOD /path" listing served by /api/status.
 	// The route table never changes after construction, so it is built once
@@ -317,6 +337,9 @@ func New(cfg Config, plane Plane, ops Ops, files Files) *Server {
 		cfg.Listen = "127.0.0.1:0"
 	}
 	s := &Server{cfg: cfg, plane: plane, ops: ops, files: files}
+	if cfg.Clients == nil {
+		s.clients = newClientsResolver(cfg.ClientsLeases, cfg.ClientsHosts, cfg.ClientsFile)
+	}
 	s.endpoints = s.apiEndpoints()
 	return s
 }

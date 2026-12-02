@@ -69,6 +69,9 @@ func (s *Server) apiRoutes() []route {
 		{"GET", "/api/metrics", nil, s.handleMetrics},
 		// Metrics history: the internal time series, not Prometheus format.
 		{"GET", "/api/metrics/history", nil, s.handleMetricsHistory},
+		// Address -> client name for the log/connection panels: needs the
+		// host's lease and neighbour tables, not the plane, so guardFiles.
+		{"GET", "/api/clients", s.guardFiles, s.handlerClients},
 		{"GET", "/api/connections", s.guardPlane, s.handleConnections},
 		{"DELETE", "/api/connections", s.guardPlane, s.handleConnectionsDelete},
 		{"DELETE", "/api/connections/{id}", s.guardPlane, s.handleConnectionClose},

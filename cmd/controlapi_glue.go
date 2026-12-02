@@ -91,11 +91,14 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	// /api/metrics renders natively inside the API (common.MetricsHandler), so
 	// the dashboard and Prometheus need no separate metrics listener.
 	srv := controlapi.New(controlapi.Config{
-		Listen:    apiCfg.Listen,
-		Token:     apiCfg.Token,
-		UIDir:     apiCfg.UIDir,
-		History:   history,
-		StartedAt: processStartedAt,
+		Listen:        apiCfg.Listen,
+		Token:         apiCfg.Token,
+		UIDir:         apiCfg.UIDir,
+		History:       history,
+		StartedAt:     processStartedAt,
+		ClientsFile:   apiCfg.ClientsFile,
+		ClientsLeases: apiCfg.ClientsLeases,
+		ClientsHosts:  apiCfg.ClientsHosts,
 	}, c, ops, files)
 	addr, err := srv.Start()
 	if err != nil {
