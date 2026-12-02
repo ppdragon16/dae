@@ -10,7 +10,11 @@ function el(tag) {
     focus() { this._focused = true; }, setSelectionRange() {}, select() {},
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
     removeAttribute(k) { delete this.attrs[k]; }, focus() {},
-    appendChild(c) { this.children.push(c); return c; },
+    appendChild(c) { c._parent = this; this.children.push(c); return c; },
+    remove() {
+      this._removed = true;
+      if (this._parent) this._parent.children = this._parent.children.filter(x => x !== this);
+    },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
     get parentElement() { return { clientWidth: this._width }; },
     set innerHTML(v) { if (v === '') { this.children = []; } this._html = v; },
@@ -76,13 +80,18 @@ const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
 const apiJSON = async url => (String(url).includes('/api/connections') && !String(url).includes('DELETE')
   ? { connections: [] } : { closed: 0 });
 const apiText = async () => historyText;
+let clientStub =() => '';
+let clientsLoaded = 0;
+let popups = [];
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
-  'apiJSON','apiText','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
+  'apiJSON','apiText','clientLabel','loadClients','clientPopup','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; } };`);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
-  apiJSON, apiText, () => 0, () => {}, console, () => {}, () => {}, localStorage);
+  apiJSON, apiText, (h) => clientStub(h), () => { clientsLoaded++; return Promise.resolve({}); },
+  (el, cell, mac) => { popups.push([cell, mac]); },
+  () => 0, () => {}, console, () => {}, () => {}, localStorage);
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -184,6 +193,38 @@ setTimeout(async () => {
   eq('仍在的组照常', valueOf('mix|evo'), '12');
   eq('右上角仍是总数 (12 + 0)', byId['trend-now'].textContent, '12');
 
-  console.log(fail ? 'FAIL' : 'ok   全部通过');
+  // src 列: 有名字就显示名字, title 仍是完整地址
+clientStub = (h) => (String(h).includes('2408:') ? 'Pixel-9-Pro-XL' : '');
+mod.setConns([{ id: 1, src: '[2408::1]:5000', dst: '1.1.1.1:443', network: 'tcp6', outbound: 'p', dialer: 'd', up: 0, down: 0, start_unix_ms: 0 }]);
+mod.render();
+{
+  const rows = mod.els().tbody.children.map(tr => tr.children.map(td => td.textContent));
+  const titled = mod.els().tbody.children[0].children.map(td => td.title);
+  eq('src 显示设备名', rows[0][1], 'Pixel-9-Pro-XL');
+  eq('src 的 title 仍是地址', titled[1], '[2408::1]:5000');
+}
+clientStub = () => '';
+mod.setConns([{ id: 2, src: '[2408::2]:5000', dst: '1.1.1.1:443', network: 'tcp6', outbound: 'p', dialer: 'd', up: 0, down: 0, start_unix_ms: 0 }]);
+mod.render();
+eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].textContent, '2408::2:5000');
+
+// 点 src 用共用 popup, 并把行里的 mac 传进去
+{
+  mod.setConns([{ id: 3, src: '[2408::9]:5000', dst: '1.1.1.1:443', network: 'tcp6', outbound: 'p', dialer: 'd', up: 0, down: 0, start_unix_ms: 0, mac: 'c0:1c:6a:79:06:11' }]);
+  mod.render();
+  popups = [];
+  const cell = mod.els().tbody.children[0].children[1];
+  cell._click({ stopPropagation() {} });
+  eq('点 src 弹 popup', popups, [['[2408::9]:5000', 'c0:1c:6a:79:06:11']]);
+}
+
+// 名字表必须在拉连接之前加载 (否则 clientLabel 永远为空, src 只显示地址)
+{
+  const before = clientsLoaded;
+  await mod.load();
+  eq('load() 会加载名字表', clientsLoaded > before, true);
+}
+
+console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 }, 20);

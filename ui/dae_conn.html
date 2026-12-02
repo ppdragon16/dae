@@ -204,6 +204,7 @@
       box-shadow: inset 0 -1px 0 var(--divider-color);
     }
     td.num { text-align: right; }
+    .alias-toggle { cursor: pointer; }
     /* 固定列宽下, 超长内容截断成省略号而不是撑开列 */
     td { overflow: hidden; text-overflow: ellipsis; }
     td.out { color: var(--primary-color); font-weight: 600; }
@@ -375,6 +376,14 @@
         tr.appendChild(td);
         cells.push(td);
       }
+      // 手机上没有 hover: 点 src 弹和设备名同一个 popup (api.js 里的共用实现)
+      const srcCell = cells[1];
+      srcCell.classList.add('alias-toggle');
+      srcCell.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!srcCell._conn) return;
+        clientPopup(srcCell, srcCell._conn.src, srcCell._conn.mac || '');
+      });
       return { tr: tr, cells: cells };
     }
 
@@ -383,7 +392,10 @@
       const sa = splitAddr(c.src);
       const da = splitAddr(c.dst);
       net.textContent = c.network || '';
-      src.textContent = sa.host + ':' + sa.port;
+      // 源地址优先显示设备名 (没有就用行里的 MAC, 再没有才是地址), 全地址进 title;
+      // 手机点一下弹 popup 看 IP/MAC (api.js 的 clientPopup)
+      src._conn = c;
+      src.textContent = clientLabel(c.src, c.mac) || (sa.host + ':' + sa.port);
       src.title = c.src;
       dst.textContent = (c.domain || da.host) + (da.port ? ':' + da.port : '');
       dst.title = c.dst;
@@ -561,6 +573,9 @@
 
     async function load() {
       try {
+        // 客户端名字表 (名字/MAC): 一次取回后缓存, 5 分钟内不重复请求。
+        // 不加载的话 clientLabel() 永远是空, src 就只能显示地址。
+        await loadClients().catch(() => {});
         const data = await apiJSON('/api/connections');
         allConnections = data.connections || [];
         render();
