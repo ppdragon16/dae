@@ -1872,3 +1872,39 @@ func TestLogEventsStreamFilters(t *testing.T) {
 		t.Fatalf("diagnostic line leaked: %q", got[0])
 	}
 }
+
+// TestLogEventsBlockedAboveInfo pins the precondition: the parsed log panel shows
+// the info-level connection records, so above info the endpoint answers with an
+// explanation instead of a stream of warnings and errors nobody can parse.
+func TestLogEventsBlockedAboveInfo(t *testing.T) {
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl("/tmp/c", "/tmp/l", nil))
+	s.cfg.LogLevel = "warn"
+	rec := do(t, s, "GET", "/api/log/events?q=%3C-%3E", "k", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("warn: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "log_level_too_high") {
+		t.Fatalf("body = %s", rec.Body.String())
+	}
+	// The stream variant goes through the same gate.
+	rec = do(t, s, "GET", "/api/log/events?q=%3C-%3E&stream=1", "k", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stream at warn: %d", rec.Code)
+	}
+
+	for _, level := range []string{"info", "debug", "trace", ""} {
+		s.cfg.LogLevel = level
+		blocked, msg := s.logEventsBlocked()
+		if blocked {
+			t.Fatalf("level %q blocked: %s", level, msg)
+		}
+	}
+	for _, level := range []string{"error", "fatal", "panic", "not-a-level"} {
+		s.cfg.LogLevel = level
+		blocked, _ := s.logEventsBlocked()
+		want := level != "not-a-level" // an unparsable level is left alone
+		if blocked != want {
+			t.Fatalf("level %q blocked = %v, want %v", level, blocked, want)
+		}
+	}
+}

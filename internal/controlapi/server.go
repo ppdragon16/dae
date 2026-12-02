@@ -309,6 +309,11 @@ type Config struct {
 	// ClientsHosts overrides the fixed name/mac/ip file (UCI "config host"
 	// blocks or ethers-style lines). Empty uses /etc/config/dhcp.
 	ClientsHosts string
+	// LogLevel is the daemon's configured global.log_level. The parsed log
+	// panel reads the info-level connection records, so above info there is
+	// nothing to show: /api/log/events answers 409 instead of a stream of
+	// unrelated warnings and errors.
+	LogLevel string
 	// Clients overrides the address -> name resolver. Tests inject a table; the
 	// daemon leaves it nil and the resolver reads the host's lease/neighbour
 	// tables.

@@ -147,7 +147,7 @@ func Run(conf *config.Config, externGeoDataDirs []string) {
 	}
 	c.SetConfigState(cfgFile, subscriptionDir, conf)
 
-	if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, logFile); err != nil {
+	if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, conf.Global.LogLevel, logFile); err != nil {
 		std.Errorf("Failed to start the control API: %v", err)
 	}
 
@@ -312,7 +312,7 @@ loop:
 				oldC = nil
 
 				startPprofServer(conf.Global.PprofPort)
-				if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, logFile); err != nil {
+				if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, conf.Global.LogLevel, logFile); err != nil {
 					std.Errorf("Failed to start the control API: %v", err)
 				}
 

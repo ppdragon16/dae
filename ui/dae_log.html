@@ -402,7 +402,14 @@
           '&per_page=' + PER_PAGE + '&page=' + page;
         const resp = await api(url);
         if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status}`);
+          // 服务端会说明原因 (比如 log_level 高于 info 时拒绝 /api/log/events),
+          // 直接把这句话给用户看, 比 "HTTP 409" 有用
+          let msg = `HTTP ${resp.status}`;
+          try {
+            const body = await resp.json();
+            if (body && (body.message || body.error)) msg = body.message || body.error;
+          } catch (_) {}
+          throw new Error(msg);
         }
         const total = parseInt(resp.headers.get('X-Total-Matched') || '0', 10);
         const text = await resp.text();

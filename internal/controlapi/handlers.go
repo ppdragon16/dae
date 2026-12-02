@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	logrus "github.com/sirupsen/logrus"
 )
 
 // route is one API endpoint. The table is the single source of truth: register()
@@ -730,7 +731,30 @@ func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// logEventsBlocked reports whether global.log_level makes /api/log/events
+// pointless: the page parses the info-level connection records, and at warn or
+// above the daemon no longer writes them.
+func (s *Server) logEventsBlocked() (bool, string) {
+	if s.cfg.LogLevel == "" {
+		return false, ""
+	}
+	lvl, err := logrus.ParseLevel(s.cfg.LogLevel)
+	if err != nil {
+		return false, ""
+	}
+	// logrus counts severity down: Panic=0 ... Trace=6, so "above info" is a
+	// smaller number.
+	if lvl < logrus.InfoLevel {
+		return true, fmt.Sprintf("global.log_level is %q: /api/log/events needs info, debug or trace -- the connection records it shows are written at info", s.cfg.LogLevel)
+	}
+	return false, ""
+}
+
 func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
+	if blocked, msg := s.logEventsBlocked(); blocked {
+		writeErr(w, http.StatusConflict, "log_level_too_high", msg)
+		return
+	}
 	q := strings.ToLower(r.URL.Query().Get("q"))
 	if len(q) > 256 { // keep the folded needle small; real queries are words
 		q = q[:256]

@@ -36,7 +36,7 @@ var processStartedAt = time.Now()
 // startControlAPIServer builds and starts the JSON control API from the
 // api section. No-op when api.listen is empty; token is required whenever listen
 // is set, and that is checked here too.
-func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, apiCfg config.Api, logFile string) error {
+func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, apiCfg config.Api, logLevel, logFile string) error {
 	if controlAPIServer != nil {
 		controlAPIServer.Close()
 		controlAPIServer = nil
@@ -112,6 +112,7 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 		ClientsFile:   apiCfg.ClientsFile,
 		ClientsLeases: apiCfg.ClientsLeases,
 		ClientsHosts:  apiCfg.ClientsHosts,
+		LogLevel:      logLevel,
 	}, c, ops, files)
 	addr, err := srv.Start()
 	if err != nil {
