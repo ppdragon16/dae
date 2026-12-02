@@ -18,7 +18,7 @@ const required = {
   'dae_buffer.html':   [/\.table-wrap table\s*\{[^}]*min-width/],
   'dae_redir.html':    [/\.row\s*\{[^}]*flex-wrap/],
   'dae_static.html':   [/\.entry-head\s*\{[^}]*flex-wrap/],
-  'dae_conf.html':     [/\.conf-layout\s*\{[^}]*grid-template-columns/, /#statusText\s*\{[^}]*display:\s*none/],
+  'dae_conf.html':     [/\.conf-layout\s*\{[^}]*grid-template-columns/, /\.kbd-hint\s*\{[^}]*display:\s*none/],
   'dae_traffic.html':  [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/],
   'dae_dns.html':      [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 100%/],
 };

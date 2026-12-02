@@ -43,7 +43,7 @@ const doc = {
   addEventListener(ev, fn) { doc._handlers = doc._handlers || {}; doc._handlers[ev] = fn; },
   querySelector: () => null, querySelectorAll: () => [],
 };
-for (const id of ['saveBtn', 'contentArea', 'statusBar', 'statusText', 'statsText', 'fileList',
+for (const id of ['saveBtn', 'contentArea', 'statusBar', 'statusText', 'fileList',
   'fileSelect', 'filesHint', 'editingName', 'errLine', 'gutter', 'curLine', 'editorBody', 'mirror',
   'confLayout', 'filePane']) {
   gid[id] = el('div');

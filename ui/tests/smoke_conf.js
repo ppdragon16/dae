@@ -58,7 +58,7 @@ const doc = {
   addEventListener(ev, fn) { doc._handlers = doc._handlers || {}; doc._handlers[ev] = fn; },
   querySelector: () => null, querySelectorAll: () => [],
 };
-for (const id of ['saveBtn', 'contentArea', 'statusBar', 'statusText', 'statsText', 'fileList',
+for (const id of ['saveBtn', 'contentArea', 'statusBar', 'statusText', 'fileList',
   'fileSelect', 'filesHint', 'editingName', 'errLine', 'gutter', 'curLine', 'editorBody', 'mirror']) {
   gid[id] = el('div');
   gid[id].id = id;
@@ -293,6 +293,14 @@ const opts = () => gid['fileSelect'].children;
     eq('文件栏吸顶也跟随顶栏高度', /\.file-pane\s*\{[^}]*top:\s*calc\(var\(--nav-h/.test(src), true);
     eq('触屏: 编辑框限制在可视高度内', /@media \(max-width: 620px\), \(hover: none\) and \(pointer: coarse\)/.test(src) &&
        /max-height:\s*var\(--editor-max-h/.test(src), true);
+    // 行号按内容坐标绝对定位, 盒子只有可视那么高: gutter 不能自己裁剪,
+    // 否则被 max-height 压住时往下滚, 后面的行号永远出不来 (手机上的"行号没了")
+    const gutterBlock = /\.gutter\s*\{([^}]*)\}/.exec(src);
+    eq('gutter 不自己裁剪行号', gutterBlock && !/overflow:\s*hidden/.test(gutterBlock[1]), true);
+    eq('裁剪交给外层 editor-wrap', /\.editor-wrap\s*\{[^}]*overflow:\s*hidden/.test(src), true);
+    // 统计删掉后手机上也显示状态短标签 (只藏 Ctrl+S 提示)
+    eq('手机不隐藏状态标签', /#statusText\s*\{[^}]*display:\s*none/.test(src), false);
+    eq('手机仍隐藏 Ctrl+S 提示', /\.kbd-hint\s*\{[^}]*display:\s*none/.test(src), true);
   }
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');

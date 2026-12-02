@@ -290,7 +290,6 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    #statsText { flex: 0 0 auto; font-size: 11.5px; color: var(--muted); }
     .kbd-hint { flex: 0 0 auto; font-size: 11px; color: var(--muted); }
     kbd {
       background: var(--chip-bg);
@@ -336,7 +335,11 @@
       flex: 0 0 auto;
       width: 3.2em;
       padding: 12px 0;
-      overflow: hidden;
+      /* 不能在这里裁剪: 编辑框被 max-height 压住时, gutter 的盒子只有可视那么高,
+         但行号是按"内容坐标"绝对定位的, 后面那些行号落在盒子外面。裁剪在这里
+         发生的话, 往下滚时它们永远出不来 (行号看起来"没了")。裁剪交给外层
+         .editor-wrap (它跟着可视高度, 不参与 transform)。 */
+      overflow: visible;
       font-family: var(--font-mono);
       font-size: 12.5px;
       line-height: 1.55;
@@ -408,7 +411,7 @@
       body { padding: 12px; }
       .card { padding: 13px; }
       .editor-head { gap: 6px 8px; margin: 0 -13px; padding: 5px 13px 7px; }
-      #statusText { display: none; }    /* 只留彩色点 */
+      /* 状态短标签在手机上也显示 (统计删掉后这行放得下) */
       .kbd-hint { display: none; }      /* Ctrl+S 是桌面快捷键 */
       #contentArea { min-height: 220px; }
     }
@@ -451,7 +454,6 @@
             <span id="statusText" data-i18n="conf.state.ready">就绪</span>
           </span>
           <span class="spacer"></span>
-          <span id="statsText"></span>
           <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>S</kbd> <span data-i18n="common.save">保存</span></span>
           <button id="saveBtn" class="save" data-i18n="common.save">保存</button>
         </div>
@@ -476,7 +478,6 @@
       const contentArea = document.getElementById('contentArea');
       const statusBar = document.getElementById('statusBar');
       const statusText = document.getElementById('statusText');
-      const statsText = document.getElementById('statsText');
       const confLayout = document.getElementById('confLayout');
       const filePane = document.getElementById('filePane');
       const fileList = document.getElementById('fileList');
@@ -526,14 +527,6 @@
             setState('', '');
           }, 3000);
         }
-      }
-
-      function updateStats() {
-        const text = contentArea.value;
-        statsText.textContent = t('conf.stats', {
-          chars: text.length,
-          lines: text.split('\n').length
-        });
       }
 
       const fmtSize = n => CHART.fmtBytes(n);
@@ -786,9 +779,8 @@
           contentArea.value = data.content;
           editingName.textContent = name;
           renderFiles();
-          updateStats();
           refreshEditor();
-          showStatus(t('conf.loaded', {name: name, chars: data.content.length, lines: data.content.split('\n').length}), 'success');
+          showStatus(t('conf.loaded', {name: name}), 'success');
         } catch (err) {
           showStatus(t('conf.loadFileFailed', {name: name, msg: err.message}), 'error');
         }
@@ -831,10 +823,7 @@
         }
       });
 
-      contentArea.addEventListener('input', () => {
-        updateStats();
-        scheduleRefresh();
-      });
+      contentArea.addEventListener('input', scheduleRefresh);
       // 键盘是否真的弹起。光有焦点不等于键盘开着 —— 用户按键盘上的"收起"时焦点
       // 仍在编辑框里, 文件卡不该一直藏着。
       // 两个信号取或:
