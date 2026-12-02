@@ -227,6 +227,45 @@ const logEventsMaxBytes = 8 << 20
 // non-nil they are collected, and when both are nil the pass only counts.
 // Filtering runs on the scanner's bytes, so counting never allocates per
 // line. The returned total counts every match in the window.
+// LineMatcher decides whether one raw log line passes a LogFilter. Build it
+// once per request: the query is lowered and the level regex compiled a single
+// time. Both the paged endpoint and the streaming follow use it, so "what
+// matches" has exactly one definition.
+type LineMatcher struct {
+	levelRe *regexp.Regexp
+	lowered []byte
+}
+
+// NewLineMatcher compiles a filter into a reusable per-line predicate.
+func NewLineMatcher(filter LogFilter) (*LineMatcher, error) {
+	m := &LineMatcher{}
+	if filter.Level != "" {
+		re, err := regexp.Compile(`level=(` + regexp.QuoteMeta(filter.Level) + `)\b`)
+		if err != nil {
+			return nil, err
+		}
+		m.levelRe = re
+	}
+	if filter.Query != "" {
+		m.lowered = []byte(strings.ToLower(filter.Query))
+	}
+	return m, nil
+}
+
+// Match reports whether line passes the filter.
+func (m *LineMatcher) Match(line []byte) bool {
+	if m == nil {
+		return true
+	}
+	if m.levelRe != nil && !m.levelRe.Match(line) {
+		return false
+	}
+	if m.lowered != nil && !containsFoldASCII(line, m.lowered) {
+		return false
+	}
+	return true
+}
+
 func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, out *[]LogEvent) (int, error) {
 	file, err := os.Open(f.logPath)
 	if err != nil {
@@ -239,15 +278,10 @@ func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, o
 			return 0, err
 		}
 	}
-	var levelRe *regexp.Regexp
-	if filter.Level != "" {
-		levelRe, err = regexp.Compile(`level=(` + regexp.QuoteMeta(filter.Level) + `)\b`)
-		if err != nil {
-			return 0, err
-		}
+	matcher, err := NewLineMatcher(filter)
+	if err != nil {
+		return 0, err
 	}
-	// Lower the query once; per-line matching is allocation-free.
-	lowered := []byte(strings.ToLower(filter.Query))
 
 	sc, release := newLogScanner(file)
 	defer release()
@@ -258,10 +292,7 @@ func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, o
 			break
 		}
 		line := sc.Bytes()
-		if levelRe != nil && !levelRe.Match(line) {
-			continue
-		}
-		if lowered != nil && !containsFoldASCII(line, lowered) {
+		if !matcher.Match(line) {
 			continue
 		}
 		total++

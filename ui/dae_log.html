@@ -680,7 +680,10 @@
       function startFollow() {
         if (followStream || !followAllowed()) return;
         followRows = 0;
-        followStream = apiStream('/api/log/raw?stream=1', {
+        // 跟随"匹配行"的流: 服务端用同一个 LogFilter 过滤, 首屏和增量口径一致。
+        // 以前跟的是原始尾部, 诊断行 ([NOT ALIVE --> ALIVE]、Group re-selects
+        // dialer…) 会被当成连接混进来, 刷新又消失。
+        followStream = apiStream('/api/log/events?q=' + encodeURIComponent('<->') + '&stream=1', {
           onMessage: (msg) => {
             if (msg.type === 'append') { appendRows(msg.lines); return; }
             if (msg.type === 'reset') {       // 日志轮转: 整份重读

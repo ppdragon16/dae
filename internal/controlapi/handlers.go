@@ -500,6 +500,92 @@ func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
 	_ = s.files.TailLogStream(w, lines)
 }
 
+// streamLogEvents follows the log like streamLogRaw, but only lines matching
+// filter are pushed. Same ticker, same rotation handling, same NDJSON framing;
+// the difference is one LineMatcher pass per complete line.
+func (s *Server) streamLogEvents(w http.ResponseWriter, r *http.Request, filter LogFilter) {
+	matcher, err := NewLineMatcher(filter)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_filter", err.Error())
+		return
+	}
+	st := newNDJSONStream(w)
+
+	offset, err := s.files.LogFileSize()
+	if err != nil {
+		return
+	}
+	if err := st.send(map[string]any{"type": "started", "size": offset}); err != nil {
+		return
+	}
+
+	interval := s.cfg.LogStreamInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	const maxPerTick = 4 << 20
+	const maxCarry = 1 << 20
+	var carry []byte
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+		}
+
+		size, err := s.files.LogFileSize()
+		if err != nil {
+			return
+		}
+		if size < offset {
+			offset = size
+			carry = carry[:0]
+			if err := st.send(map[string]any{"type": "reset"}); err != nil {
+				return
+			}
+			continue
+		}
+		if size == offset {
+			continue
+		}
+
+		want := min(size-offset, maxPerTick)
+		data, err := s.files.LogReadFrom(offset, want)
+		if err != nil {
+			return
+		}
+		offset += int64(len(data))
+		buf := append(carry, data...)
+		idx := bytes.LastIndexByte(buf, '\n')
+		if idx < 0 {
+			// A line longer than the carry limit is not worth buffering.
+			if len(buf) > maxCarry {
+				carry = carry[:0]
+			} else {
+				carry = append(carry[:0], buf...)
+			}
+			continue
+		}
+		carry = append(carry[:0], buf[idx+1:]...)
+		var lines []string
+		for _, line := range bytes.Split(buf[:idx], newlineBytes) {
+			if len(line) == 0 || !matcher.Match(line) {
+				continue
+			}
+			lines = append(lines, string(line))
+		}
+		if len(lines) > 0 {
+			if err := st.send(map[string]any{"type": "append", "lines": lines}); err != nil {
+				return
+			}
+		}
+	}
+}
+
 // ndjsonStream is the framing both streaming endpoints share: the headers a
 // browser needs to consume lines as they are produced, and a flush after every
 // message. HTML escaping stays off -- log lines are full of "<->" and escaping
@@ -642,6 +728,16 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 	page := clampInt(queryInt(r, "page"), 1, 100000, 1)
 	perPage := clampInt(queryInt(r, "per_page"), 10, 500, 50)
 	filter := LogFilter{Query: q, Level: level, Page: page, PerPage: perPage}
+
+	// ?stream=1 follows the log and pushes only the lines the same filter
+	// accepts. The parsed log panel uses it for its follow mode, so the
+	// incremental view and the first page agree on what a row is -- following
+	// the raw tail instead let diagnostic lines ([NOT ALIVE --> ALIVE],
+	// "Group re-selects dialer") slip in as rows until a refresh removed them.
+	if r.URL.Query().Get("stream") != "" {
+		s.streamLogEvents(w, r, filter)
+		return
+	}
 
 	// Default: stream the matching lines as raw text with the pagination
 	// metadata in headers (constant memory, no per-line allocations).

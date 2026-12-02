@@ -1801,3 +1801,74 @@ func TestMetricsHistoryReportsUnusableRecorder(t *testing.T) {
 		t.Fatalf("body = %q", got.Body.String())
 	}
 }
+
+// TestLogEventsStreamFilters pins the filtered follow: only lines the same
+// LogFilter accepts are pushed. The parsed log panel follows this endpoint, and
+// following the raw tail instead used to let diagnostic lines ("Group
+// re-selects dialer", "[NOT ALIVE --> ALIVE]") appear as connection rows until
+// a refresh removed them.
+func TestLogEventsStreamFilters(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	logPath := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("global {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(logPath, []byte("old line\n"), 0640)
+
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, logPath, func([]byte) error { return nil }))
+	s.cfg.LogStreamInterval = 20 * time.Millisecond
+	ts := httptest.NewServer(s.routes())
+	defer ts.Close()
+
+	req, _ := http.NewRequest("GET", ts.URL+"/api/log/events?q=%3C-%3E&stream=1", nil)
+	req.Header.Set("Authorization", "Bearer k")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want no", got)
+	}
+
+	dec := json.NewDecoder(resp.Body)
+	var first map[string]any
+	if err := dec.Decode(&first); err != nil {
+		t.Fatal(err)
+	}
+	if first["type"] != "started" {
+		t.Fatalf("first message = %v", first)
+	}
+
+	// Two new lines: a connection record and a diagnostic line with a dialer
+	// field but no " <-> " arrow.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := `time="Dec 02 10:00:00" level=info msg="[TCP] 1.2.3.4:1 <-> example.com:443" dialer=d1`
+	diag := `time="Dec 02 10:00:01" level=info msg="Group re-selects dialer" _old_dialer="x" group=g`
+	if _, err := f.WriteString(conn + "\n" + diag + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	var got []string
+	for len(got) == 0 {
+		var msg struct {
+			Type  string   `json:"type"`
+			Lines []string `json:"lines"`
+		}
+		if err := dec.Decode(&msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type == "append" {
+			got = append(got, msg.Lines...)
+		}
+	}
+	if len(got) != 1 || !strings.Contains(got[0], " <-> ") {
+		t.Fatalf("streamed %v, want only the connection record", got)
+	}
+	if strings.Contains(got[0], "re-selects") {
+		t.Fatalf("diagnostic line leaked: %q", got[0])
+	}
+}
