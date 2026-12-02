@@ -41,7 +41,7 @@ Shared scripts (loaded by every page):
 
 | File | Purpose |
 |---|---|
-| `api.js` | token/cookie session, `api()`/`apiText()`/`apiJSON()`, `apiStream()` for NDJSON |
+| `api.js` | token/cookie session, `api()`/`apiText()`/`apiJSON()`, `apiStream()` for NDJSON, and `loadClients()`/`clientLabel()` (address -> device name, then MAC) |
 | `i18n.js` | zh (source) + en dictionary, `t()`, `I18N.apply()` |
 | `theme.js` | auto/light/dark, `?theme=` and localStorage |
 | `nav.js` | top navigation (shared by every page): status/uptime probe, command menu (reload / update-* / restart), language/theme switches |

@@ -196,6 +196,15 @@ api {
     token: 'change-me'           # access token, required
     ui_dir: '/etc/dae/ui'        # optional: serve static files here (no token)
 
+    # Optional: name the devices the dashboard shows ("Pixel-9-Pro-XL" instead
+    # of a 40-character IPv6 address). The daemon reads the host's DHCP leases,
+    # static hosts and neighbour table by itself; this file is the fallback for
+    # what it cannot identify, one "IP-or-MAC name" per line.
+    clients_file: '/etc/dae/clients'
+    # Optional overrides; empty probes/uses the defaults noted below.
+    clients_leases: ''            # '' = /tmp/dhcp.leases, /var/lib/misc/dnsmasq.leases, ...
+    clients_hosts: ''             # '' = /etc/config/dhcp (UCI), else ethers-style
+
     # Internal gauge time series for the dashboard's trend charts (not a
     # Prometheus replacement).
     metrics_history_dir: '/var/run/dae-metrics'  # empty disables it
@@ -211,6 +220,18 @@ api {
 > under `ui_dir` are readable without one. There is no separate `command_port`
 > text server and no `metrics_port` listener any more -- both folded into this
 > API.
+
+> The daemon reads dnsmasq's lease file and the fixed host entries itself: with
+> `clients_leases` empty it tries `/tmp/dhcp.leases` (OpenWrt) then the
+> distributions' `/var/lib/misc/dnsmasq.leases` and friends, and with
+> `clients_hosts` empty it reads OpenWrt's `/etc/config/dhcp`; an explicit path
+> may point at an ethers-style file (`MAC IP name`) instead. A host that has
+> neither still works -- the neighbour table still pairs addresses with MACs.
+
+> `clients_file` lines look like `10.0.0.3 wg0-client` or
+> `aa:bb:cc:dd:ee:ff nas`; `#` starts a comment. The panels label a source
+> address with the name, then its MAC, then the address itself, so nothing
+> breaks on a host where the file is absent.
 
 > `metrics_history_*` records the gauges `/api/metrics` publishes: one sample per
 > `metrics_history_step`, stored as compact column-oriented text under
@@ -334,6 +355,24 @@ dae_rss_kb
 `curl` and the dashboard use the same endpoint; Prometheus still scrapes
 `/api/metrics` when you want long-term storage.
 
+### Clients
+
+The panels label a source address with the device behind it. The daemon builds
+the map itself: dnsmasq leases (`/tmp/dhcp.leases`), the `config host` blocks of
+`/etc/config/dhcp`, and the kernel's ARP/NDP table (the only place a SLAAC IPv6
+address is tied to a MAC). Anything left over can be named by hand in
+`api.clients_file`; on a host that is not the router the tables are simply
+missing and the panels show addresses.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/clients
+# {"clients":{"192.168.16.180":{"name":"Pixel-9-Pro-XL","mac":"c0:1c:6a:79:06:11","source":"lease"},
+#            "10.0.0.3":{"name":"wg0-client","source":"custom"}}}
+```
+
+A blank `name` means the device is known only by MAC; the panels fall back to it
+and then to the address.
+
 ### Connections
 
 ```bash
@@ -341,8 +380,10 @@ dae_rss_kb
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/connections
 ```
 
-Each row: `id, network(tcp|udp), src, dst, outbound, dialer, domain, up, down,
-start_unix_ms`. `domain` comes from sniffing: blocking-sniff connections carry it
+Each row: `id, network(tcp|udp), src, mac, dst, outbound, dialer, domain, up, down,
+start_unix_ms`. `mac` is the client's NIC as the datapath saw it -- the same value the
+log line carries, and what the dashboard uses to name a device when its address alone
+says nothing. `domain` comes from sniffing: blocking-sniff connections carry it
 at registration, the rest get it backfilled when the sniffer sees it during the
 relay.
 

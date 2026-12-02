@@ -29,12 +29,14 @@ api {
     listen: '192.168.1.1:1112'
     token: 'change-me'
     ui_dir: '/etc/dae/ui'
+    clients_file: '/etc/dae/clients'
     metrics_history_dir: '/var/run/dae-metrics'
     metrics_history_step: 30s
     metrics_history_max_size_mb: 64
 }
 ```
 
+- Clients: address -> device name (`name` from the host's leases/static hosts/neighbour table, else its MAC, else nothing); `/api/clients` plus `api.clients_file` for what the host cannot identify
 - Connections: list/filter, streamed deltas (`?stream=1`), close by id or by filter
 - Traffic: cumulative counters plus `?stream=1` deltas; rates are computed client-side from the delta and the client's own elapsed time
 - Metrics: native Prometheus exposition at same origin (no separate listener); no `metrics_port` any more
@@ -156,6 +158,11 @@ Worth calling out:
   "no data yet"
 - Buffer pool tables stay inside their card on macOS, where the wider fallback font made an
   eleven-column table paint over the rounded corner
+- The log and connections panels label a source address with the device behind it: the daemon
+  joins dnsmasq leases, `/etc/config/dhcp` static hosts and the kernel's ARP/NDP table (the only
+  way a SLAAC IPv6 address gets a MAC) into `GET /api/clients`, and `api.clients_file` names
+  what the host cannot identify (a WireGuard peer on 10.0.0.3). Names show first, then the MAC,
+  then the address, so nothing breaks where the tables are absent
 - The buffer-pool panel stops calling the ring's idle cache "in use": that column (and the
   QUIC one) is `cached` now, and a new `in use` column reports buffers borrowed and not yet
   returned, derived in the page from the get/put counters it already receives

@@ -191,6 +191,14 @@ api {
     token: 'change-me'           # 访问令牌, 必填
     ui_dir: '/etc/dae/ui'        # 可选: 托管该目录下的静态文件（无需令牌）
 
+    # 可选: 给面板里的设备起名（显示 "Pixel-9-Pro-XL" 而不是 44 位 IPv6）。
+    # daemon 自己会读本机的 DHCP 租约、静态 host 和邻居表; 这个文件是兜底,
+    # 每行 "IP 或 MAC 名字"。
+    clients_file: '/etc/dae/clients'
+    # 可选覆盖; 空 = 用下面注释里的默认值
+    clients_leases: ''            # 空 = /tmp/dhcp.leases、/var/lib/misc/dnsmasq.leases…
+    clients_hosts: ''             # 空 = /etc/config/dhcp (UCI), 或 ethers 风格文件
+
     # daemon 内部的指标时序（仅供面板出趋势图，非 Prometheus 替代）
     metrics_history_dir: '/var/run/dae-metrics'  # 空 = 不记录
     metrics_history_step: 30s
@@ -204,6 +212,16 @@ api {
 > `token` 是唯一的鉴权凭据：所有 `/api/*` 都需要它，`ui_dir` 下的
 > 静态文件则公开可读。dae 不再有独立的 `command_port` 文本命令口，也不再有
 > `metrics_port` 指标端口——两者都并入了这个 API。
+
+> 租约和静态 host 由 daemon 自己读：`clients_leases` 为空时依次尝试
+> `/tmp/dhcp.leases`（OpenWrt）、各发行版的 `/var/lib/misc/dnsmasq.leases` 等；
+> `clients_hosts` 为空时读 OpenWrt 的 `/etc/config/dhcp`，也可以指向
+> ethers 风格文件（`MAC IP 名字`）。两者都没有的主机仍然可用——邻居表还能
+> 给出地址与 MAC 的对应。
+
+> `clients_file` 里每行长这样：`10.0.0.3 wg0-client` 或
+> `aa:bb:cc:dd:ee:ff nas`，`#` 开头是注释。面板标注源地址的顺序是
+> 名字 → MAC → 地址本身，所以没有这个文件的主机也不受影响。
 
 > `metrics_history_*` 记录的是 `/api/metrics` 里那些 gauge 的时序：每隔
 > `metrics_history_step` 采一条，列式明文写在 `metrics_history_dir` 下，
@@ -313,6 +331,22 @@ dae_rss_kb
 `curl` 和面板用的是同一个端点；需要长期存储时，Prometheus 仍然抓
 `/api/metrics`。
 
+### 客户端名字
+
+面板会给源地址标上设备名。这张表由 daemon 自己拼：dnsmasq 租约
+（`/tmp/dhcp.leases`）、`/etc/config/dhcp` 里的 `config host`、以及内核的
+ARP/NDP 邻居表（SLAAC 的 IPv6 地址只有这里能对上 MAC）。剩下的可以在
+`api.clients_file` 里手工命名；dae 不在路由器上时这些表本来就不存在，面板
+退回显示地址。
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/clients
+# {"clients":{"192.168.16.180":{"name":"Pixel-9-Pro-XL","mac":"c0:1c:6a:79:06:11","source":"lease"},
+#            "10.0.0.3":{"name":"wg0-client","source":"custom"}}}
+```
+
+`name` 为空表示只认到 MAC；面板会退而显示 MAC，再退才是地址。
+
 ### 连接表
 
 ```bash
@@ -320,9 +354,10 @@ dae_rss_kb
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/connections
 ```
 
-每行字段：`id, network(tcp|udp), src, dst, outbound, dialer, domain, up, down,
-start_unix_ms`。`domain` 来自嗅探：blocking-sniff 连接在注册时就有，其余在
-relay 期间嗅到后回填。
+每行字段：`id, network(tcp|udp), src, mac, dst, outbound, dialer, domain, up, down,
+start_unix_ms`。`mac` 是数据面看到的客户端网卡，和日志行里的是同一个值——面板正是
+靠它给「地址本身说明不了什么」的设备起名。`domain` 来自嗅探：blocking-sniff 连接在
+注册时就有，其余在 relay 期间嗅到后回填。
 
 **增量流**：`?stream=1` 返回 NDJSON —— 首行是完整快照，之后每秒一行只带计数
 变化的行（稳态几十字节）：
