@@ -250,8 +250,8 @@ func GatherAll(w io.Writer, only map[string]struct{}) error {
 // identifier is stored once and samples are just values.
 func Snapshot() (idents []string, values []int64) {
 	registryMu.RLock()
-	pooled := snapshotPairsPool.Get().(*[]snapshotPair)
-	pairs := (*pooled)[:0]
+	snapshotPairsMu.Lock()
+	pairs := snapshotPairs[:0]
 	for _, g := range globalRegistry {
 		g.series.Range(func(_, v any) bool {
 			s := v.(*Series)
@@ -267,11 +267,12 @@ func Snapshot() (idents []string, values []int64) {
 	for i, p := range pairs {
 		idents[i], values[i] = p.id, p.v
 	}
-	// Hand the grown array back for the next sample; the strings it points to
-	// are the series' own idents, so retaining the capacity retains nothing
-	// per-sample beyond the slice header.
-	*pooled = pairs
-	snapshotPairsPool.Put(pooled)
+	// Keep the grown array for the next sample: it is process-wide, unlike a
+	// sync.Pool entry it survives GC instead of being re-allocated (the pool
+	// was losing a 24 KiB slice to every GC cycle). The strings it points to
+	// are the series' own idents, so this retains nothing per-sample.
+	snapshotPairs = pairs
+	snapshotPairsMu.Unlock()
 	return idents, values
 }
 
@@ -282,10 +283,10 @@ type snapshotPair struct {
 	v  int64
 }
 
-var snapshotPairsPool = sync.Pool{New: func() any {
-	p := make([]snapshotPair, 0, 1024)
-	return &p
-}}
+var (
+	snapshotPairsMu sync.Mutex
+	snapshotPairs   []snapshotPair
+)
 
 // parseMetricsNames turns "a,b" into a set, or nil for "everything" (no filter).
 func parseMetricsNames(csv string) map[string]struct{} {

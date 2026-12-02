@@ -22,6 +22,7 @@ import (
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
 	"github.com/daeuniverse/dae/internal/controlapi"
+	"github.com/daeuniverse/dae/internal/dnstop"
 	"github.com/daeuniverse/dae/internal/metricshistory"
 )
 
@@ -63,6 +64,17 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 		apiCfg.MetricsHistoryDir = ""
 	}
 	history := startMetricsHistory(apiCfg)
+	// DNS top domains: process-wide too (it outlives reloads).
+	dnstop.Stop()
+	var dnsTop *dnstop.Recorder
+	if apiCfg.DnsTopDir != "" {
+		rec, err := dnstop.Start(apiCfg.DnsTopDir)
+		if err != nil {
+			std.Warnf("Control API: DNS top collection disabled: %v", err)
+		} else {
+			dnsTop = rec
+		}
+	}
 	if logFile == "" {
 		logFile = "/var/log/dae/dae.log"
 	}
@@ -95,6 +107,7 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 		Token:         apiCfg.Token,
 		UIDir:         apiCfg.UIDir,
 		History:       history,
+		DnsTop:        dnsTop,
 		StartedAt:     processStartedAt,
 		ClientsFile:   apiCfg.ClientsFile,
 		ClientsLeases: apiCfg.ClientsLeases,
@@ -115,6 +128,8 @@ func stopControlAPIServer() {
 		controlAPIServer.Close()
 		controlAPIServer = nil
 	}
+	// The DNS top collector is process-wide and flushes on close.
+	dnstop.Stop()
 }
 
 // signalReload mirrors `dae reload`: write ReloadSend and signal SIGUSR1,

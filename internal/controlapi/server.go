@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daeuniverse/dae/internal/dnstop"
 	"github.com/daeuniverse/dae/internal/metricshistory"
 )
 
@@ -288,6 +289,9 @@ type Config struct {
 	// History is the metrics time series behind /api/metrics/history; nil
 	// disables both the endpoint and the pre-scrape sampling hook.
 	History *metricshistory.Recorder
+	// DnsTop is the DNS "top domains" table behind /api/dns; nil disables the
+	// endpoint (collection is configured separately, see api.dns_top_dir).
+	DnsTop *dnstop.Recorder
 	// StartedAt is the daemon's start time, reported by /api/status so a
 	// dashboard can label a cumulative number ("since ..."). Zero omits it.
 	StartedAt time.Time
@@ -432,7 +436,13 @@ func (s *Server) tokenOk(r *http.Request) bool {
 	if cookie, err := r.Cookie(AuthCookieName); err == nil && constEq(cookie.Value, s.cfg.Token) {
 		return true
 	}
-	return constEq(r.URL.Query().Get("token"), s.cfg.Token)
+	// Parsing the query allocates a map; dashboards authenticate with the
+	// cookie, and plain polls carry no query at all, so only pay when the raw
+	// string could actually name a token.
+	if raw := r.URL.RawQuery; strings.Contains(raw, "token=") {
+		return constEq(r.URL.Query().Get("token"), s.cfg.Token)
+	}
+	return false
 }
 
 // constEq compares two secrets in constant time. Equal panics when the
@@ -480,6 +490,9 @@ func withPrettyFlag(next http.Handler) http.Handler {
 
 // wantsPrettyJSON reports whether the caller asked for indented output.
 func wantsPrettyJSON(r *http.Request) bool {
+	if !strings.Contains(r.URL.RawQuery, "pretty=") {
+		return false
+	}
 	switch r.URL.Query().Get("pretty") {
 	case "1", "true", "yes":
 		return true

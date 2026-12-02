@@ -194,6 +194,12 @@ type Api struct {
 	// /etc/config/dhcp (the default) or an ethers-style file.
 	ClientsHosts string `mapstructure:"clients_hosts" default:""`
 
+	// DnsTopDir enables the "top domains" table behind GET /api/dns: queries
+	// are counted per registrable domain (eTLD+1) in one-hour slots and written
+	// into this directory by a background goroutine. Empty disables it. A tmpfs
+	// is a good place: the table is a dashboard cache, not durable data.
+	DnsTopDir string `mapstructure:"dns_top_dir" default:""`
+
 	MetricsHistoryDir       string        `mapstructure:"metrics_history_dir" default:""`
 	MetricsHistoryStep      time.Duration `mapstructure:"metrics_history_step" default:"30s"`
 	MetricsHistoryMaxSizeMB int           `mapstructure:"metrics_history_max_size_mb" default:"64"`

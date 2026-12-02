@@ -205,6 +205,10 @@ api {
     clients_leases: ''            # '' = /tmp/dhcp.leases, /var/lib/misc/dnsmasq.leases, ...
     clients_hosts: ''             # '' = /etc/config/dhcp (UCI), else ethers-style
 
+    # Top domains behind /api/dns: queries counted per registrable domain in
+    # one-hour slots, 24h kept, 500 domains max. Empty disables it.
+    dns_top_dir: '/var/run/dae-dns-top'
+
     # Internal gauge time series for the dashboard's trend charts (not a
     # Prometheus replacement).
     metrics_history_dir: '/var/run/dae-metrics'  # empty disables it
@@ -372,6 +376,37 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/clients
 
 A blank `name` means the device is known only by MAC; the panels fall back to it
 and then to the address.
+
+### DNS top domains
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/dns?window=1h&top=20'
+```
+
+Answers "who is being looked up": queries counted per registrable domain
+(eTLD+1), so `a1.douyin.com` and `x9.douyin.com` share one row. Reverse lookups
+(`.in-addr.arpa` / `.ip6.arpa`) are not ranked; they are reported as `reverse`.
+Hourly slots, 24 hours kept, at most 500 domains (the least queried are folded
+into `evicted` and the report's `truncated` turns true).
+
+```json
+{"window_seconds":3600,"bucket_seconds":3600,"slots":24,"max_domains":500,
+ "since":1796020800,"until":1796024400,"tracked":123,"truncated":false,
+ "domains":[{"name":"douyin.com","queries":1520,"rejected":0,"share":0.61}],
+ "reverse":{"queries":321,"rejected":0},"evicted":{"queries":0,"rejected":0}}
+```
+
+- `window` must be a whole number of hours, `1h` to `24h` (default `1h`); a
+  shorter window would silently mean "this hour so far".
+- `top` is 1..200, default 20.
+- `dropped` counts observations the collector had to throw away because a queue
+  was full. DNS never waits for the collector: a full queue loses a count instead
+  of adding latency (it stays 0 at any realistic query rate).
+- The query path only enqueues the name once the outcome is known: a queue for
+  answered queries (1024) and one for rejected ones (256). A single aggregator
+  goroutine folds batches (256 at a time) into the table and rewrites
+  `api.dns_top_dir/dns-top.tsv` once a minute. A tmpfs is a good place for it.
 
 ### Connections
 

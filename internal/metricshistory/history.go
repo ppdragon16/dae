@@ -496,7 +496,9 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	return streamSamples(bw, pendingSchema, pending, fromUnix, names)
 }
 
-// pendingSnapshot copies the not-yet-written samples and their schema.
+// pendingSnapshot copies the not-yet-written samples. The schema slice is
+// returned as-is: sampleLocked replaces r.schema wholesale and never mutates a
+// published one, so the reader cannot observe a torn schema.
 func (r *Recorder) pendingSnapshot() ([]string, []sample) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -505,7 +507,7 @@ func (r *Recorder) pendingSnapshot() ([]string, []sample) {
 	}
 	rows := make([]sample, len(r.pending))
 	copy(rows, r.pending)
-	return append([]string(nil), r.schema...), rows
+	return r.schema, rows
 }
 
 // streamSamples writes one #schema block for a set of in-memory samples,
@@ -514,15 +516,11 @@ func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int
 	if len(rows) == 0 || len(schema) == 0 {
 		return nil
 	}
-	var arena schemaArena
-	for _, name := range schema {
-		arena.appendString(name)
-	}
-	keep := keepColumns(&arena, names, nil)
+	keep := keepColumnsStrings(schema, names, nil)
 	if len(keep) == 0 {
 		return nil
 	}
-	if err := writeBlockHeader(w, &arena, keep); err != nil {
+	if err := writeBlockHeaderStrings(w, schema, keep); err != nil {
 		return err
 	}
 	var buf []byte
@@ -617,10 +615,14 @@ func (a *schemaArena) append(b []byte) {
 	a.spans = append(a.spans, span{start, len(a.buf)})
 }
 
-func (a *schemaArena) appendString(s string) {
-	start := len(a.buf)
-	a.buf = append(a.buf, s...)
-	a.spans = append(a.spans, span{start, len(a.buf)})
+// hasName reports whether an identifier's metric name (the part before any
+// label block) is selected by names.
+func hasName(ident string, names map[string]struct{}) bool {
+	if i := strings.IndexByte(ident, '{'); i >= 0 {
+		ident = ident[:i]
+	}
+	_, ok := names[ident]
+	return ok
 }
 
 // hasNameBytes is hasName over arena bytes. The map lookup uses a zero-copy
@@ -661,6 +663,51 @@ func keepColumns(schema *schemaArena, names map[string]struct{}, keep []int) []i
 		}
 	}
 	return keep
+}
+
+// keepColumnsStrings is keepColumns for the in-memory schema, which is already
+// a []string: no arena is needed for the buffered block.
+func keepColumnsStrings(schema []string, names map[string]struct{}, keep []int) []int {
+	keep = keep[:0]
+	for i, id := range schema {
+		if names == nil || hasName(id, names) {
+			keep = append(keep, i)
+		}
+	}
+	return keep
+}
+
+// writeBlockHeaderStrings is writeBlockHeader for a []string schema: the names
+// are written straight from the strings, without a name+"\n" allocation.
+func writeBlockHeaderStrings(w *bufio.Writer, schema []string, keep []int) error {
+	if _, err := w.Write(formatHeaderBytes); err != nil {
+		return err
+	}
+	if err := w.WriteByte('\n'); err != nil {
+		return err
+	}
+	if _, err := w.Write(schemaMarkerBytes); err != nil {
+		return err
+	}
+	var n [16]byte
+	if _, err := w.Write(strconv.AppendInt(n[:0], int64(len(keep)), 10)); err != nil {
+		return err
+	}
+	if err := w.WriteByte('\n'); err != nil {
+		return err
+	}
+	for _, i := range keep {
+		if _, err := w.WriteString(schema[i]); err != nil {
+			return err
+		}
+		if err := w.WriteByte('\n'); err != nil {
+			return err
+		}
+	}
+	if _, err := w.Write(samplesMarkerBytes); err != nil {
+		return err
+	}
+	return w.WriteByte('\n')
 }
 
 // writeBlockHeader writes one "#schema N" block header followed by the selected

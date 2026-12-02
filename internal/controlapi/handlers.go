@@ -69,6 +69,8 @@ func (s *Server) apiRoutes() []route {
 		{"GET", "/api/metrics", nil, s.handleMetrics},
 		// Metrics history: the internal time series, not Prometheus format.
 		{"GET", "/api/metrics/history", nil, s.handleMetricsHistory},
+		// DNS top domains: eTLD+1 counts per hourly slot, ranked over a window.
+		{"GET", "/api/dns", nil, s.handleDNS},
 		// Address -> client name for the log/connection panels: needs the
 		// host's lease and neighbour tables, not the plane, so guardFiles.
 		{"GET", "/api/clients", s.guardFiles, s.handlerClients},
@@ -140,16 +142,22 @@ func (s *Server) guardFiles(h http.HandlerFunc) http.HandlerFunc {
 
 // ---- status ----
 
+// statusResponse is a typed body: the map it replaced allocated on every poll
+// (1/s with a dashboard open) and boxed each value.
+type statusResponse struct {
+	Service   string   `json:"service"`
+	Endpoints []string `json:"endpoints"`
+	StartedAt int64    `json:"started_at,omitempty"`
+	UptimeS   int64    `json:"uptime_s,omitempty"`
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	body := map[string]any{
-		"service":   "dae-control-api",
-		"endpoints": s.endpoints,
-	}
+	body := statusResponse{Service: "dae-control-api", Endpoints: s.endpoints}
 	// Uptime lets a dashboard write "since <start>" next to a cumulative total
 	// (traffic, the per-group pie) without guessing.
 	if !s.cfg.StartedAt.IsZero() {
-		body["started_at"] = s.cfg.StartedAt.Unix()
-		body["uptime_s"] = int64(time.Since(s.cfg.StartedAt).Seconds())
+		body.StartedAt = s.cfg.StartedAt.Unix()
+		body.UptimeS = int64(time.Since(s.cfg.StartedAt).Seconds())
 	}
 	writeJSON(w, http.StatusOK, body)
 }
@@ -916,6 +924,49 @@ func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
 // samples to get a rate, and a value frozen for ten seconds makes nine of those
 // diffs read zero. Two atomic loads plus two gauge stores per scrape is nothing
 // next to formatting the exposition.
+// handleDNS serves the top-domains table collected from the DNS pipeline.
+//
+// Windows are whole hours because the collector aggregates into one-hour slots:
+// a 5m window would silently mean "this hour so far", so it is rejected instead
+// of answered misleadingly.
+func (s *Server) handleDNS(w http.ResponseWriter, r *http.Request) {
+	rec := s.cfg.DnsTop
+	if rec == nil {
+		writeErr(w, http.StatusServiceUnavailable, "dns_top_unavailable",
+			"DNS top collection is not configured; set api.dns_top_dir")
+		return
+	}
+	window, err := parseDnsTopWindow(r.URL.Query().Get("window"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_window", err.Error())
+		return
+	}
+	top := clampInt(queryInt(r, "top"), 1, 200, 20)
+	report := rec.Snapshot(window, top)
+	// The slice behind the ranking is pooled; hand it back once it is encoded.
+	defer report.Release()
+	writeJSON(w, http.StatusOK, report)
+}
+
+// parseDnsTopWindow accepts whole-hour windows up to the collector's retention
+// (24h) and the default of 1h.
+func parseDnsTopWindow(s string) (time.Duration, error) {
+	if s == "" {
+		return time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid window %q (use 1h, 6h or 24h)", s)
+	}
+	if d < time.Hour || d > 24*time.Hour {
+		return 0, fmt.Errorf("window %q is out of range (1h .. 24h)", s)
+	}
+	if d%time.Hour != 0 {
+		return 0, fmt.Errorf("window %q must be a whole number of hours (the DNS top table aggregates hourly)", s)
+	}
+	return d, nil
+}
+
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	// A scrape is the natural moment for a sample: pull it forward by up to a
 	// second so the history and this response describe the same instant. The

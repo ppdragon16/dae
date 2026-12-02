@@ -26,6 +26,7 @@ import (
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/internal/dnstop"
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
@@ -235,6 +236,10 @@ type dnsResponseData struct {
 	respData []byte
 	fromPool bool
 	isNew    bool
+	// rejected marks a policy reject (routing/response rule or AAAA without a
+	// v6 dialer), so the top-domains collector can tell a blocked name from a
+	// resolved one once, at the end of the request.
+	rejected bool
 
 	upstreamFrom *dns.Upstream
 }
@@ -427,6 +432,14 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	// Get pooled dnsResponseData and pass it as output parameter.
 	dnsResp := dnsResponseDataPool.Get().(*dnsResponseData)
 	defer func() {
+		// Top domains: one record per client query, once the outcome is known.
+		// The A/AAAA preference alternate resolves into its own dnsResp2, so it
+		// cannot double count here.
+		if dnsResp.rejected {
+			dnstop.ObserveReject(queryInfo.qname)
+		} else {
+			dnstop.ObserveDone(queryInfo.qname)
+		}
 		if dnsResp.respData != nil && dnsResp.fromPool {
 			pool.PutBuffer(dnsResp.respData)
 		}
@@ -571,6 +584,7 @@ func (c *DnsController) handleDNSRequest(
 
 	if RequestIndex == consts.DnsRequestOutboundIndex_Reject {
 		common.Metrics.DnsRejects.With1("routing").Inc()
+		dnsResp.rejected = true
 		c.reject(data)
 		dnsResp.respData = data
 		dnsResp.fromPool = false
@@ -695,6 +709,8 @@ Dial:
 			case consts.DnsResponseOutboundIndex_Reject:
 				// c.reject() zeroes ANCOUNT, so finalIps stays nil and the
 				// post-loop update acts on the emptied answer.
+				common.Metrics.DnsRejects.With1("response").Inc()
+				dnsResp.rejected = true
 				c.reject(dnsResp.respData)
 				break Dial
 			case consts.DnsResponseOutboundIndex_Accept:
@@ -773,6 +789,7 @@ func (c *DnsController) probeCachedAnswer(queryInfo queryInfo, dialArg *dialArgu
 // bytes may be shared across racing dialers.
 func (c *DnsController) rejectAAAA(queryInfo queryInfo, data []byte, dnsResp *dnsResponseData) {
 	common.Metrics.DnsRejects.With1("aaaa").Inc()
+	dnsResp.rejected = true
 	if log.IsLevelEnabled(log.DebugLevel) {
 		log.WithFields(log.Fields{
 			"qname": queryInfo.qname,

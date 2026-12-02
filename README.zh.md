@@ -199,6 +199,10 @@ api {
     clients_leases: ''            # 空 = /tmp/dhcp.leases、/var/lib/misc/dnsmasq.leases…
     clients_hosts: ''             # 空 = /etc/config/dhcp (UCI), 或 ethers 风格文件
 
+    # 域名排行（/api/dns）：按可注册域（eTLD+1）统计，1 小时一档，保留 24 档，
+    # 最多 500 个域名。空 = 不统计。
+    dns_top_dir: '/var/run/dae-dns-top'
+
     # daemon 内部的指标时序（仅供面板出趋势图，非 Prometheus 替代）
     metrics_history_dir: '/var/run/dae-metrics'  # 空 = 不记录
     metrics_history_step: 30s
@@ -346,6 +350,26 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/clients
 ```
 
 `name` 为空表示只认到 MAC；面板会退而显示 MAC，再退才是地址。
+
+### 域名排行
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://192.168.1.1:1112/api/dns?window=1h&top=20'
+```
+
+回答"谁在被查"：按**可注册域（eTLD+1）**统计，`a1.douyin.com` 和 `x9.douyin.com`
+合并成 `douyin.com` 一行。反向查询（`.in-addr.arpa` / `.ip6.arpa`）不参与排名，
+单独放在 `reverse` 里。1 小时一档、保留 24 档、最多 500 个域名（更少的会合并进
+`evicted`，此时 `truncated` 为 true）。
+
+- `window` 必须是整数小时，`1h`~`24h`（默认 `1h`）；比 1 小时短会变成"当前这个
+  小时到目前为止"，所以直接拒绝
+- `top` 取 1~200，默认 20
+- `dropped` 是队列满时被丢弃的观测数。DNS 路径**不等**收集器：队列满就丢一个计数，
+  不会增加延迟（正常查询量下始终是 0）
+- 查询路径在**结果确定后**才记一次：放行的查询进 1024 槽队列，被拒的进 256 槽队列。
+  单个聚合协程按 256 条一批折进表里，每分钟把 `api.dns_top_dir/dns-top.tsv` 重写一次
 
 ### 连接表
 
