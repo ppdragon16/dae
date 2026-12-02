@@ -1436,6 +1436,34 @@ func TestStatusReportsUptime(t *testing.T) {
 // TestLogRawStreamPushesAppends pins the streaming tail: the first message
 // carries the starting offset, appended bytes arrive as complete lines, a
 // partial line waits for its newline, and a shrinking file produces a reset.
+// TestLogRawStat pins the cheap pre-check the raw view uses before downloading:
+// a stat, not a scan, so a phone can decide not to pull a big log.
+func TestLogRawStat(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "dae.log")
+	body := strings.Repeat("line\n", 100)
+	if err := os.WriteFile(logPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(filepath.Join(dir, "config.dae"), logPath, nil))
+	rec := do(t, s, "GET", "/api/log/raw?stat=1", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("stat: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Bytes int64 `json:"bytes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Bytes != int64(len(body)) {
+		t.Fatalf("bytes = %d, want %d", out.Bytes, len(body))
+	}
+	if strings.Contains(rec.Body.String(), "line\n") {
+		t.Fatalf("stat must not include the log body: %q", rec.Body.String())
+	}
+}
+
 func TestLogRawStreamPushesAppends(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.dae")

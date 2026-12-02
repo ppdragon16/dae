@@ -476,6 +476,18 @@ func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
 		s.streamLogRaw(w, r)
 		return
 	}
+	// ?stat=1 answers "how big is it" without reading a line: the raw view asks
+	// before downloading so a phone on mobile data can decline a multi-megabyte
+	// log. A plain stat, no scan.
+	if r.URL.Query().Get("stat") != "" {
+		size, err := s.files.LogFileSize()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "log_stat_failed", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"bytes": size})
+		return
+	}
 	// The raw view (dae_log_raw.html) deliberately pulls the whole file, so the
 	// ceiling is high enough to cover a multi-MB rotated log rather than a
 	// page-sized tail. It is still bounded: an unbounded value would let one

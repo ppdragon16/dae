@@ -10,6 +10,7 @@
   <script src="theme.js"></script>
   <script src="i18n.js"></script>
   <script src="api.js"></script>
+  <script src="chart.js"></script>
   <script src="nav.js"></script>
   <style>
 
@@ -53,6 +54,14 @@
       --warn-fg: #9a5b00;
       --info-bg: #f0f6ff;
       --info-fg: #0058b3;
+      --chart-1: #0071e3;
+      --chart-2: #30b0c7;
+      --chart-3: #5e5ce6;
+      --chart-4: #af52de;
+      --chart-5: #ff9500;
+      --chart-6: #ffcc00;
+      --chart-7: #34c759;
+      --chart-8: #8e8e93;
       --shadow: 0 4px 6px rgba(0,0,0,0.05);
       --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
       --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
@@ -97,6 +106,14 @@
       --warn-fg: #ffd60a;
       --info-bg: #0d2540;
       --info-fg: #64b5ff;
+      --chart-1: #0a84ff;
+      --chart-2: #40c8e0;
+      --chart-3: #7d7aff;
+      --chart-4: #bf5af2;
+      --chart-5: #ff9f0a;
+      --chart-6: #ffd60a;
+      --chart-7: #30d158;
+      --chart-8: #98989d;
       --shadow: 0 4px 10px rgba(0,0,0,0.45);
       --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
       --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
@@ -297,6 +314,10 @@
     // 全量加载 raw log: 服务端按行返回纯文本 (text/plain), 这里一次性渲染。
     // lines 取服务端上限, 让几十 MB 的历史也能一次看到。
     const MAX_LINES = 200000;
+    // 下载前先问一句的门槛: 手机可能走流量, 大日志不该悄悄拉下来。
+    // 只 stat 大小 (服务端 ?stat=1), 不读内容, 微秒级。
+    const RAW_LARGE_BYTES = 1 << 20;   // 1 MiB
+    let confirmedBytes = 0;            // 本次页面里已确认过的文件大小
 
     const findInput = document.getElementById('findInput');
     const findInfo = document.getElementById('findInfo');
@@ -470,10 +491,36 @@
       updateFindInfo(compileFind(findInput.value));
     }
 
+    // 大日志先问: 返回 true 表示继续加载
+    async function confirmLarge() {
+      let bytes = 0;
+      try {
+        const info = await apiJSON('/api/log/raw?stat=1');
+        bytes = info && info.bytes ? info.bytes : 0;
+      } catch (_) {
+        return true;   // 拿不到大小就按原样加载, 别因为探测失败卡住
+      }
+      if (bytes <= RAW_LARGE_BYTES || bytes <= confirmedBytes) return true;
+      const ok = confirm(t('raw.largeConfirm', {size: CHART.fmtBytes(bytes)}));
+      if (ok) confirmedBytes = bytes;
+      else showLargeSkipped(bytes);
+      return ok;
+    }
+
+    function showLargeSkipped(bytes) {
+      errorSection.textContent = t('raw.largeSkipped', {size: CHART.fmtBytes(bytes)});
+      errorSection.className = 'state';
+      errorSection.classList.remove('hidden');
+      loadingSection.classList.add('hidden');
+      logView.classList.add('hidden');
+    }
+
     async function loadRaw() {
+      errorSection.classList.add('hidden');
+      if (!(await confirmLarge())) return;
+
       loadingSection.classList.remove('hidden');
       loadingText.textContent = t('raw.loading');
-      errorSection.classList.add('hidden');
       logView.classList.add('hidden');
       let rendering = false;
 
@@ -487,9 +534,8 @@
         // 末尾换行会产生一个空元素, 去掉
         if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
 
-        const sizeMb = (text.length / 1048576).toFixed(1);
         const elapsed = Math.round(performance.now() - t0);
-        logMeta.textContent = `${rawLines.length} 行 · ${sizeMb} MB · ${elapsed} ms`;
+        logMeta.textContent = `${rawLines.length} 行 · ${CHART.fmtBytes(text.length)} · ${elapsed} ms`;
 
         scrollAfterRender = followToggle.checked;
         rendering = true;
