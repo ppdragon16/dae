@@ -164,6 +164,7 @@
       + '  background: var(--card-bg);'
       + '  box-shadow: inset 0 -1px 0 var(--divider-color);'
       + '}'
+      + '.topnav .nav-items a.nav-blocked { opacity: .45; }'
       + '.topnav .nav-items {'
       + '  grid-column: 2; grid-row: 1; justify-self: center;'
       + '  display: flex; align-items: center; gap: 2px;'
@@ -370,6 +371,20 @@
     };
   }
 
+  // log 入口在 log_level 高于 info 时没有内容可看: 标灰 + 说明, 但不隐藏 ——
+  // 点进去那页会告诉你把 global.log_level 调回 info 就好了。
+  var logLink = null;
+  function markLogBlocked(blocked) {
+    if (!logLink) return;
+    if (blocked) {
+      logLink.classList.add('nav-blocked');
+      logLink.title = t('nav.logBlocked');
+    } else {
+      logLink.classList.remove('nav-blocked');
+      logLink.removeAttribute && logLink.removeAttribute('title');
+    }
+  }
+
   function probeStatus(retried) {
     if (typeof global.fetch !== 'function') return;
     var els = statusEls();
@@ -381,6 +396,7 @@
         return Promise.resolve(resp.json ? resp.json() : null).then(function (st) {
           if (st && st.started_at) started = st.started_at;
           setStartedAt(started);
+          markLogBlocked(!!(st && st.log_events_blocked));
           emitStatus({ state: 'ok' });
         });
       }
@@ -566,6 +582,7 @@
       a.appendChild(icon);
       a.appendChild(label);
       items.appendChild(a);
+      if (item.href === 'dae_log.html') logLink = a;
       if (isCurrent) currentLink = a;
     });
 

@@ -273,7 +273,9 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/status
 ```
 
 返回 `service`、`endpoints` 列表，以及给面板标注累计值用的 `started_at`（unix 秒）
-与 `uptime_s`。
+与 `uptime_s`。另外还有 `log_level` 和 `log_events_blocked`：解析日志只记录 info
+级别的连接记录，级别高于 info 时 `/api/log/events` 返回 409，面板据此把日志入口
+标灰，而不是让它点进去报错。
 
 ### 指标（Prometheus）
 

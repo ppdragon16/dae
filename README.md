@@ -288,7 +288,10 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/status
 ```
 
 Returns `service`, the `endpoints` list, and -- since a dashboard wants to label
-cumulative numbers -- `started_at` (unix seconds) and `uptime_s`.
+cumulative numbers -- `started_at` (unix seconds) and `uptime_s`. It also carries
+`log_level` and `log_events_blocked`: the parsed log is written at info, so above it
+`/api/log/events` answers 409 and the dashboard marks its log entry instead of letting
+it fail.
 
 ### Metrics (Prometheus)
 

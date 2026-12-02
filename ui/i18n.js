@@ -33,6 +33,7 @@
 
     // ---- 总览页 ----
     'nav.overview': '总览',
+    'nav.logBlocked': '日志解析页没有内容: 需要 global.log_level 为 info（或更详细）',
     'nav.label': '面板导航',
     'status.checking': '检查中…',
     'status.connected': '已连接',
@@ -326,6 +327,7 @@
     'theme.dark': 'dark',
 
     'nav.overview': 'Overview',
+    'nav.logBlocked': 'Nothing to show: the parsed log needs global.log_level info (or more verbose)',
     'nav.label': 'Dashboard sections',
     'status.checking': 'Checking…',
     'status.connected': 'Connected',

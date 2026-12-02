@@ -1908,3 +1908,28 @@ func TestLogEventsBlockedAboveInfo(t *testing.T) {
 		}
 	}
 }
+
+// TestStatusReportsLogLevel pins what the dashboard needs to mark its log entry:
+// the level itself and whether /api/log/events has anything to show.
+func TestStatusReportsLogLevel(t *testing.T) {
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl("/tmp/c", "/tmp/l", nil))
+	read := func() (string, bool) {
+		rec := do(t, s, "GET", "/api/status", "k", "")
+		var out struct {
+			LogLevel         string `json:"log_level"`
+			LogEventsBlocked bool   `json:"log_events_blocked"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.LogLevel, out.LogEventsBlocked
+	}
+	s.cfg.LogLevel = "info"
+	if lvl, blocked := read(); lvl != "info" || blocked {
+		t.Fatalf("info: level=%q blocked=%v", lvl, blocked)
+	}
+	s.cfg.LogLevel = "warn"
+	if lvl, blocked := read(); lvl != "warn" || !blocked {
+		t.Fatalf("warn: level=%q blocked=%v", lvl, blocked)
+	}
+}

@@ -52,7 +52,15 @@ function load(statuses, opts) {
     fetch: async url => {
       calls.fetch.push(String(url));
       const code = queue.length > 1 ? queue.shift() : queue[0];
-      if (code === 200) return { ok: true, status: 200, json: async () => ({ started_at: Math.floor(Date.now() / 1000) - 3600 }) };
+      if (code === 200) {
+        return {
+          ok: true, status: 200,
+          json: async () => Object.assign(
+            { started_at: Math.floor(Date.now() / 1000) - 3600 },
+            opts.statusBody || {}
+          ),
+        };
+      }
       return { ok: false, status: code, json: async () => ({}) };
     },
     ensureSession: async () => {
@@ -120,6 +128,38 @@ const wait = () => new Promise(r => setTimeout(r, 20));
     await wait();
     eq('接口错误文案', env.docs['statusText'].textContent, env.win.I18N.t('status.apiError', { status: 500 }));
     eq('事件 apiError', env.events.map(e => e.detail.state), ['apiError']);
+  }
+
+  // ---- log_level 高于 info: 标灰 log 入口, 但不隐藏 (点进去能看到原因) ----
+  {
+    const env = load([200], { statusBody: { log_level: 'warn', log_events_blocked: true } });
+    await wait();
+    const findLog = (n) => {
+      if (n && n.attrs && n.attrs['data-nav'] === 'dae_log.html') return n;
+      for (const c of n.children || []) {
+        const hit = findLog(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const link = findLog(env.doc.body) || findLog(env.docs['main']);
+    eq('标灰 log 入口', !!(link && link.classList.contains('nav-blocked')), true);
+    eq('入口仍在 (没隐藏)', !!link, true);
+    eq('说明文案', link && link.title, env.win.I18N.t('nav.logBlocked'));
+  }
+  {
+    const env = load([200], { statusBody: { log_level: 'info' } });
+    await wait();
+    const findLog = (n) => {
+      if (n && n.attrs && n.attrs['data-nav'] === 'dae_log.html') return n;
+      for (const c of n.children || []) {
+        const hit = findLog(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const link = findLog(env.doc.body) || findLog(env.docs['main']);
+    eq('info 时不标灰', !!(link && !link.classList.contains('nav-blocked')), true);
   }
 
   // ---- 网络不可达 ----

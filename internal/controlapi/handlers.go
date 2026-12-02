@@ -150,6 +150,11 @@ type statusResponse struct {
 	Endpoints []string `json:"endpoints"`
 	StartedAt int64    `json:"started_at,omitempty"`
 	UptimeS   int64    `json:"uptime_s,omitempty"`
+	// LogLevel is the daemon's global.log_level; LogEventsBlocked says whether it
+	// is above info, i.e. /api/log/events has nothing to show. The dashboard uses
+	// the latter to mark its log entry instead of letting it fail.
+	LogLevel         string `json:"log_level,omitempty"`
+	LogEventsBlocked bool   `json:"log_events_blocked,omitempty"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -160,6 +165,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		body.StartedAt = s.cfg.StartedAt.Unix()
 		body.UptimeS = int64(time.Since(s.cfg.StartedAt).Seconds())
 	}
+	body.LogLevel = s.cfg.LogLevel
+	body.LogEventsBlocked, _ = s.logEventsBlocked()
 	writeJSON(w, http.StatusOK, body)
 }
 
