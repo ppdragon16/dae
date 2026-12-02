@@ -287,7 +287,7 @@
     </div>
 
     <div class="card">
-      <div id="loadingSection" class="state"><span class="spinner"></span><span data-i18n="raw.loading">正在加载日志…</span></div>
+      <div id="loadingSection" class="state"><span class="spinner"></span><span id="loadingText" data-i18n="raw.loading">正在加载日志…</span></div>
       <div id="errorSection" class="state error hidden"></div>
       <div id="logView" class="hidden"></div>
     </div>
@@ -308,6 +308,7 @@
     const logMeta = document.getElementById('logMeta');
     const logView = document.getElementById('logView');
     const loadingSection = document.getElementById('loadingSection');
+    const loadingText = document.getElementById('loadingText');
     const errorSection = document.getElementById('errorSection');
 
     let rawLines = [];        // 原始行
@@ -367,7 +368,10 @@
       ? (fn) => window.requestAnimationFrame(fn)
       : (fn) => setTimeout(fn, 0);
 
-    function render() {
+    // onDone: 全部分块画完时调用 (loadRaw 用它收起加载提示);
+    // 大日志的分块进度: 载入时更新 spinner 旁边那行字, 查找重画时复用 find 状态行,
+    // 避免每次敲字都让页面顶部多出一行。
+    function render(onDone) {
       const text = findInput.value;
       const re = compileFind(text);
       const filterOn = filterToggle.checked;
@@ -389,6 +393,16 @@
       const gen = ++renderGen;
       logView.innerHTML = '';
 
+      const slow = rows.length > RENDER_CHUNK;
+      const showSpinner = !!onDone && slow;
+      const showInFind = !onDone && slow;
+      const setProgress = (n) => {
+        const msg = t('raw.rendering', {done: n, total: rows.length});
+        if (showSpinner) loadingText.textContent = msg;
+        else if (showInFind) findInfo.textContent = msg;
+      };
+      if (showSpinner) setProgress(0);
+
       // 分块画完后再做 mark 索引/滚动, 否则查到的只是已画出的部分
       const finish = () => {
         matchEls = Array.from(logView.querySelectorAll('mark'));
@@ -401,6 +415,7 @@
           scrollAfterRender = false;
           scrollToBottom();
         }
+        if (onDone) onDone();
       };
 
       let at = 0;
@@ -411,7 +426,11 @@
         for (; at < end; at++) buf += '<div class="line">' + (rows[at].html || '&nbsp;') + '</div>';
         // 一次性拼 HTML: 比 createElement 逐行快一个数量级(十万行级别)
         logView.insertAdjacentHTML('beforeend', buf);
-        if (at < rows.length) { nextFrame(paintChunk); return; }
+        if (at < rows.length) {
+          if (slow) setProgress(at);
+          nextFrame(paintChunk);
+          return;
+        }
         finish();
       };
 
@@ -453,8 +472,10 @@
 
     async function loadRaw() {
       loadingSection.classList.remove('hidden');
+      loadingText.textContent = t('raw.loading');
       errorSection.classList.add('hidden');
       logView.classList.add('hidden');
+      let rendering = false;
 
       try {
         const t0 = performance.now();
@@ -471,12 +492,17 @@
         logMeta.textContent = `${rawLines.length} 行 · ${sizeMb} MB · ${elapsed} ms`;
 
         scrollAfterRender = followToggle.checked;
-        render();
+        rendering = true;
+        // 大日志的分块渲染要好几百毫秒到几秒: 画完再收起加载提示
+        render(() => {
+          rendering = false;
+          loadingSection.classList.add('hidden');
+        });
       } catch (err) {
         errorSection.textContent = t('raw.loadFailed', {msg: err.message});
         errorSection.classList.remove('hidden');
       } finally {
-        loadingSection.classList.add('hidden');
+        if (!rendering) loadingSection.classList.add('hidden');
       }
     }
 

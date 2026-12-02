@@ -52,7 +52,8 @@ const src = fs.readFileSync(UI + '/dae_log_raw.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('window','document','t','I18N','api','apiStream','performance','setTimeout','clearTimeout',
   'setInterval','console','localStorage', inline + `return { render, setRaw: v => { rawLines = v; },
-    follow: () => followToggle, logView: () => logView, pending: () => scrollAfterRender };`);
+    follow: () => followToggle, logView: () => logView, pending: () => scrollAfterRender,
+    loading: () => loadingSection, loadingText: () => loadingText, findInfo: () => findInfo };`);
 const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, async () => ({ ok: true, text: async () => '' }),
   () => ({ close() {} }), { now: () => 0 }, () => 0, () => {}, () => 0, console, localStorage);
 
@@ -63,21 +64,28 @@ const eq = (label, got, want) => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
 };
 
-// 小日志: 一次画完, 不需要下一帧
+// 小日志: 一次画完, 不需要下一帧, 也没有进度提示
 mod.setRaw(['a', 'b', 'c']);
-mod.render();
+mod.loading().classList.remove('hidden');
+mod.render(() => mod.loading().classList.add('hidden'));
 eq('小日志一次画完', mod.logView()._inserted.match(/class="line"/g).length, 3);
 eq('小日志不排队', frames.length, 0);
+eq('小日志画完就收起加载提示', mod.loading().classList.contains('hidden'), true);
 
-// 大日志: 首块 4000 行, 其余逐帧
+// 大日志: 首块 4000 行, 其余逐帧; 画完之前加载提示一直挂着并显示进度
 const big = [];
 for (let i = 0; i < 10000; i++) big.push('line ' + i);
 mod.setRaw(big);
-mod.render();
+mod.loading().classList.remove('hidden');
+mod.render(() => mod.loading().classList.add('hidden'));
 eq('首块 4000 行', mod.logView()._inserted.match(/class="line"/g).length, 4000);
+eq('首块后还在加载', mod.loading().classList.contains('hidden'), false);
+// 首块是同步画完的, 所以进度已经是 4000
+eq('进度文案 (4000/10000)', /正在渲染 4000 \/ 10000 行/.test(mod.loadingText().textContent), true);
 eq('排了一帧', frames.length, 1);
 frames.shift()();
 eq('第二块再 4000 行', mod.logView()._inserted.match(/class="line"/g).length, 8000);
+eq('第二块后仍在加载且进度前进', [mod.loading().classList.contains('hidden'), /正在渲染 8000 \/ 10000 行/.test(mod.loadingText().textContent)], [false, true]);
 eq('又排了一帧', frames.length, 1);
 frames.shift()();
 eq('最后一块补齐', mod.logView()._inserted.match(/class="line"/g).length, 10000);
