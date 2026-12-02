@@ -63,6 +63,15 @@ for (const page of pages) {
   for (const re of required[page] || []) {
     if (!re.test(block) && !re.test(narrowBlocks)) bad(`${page}: 窄屏块缺少 ${re}`);
   }
+
+  // 时间范围控件在窄屏也要贴右: 窄屏块里若改写了 .range-bar 的对齐, 必须是 flex-end
+  // (桌面规则本来就是靠右, 窄屏改成 flex-start 会让控件跑到左边)
+  const rangeRules = narrowBlocks.match(/\.range-bar\s*\{[^}]*\}/g) || [];
+  for (const rule of rangeRules) {
+    if (/justify-content:/.test(rule) && !/justify-content:\s*flex-end/.test(rule)) {
+      bad(`${page}: 窄屏的 .range-bar 改成了不靠右 (${rule.trim()})`);
+    }
+  }
 }
 
 if (!String(fail) === 0) {}
