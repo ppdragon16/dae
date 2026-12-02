@@ -381,6 +381,53 @@ func isDnsResponseValid(resp []byte) bool {
 	return anCount != 0
 }
 
+// dnsSVCBHints appends the addresses advertised by an SVCB/HTTPS record's
+// ipv4hint (key 4) and ipv6hint (key 6) parameters (RFC 9460 section 7.2).
+// They are the record's own notion of where the service lives, so response
+// rules such as ip(...) and the domain lookup cache should see them just like
+// A/AAAA records. A record without hints (the common case, including NODATA)
+// contributes no addresses.
+func dnsSVCBHints(rdata []byte, ips []netip.Addr) []netip.Addr {
+	// RDATA layout: SvcPriority(2) TargetName(wire format) SvcParams*.
+	if len(rdata) < 2 {
+		return ips
+	}
+	off := 2
+	for off < len(rdata) {
+		l := int(rdata[off])
+		if l == 0 {
+			off++
+			break
+		}
+		if l&0xC0 == 0xC0 { // compression pointer: forbidden here, skip defensively
+			off += 2
+			break
+		}
+		off += 1 + l
+	}
+	// SvcParams: key(2) length(2) value, ordered by key.
+	for off+4 <= len(rdata) {
+		key := binary.BigEndian.Uint16(rdata[off : off+2])
+		vlen := int(binary.BigEndian.Uint16(rdata[off+2 : off+4]))
+		off += 4
+		if off+vlen > len(rdata) {
+			break
+		}
+		switch key {
+		case 4: // ipv4hint
+			for i := 0; i+4 <= vlen; i += 4 {
+				ips = append(ips, netip.AddrFrom4([4]byte(rdata[off+i:off+i+4])))
+			}
+		case 6: // ipv6hint
+			for i := 0; i+16 <= vlen; i += 16 {
+				ips = append(ips, netip.AddrFrom16([16]byte(rdata[off+i:off+i+16])).Unmap())
+			}
+		}
+		off += vlen
+	}
+	return ips
+}
+
 func dnsAnswers(data []byte) (ips []netip.Addr, minTTL uint32) {
 	it, ok := newDNSRRIterator(data)
 	if !ok {
@@ -412,6 +459,15 @@ func dnsAnswers(data []byte) (ips []netip.Addr, minTTL uint32) {
 			rdataOff := int(off) + 10
 			if rdataOff+16 <= len(data) {
 				ips = append(ips, netip.AddrFrom16([16]byte(data[rdataOff:rdataOff+16])))
+			}
+		}
+		// SVCB(64)/HTTPS(65) 记录：ipv4hint/ipv6hint 是记录自带的地址信息，
+		// 和 A/AAAA 一样参与 ip(...) 响应匹配与域名表注册。
+		if rtype == 64 || rtype == 65 {
+			rdataOff := int(off) + 10
+			rdLen := int(binary.BigEndian.Uint16(data[off+8 : off+10]))
+			if rdLen > 0 && rdataOff+rdLen <= len(data) {
+				ips = dnsSVCBHints(data[rdataOff:rdataOff+rdLen], ips)
 			}
 		}
 	}

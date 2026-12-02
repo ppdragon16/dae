@@ -566,6 +566,11 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
 
 ## DNS Enhancements
 
+### 缓存
+
+任意 qtype 的应答都会缓存，条目生命周期取应答区中最长的 TTL（A/AAAA、HTTPS/SVCB、TXT……），
+因此 `qtype=65` 的应答同样命中缓存。条目过期后仍会以陈旧应答返回，同时后台刷新（每个上游一条 flight）。
+
 ### `dns_cache_tag`（`-l` 标注）
 
 共享相同 `-l` 标签的节点使用共享的 DNS 缓存域。当多个节点位于同一 VPS 的同一地区时，它们可以安全地共享缓存的 DNS 结果，减少上游查询：
@@ -679,7 +684,9 @@ response {
   经 `race_dns(via: ai)` 应答的响应会被 `upstream(cf_dns)`、`upstream('cf_dns(ai)')`
   或组名整体（`upstream(race_dns)`）命中——**组名会展开为该组的所有成员**（组本身从不应答，
   应答总是归属到具体成员）。
-- 必须用 `!upstream(...)` 排除重解析目标本身：否则重解析得到的应答会再次命中同一条规则，
+- `ip(...)` 还会匹配 SVCB/HTTPS 应答中 `ipv4hint`/`ipv6hint` 声明的地址，因此 `ip(geoip:cn)`
+  这类规则对 `qtype=65` 的应答同样生效；没有 hint 的应答（含 NODATA）不匹配任何 ip 规则。
+- 必须用 `!upstream(...)` 排除重解析目标自身：否则重解析得到的应答会再次命中同一条规则，
   耗尽查找深度上限（3），查询变成 SERVFAIL。
 - `!ip(geoip:private)` 把局域网/静态条目应答排除出重解析：它们本就是有意的应答，公网上游只会
   用 NXDOMAIN 覆盖它们。

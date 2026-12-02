@@ -609,6 +609,13 @@ buffer.
 
 ## DNS Enhancements
 
+### Caching
+
+A response of any qtype is cached for the longest TTL among its answer records
+(A/AAAA, HTTPS/SVCB, TXT, ...), so `qtype=65` answers are served from the cache
+too. Once an entry passes its TTL it is still served as a stale answer while a
+background refresh runs, one flight per upstream.
+
 ### `dns_cache_tag` (`-l` annotation)
 
 Dialers sharing the same `-l` tag use a shared DNS cache domain. This is useful when multiple dialers reside on the same VPS in the same region — they can safely share cached DNS results, reducing upstream queries:
@@ -740,6 +747,10 @@ Notes:
   covers the `via:`-bound shadow members: a response answered through
   `race_dns(via: ai)` matches `upstream(cf_dns)`, `upstream('cf_dns(ai)')`, or
   the group as a whole (`upstream(race_dns)`).
+- `ip(...)` also matches the addresses an SVCB/HTTPS answer advertises in its
+  `ipv4hint`/`ipv6hint` parameters, so IP rules such as `ip(geoip:cn)` apply to
+  `qtype=65` responses as well. An answer without hints (including NODATA)
+  matches no IP rule.
 - Excluding the re-resolution target with `!upstream(...)` is required: it stops
   the re-resolved answer from matching the same rule again and exhausting the
   lookup-depth bound (3), which would turn the query into SERVFAIL.

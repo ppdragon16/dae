@@ -166,12 +166,13 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, fixedTtl int, directSave
 			binary.BigEndian.PutUint32(data[off+4:off+8], maxTTL)
 		}
 	} else {
+		// Every answer RR ages independently on serve (copyResponseFromCache
+		// walks all ttOffsets), so the entry lives for the longest TTL in the
+		// answer section whatever its type. Taking maxTTL from A/AAAA alone used
+		// to skip caching answers that carry no address records at all -
+		// HTTPS/SVCB, TXT, MX, SRV - so those were re-queried every time.
 		for off, ok := it.Next(); ok; off, ok = it.Next() {
 			ttlOffsets = append(ttlOffsets, uint16(off+4))
-			rtype := binary.BigEndian.Uint16(it.data[off : off+2])
-			if rtype != 1 && rtype != 28 {
-				continue
-			}
 			ttl := binary.BigEndian.Uint32(data[off+4 : off+8])
 			if ttl > maxTTL {
 				maxTTL = ttl

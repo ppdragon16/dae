@@ -7,6 +7,7 @@ package control
 
 import (
 	"hash/maphash"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -143,5 +144,40 @@ func TestTransferResponseCacheNilIsSafe(t *testing.T) {
 	src.TransferResponseCache(nil)
 	if dst.dnsCache != nil {
 		t.Fatal("nothing to transfer, nothing should be set")
+	}
+}
+
+// TestCacheStoresSVCBOnlyAnswer pins that answers without A/AAAA records
+// (HTTPS/SVCB, TXT, MX, ...) are cached now that the entry lifetime comes from
+// every answer RR: previously maxTTL was taken from A/AAAA alone, so such
+// answers were never stored and every query went upstream.
+func TestCacheStoresSVCBOnlyAnswer(t *testing.T) {
+	c := NewCommonDnsCache()
+	key := HashKey(0x5ecb)
+	data := packSVCBAnswer(t, "www.example.com", dnsmessage.TypeHTTPS, 300,
+		[]string{"10.1.2.3"}, nil)
+	c.Save(key, data, 0, false)
+
+	got, expired, _ := c.Get(key)
+	if got == nil {
+		t.Fatalf("HTTPS answer was not cached")
+	}
+	if expired {
+		t.Fatalf("fresh entry reported expired")
+	}
+	if !c.Fresh(key, time.Now()) {
+		t.Fatalf("Fresh() = false for a fresh HTTPS entry")
+	}
+	ips, _ := dnsAnswers(got)
+	if len(ips) != 1 || ips[0] != netip.MustParseAddr("10.1.2.3") {
+		t.Fatalf("cached answer lost its hint: %v", ips)
+	}
+
+	// Still bounded below by minSaveTtl: an answer with a tiny TTL is skipped.
+	short := packSVCBAnswer(t, "www.example.com", dnsmessage.TypeHTTPS, 5, nil, nil)
+	shortKey := HashKey(0x5ecc)
+	c.Save(shortKey, short, 0, false)
+	if got, _, _ := c.Get(shortKey); got != nil {
+		t.Fatalf("answer with a sub-minimum TTL was cached")
 	}
 }
