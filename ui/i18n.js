@@ -117,7 +117,7 @@
     // ---- 日志页 ----
     'log.matched': '服务端匹配 {n} 条',
     'log.matchedLoaded': '服务端匹配 {total} 条 · 已加载最近 {loaded} 条',
-    'log.searchPlaceholder': '搜索 time / src / dst / dialer…',
+    'log.searchPlaceholder': '搜索 time / src / dst / dialer / 设备名 / MAC…',
     'log.perPage': '每页',
     'log.showing': '显示 {from}-{to} 条，共 {total} 条',
     'log.loading': '正在加载数据…',
@@ -157,7 +157,7 @@
     'raw.matches': '{pos}/{total} 处 · {lines} 行',
 
     // ---- 连接页 ----
-    'conn.searchPlaceholder': '过滤: 域名 / IP / 出口 / 拨号器 / tcp·udp…',
+    'conn.searchPlaceholder': '过滤: 域名 / IP / 设备名 / MAC / 出口 / 拨号器…',
     'conn.showing': '显示 {shown} / 共 {total} 条',
     'conn.closeAll': '关闭全部',
     'conn.closeFiltered': '关闭筛选 ({n})',
@@ -396,7 +396,7 @@
 
     'log.matched': '{n} lines matched on the server',
     'log.matchedLoaded': '{total} matched · newest {loaded} loaded',
-    'log.searchPlaceholder': 'Search time / src / dst / dialer…',
+    'log.searchPlaceholder': 'Search time / src / dst / dialer / device / MAC…',
     'log.perPage': 'Per page',
     'log.showing': 'Showing {from}-{to} of {total}',
     'log.loading': 'Loading…',
@@ -434,7 +434,7 @@
     'raw.lines': '{n} lines',
     'raw.matches': '{pos}/{total} matches · {lines} lines',
 
-    'conn.searchPlaceholder': 'Filter: domain / IP / outbound / dialer / tcp·udp…',
+    'conn.searchPlaceholder': 'Filter: domain / IP / device / MAC / outbound / dialer…',
     'conn.showing': 'Showing {shown} of {total}',
     'conn.closeAll': 'Close all',
     'conn.closeFiltered': 'Close filtered ({n})',

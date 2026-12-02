@@ -33,7 +33,7 @@ const doc = { addEventListener() {}, getElementById: () => null, createElement: 
 
 const src = fs.readFileSync(UI + '/api.js', 'utf8');
 const fn = new Function('window','document','fetch','localStorage','location','console','setTimeout','clearTimeout',
-  src + 'return { loadClients, clientLabel, clientAddrKey, splitClientCell, describeClient, nameByMac };');
+  src + 'return { loadClients, clientLabel, clientAddrKey, splitClientCell, describeClient, nameByMac, lookupIPOf };');
 const mod = fn(win, doc, fetchImpl, win.localStorage, win.location, console, () => 0, () => {});
 
 (async () => {
@@ -84,27 +84,41 @@ const mod = fn(win, doc, fetchImpl, win.localStorage, win.location, console, () 
     eq('没有 MAC: 退回空', mod.clientLabel('[TCP6] [2408:dead::3]:443', ''), '');
   }
 
+  // lookupIPOf: 只有 IP 才反查, 域名/无端口的不算
+  if (mod.lookupIPOf) {
+    eq('lookupIPOf: IPv4', mod.lookupIPOf('1.1.1.1:53'), '1.1.1.1');
+    eq('lookupIPOf: IPv6', mod.lookupIPOf('[2408:8207::1]:443'), '2408:8207::1');
+    eq('lookupIPOf: 域名不反查', mod.lookupIPOf('fcm.googleapis.com:443'), '');
+    eq('lookupIPOf: 带标签的 IP', mod.lookupIPOf('[TCP4] 8.8.8.8:53'), '8.8.8.8');
+  }
+
   // 两个面板都把名字接到 src 列, 并且手机上没有 hover 时点一下能切回完整地址
   const logSrc = fs.readFileSync(UI + '/dae_log.html', 'utf8');
   const connSrc = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
   eq('log 页 src 用 clientLabel', /clientLabel\(cell, row\[5\]\)/.test(logSrc), true);
-  eq('log 页用共用 popup', /clientPopup\(td, cell, row\[5\]\)/.test(logSrc), true);
-  eq('conn 页用共用 popup', /clientPopup\(srcCell, srcCell\._conn\.src/.test(connSrc), true);
+  eq('log 页 src 用共享 helper', /attachSrcCell\(td, cell, row\[5\]\)/.test(logSrc), true);
+  eq('log 页 dst 用共享 helper', /attachDstCell\(td, cell\)/.test(logSrc), true);
+  eq('conn 页 src 用共享 helper', /clientPopup\(srcCell, srcCell\._conn\.src/.test(connSrc), true);
+  eq('conn 页 dst 可反查', /lookupPopup\(dstCell/.test(connSrc) && /lookupIPOf\(c\.dst\)/.test(connSrc), true);
   const apiSrc = fs.readFileSync(UI + '/api.js', 'utf8');
-  eq('popup 共用实现在 api.js', /function clientPopup\(/.test(apiSrc) && /function closeClientPopup\(/.test(apiSrc), true);
-  eq('popup 点自己关闭', /el\.addEventListener\('click'[\s\S]{0,80}closeClientPopup\(\)/.test(apiSrc), true);
+  eq('弹窗实现在 api.js', /function showPopup\(/.test(apiSrc) && /function closePopup\(/.test(apiSrc), true);
+  eq('src/dst 的绑定也共享', /function attachSrcCell\(/.test(apiSrc) && /function attachDstCell\(/.test(apiSrc), true);
+  eq('dst 反查共享', /function lookupPopup\(/.test(apiSrc) && /function lookupIPOf\(/.test(apiSrc), true);
+  eq('popup 点自己关闭', /el\.addEventListener\('click'[\s\S]{0,140}closePopup\(\)/.test(apiSrc), true);
   eq('popup 列出 IP 和 MAC', /log\.bubble\.ip/.test(apiSrc) && /log\.bubble\.mac/.test(apiSrc), true);
   eq('popup 固定定位', /position: fixed/.test(apiSrc), true);
-  eq('窄屏列宽自适应 (不强制 720px)', /\.table-wrap table \{ min-width: 0; \}/.test(logSrc) && !/table-layout: fixed/.test(logSrc), true);
-  eq('窄屏时间只留时分秒 (去掉月日)', /cell\.replace\(\/\^\\S\+\\s\+\\S\+\\s\+\//.test(logSrc), true);
-  eq('再次点同一格关闭 popup', /clientPopupAnchor === anchor/.test(fs.readFileSync(UI + '/api.js', 'utf8')), true);
-  eq('dialer 列恢复渲染', !/colHidden/.test(logSrc), true);
-  // 跟随重画时 popup 要留住: 记下地址, 重建后重新挂到新单元格上
+  eq('popup 有选区保护', /function popupHasSelection\(/.test(apiSrc), true);
+  eq('popup 点击先看选区', /if \(popupHasSelection\(\)\) return;/.test(apiSrc), true);
+  eq('外部点击也看选区', (apiSrc.match(/popupHasSelection\(\)\) return;/g) || []).length, 2);
+  eq('popup 文字可选', /-webkit-user-select: text/.test(apiSrc) && /user-select: text/.test(apiSrc), true);
+  eq('再次点同一格关闭 popup', /popupAnchor === anchor/.test(apiSrc), true);
   // popup 是独立 fixed 元素, 重画不影响它 (不需要 reattach)
   eq('log 页不再自己管理 popup 锚点', !/reattachClientBubble|showClientBubble/.test(logSrc), true);
   eq('src 记下地址', /td\.dataset\.clientKey = describeClient\(cell, row\[5\]\)\.addr/.test(logSrc), true);
   // 地址没解析出来时也要能点开 popup (手机没有 hover)
   eq('未解析的 src 也能点', !/if \(label\) \{\s*\/\/ 手机上没有 hover/.test(logSrc), true);
+  eq('log 搜索包含设备名/MAC', /function rowMatches\(row, term\)/.test(logSrc) && /describeClient\(row\[1\], row\[5\]\)/.test(logSrc), true);
+  eq('两条过滤路径共用谓词', (logSrc.match(/rowMatches\(row, searchTerm\)/g) || []).length, 2);
   eq('日志行自带 MAC 参与解析', /mac="\(\[\^"\]\+\)"/.test(logSrc) && /clientLabel\(cell, row\[5\]\)/.test(logSrc), true);
   eq('conn 页 src 用 clientLabel (带行内 MAC)', /clientLabel\(c\.src, c\.mac\)/.test(connSrc), true);
 

@@ -204,7 +204,7 @@
       box-shadow: inset 0 -1px 0 var(--divider-color);
     }
     td.num { text-align: right; }
-    .alias-toggle { cursor: pointer; }
+    .lookup-cell { background: var(--lookup-cell-bg, transparent); }
     /* 固定列宽下, 超长内容截断成省略号而不是撑开列 */
     td { overflow: hidden; text-overflow: ellipsis; }
     td.out { color: var(--primary-color); font-weight: 600; }
@@ -277,7 +277,12 @@
 
     const matches = c => {
       const t = searchTerm.toLowerCase();
-      return !t ||
+      if (!t) return true;
+      // 设备名 / MAC 也参与过滤 (名字是渲染时才算出来的, 不在行数据里)
+      const info = describeClient(c.src, c.mac);
+      const client = (info.name || info.mac || '').toLowerCase();
+      return client.includes(t) ||
+        (c.mac || '').toLowerCase().includes(t) ||
         (c.domain || '').toLowerCase().includes(t) ||
         (c.dst || '').toLowerCase().includes(t) ||
         (c.src || '').toLowerCase().includes(t) ||
@@ -376,13 +381,18 @@
         tr.appendChild(td);
         cells.push(td);
       }
-      // 手机上没有 hover: 点 src 弹和设备名同一个 popup (api.js 里的共用实现)
+      // src / dst 的点击行为都在 api.js 里, 与日志面板共用同一套 popup。
+      // 连接是每秒重写的, 所以只绑一次, 数据从单元格上取 (_conn)。
       const srcCell = cells[1];
-      srcCell.classList.add('alias-toggle');
+      const dstCell = cells[2];
       srcCell.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (!srcCell._conn) return;
-        clientPopup(srcCell, srcCell._conn.src, srcCell._conn.mac || '');
+        if (srcCell._conn) clientPopup(srcCell, srcCell._conn.src, srcCell._conn.mac || '');
+      });
+      dstCell.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!dstCell._lookupIp) return;
+        lookupPopup(dstCell, dstCell._lookupText, dstCell._lookupIp);
       });
       return { tr: tr, cells: cells };
     }
@@ -399,6 +409,11 @@
       src.title = c.src;
       dst.textContent = (c.domain || da.host) + (da.port ? ':' + da.port : '');
       dst.title = c.dst;
+      // dst 是 IP (没有嗅探到域名) 时, 点开可以反查它见过的域名
+      const lookupIp = c.domain ? '' : lookupIPOf(c.dst);
+      dst._lookupIp = lookupIp;
+      dst._lookupText = c.dst;
+      dst.classList.toggle('lookup-cell', !!lookupIp);
       out.textContent = c.outbound || '';
       dialer.textContent = c.dialer || '';
       up.textContent = CHART.fmtBytes(c.up);

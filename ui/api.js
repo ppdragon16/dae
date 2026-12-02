@@ -212,14 +212,16 @@ function clientLabel(cell, macHint) {
   return tag ? '[' + tag + '] ' + label : label;
 }
 
-// ---- 客户端详情 popup (日志页 / 连接页共用) ----
-// 点一下 src 单元格: 固定定位, 不跟随滚动与表格重画; 点气泡本身 / ✕ / 空白处 /
-// Esc 都关闭。列出的内容: 原始单元格文本 + IP / MAC / 名字。
-let clientPopupEl = null;
-let clientPopupAnchor = null;
+// ---- 弹窗 (src 设备信息 / dst 域名反查共用) ----
+// 两个面板的 src 和 dst 都用这一个实现: 固定定位 (打开后不跟滚动和重画跑),
+// 点它自己 / ✕ / 同一格 / 空白 / Esc 关闭; 正在选文字 (拖选或长按) 时不关。
+let popupEl = null;
+let popupAnchor = null;
+let popupStyleReady = false;
 
-function injectClientPopupStyle() {
-  if (document.getElementById('client-popup-style')) return;
+function injectPopupStyle() {
+  if (popupStyleReady || document.getElementById('client-popup-style')) return;
+  popupStyleReady = true;
   const style = document.createElement('style');
   style.id = 'client-popup-style';
   style.textContent = `
@@ -235,6 +237,9 @@ function injectClientPopupStyle() {
   box-shadow: 0 6px 18px rgba(0, 0, 0, .18);
   font-size: 12px;
   cursor: pointer;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
 }
 #client-popup .cp-head {
   font-weight: 600;
@@ -245,6 +250,15 @@ function injectClientPopupStyle() {
 #client-popup .cp-kv { display: flex; gap: 8px; padding: 1px 0; }
 #client-popup .cp-kv .k { color: var(--grey, #888); min-width: 2.6em; }
 #client-popup .cp-kv .v { word-break: break-all; }
+#client-popup .cp-title {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--grey, #888);
+}
+#client-popup .cp-list { max-height: 15rem; overflow-y: auto; }
+#client-popup .cp-list .cp-kv { padding: 3px 0; border-top: 1px solid var(--divider-color, #eee); }
+#client-popup .cp-list .cp-kv:first-child { border-top: 0; }
+#client-popup .cp-note { color: var(--grey, #888); padding-right: 14px; }
 #client-popup .cp-close {
   position: absolute;
   top: 4px;
@@ -256,50 +270,42 @@ function injectClientPopupStyle() {
   line-height: 1;
   cursor: pointer;
 }
+/* 可点的单元格 (两个面板共用这个观感) */
+td.alias-toggle, td.lookup-cell { cursor: pointer; }
 `;
   document.head.appendChild(style);
 }
 
-function closeClientPopup() {
-  if (clientPopupEl && clientPopupEl.parentNode) clientPopupEl.parentNode.removeChild(clientPopupEl);
-  clientPopupEl = null;
-  clientPopupAnchor = null;
+// 用户正在弹窗里选文字 (鼠标拖选或手机长按): 这时不能关, 否则选区立刻没了
+function popupHasSelection() {
+  if (typeof window === 'undefined' || !window.getSelection) return false;
+  const sel = window.getSelection();
+  return !!(sel && !sel.isCollapsed && String(sel.toString()).length > 0);
 }
 
-// anchor: 被点的单元格; cellText: 单元格原文 (含 [TCP4] 标签和端口)
-function clientPopup(anchor, cellText, macHint) {
-  // 同一个单元格再点一下 = 关掉
-  if (clientPopupEl && clientPopupAnchor === anchor) {
-    closeClientPopup();
-    return;
-  }
-  closeClientPopup();
-  injectClientPopupStyle();
+function closePopup() {
+  if (popupEl && popupEl.parentNode) popupEl.parentNode.removeChild(popupEl);
+  popupEl = null;
+  popupAnchor = null;
+}
 
-  const info = describeClient(cellText, macHint);
-  const el = document.createElement('div');
-  el.id = 'client-popup';
-  el.addEventListener('click', (e) => { e.stopPropagation(); closeClientPopup(); });
-
+// spec: { head, rows: [[k, v]], title, list: [[k, v]], note }
+function renderPopupContent(el, spec) {
+  el.innerHTML = '';
   const closeBtn = document.createElement('button');
   closeBtn.className = 'cp-close';
   closeBtn.innerHTML = '&times;';
-  closeBtn.addEventListener('click', (e) => { e.stopPropagation(); closeClientPopup(); });
+  closeBtn.title = _t('common.close');
+  closeBtn.addEventListener('click', (e) => { e.stopPropagation(); closePopup(); });
   el.appendChild(closeBtn);
 
-  const head = document.createElement('div');
-  head.className = 'cp-head';
-  head.textContent = cellText;
-  el.appendChild(head);
-
-  // _t: 本地别名 (check_keys.js 认识这个写法), 没有 i18n 时退回 key
-  const _t = (k) => (typeof t === 'function' ? t(k) : k);
-  const rows = [];
-  if (info.addr) rows.push([_t('log.bubble.ip'), info.addr]);
-  if (info.mac) rows.push([_t('log.bubble.mac'), info.mac]);
-  if (info.name) rows.push([_t('log.bubble.name'), info.name]);
-  if (!rows.length) rows.push([_t('log.bubble.ip'), _t('log.bubble.unknown')]);
-  rows.forEach(([k, v]) => {
+  if (spec.head) {
+    const head = document.createElement('div');
+    head.className = 'cp-head';
+    head.textContent = spec.head;
+    el.appendChild(head);
+  }
+  const kv = (k, v, box) => {
     const row = document.createElement('div');
     row.className = 'cp-kv';
     const key = document.createElement('span');
@@ -310,17 +316,64 @@ function clientPopup(anchor, cellText, macHint) {
     val.textContent = v;
     row.appendChild(key);
     row.appendChild(val);
-    el.appendChild(row);
-  });
+    box.appendChild(row);
+  };
+  (spec.rows || []).forEach(([k, v]) => kv(k, v, el));
+  if (spec.title) {
+    const title = document.createElement('div');
+    title.className = 'cp-title';
+    title.textContent = spec.title;
+    el.appendChild(title);
+  }
+  if (spec.list && spec.list.length) {
+    const list = document.createElement('div');
+    list.className = 'cp-list';
+    spec.list.forEach(([k, v]) => kv(k, v, list));
+    el.appendChild(list);
+  }
+  if (spec.note) {
+    const note = document.createElement('div');
+    note.className = 'cp-note';
+    note.textContent = spec.note;
+    el.appendChild(note);
+  }
+}
 
+function showPopup(anchor, spec) {
+  injectPopupStyle();
+  const el = document.createElement('div');
+  el.id = 'client-popup';
+  el.addEventListener('click', (e) => {
+    if (popupHasSelection()) return;   // 刚选完文字, 别关
+    e.stopPropagation();
+    closePopup();
+  });
+  renderPopupContent(el, spec);
   document.body.appendChild(el);
-  clientPopupEl = el;
-  clientPopupAnchor = anchor;
-  positionClientPopup(el, anchor);
+  popupEl = el;
+  popupAnchor = anchor;
+  positionPopup(el, anchor);
+}
+
+function updatePopup(spec) {
+  if (!popupEl) return;
+  renderPopupContent(popupEl, spec);
+  positionPopup(popupEl, popupAnchor);
+}
+
+// 同一个单元格再点一次 = 关掉; 返回是否真的打开了
+function togglePopup(anchor, build) {
+  if (popupEl && popupAnchor === anchor) {
+    closePopup();
+    return false;
+  }
+  closePopup();
+  showPopup(anchor, build());
+  return true;
 }
 
 // 视口坐标, 定位一次就够 (之后滚动/重画都不动它)
-function positionClientPopup(el, anchor) {
+function positionPopup(el, anchor) {
   if (!anchor || !anchor.getBoundingClientRect) return;
   const rect = anchor.getBoundingClientRect();
   const br = el.getBoundingClientRect();
@@ -335,13 +388,81 @@ function positionClientPopup(el, anchor) {
   el.style.top = top + 'px';
 }
 
+// _t: 本地别名 (check_keys.js 认识这个写法), 没有 i18n 时退回 key
+function _t(k, vars) {
+  return typeof t === 'function' ? t(k, vars) : k;
+}
+
+// ---- src: 设备信息 ----
+function clientPopup(anchor, cellText, macHint) {
+  const info = describeClient(cellText, macHint);
+  const rows = [];
+  if (info.addr) rows.push([_t('log.bubble.ip'), info.addr]);
+  if (info.mac) rows.push([_t('log.bubble.mac'), info.mac]);
+  if (info.name) rows.push([_t('log.bubble.name'), info.name]);
+  if (!rows.length) rows.push([_t('log.bubble.ip'), _t('log.bubble.unknown')]);
+  togglePopup(anchor, () => ({ head: cellText, rows }));
+}
+
+// 单元格对应的地址, 只在它确实是 IP 时返回 (域名不用反查)
+function lookupIPOf(cellText) {
+  const { addr } = splitClientCell(cellText);
+  const key = clientAddrKey(addr);
+  if (!key) return '';
+  if (key.indexOf(':') >= 0) return key;                      // IPv6
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(key) ? key : '';    // IPv4
+}
+
+// ---- dst: 反查该 IP 见过的域名 ----
+function lookupPopup(anchor, cellText, ip) {
+  const base = () => ({ head: cellText, rows: [[_t('log.bubble.ip'), ip]] });
+  if (!togglePopup(anchor, () => Object.assign(base(), { note: _t('log.lookup.pending') }))) return;
+  apiJSON('/api/lookup/' + encodeURIComponent(ip)).then((results) => {
+    if (popupAnchor !== anchor) return;   // 已经关了或换了别处
+    const list = (results || []).map(r => [r.qname, 'TTL ' + parseInt(r.ttl, 10)]);
+    if (!list.length) {
+      updatePopup(Object.assign(base(), { note: _t('log.lookup.notFound') }));
+      return;
+    }
+    updatePopup(Object.assign(base(), { title: _t('log.lookup.title', { n: list.length }), list }));
+  }).catch((err) => {
+    if (popupAnchor !== anchor) return;
+    updatePopup(Object.assign(base(), { note: _t('log.lookup.failed', { msg: err.message }) }));
+  });
+}
+
+// ---- 把行为接到单元格上 (两个面板共用) ----
+// src: 设备名/MAC/IP
+function attachSrcCell(td, srcText, macHint) {
+  if (!td) return;
+  td.classList.add('alias-toggle');
+  td.addEventListener('click', (e) => {
+    e.stopPropagation();
+    clientPopup(td, srcText, macHint || '');
+  });
+}
+
+// dst: 只有 IP 才可点 (域名本身已经是答案); 返回反查用到的 IP 或 ''
+function attachDstCell(td, dstText) {
+  const ip = lookupIPOf(dstText);
+  if (!td || !ip) return '';
+  td.classList.add('lookup-cell');
+  td.title = _t('log.lookup.hint');
+  td.addEventListener('click', (e) => {
+    e.stopPropagation();
+    lookupPopup(td, dstText, ip);
+  });
+  return ip;
+}
+
 if (typeof document !== 'undefined' && document.addEventListener) {
   document.addEventListener('click', (e) => {
-    if (!clientPopupEl) return;
-    if (clientPopupEl.contains(e.target)) return;
-    closeClientPopup();
+    if (!popupEl) return;
+    if (popupHasSelection()) return;   // 选区还在 (可能是从弹窗里拖出来的)
+    if (popupEl.contains(e.target)) return;
+    closePopup();
   });
   document.addEventListener('keydown', (e) => {
-    if (clientPopupEl && e.key === 'Escape') closeClientPopup();
+    if (popupEl && e.key === 'Escape') closePopup();
   });
 }

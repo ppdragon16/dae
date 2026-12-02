@@ -81,16 +81,22 @@ const apiJSON = async url => (String(url).includes('/api/connections') && !Strin
   ? { connections: [] } : { closed: 0 });
 const apiText = async () => historyText;
 let clientStub =() => '';
+let clientStub2 = () => ({ addr: '', mac: '', name: '' });
 let clientsLoaded = 0;
 let popups = [];
+let lookups = [];
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
-  'apiJSON','apiText','clientLabel','loadClients','clientPopup','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
+  'apiJSON','apiText','clientLabel','describeClient','loadClients','clientPopup','lookupPopup','lookupIPOf',
+  'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; } };`);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
-  apiJSON, apiText, (h) => clientStub(h), () => { clientsLoaded++; return Promise.resolve({}); },
+  apiJSON, apiText, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
+  () => { clientsLoaded++; return Promise.resolve({}); },
   (el, cell, mac) => { popups.push([cell, mac]); },
+  (el, cell, ip) => { lookups.push([cell, ip]); },
+  (txt) => (/^\[?[0-9a-f:.]+\]?:?\d*$/.test(String(txt)) && String(txt).indexOf(':') > 0 ? String(txt).replace(/^\[/, '').split(']')[0].split(':')[0] : ''),
   () => 0, () => {}, console, () => {}, () => {}, localStorage);
 
 let fail = 0;
@@ -216,6 +222,55 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   const cell = mod.els().tbody.children[0].children[1];
   cell._click({ stopPropagation() {} });
   eq('点 src 弹 popup', popups, [['[2408::9]:5000', 'c0:1c:6a:79:06:11']]);
+}
+
+// 搜索: 设备名和 MAC 也要能命中
+{
+  clientStub2 = (src) => (String(src).includes('2408::7') ? { addr: '', mac: 'c0:1c:6a:79:06:11', name: 'Pixel-9-Pro-XL' } : { addr: '', mac: '', name: '' });
+  mod.setConns([
+    { id: 11, src: '[2408::7]:5000', dst: 'a.example:443', network: 'tcp6', outbound: 'p', dialer: 'd', up: 0, down: 0, start_unix_ms: 0, mac: 'c0:1c:6a:79:06:11' },
+    { id: 12, src: '192.168.16.10:6000', dst: 'b.example:443', network: 'tcp4', outbound: 'p', dialer: 'd', up: 0, down: 0, start_unix_ms: 0, mac: 'e4:3a:6e:61:c4:27' },
+  ]);
+  const search = mod.els().search;
+  search.value = 'pixel';
+  search.oninput();
+  mod.render();
+  eq('按设备名过滤', mod.els().tbody.children.length, 1);
+  eq('留下的是那台设备', mod.els().tbody.children[0].children[1]._conn.id, 11);
+
+  clientStub2 = () => ({ addr: '', mac: '', name: '' });
+  search.value = 'e4:3a:6e';
+  search.oninput();
+  mod.render();
+  eq('按 MAC 过滤', mod.els().tbody.children.length, 1);
+  eq('留下的是那个 MAC', mod.els().tbody.children[0].children[1]._conn.id, 12);
+
+  search.value = '';
+  search.oninput();
+}
+
+// dst: 是 IP 时点开反查域名
+{
+  mod.setConns([
+    { id: 21, src: '1.2.3.4:5', dst: '93.184.216.34:443', network: 'tcp4', outbound: 'p', dialer: 'd',
+      up: 0, down: 0, start_unix_ms: 0, mac: '', domain: '' },
+  ]);
+  mod.render();
+  lookups = [];
+  const dstCell = mod.els().tbody.children[0].children[2];
+  dstCell._click({ stopPropagation() {} });
+  eq('IP 的 dst 可反查', [lookups.length, dstCell.classList.contains('lookup-cell')], [1, true]);
+
+  // 已经嗅探到域名的连接: 不需要反查
+  mod.setConns([
+    { id: 22, src: '1.2.3.4:5', dst: 'example.com:443', network: 'tcp4', outbound: 'p', dialer: 'd',
+      up: 0, down: 0, start_unix_ms: 0, mac: '', domain: 'example.com' },
+  ]);
+  mod.render();
+  lookups = [];
+  const dst2 = mod.els().tbody.children[0].children[2];
+  dst2._click({ stopPropagation() {} });
+  eq('已知域名的 dst 不反查', [lookups.length, dst2.classList.contains('lookup-cell')], [0, false]);
 }
 
 // 名字表必须在拉连接之前加载 (否则 clientLabel 永远为空, src 只显示地址)

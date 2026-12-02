@@ -274,69 +274,6 @@
     .hidden { display: none !important; }
 
     /* lookup 气泡: 独立样式, 不依赖任何外部 CSS */
-    .alias-toggle { cursor: pointer; }
-    #lookup-bubble {
-      position: absolute;
-      z-index: 50;
-      background: var(--elevated-bg);
-      border: 1px solid var(--divider-color);
-      border-radius: 10px;
-      box-shadow: var(--shadow-pop);
-      padding: 10px;
-      font-size: 12px;
-      max-width: 24rem;
-      min-width: 14rem;
-    }
-    #lookup-bubble .close {
-      position: absolute;
-      top: 4px; right: 6px;
-      border: none;
-      background: transparent;
-      color: var(--grey);
-      font-size: 16px;
-      line-height: 1;
-      cursor: pointer;
-      padding: 2px 4px;
-    }
-    #lookup-bubble .close:hover { color: var(--text-color); }
-    #lookup-bubble .bubble-ip {
-            color: var(--grey);
-      font-size: 11px;
-      margin-bottom: 6px;
-      padding-right: 18px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    #lookup-bubble .bubble-title {
-      font-weight: 600;
-      border-bottom: 1px solid var(--divider-color);
-      padding-bottom: 5px;
-      margin-bottom: 6px;
-      padding-right: 14px;
-    }
-    #lookup-bubble .bubble-list { max-height: 15rem; overflow-y: auto; }
-    #lookup-bubble .bubble-item {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      padding: 2px 0;
-    }
-    #lookup-bubble .bubble-item:hover { background: var(--row-hover); }
-    #lookup-bubble .bubble-domain {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    #lookup-bubble .bubble-ttl {
-      flex: 0 0 auto;
-      font-size: 10.5px;
-      background: var(--chip-info-bg);
-      color: var(--chip-info-fg);
-      border-radius: 5px;
-      padding: 1px 6px;
-    }
-    #lookup-bubble .bubble-msg { padding-right: 14px; }
 
     /* 窄屏: 工具栏右侧换行, 搜索框占满剩余宽度; 表格横向滚动 */
     @media (max-width: 620px) {
@@ -348,7 +285,6 @@
          横向滚动。不再强制 720px —— 那会让 time/src 之后永远在屏幕外。 */
       .table-wrap table { min-width: 0; }
       th, td { padding: 5px 6px; font-size: 12px; }
-      #lookup-bubble { max-width: calc(100vw - 16px); }
     }
   </style>
 </head>
@@ -446,7 +382,6 @@
       let filteredData = [];
       let currentPage = 1;
       let pageSize = parseInt(pageSizeSelect.value);
-      let currentBubble = null;
 
       const initialParams = getHashParams();
       if (initialParams.q) searchInput.value = initialParams.q;
@@ -455,172 +390,10 @@
       pageSizeSelect.addEventListener('change', handlePageSizeChange);
       prevPageButton.addEventListener('click', () => { goToPrevPage(); syncFollow(); });
       nextPageButton.addEventListener('click', () => { goToNextPage(); syncFollow(); });
-      document.addEventListener('click', handleGlobalClick);
-      window.addEventListener('scroll', repositionBubble, true);
-      window.addEventListener('resize', repositionBubble);
-
-      // === Lookup ===
-      // src 列以 [DNS] 开头视为 DNS 行, 不做 lookup
-      function rowSrcIsDNS(row) {
-        return (row[1] || '').startsWith('[DNS');
-      }
-
-      function extractIPFromDST(text) {
-        if (!text) return null;
-        let m = text.match(/^\[([0-9a-fA-F:]+(?:\.[0-9a-fA-F:]+)?)\]/);
-        if (m) return m[1];
-        m = text.match(/^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/);
-        if (m) return m[1];
-        return null;
-      }
-
-      async function handleLookupClick(event, td, dstText) {
-        event.stopPropagation();
-        const ip = extractIPFromDST(dstText);
-        if (!ip) return;
-
-        if (currentBubble
-          && currentBubble.dataset.ip === ip
-          && currentBubble.dataset.tdId === td._lookupId) {
-          closeBubble();
-          return;
-        }
-
-        closeBubble();
-        showBubble(td, ip, { message: t('log.lookup.pending') });
-
-        try {
-          const results = (await apiJSON(`/api/lookup/${ip}`))
-            .map(r => ({ domain: r.qname, ttl: parseInt(r.ttl, 10) }));
-          if (results.length === 0) {
-            showBubble(td, ip, { message: t('log.lookup.notFound') });
-          } else {
-            showBubble(td, ip, { results });
-          }
-        } catch (err) {
-          showBubble(td, ip, { message: t('log.lookup.failed', {msg: err.message}) });
-        }
-      }
-
-      function showBubble(td, ip, payload) {
-        closeBubble();
-
-        const bubble = document.createElement('div');
-        bubble.id = 'lookup-bubble';
-        bubble.dataset.ip = ip || '';
-        bubble.dataset.tdId = td._lookupId || '';
-
-        const closeBtn = document.createElement('button');
-        closeBtn.className = 'close';
-        closeBtn.innerHTML = '&times;';
-        closeBtn.title = t('common.close');
-        closeBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          closeBubble();
-        });
-        bubble.appendChild(closeBtn);
-
-        if (ip) {
-          const header = document.createElement('div');
-          header.className = 'bubble-ip';
-          header.textContent = ip;
-          header.title = ip;
-          bubble.appendChild(header);
-        }
-
-        if (payload.message) {
-          const msg = document.createElement('div');
-          msg.className = 'bubble-msg';
-          msg.textContent = payload.message;
-          bubble.appendChild(msg);
-        } else if (payload.results && payload.results.length > 0) {
-          const title = document.createElement('div');
-          title.className = 'bubble-title';
-          title.textContent = t('log.lookup.title', {n: payload.results.length});
-          bubble.appendChild(title);
-
-          const list = document.createElement('div');
-          list.className = 'bubble-list';
-          payload.results.forEach(r => {
-            const item = document.createElement('div');
-            item.className = 'bubble-item';
-
-            const domain = document.createElement('span');
-            domain.className = 'bubble-domain';
-            domain.textContent = r.domain;
-            domain.title = r.domain;
-
-            const ttl = document.createElement('span');
-            ttl.className = 'bubble-ttl';
-            ttl.textContent = `TTL: ${r.ttl}`;
-
-            item.appendChild(domain);
-            item.appendChild(ttl);
-            list.appendChild(item);
-          });
-          bubble.appendChild(list);
-        }
-
-        document.body.appendChild(bubble);
-        currentBubble = bubble;
-        positionBubble(bubble, td);
-      }
-
-      function positionBubble(bubble, td) {
-        if (!td) return;
-        const rect = td.getBoundingClientRect();
-        const bubbleRect = bubble.getBoundingClientRect();
-        const scrollX = window.pageXOffset || document.documentElement.scrollLeft;
-        const scrollY = window.pageYOffset || document.documentElement.scrollTop;
-
-        let left = rect.right + scrollX + 8;
-        let top = rect.top + scrollY;
-
-        if (left + bubbleRect.width > window.innerWidth + scrollX - 8) {
-          left = rect.left + scrollX - bubbleRect.width - 8;
-        }
-        if (left < scrollX + 8) {
-          left = rect.left + scrollX;
-          top = rect.bottom + scrollY + 8;
-        }
-        if (top + bubbleRect.height > window.innerHeight + scrollY - 8) {
-          top = Math.max(scrollY + 8, window.innerHeight + scrollY - bubbleRect.height - 8);
-        }
-
-        // 最后再夹一次: 手机上表格横向滚动时, 上面两条只会换成"贴左边",
-        // 结果仍可能超出右边界。
-        const maxLeft = scrollX + window.innerWidth - bubbleRect.width - 8;
-        if (left > maxLeft) left = Math.max(scrollX + 8, maxLeft);
-        bubble.style.left = left + 'px';
-        bubble.style.top = top + 'px';
-      }
-
-      function repositionBubble() {
-        if (!currentBubble) return;
-        const tdId = currentBubble.dataset.tdId;
-        if (!tdId) return;
-        const td = tableBody.querySelector(`td[data-lookup-id="${tdId}"]`);
-        if (td) positionBubble(currentBubble, td);
-      }
-
-      function closeBubble() {
-        if (currentBubble && currentBubble.parentNode) {
-          currentBubble.parentNode.removeChild(currentBubble);
-        }
-        currentBubble = null;
-      }
-
-      function handleGlobalClick(event) {
-        if (!currentBubble) return;
-        if (currentBubble.contains(event.target)) return;
-        const td = event.target.closest('td.lookup-cell');
-        if (td) return;
-        closeBubble();
-      }
 
       // 取数据: 服务端按 "<->" 过滤, 只回传匹配行; X-Total-Matched 是匹配总数。
       // per_page 的服务端上限是 500, 而日志里常有几千条匹配, 所以从最后一页
-      // 往前翻, 累计到 MAX_ROWS 条为止(每页都只是一次顺序扫描, 1MB 的日志很快)。
+      // 往前翻, 累计到 MAX_ROWS 条为止 (每页都只是一次顺序扫描, 1MB 的日志很快)。
       const PER_PAGE = 500;
       const MAX_ROWS = 5000;
 
@@ -778,7 +551,7 @@
 
           const searchTerm = searchInput.value.toLowerCase().trim();
           filteredData = searchTerm
-            ? allData.filter(row => row.some(cell => cell.toLowerCase().includes(searchTerm)))
+            ? allData.filter(row => rowMatches(row, searchTerm))
             : [...allData];
 
           updateTable();
@@ -809,6 +582,11 @@
         if (typeof syncFollow === 'function') syncFollow();
       }
 
+      // src 列以 [DNS 开头的是 DNS 查询行 (反查 dst 无意义)
+      function rowIsDns(row) {
+        return (row[1] || '').startsWith('[DNS');
+      }
+
       function renderTableHeader() {
         tableHeader.innerHTML = '';
         HEADERS.forEach(h => {
@@ -820,9 +598,9 @@
 
       function renderTableBody(data) {
         tableBody.innerHTML = '';
-        closeBubble();   // 只关域名查询气泡; 客户端 popup 是独立的 fixed 元素, 不受重画影响
+        // 弹窗是 fixed 的独立元素, 内容和行无关: 跟随刷新/翻页/搜索都不关它,
+        // 只有用户自己点掉才关 (再点一次 cell、点弹窗、✕、Esc、点空白)。
 
-        let lookupIdCounter = 0;
         data.forEach(row => {
           const tr = document.createElement('tr');
 
@@ -833,16 +611,6 @@
             if (cellIndex === 0) td.className = 'time';
             if (cellIndex === 3) td.className = 'qn';
             if (cellIndex === 2) td.className = 'dst';
-
-            // DST 列: 非 DNS 行且以 IP 开头时高亮并可点击查询
-            if (cellIndex === 2 && !rowSrcIsDNS(row) && extractIPFromDST(cell)) {
-              td.classList.add('lookup-cell');
-              td.title = t('log.lookup.hint');
-              const id = `lookup-${lookupIdCounter++}`;
-              td._lookupId = id;
-              td.dataset.lookupId = id;
-              td.addEventListener('click', (e) => handleLookupClick(e, td, cell));
-            }
 
             if (cellIndex === 0 && narrowQuery && narrowQuery.matches) {
               // "Dec 02 13:02:25" -> "13:02:25": 手机上省下的宽度给 src/dst
@@ -856,14 +624,13 @@
               // 每一行都能点开 popup —— 地址没解析出来时更要能点, 否则用户
               // 连"这是哪个 IP/端口的 IPv6"都看不到 (手机没有 hover)。
               td.dataset.clientKey = describeClient(cell, row[5]).addr || '';
-              td.classList.add('alias-toggle');
-              td.addEventListener('click', (e) => {
-                e.stopPropagation();
-                clientPopup(td, cell, row[5]);   // 共用的 fixed popup (api.js)
-              });
+              attachSrcCell(td, cell, row[5]);
             } else {
               td.textContent = cell;
             }
+            // DNS 行的 dst 是 DNS 服务器 (1.1.1.1:53 之类), 反查它没有意义:
+            // 想问的域名已经在 qname 列里了
+            if (cellIndex === 2 && !rowIsDns(row)) attachDstCell(td, cell);
             tr.appendChild(td);
           });
           tableBody.appendChild(tr);
@@ -935,12 +702,19 @@
         if (currentPage < totalPages) goToPage(currentPage + 1);
       }
 
+      // 一行是否匹配搜索词: 原始单元格, 外加设备名/MAC (名字是渲染时才算出来的)
+      function rowMatches(row, term) {
+        if (row.some(cell => cell.toLowerCase().includes(term))) return true;
+        const info = describeClient(row[1], row[5]);
+        return (info.name || info.mac || '').toLowerCase().includes(term);
+      }
+
       function handleSearch() {
         const searchTerm = searchInput.value.toLowerCase().trim();
         setHashParam('q', searchTerm);
 
         filteredData = searchTerm
-          ? allData.filter(row => row.some(cell => cell.toLowerCase().includes(searchTerm)))
+          ? allData.filter(row => rowMatches(row, searchTerm))
           : [...allData];
 
         currentPage = 1;
