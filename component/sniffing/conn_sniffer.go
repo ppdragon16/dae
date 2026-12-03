@@ -8,6 +8,7 @@ package sniffing
 import (
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
@@ -82,6 +83,7 @@ func (s *ConnSniffer) Close() error {
 // never influences routing or the dial target.
 type WatchOnlyConnSniffer struct {
 	net.Conn
+	mu       sync.Mutex
 	sniffer  *Sniffer
 	onDomain func(domain string)
 	decided  bool
@@ -105,21 +107,45 @@ func NewWatchOnlyConnSniffer(conn net.Conn, timeout time.Duration, onDomain func
 
 func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 	n, err = w.Conn.Read(p)
-	if w.decided || n == 0 {
+	if n == 0 {
+		return n, err
+	}
+	w.mu.Lock()
+	if w.decided || w.sniffer == nil {
+		w.mu.Unlock()
 		return n, err
 	}
 	w.sniffer.AppendTcpData(p[:n])
-	if d, serr := w.sniffer.SniffTcpData(); !errors.Is(serr, ErrNeedMore) {
+	d, serr := w.sniffer.SniffTcpData()
+	decided := !errors.Is(serr, ErrNeedMore)
+	sniffer := w.sniffer
+	if decided {
 		w.decided = true
+		w.sniffer = nil
+	}
+	w.mu.Unlock()
+	if decided {
+		// The verdict is final: report it once and release the sniffer's
+		// pooled buffer. Leaking it was one 4 KiB pool buffer per
+		// watch-only-sniffed TCP connection.
 		w.onDomain(d) // empty on a terminal verdict
+		_ = sniffer.Close()
 	}
 	return n, err
 }
 
 func (w *WatchOnlyConnSniffer) Close() error {
-	if !w.decided {
-		w.decided = true
+	w.mu.Lock()
+	decided := w.decided
+	w.decided = true
+	sniffer := w.sniffer
+	w.sniffer = nil
+	w.mu.Unlock()
+	if !decided {
 		w.onDomain("")
+	}
+	if sniffer != nil {
+		_ = sniffer.Close()
 	}
 	return w.Conn.Close()
 }
