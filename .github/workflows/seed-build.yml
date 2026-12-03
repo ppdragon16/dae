@@ -107,7 +107,7 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang-15 llvm-15 zip
+          sudo apt-get install -y clang-15 llvm-15
 
       - name: Get project dependencies
         run: |
@@ -133,15 +133,14 @@ jobs:
       - name: Package UI dashboard
         # The control API serves the dashboard from api.ui_dir; ship the static
         # ui/ tree with every build so an artifact is self-sufficient: copy
-        # build/ui to that directory (or unpack dae-ui.zip there). The dashboard
-        # is architecture-independent, so the same copy goes in every job.
+        # build/ui to that directory. The dashboard is architecture-independent,
+        # so the same copy goes in every job.
         run: |
           mkdir -p ./build/ui
           cp -a ./ui/. ./build/ui/
           # The ui/tests fixtures are dev-only (make check-ui); keep the
           # artifact to the files the dashboard actually serves.
           rm -rf ./build/ui/tests
-          (cd ./build && zip -qr dae-ui.zip ui)
           echo "packaged $(find ./build/ui -type f | wc -l) dashboard files"
 
       - name: Smoking test
