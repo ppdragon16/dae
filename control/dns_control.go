@@ -995,15 +995,24 @@ func (c *DnsController) forwardDNSRaceGroup(
 		}
 		if chosenFresh {
 			// A fresh entry already answers; the remaining members are only
-			// probed so their expired entries get refreshed above.
+			// probed so their expired entries get refreshed above. The probe
+			// copied a response out of the pool for every member, so the
+			// copies nobody answers with go back here: dropping them showed
+			// up as a per-query pool leak sized by the cached response.
+			pool.PutBuffer(respData)
 			continue
 		}
 		if expired && chosenUpstream != nil {
 			// Keep the first stale entry in config order.
+			pool.PutBuffer(respData)
 			continue
 		}
 		// Nothing chosen yet, or a fresh entry takes over from an earlier
-		// stale one.
+		// stale one. In the latter case the superseded stale copy is
+		// overwritten below, so it must be recycled first.
+		if chosenUpstream != nil {
+			pool.PutBuffer(dnsResp.respData)
+		}
 		*out = cand.dialArg
 		c.useCachedResponse(queryInfo, data, dnsResp, cand.upstream, respData, isNew)
 		chosenUpstream, chosenFresh = cand.upstream, !expired

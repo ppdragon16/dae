@@ -23,6 +23,7 @@ import (
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 type raceStubProxy struct{ netproxy.Dialer }
@@ -389,5 +390,95 @@ func TestSingleMemberRaceGroupBehavesLikeSingleUpstream(t *testing.T) {
 	served, _ := dnsAnswers(dnsResp.respData)
 	if len(served) != 1 || served[0] != ip {
 		t.Fatalf("solo group answered %v, want the cached %v", served, ip)
+	}
+}
+
+// TestRaceCacheProbeRecyclesUnusedCopies pins the ownership rule of the
+// multi-member cache probe: every member lookup copies its cached response out
+// of the buffer pool, and only the copy that answers may be handed on. The
+// unused copies (a fresh hit already answers, a stale entry was already kept,
+// a fresh entry supersedes an earlier stale one) must go back to the pool, or
+// every such query leaks one class-sized buffer per extra member.
+func TestRaceCacheProbeRecyclesUnusedCopies(t *testing.T) {
+	common.InitMetrics()
+	option := &dialer.GlobalOption{
+		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
+		CheckInterval:     time.Hour,
+	}
+	dialerA := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "a"}}, false)
+	dialerB := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "b"}}, false)
+	newGroup := func(name string, d *dialer.Dialer) *outbound.DialerGroup {
+		return outbound.NewDialerGroup(option, name, []*dialer.Dialer{d}, []*dialer.Annotation{{}},
+			dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0},
+			func(alive bool, networkType *common.NetworkType) {})
+	}
+	groupA, groupB := newGroup("grp-a", dialerA), newGroup("grp-b", dialerB)
+	upA, upB := raceTestUpstream("1.1.1.1"), raceTestUpstream("8.8.8.8")
+	c := &DnsController{
+		enableCache:      true,
+		dnsCache:         NewCommonDnsCache(),
+		dnsCacheHashSeed: maphash.MakeSeed(),
+		routing:          &dns.Dns{},
+		matchBitmap:      func(string, []uint32) {},
+		bestDialerChooser: func(req *dnsRequest, upstream *dns.Upstream, outArg *dialArgument) error {
+			if upstream == upA {
+				outArg.Outbound, outArg.Dialer = groupA, dialerA
+			} else {
+				outArg.Outbound, outArg.Dialer = groupB, dialerB
+			}
+			outArg.networkType = common.NETWORK_UDP4
+			return nil
+		},
+	}
+
+	const qname = "recycle.example.com"
+	keyA := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupA, dialerA)
+	keyB := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupB, dialerB)
+	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.10")), 600, false)
+	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, netip.MustParseAddr("203.0.113.20")), 600, false)
+	// Clear both IsNew flags: the "new answer" epilogue needs an eBPF core.
+	c.dnsCache.Get(keyA)
+	c.dnsCache.Get(keyB)
+
+	req := ObtainDnsRequest(
+		netip.MustParseAddrPort("192.168.16.129:44081"),
+		netip.MustParseAddrPort("8.8.8.8:53"),
+		&bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+	members := []*dns.Upstream{upA, upB}
+	groupUpstream := &dns.Upstream{Scheme: dns.UpstreamScheme_Race, Hostname: "race_dns",
+		RaceGroup: &dns.RaceGroup{Tag: "race_dns", Members: members}}
+	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+
+	query := func() {
+		t.Helper()
+		dnsResp := &dnsResponseData{}
+		if err := c.handleDNSRequestByUpstream(raceTestAnswer(t, qname, netip.IPv4Unspecified()), req, qi, groupUpstream, dnsResp); err != nil {
+			t.Fatalf("handleDNSRequestByUpstream: %v", err)
+		}
+		// Production recycles the answer through the dnsResponseData owner;
+		// do the same here so the test's own answer does not count as a leak.
+		if dnsResp.respData != nil && dnsResp.fromPool {
+			pool.PutBuffer(dnsResp.respData)
+		}
+	}
+
+	// Warm up so steady-state allocations are being compared.
+	query()
+	var before, after pool.StatsSnapshot
+	pool.PoolStats(&before)
+	const queries = 50
+	for i := 0; i < queries; i++ {
+		query()
+	}
+	pool.PoolStats(&after)
+
+	for i := range before {
+		dg := after[i].Gets - before[i].Gets
+		dp := after[i].Puts - before[i].Puts
+		if dg-dp > 2 { // tolerate scheduling/GC noise, not a per-query leak
+			t.Fatalf("class %dB: %d gets vs %d puts over %d queries (%d leaked)",
+				1<<i, dg, dp, queries, dg-dp)
+		}
 	}
 }
