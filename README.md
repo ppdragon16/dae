@@ -616,8 +616,28 @@ buffer.
 
 A response of any qtype is cached for the longest TTL among its answer records
 (A/AAAA, HTTPS/SVCB, TXT, ...), so `qtype=65` answers are served from the cache
-too. Once an entry passes its TTL it is still served as a stale answer while a
-background refresh runs, one flight per upstream.
+too. An entry is retained for its record TTL **plus** `cache_stale_window`, so a
+record that is still valid is never evicted early. Once its records expire the
+entry is still served as a stale answer while a background refresh runs, one
+flight per upstream:
+
+```shell
+dns {
+  cache_stale_window: 1h     # retention/stale window past the record TTL
+  min_save_ttl: 15s          # answers whose longest TTL is shorter are not cached
+  optimistic_cache: true     # serve stale + refresh in the background (default)
+  no_optimistic_cache {      # never answer these with stale data
+    'suffix:lan'
+    'full:dyn.example.com'
+    'geosite:category-ads'
+  }
+}
+```
+
+`no_optimistic_cache` accepts the same keys as `qname(...)` (`full`, `suffix`,
+`keyword`, `regex`, `geosite`). For those names an expired entry is treated as a
+miss: the query is forwarded and the upstream's answer is returned as-is
+(SERVFAIL if the upstream never answers). Fresh answers are still cached.
 
 ### ECH (Encrypted Client Hello)
 

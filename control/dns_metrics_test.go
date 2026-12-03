@@ -77,6 +77,9 @@ func TestDnsCacheLookupCounters(t *testing.T) {
 	c := &DnsController{
 		enableCache:      true,
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 		// The cache paths never consult the chooser; only the forwarding path does.
 		bestDialerChooser: func(*dnsRequest, *dns.Upstream, *dialArgument) error { return nil },
@@ -94,7 +97,7 @@ func TestDnsCacheLookupCounters(t *testing.T) {
 
 	// Fresh entry: served as a hit, no forwarding.
 	key := c.GetHashKey(qi.qname, qi.qtype, nil, nil)
-	c.dnsCache.Save(key, buildCacheableResponse(t), 0, false)
+	c.dnsCache.Save(key, buildCacheableResponse(t), dnsCacheSaveOptions{})
 	if _, err := c.forwardDNSSingle(query, &dnsRequest{}, qi, nil, &dnsResponseData{}, dialArg); err != nil {
 		t.Fatalf("forwardDNSSingle(fresh): %v", err)
 	}
@@ -105,7 +108,7 @@ func TestDnsCacheLookupCounters(t *testing.T) {
 	// Expired entry: age the stored FetchedAt past the record's TTL. Postpone the
 	// refresh too, so the stale path does not spawn a real background dial.
 	staleBefore := read("stale")
-	c.dnsCache.Save(key, buildCacheableResponse(t), 0, false)
+	c.dnsCache.Save(key, buildCacheableResponse(t), dnsCacheSaveOptions{})
 	entry, ok := c.dnsCache.cache.Get(key)
 	if !ok {
 		t.Fatal("entry missing right after Save")

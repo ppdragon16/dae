@@ -127,3 +127,71 @@ routing {
 		t.Fatalf("explicit min_sniffing_ttl overwritten: got %v", conf.Dns.MinSniffingTtl)
 	}
 }
+
+func TestDnsCachePolicyDefaultsAndValidation(t *testing.T) {
+	base := "global {\n  check_interval: 30s\n}\nrouting {\n  fallback: direct\n}\n"
+	sections, err := config_parser.Parse(base)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	conf, err := New(sections)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if !conf.Dns.OptimisticCache {
+		t.Fatal("optimistic_cache should default to true")
+	}
+	if conf.Dns.CacheStaleWindow != time.Hour {
+		t.Fatalf("cache_stale_window = %v, want 1h", conf.Dns.CacheStaleWindow)
+	}
+	if conf.Dns.MinSaveTtl != 15*time.Second {
+		t.Fatalf("min_save_ttl = %v, want 15s", conf.Dns.MinSaveTtl)
+	}
+	if len(conf.Dns.NoOptimisticCache) != 0 {
+		t.Fatalf("no_optimistic_cache = %v, want empty", conf.Dns.NoOptimisticCache)
+	}
+
+	text := base + `dns {
+  optimistic_cache: false
+  cache_stale_window: 10m
+  min_save_ttl: 5s
+  no_optimistic_cache {
+    'suffix:lan'
+    'full:a.example.com'
+  }
+}
+`
+	sections, err = config_parser.Parse(text)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	conf, err = New(sections)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if conf.Dns.OptimisticCache {
+		t.Fatal("optimistic_cache should be false")
+	}
+	if conf.Dns.CacheStaleWindow != 10*time.Minute {
+		t.Fatalf("cache_stale_window = %v, want 10m", conf.Dns.CacheStaleWindow)
+	}
+	if conf.Dns.MinSaveTtl != 5*time.Second {
+		t.Fatalf("min_save_ttl = %v, want 5s", conf.Dns.MinSaveTtl)
+	}
+	if got := conf.Dns.NoOptimisticCache; len(got) != 2 || got[0] != "suffix:lan" || got[1] != "full:a.example.com" {
+		t.Fatalf("no_optimistic_cache = %v", got)
+	}
+
+	for _, bad := range []string{
+		"dns {\n  cache_stale_window: -1s\n}\n",
+		"dns {\n  min_save_ttl: 500ms\n}\n",
+	} {
+		sections, err := config_parser.Parse(base + bad)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if _, err := New(sections); err == nil {
+			t.Fatalf("expected an error for %q", bad)
+		}
+	}
+}

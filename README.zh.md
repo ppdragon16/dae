@@ -571,7 +571,25 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
 ### 缓存
 
 任意 qtype 的应答都会缓存，条目生命周期取应答区中最长的 TTL（A/AAAA、HTTPS/SVCB、TXT……），
-因此 `qtype=65` 的应答同样命中缓存。条目过期后仍会以陈旧应答返回，同时后台刷新（每个上游一条 flight）。
+因此 `qtype=65` 的应答同样命中缓存。条目保留期为**记录 TTL + `cache_stale_window`**——仍在有效期内的
+记录不会被提前清除；记录过期后仍会以陈旧应答返回，同时后台刷新（每个上游一条 flight）：
+
+```shell
+dns {
+  cache_stale_window: 1h     # 记录过期后的保留/陈旧窗口
+  min_save_ttl: 15s          # 应答区最长 TTL 低于此值则不缓存
+  optimistic_cache: true     # 过期时返回陈旧应答并后台刷新（默认）
+  no_optimistic_cache {      # 这些域名绝不返回陈旧数据
+    'suffix:lan'
+    'full:dyn.example.com'
+    'geosite:category-ads'
+  }
+}
+```
+
+`no_optimistic_cache` 的取值语法与 `qname(...)` 一致（`full`、`suffix`、`keyword`、`regex`、`geosite`）。
+对命中的域名，过期条目按 miss 处理：转发查询并原样返回上游应答（上游始终不应答则 SERVFAIL）；
+新鲜条目仍照常缓存。
 
 ### ECH（Encrypted Client Hello）
 

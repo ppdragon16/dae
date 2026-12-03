@@ -77,9 +77,13 @@ var GlobalDesc = Desc{
 }
 
 var DnsDesc = Desc{
-	"ipversion_prefer": "For example, if ipversion_prefer is 4 and the domain name has both type A and type AAAA records, the dae will only respond to type A queries and response empty answer to type AAAA queries.",
-	"fixed_domain_ttl": "Give a fixed ttl for domains. Zero means that dae will request to upstream every time and not cache DNS results for these domains.",
-	"upstream":         "Value can be scheme://host:port, where the scheme can be tcp/udp/tcp+udp.\nIf host is a domain and has both IPv4 and IPv6 record, dae will automatically choose IPv4 or IPv6 to use according to group policy (such as min latency policy).\nPlease make sure DNS traffic will go through and be forwarded by dae, which is REQUIRED for domain routing.\nIf dial_mode is \"ip\", the upstream DNS answer SHOULD NOT be polluted, so domestic public DNS is not recommended.",
+	"ipversion_prefer":    "For example, if ipversion_prefer is 4 and the domain name has both type A and type AAAA records, the dae will only respond to type A queries and response empty answer to type AAAA queries.",
+	"fixed_domain_ttl":    "Give a fixed ttl for domains. Zero means that dae will request to upstream every time and not cache DNS results for these domains.",
+	"optimistic_cache":    "Whether an expired cached answer may be served immediately (stale) while it is refreshed in the background. Default true.",
+	"cache_stale_window":  "How long past its record TTL an entry is retained, so an expired answer can still be served while refreshing. Default 1h; 0 drops the entry as soon as its records expire.",
+	"no_optimistic_cache": "Domain sets whose expired answers must not be served stale: they are re-queried instead (SERVFAIL when the upstream does not answer). Same keys as qname(...): full, suffix, keyword, regex, geosite.",
+	"min_save_ttl":        "Answers whose longest TTL is shorter than this are not cached. Default 15s.",
+	"upstream":            "Value can be scheme://host:port, where the scheme can be tcp/udp/tcp+udp.\nIf host is a domain and has both IPv4 and IPv6 record, dae will automatically choose IPv4 or IPv6 to use according to group policy (such as min latency policy).\nPlease make sure DNS traffic will go through and be forwarded by dae, which is REQUIRED for domain routing.\nIf dial_mode is \"ip\", the upstream DNS answer SHOULD NOT be polluted, so domestic public DNS is not recommended.",
 	"request": `DNS requests will follow this routing.
 Built-in outbound: asis, reject.
 Available functions: qname, qtype, static.

@@ -70,6 +70,9 @@ type DnsControllerOption struct {
 	FixedDomainTtl     map[string]int
 	MinSniffingTtl     time.Duration
 	EnableCache        bool
+	OptimisticCache    bool
+	CacheStaleWindow   time.Duration
+	MinSaveTtl         time.Duration
 	SniffVerifyMode    consts.SniffVerifyMode
 	// EcsDefault is the global dns.ecs policy ("strip"/"pass"),
 	// already validated by ParseEcsDefault. Nil means pass-through.
@@ -94,6 +97,9 @@ type DnsController struct {
 	fixedDomainTtl   map[string]int
 	minSniffingTtl   time.Duration
 	enableCache      bool
+	optimisticCache  bool
+	cacheStaleWindow time.Duration
+	minSaveTtl       time.Duration
 	dnsCache         *commonDnsCache
 	dnsCacheHashSeed maphash.Seed
 	// dnsCacheShared is set when the response cache was handed to a successor
@@ -158,6 +164,9 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 		fixedDomainTtl:     option.FixedDomainTtl,
 		minSniffingTtl:     option.MinSniffingTtl,
 		enableCache:        option.EnableCache,
+		optimisticCache:    option.OptimisticCache,
+		cacheStaleWindow:   option.CacheStaleWindow,
+		minSaveTtl:         option.MinSaveTtl,
 		sniffVerifyMode:    option.SniffVerifyMode,
 		ecsDefaultSpec:     nil,
 		dnsForwarderCache:  sync.Map{},
@@ -396,6 +405,28 @@ func countCacheLookup(expired bool) {
 
 func countCacheMiss() {
 	common.Metrics.DnsCacheLookups.With1("miss").Inc()
+}
+
+// allowOptimisticCache reports whether an expired answer for qname may be
+// served stale. The domain matcher is consulted per query, so a config
+// hot-swap applies to cache entries that survived the swap.
+func (c *DnsController) allowOptimisticCache(qname string) bool {
+	if !c.optimisticCache {
+		return false
+	}
+	if c.routing == nil {
+		return true
+	}
+	return c.routing.OptimisticCacheAllowed(qname)
+}
+
+// staleWindowFor is the retention added past an answer's TTL: the configured
+// window for optimistic names, none otherwise.
+func (c *DnsController) staleWindowFor(qname string) time.Duration {
+	if !c.allowOptimisticCache(qname) {
+		return 0
+	}
+	return c.cacheStaleWindow
 }
 
 func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
@@ -853,16 +884,23 @@ func (c *DnsController) forwardDNSSingle(
 		c.rejectAAAA(queryInfo, data, dnsResp)
 		return nil, nil
 	}
-	if key, respData, expired, isNew := c.probeCachedAnswer(queryInfo, dialArg); respData != nil {
-		countCacheLookup(expired)
-		if expired && !c.dnsCache.RefreshDelayed(key, time.Now()) {
-			// Refresh asynchronously. A failed refresh backs the next one off
-			// exponentially: while an upstream is down, every query on the
-			// expired entry would otherwise spawn one doomed dial apiece.
-			c.refreshDNSInBackground(data, queryInfo, upstream, dialArg, key)
+	key, respData, expired, isNew := c.probeCachedAnswer(queryInfo, dialArg)
+	if respData != nil {
+		if !expired || c.allowOptimisticCache(queryInfo.qname) {
+			countCacheLookup(expired)
+			if expired && !c.dnsCache.RefreshDelayed(key, time.Now()) {
+				// Refresh asynchronously. A failed refresh backs the next one
+				// off exponentially: while an upstream is down, every query on
+				// the expired entry would otherwise spawn one doomed dial.
+				c.refreshDNSInBackground(data, queryInfo, upstream, dialArg, key)
+			}
+			c.useCachedResponse(queryInfo, data, dnsResp, upstream, respData, isNew)
+			return upstream, nil
 		}
-		c.useCachedResponse(queryInfo, data, dnsResp, upstream, respData, isNew)
-		return upstream, nil
+		// Strict: the entry is past its TTL and this name must not be served
+		// stale. Release the probe copy and forward instead; the singleflight
+		// dedups concurrent refreshes.
+		pool.PutBuffer(respData)
 	}
 	countCacheMiss()
 	if err := c.forwardOne(data, upstream, dialArg, queryInfo, dnsResp); err != nil {
@@ -986,6 +1024,12 @@ func (c *DnsController) forwardDNSRaceGroup(
 	for _, cand := range usable {
 		key, respData, expired, isNew := c.probeCachedAnswer(queryInfo, &cand.dialArg)
 		if respData == nil {
+			continue
+		}
+		if expired && !c.allowOptimisticCache(queryInfo.qname) {
+			// Strict: never serve stale for this name and do not refresh in
+			// the background; the member is only useful for the forward phase.
+			pool.PutBuffer(respData)
 			continue
 		}
 		if expired && !c.dnsCache.RefreshDelayed(key, time.Now()) {
@@ -1635,8 +1679,12 @@ func (c *DnsController) singleFlightForwardDNS(
 				}).Debugf("Update DNS record cache")
 			}
 			key := c.GetHashKey(qname, qtype, dialArgument.Outbound, dialArgument.Dialer)
-			fixedTtl := c.fixedDomainTtl[qname]
-			c.dnsCache.Save(key, r, fixedTtl, isBackground)
+			c.dnsCache.Save(key, r, dnsCacheSaveOptions{
+				FixedTtl:    c.fixedDomainTtl[qname],
+				DirectSave:  isBackground,
+				StaleWindow: c.staleWindowFor(qname),
+				MinSaveTtl:  c.minSaveTtl,
+			})
 		}
 		return r, nil
 	})

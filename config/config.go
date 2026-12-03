@@ -148,6 +148,18 @@ type Dns struct {
 	Routing         DnsRouting                `mapstructure:"routing"`
 	MinSniffingTtl  time.Duration             `mapstructure:"min_sniffing_ttl" default:"24h"`
 	EnableCache     bool                      `mapstructure:"enable_cache" default:"true"`
+	// OptimisticCache serves an expired entry immediately (stale) while it is
+	// refreshed in the background. NoOptimisticCache lists domain sets that
+	// must not be served stale; they accept the same keys as qname(...) in
+	// dns.routing.
+	OptimisticCache   bool     `mapstructure:"optimistic_cache" default:"true"`
+	NoOptimisticCache []string `mapstructure:"no_optimistic_cache"`
+	// CacheStaleWindow is how long past its record TTL an entry is retained so
+	// an expired answer can still be served while it refreshes. Zero drops an
+	// entry as soon as its records expire.
+	CacheStaleWindow time.Duration `mapstructure:"cache_stale_window" default:"1h"`
+	// MinSaveTtl drops answers whose longest TTL is shorter than this.
+	MinSaveTtl time.Duration `mapstructure:"min_save_ttl" default:"15s"`
 	// Ecs is the default EDNS0 Client Subnet policy for queries
 	// forwarded to upstreams: "strip" (default) or "pass". Per-dialer
 	// [ecs: ...] filter annotations override it.

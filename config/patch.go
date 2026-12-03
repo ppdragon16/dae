@@ -21,7 +21,22 @@ var patches = []patch{
 	// patchTcpCheckHttpMethod,
 	patchCheckInterval,
 	patchEmptyDns,
+	patchDnsCache,
 	patchMustOutbound,
+}
+
+// patchDnsCache validates the DNS cache policy knobs. The no_optimistic_cache
+// entries are syntax-checked where the DNS section compiles (and by
+// `dae validate`): their geosite expansion needs the geo assets, which a plain
+// config parse does not load.
+func patchDnsCache(params *Config) error {
+	if params.Dns.CacheStaleWindow < 0 {
+		return fmt.Errorf("dns cache_stale_window must not be negative (got %q)", params.Dns.CacheStaleWindow)
+	}
+	if params.Dns.MinSaveTtl < time.Second {
+		return fmt.Errorf("dns min_save_ttl must be at least 1s (got %q)", params.Dns.MinSaveTtl)
+	}
+	return nil
 }
 
 // patchCheckInterval rejects intervals that can panic the connectivity check

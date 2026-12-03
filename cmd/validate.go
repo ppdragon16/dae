@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
 	"github.com/spf13/cobra"
@@ -33,6 +34,10 @@ var (
 				fmt.Println(err)
 				os.Exit(1)
 			}
+			if err := validateDnsCachePolicy(conf); err != nil {
+				fmt.Println(err)
+				os.Exit(1)
+			}
 			if err := validateApiConfig(conf); err != nil {
 				fmt.Println(err)
 				os.Exit(1)
@@ -49,6 +54,15 @@ var (
 // (Parity with dae main 5a5473d5.)
 func validateFixedDomainTtl(conf *config.Config) error {
 	_, err := control.ParseFixedDomainTtl(conf.Dns.FixedDomainTtl)
+	return err
+}
+
+// validateDnsCachePolicy dry-runs the domain-set syntax of
+// dns.no_optimistic_cache. Its geosite expansion needs the geo assets, which
+// only exist at load time, so validate checks the part that a config file can
+// get wrong on its own.
+func validateDnsCachePolicy(conf *config.Config) error {
+	_, err := dns.ParseNoOptimisticCache(conf.Dns.NoOptimisticCache)
 	return err
 }
 

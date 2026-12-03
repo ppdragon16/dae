@@ -15,9 +15,15 @@ import (
 )
 
 const (
+	// extendCacheDur is the time wheel's default TTL. The DNS cache always
+	// passes an explicit retention (record TTL + stale window), so this only
+	// bounds the wheel's slot sizing.
 	extendCacheDur = 1 * time.Hour
 	minClientTtl   = 5
-	minSaveTtl     = 15
+	// defaultMinSaveTtl applies when a caller leaves dnsCacheSaveOptions
+	// .MinSaveTtl zero (tests and non-config call sites). Config always
+	// supplies dns.min_save_ttl, which patchDnsCache keeps at >= 1s.
+	defaultMinSaveTtl = 15 * time.Second
 
 	// Background-refresh backoff bounds. After a failed asynchronous refresh
 	// of an expired entry, the next attempt for the same key waits
@@ -147,7 +153,23 @@ func copyResponseFromCache(cache *dnsCache) ([]byte, bool) {
 	return respData, expired
 }
 
-func (c *commonDnsCache) Save(key HashKey, data []byte, fixedTtl int, directSave bool) {
+// dnsCacheSaveOptions configures how a forwarded answer is stored.
+type dnsCacheSaveOptions struct {
+	// FixedTtl, when positive, overrides every answer TTL
+	// (dns.fixed_domain_ttl).
+	FixedTtl int
+	// DirectSave stores data without copying; the caller must not reuse it.
+	DirectSave bool
+	// StaleWindow is how long the entry is retained past its record TTL, so an
+	// expired answer can still be served while it refreshes. Zero means the
+	// entry is dropped as soon as its records expire (no stale answers).
+	StaleWindow time.Duration
+	// MinSaveTtl drops answers whose longest TTL is shorter than this. Zero
+	// falls back to defaultMinSaveTtl.
+	MinSaveTtl time.Duration
+}
+
+func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions) {
 	it, ok := newDNSRRIterator(data)
 	if !ok {
 		return
@@ -159,8 +181,8 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, fixedTtl int, directSave
 
 	ttlOffsets := make([]uint16, 0, lenRRs)
 	var maxTTL uint32
-	if fixedTtl > 0 {
-		maxTTL = uint32(fixedTtl)
+	if opt.FixedTtl > 0 {
+		maxTTL = uint32(opt.FixedTtl)
 		for off, ok := it.Next(); ok; off, ok = it.Next() {
 			ttlOffsets = append(ttlOffsets, uint16(off+4))
 			binary.BigEndian.PutUint32(data[off+4:off+8], maxTTL)
@@ -179,7 +201,13 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, fixedTtl int, directSave
 			}
 		}
 	}
-	if maxTTL < minSaveTtl {
+	// A TTL of zero means "do not cache" (RFC 2181), and min_save_ttl is the
+	// operator's larger floor.
+	minSave := opt.MinSaveTtl
+	if minSave <= 0 {
+		minSave = defaultMinSaveTtl
+	}
+	if maxTTL == 0 || maxTTL < uint32(minSave/time.Second) {
 		return
 	}
 
@@ -188,7 +216,7 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, fixedTtl int, directSave
 	newCache.FetchedAt = time.Now()
 	atomic.StoreInt32(&newCache.IsNew, 1)
 
-	if directSave {
+	if opt.DirectSave {
 		newCache.Data = data
 	} else {
 		dataCopy := make([]byte, len(data))
@@ -196,7 +224,12 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, fixedTtl int, directSave
 		newCache.Data = dataCopy
 	}
 
-	c.cache.Save(key, newCache)
+	// Retain the entry for its records' lifetime plus the stale window, so a
+	// record that is still valid is never evicted and an expired one stays
+	// available for the optimistic answer. The wheel rounds the TTL up to its
+	// tick, so the entry cannot disappear before the records expire.
+	retention := time.Duration(maxTTL)*time.Second + opt.StaleWindow
+	c.cache.SaveWithTTL(key, newCache, retention)
 	common.Metrics.DnsCacheSize.With0().Inc()
 }
 

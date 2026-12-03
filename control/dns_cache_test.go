@@ -39,7 +39,7 @@ func TestDnsCacheRefreshBackoff(t *testing.T) {
 	defer func() { _ = c.Close() }()
 
 	key := HashKey(1)
-	c.Save(key, buildCacheableResponse(t), 0, false)
+	c.Save(key, buildCacheableResponse(t), dnsCacheSaveOptions{})
 
 	t0 := time.Now()
 
@@ -76,7 +76,7 @@ func TestDnsCacheRefreshBackoff(t *testing.T) {
 	}
 
 	// A successful Save replaces the entry and clears the backoff with it.
-	c.Save(key, buildCacheableResponse(t), 0, false)
+	c.Save(key, buildCacheableResponse(t), dnsCacheSaveOptions{})
 	if c.RefreshDelayed(key, last.Add(time.Second)) {
 		t.Fatalf("a freshly saved entry must not be delayed")
 	}
@@ -95,14 +95,20 @@ func TestTransferResponseCacheKeepsAnswers(t *testing.T) {
 
 	oldC := &DnsController{
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 	}
 	next := &DnsController{
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 	}
 	key := HashKey(42)
-	oldC.dnsCache.Save(key, buildCacheableResponse(t), 0, false)
+	oldC.dnsCache.Save(key, buildCacheableResponse(t), dnsCacheSaveOptions{})
 	oldSeed := oldC.dnsCacheHashSeed
 
 	oldC.TransferResponseCache(next)
@@ -156,7 +162,7 @@ func TestCacheStoresSVCBOnlyAnswer(t *testing.T) {
 	key := HashKey(0x5ecb)
 	data := packSVCBAnswer(t, "www.example.com", dnsmessage.TypeHTTPS, 300,
 		[]string{"10.1.2.3"}, nil)
-	c.Save(key, data, 0, false)
+	c.Save(key, data, dnsCacheSaveOptions{})
 
 	got, expired, _ := c.Get(key)
 	if got == nil {
@@ -176,7 +182,7 @@ func TestCacheStoresSVCBOnlyAnswer(t *testing.T) {
 	// Still bounded below by minSaveTtl: an answer with a tiny TTL is skipped.
 	short := packSVCBAnswer(t, "www.example.com", dnsmessage.TypeHTTPS, 5, nil, nil)
 	shortKey := HashKey(0x5ecc)
-	c.Save(shortKey, short, 0, false)
+	c.Save(shortKey, short, dnsCacheSaveOptions{})
 	if got, _, _ := c.Get(shortKey); got != nil {
 		t.Fatalf("answer with a sub-minimum TTL was cached")
 	}

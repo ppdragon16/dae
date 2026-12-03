@@ -562,6 +562,9 @@ func NewControlPlane(
 		FixedDomainTtl:    fixedDomainTtl,
 		MinSniffingTtl:    dnsConfig.MinSniffingTtl,
 		EnableCache:       dnsConfig.EnableCache,
+		OptimisticCache:   dnsConfig.OptimisticCache,
+		CacheStaleWindow:  dnsConfig.CacheStaleWindow,
+		MinSaveTtl:        dnsConfig.MinSaveTtl,
 		EcsDefault:        dnsConfig.Ecs,
 		SniffVerifyMode:   plane.sniffVerifyMode,
 	}); err != nil {
@@ -1921,6 +1924,9 @@ func (c *ControlPlane) UpdateDns() error {
 		FixedDomainTtl:    fixedDomainTtl,
 		MinSniffingTtl:    dnsCfg.MinSniffingTtl,
 		EnableCache:       dnsCfg.EnableCache,
+		OptimisticCache:   dnsCfg.OptimisticCache,
+		CacheStaleWindow:  dnsCfg.CacheStaleWindow,
+		MinSaveTtl:        dnsCfg.MinSaveTtl,
 		EcsDefault:        dnsCfg.Ecs,
 		SniffVerifyMode:   c.sniffVerifyMode,
 	})

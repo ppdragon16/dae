@@ -41,6 +41,9 @@ func BenchmarkDNSRequestSingleCacheHit(b *testing.B) {
 	c := &DnsController{
 		enableCache:      true,
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 		routing:          &dns.Dns{},
 		matchBitmap:      func(string, []uint32) {},
@@ -52,7 +55,7 @@ func BenchmarkDNSRequestSingleCacheHit(b *testing.B) {
 	}
 	const qname = "bench.example.com"
 	key := c.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
-	c.dnsCache.Save(key, raceTestAnswer(b, qname, netip.MustParseAddr("198.51.100.1")), 600, false)
+	c.dnsCache.Save(key, raceTestAnswer(b, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	// Consume IsNew so the eBPF epilogue stays out of the measurement.
 	c.dnsCache.Get(key)
 
@@ -105,6 +108,9 @@ func BenchmarkDNSRequestRaceGroupCacheHit(b *testing.B) {
 	c := &DnsController{
 		enableCache:      true,
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 		routing:          &dns.Dns{},
 		matchBitmap:      func(string, []uint32) {},
@@ -120,7 +126,7 @@ func BenchmarkDNSRequestRaceGroupCacheHit(b *testing.B) {
 	}
 	const qname = "bench-race.example.com"
 	keyA := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupA, dA)
-	c.dnsCache.Save(keyA, raceTestAnswer(b, qname, netip.MustParseAddr("198.51.100.1")), 600, false)
+	c.dnsCache.Save(keyA, raceTestAnswer(b, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	c.dnsCache.Get(keyA) // consume IsNew
 
 	req := ObtainDnsRequest(

@@ -135,7 +135,9 @@ func (c *TimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Duration) {
 	if ttl < c.tick {
 		ttl = c.tick
 	}
-	totalTicks := uint32(ttl / c.tick)
+	// Round the TTL up: a TTL is a minimum, and truncating here would evict an
+	// entry up to one tick before it is due.
+	totalTicks := uint32((ttl + c.tick - 1) / c.tick)
 	entry.roundCount = totalTicks / c.slotSize
 	// 使用位运算定位槽位
 	entry.slotIndex = (c.cursor + totalTicks) & c.slotMask

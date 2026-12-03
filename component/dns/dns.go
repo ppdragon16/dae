@@ -18,6 +18,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 )
 
 var ErrBadUpstreamFormat = fmt.Errorf("bad upstream format")
@@ -31,6 +32,9 @@ type Dns struct {
 	reqMatcher       *RequestMatcher
 	respMatcher      *ResponseMatcher
 	hasResponseRules bool
+	// noOptimisticCache marks names whose expired answers must not be served
+	// stale (dns.no_optimistic_cache). Nil means every name may be optimistic.
+	noOptimisticCache *DomainSetMatcher
 	// raceGroups maps a race placeholder upstream index to its compiled group.
 	// Entries are created while compiling the config; Members and the synthetic
 	// Upstream are filled lazily on first use under raceMu.
@@ -63,6 +67,14 @@ func (s *Dns) Release() {
 	if s.respMatcher != nil {
 		s.respMatcher.Release()
 	}
+	s.noOptimisticCache.Release()
+}
+
+// OptimisticCacheAllowed reports whether an expired cached answer for qname may
+// be served stale. It is evaluated per query, so a config hot-swap applies to
+// cache entries that survived the swap.
+func (s *Dns) OptimisticCacheAllowed(qname string) bool {
+	return !s.noOptimisticCache.Match(qname)
 }
 
 type NewOption struct {
@@ -243,6 +255,37 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 	s.respMatcher, err = respMatcherBuilder.Build()
 	if err != nil {
 		return nil, fmt.Errorf("failed to build DNS response routing: %w", err)
+	}
+	// Compile the cache policy's domain sets with the same expansion routing
+	// rules get, so geosite:/suffix:/keyword:/regex: all behave identically.
+	if len(dns.NoOptimisticCache) > 0 {
+		params, err := ParseNoOptimisticCache(dns.NoOptimisticCache)
+		if err != nil {
+			return nil, err
+		}
+		rules, err := routing.ApplyRulesOptimizers(
+			[]*config_parser.RoutingRule{{
+				AndFunctions: []*config_parser.Function{{
+					Name:   consts.Function_QName,
+					Params: params,
+				}},
+			}},
+			&routing.DatReaderOptimizer{LocationFinder: opt.LocationFinder},
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to expand dns.no_optimistic_cache: %w", err)
+		}
+		var optimized []*config_parser.Param
+		for _, f := range rules[0].AndFunctions {
+			if f.Name == consts.Function_QName {
+				optimized = append(optimized, f.Params...)
+			}
+		}
+		matcher, err := NewDomainSetMatcher(optimized)
+		if err != nil {
+			return nil, fmt.Errorf("failed to compile dns.no_optimistic_cache: %w", err)
+		}
+		s.noOptimisticCache = matcher
 	}
 	return s, nil
 }

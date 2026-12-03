@@ -93,6 +93,9 @@ func TestRaceCacheSweepServesFirstMemberInConfigOrder(t *testing.T) {
 	c := &DnsController{
 		enableCache:      true,
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 		routing:          &dns.Dns{}, // HasResponseRules() == false
 		matchBitmap:      func(string, []uint32) {},
@@ -112,8 +115,8 @@ func TestRaceCacheSweepServesFirstMemberInConfigOrder(t *testing.T) {
 	keyB := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupB, dialerB)
 	ipA := netip.MustParseAddr("198.51.100.10")
 	ipB := netip.MustParseAddr("203.0.113.20")
-	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, ipA), 600, false)
-	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, ipB), 600, false)
+	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, ipA), dnsCacheSaveOptions{FixedTtl: 600})
+	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, ipB), dnsCacheSaveOptions{FixedTtl: 600})
 	// Consume the IsNew flag of both entries: the "new answer" epilogue in
 	// handleDNSRequestByUpstream updates the eBPF lookup cache, which this
 	// test has no core for.
@@ -206,6 +209,9 @@ func TestRaceExpiredEntriesFallThroughToRacingRefresh(t *testing.T) {
 	c := &DnsController{
 		enableCache:      true,
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 		routing:          &dns.Dns{},
 		matchBitmap:      func(string, []uint32) {},
@@ -225,8 +231,8 @@ func TestRaceExpiredEntriesFallThroughToRacingRefresh(t *testing.T) {
 	keyB := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupB, dialerB)
 	ipA := netip.MustParseAddr("198.51.100.10")
 	ipB := netip.MustParseAddr("203.0.113.20")
-	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, ipA), 600, false)
-	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, ipB), 600, false)
+	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, ipA), dnsCacheSaveOptions{FixedTtl: 600})
+	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, ipB), dnsCacheSaveOptions{FixedTtl: 600})
 	// Age both entries past their TTL so the sweep sees them as expired.
 	for _, key := range []HashKey{keyA, keyB} {
 		if e, ok := c.dnsCache.cache.Get(key); ok {
@@ -304,6 +310,9 @@ func TestRaceMissForwardsOnEveryMember(t *testing.T) {
 	c := &DnsController{
 		enableCache:      true,
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 		routing:          &dns.Dns{},
 		matchBitmap:      func(string, []uint32) {},
@@ -357,6 +366,9 @@ func TestSingleMemberRaceGroupBehavesLikeSingleUpstream(t *testing.T) {
 	c := &DnsController{
 		enableCache:      true,
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 		routing:          &dns.Dns{},
 		matchBitmap:      func(string, []uint32) {},
@@ -369,7 +381,7 @@ func TestSingleMemberRaceGroupBehavesLikeSingleUpstream(t *testing.T) {
 	const qname = "solo.example.com"
 	key := c.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
 	ip := netip.MustParseAddr("198.51.100.7")
-	c.dnsCache.Save(key, raceTestAnswer(t, qname, ip), 600, false)
+	c.dnsCache.Save(key, raceTestAnswer(t, qname, ip), dnsCacheSaveOptions{FixedTtl: 600})
 	c.dnsCache.Get(key) // consume IsNew
 
 	req := ObtainDnsRequest(
@@ -417,6 +429,9 @@ func TestRaceCacheProbeRecyclesUnusedCopies(t *testing.T) {
 	c := &DnsController{
 		enableCache:      true,
 		dnsCache:         NewCommonDnsCache(),
+		optimisticCache:  true,
+		cacheStaleWindow: time.Hour,
+		minSaveTtl:       15 * time.Second,
 		dnsCacheHashSeed: maphash.MakeSeed(),
 		routing:          &dns.Dns{},
 		matchBitmap:      func(string, []uint32) {},
@@ -434,8 +449,8 @@ func TestRaceCacheProbeRecyclesUnusedCopies(t *testing.T) {
 	const qname = "recycle.example.com"
 	keyA := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupA, dialerA)
 	keyB := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupB, dialerB)
-	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.10")), 600, false)
-	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, netip.MustParseAddr("203.0.113.20")), 600, false)
+	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.10")), dnsCacheSaveOptions{FixedTtl: 600})
+	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, netip.MustParseAddr("203.0.113.20")), dnsCacheSaveOptions{FixedTtl: 600})
 	// Clear both IsNew flags: the "new answer" epilogue needs an eBPF core.
 	c.dnsCache.Get(keyA)
 	c.dnsCache.Get(keyB)
