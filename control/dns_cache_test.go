@@ -7,11 +7,13 @@ package control
 
 import (
 	"hash/maphash"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/outbound/pool"
 	dnsmessage "github.com/miekg/dns"
 )
 
@@ -185,5 +187,88 @@ func TestCacheStoresSVCBOnlyAnswer(t *testing.T) {
 	c.Save(shortKey, short, dnsCacheSaveOptions{})
 	if got, _, _ := c.Get(shortKey); got != nil {
 		t.Fatalf("answer with a sub-minimum TTL was cached")
+	}
+}
+
+// TestCacheAgesEveryRecordInACNAMEChain pins what a CDN answer such as
+// captive.apple.com goes through: the chain is stored whole, every record's TTL
+// (CNAMEs included) is aged independently on serve, retention follows the
+// longest TTL while freshness follows the shortest.
+func TestCacheAgesEveryRecordInACNAMEChain(t *testing.T) {
+	common.InitMetrics()
+	c := NewCommonDnsCache()
+	t.Cleanup(func() { _ = c.Close() })
+
+	msg := &dnsmessage.Msg{MsgHdr: dnsmessage.MsgHdr{Response: true, Rcode: dnsmessage.RcodeSuccess, RecursionDesired: true}}
+	msg.SetQuestion("captive.apple.com.", dnsmessage.TypeA)
+	hdr := func(name string, rtype uint16, ttl uint32) dnsmessage.RR_Header {
+		return dnsmessage.RR_Header{Name: name, Rrtype: rtype, Class: dnsmessage.ClassINET, Ttl: ttl}
+	}
+	addCNAME := func(name, target string, ttl uint32) {
+		msg.Answer = append(msg.Answer, &dnsmessage.CNAME{
+			Hdr:    hdr(name, dnsmessage.TypeCNAME, ttl),
+			Target: target,
+		})
+	}
+	addA := func(name, ip string, ttl uint32) {
+		msg.Answer = append(msg.Answer, &dnsmessage.A{
+			Hdr: hdr(name, dnsmessage.TypeA, ttl),
+			A:   net.ParseIP(ip).To4(),
+		})
+	}
+	addCNAME("captive.apple.com.", "captive.g.aaplimg.com.", 566)
+	addCNAME("captive.g.aaplimg.com.", "captive.apple.com.download.ks-cdn.com.", 52)
+	addCNAME("captive.apple.com.download.ks-cdn.com.", "k128-mzstatic.gslb.ksyuncdn.com.", 53)
+	addCNAME("k128-mzstatic.gslb.ksyuncdn.com.", "k128-mzstatic-yebinnet.gslb.yebinnet.com.", 17)
+	for _, ip := range []string{
+		"125.39.194.41", "125.39.194.63", "125.39.194.10", "125.39.113.129", "125.39.194.65",
+	} {
+		addA("k128-mzstatic-yebinnet.gslb.yebinnet.com.", ip, 113)
+	}
+	data, err := msg.Pack()
+	if err != nil {
+		t.Fatalf("pack: %v", err)
+	}
+
+	key := HashKey(0xc0ffee)
+	c.Save(key, data, dnsCacheSaveOptions{StaleWindow: time.Hour, MinSaveTtl: 15 * time.Second})
+	entry, ok := c.cache.Get(key)
+	if !ok {
+		t.Fatal("the CNAME chain was not cached")
+	}
+	if got := len(entry.TTLOffsets); got != 9 {
+		t.Fatalf("%d ttl offsets, want 9 (4 CNAMEs + 5 A)", got)
+	}
+	// Retention follows the longest TTL (566s), not the shortest.
+	if got := cacheEntryRemainingTtl(t, c, key); got < 566*time.Second+time.Hour || got > 566*time.Second+time.Hour+5*time.Second {
+		t.Fatalf("retention = %v, want ~566s+1h", got)
+	}
+
+	// Age the entry by 100s: each record loses its own elapsed seconds, and the
+	// ones whose remaining TTL would go negative are clamped to 5s.
+	entry.FetchedAt = time.Now().Add(-100 * time.Second)
+	resp, expired, _ := c.Get(key)
+	if resp == nil {
+		t.Fatal("no answer from the cache")
+	}
+	defer pool.PutBuffer(resp)
+	if !expired {
+		t.Fatal("entry should be expired after ageing past the shortest TTL")
+	}
+	if c.Fresh(key, time.Now()) {
+		t.Fatal("Fresh must be false once the shortest record TTL is used up")
+	}
+	var got dnsmessage.Msg
+	if err := got.Unpack(resp); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	want := []uint32{466, 5, 5, 5, 13, 13, 13, 13, 13}
+	if len(got.Answer) != len(want) {
+		t.Fatalf("%d answers, want %d", len(got.Answer), len(want))
+	}
+	for i, rr := range got.Answer {
+		if ttl := rr.Header().Ttl; ttl != want[i] {
+			t.Errorf("answer %d (%v) ttl = %d, want %d", i, rr.Header().Name, ttl, want[i])
+		}
 	}
 }
