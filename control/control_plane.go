@@ -1851,6 +1851,11 @@ func (c *ControlPlane) reparseDnsSection() (*config.Dns, error) {
 				return nil, fmt.Errorf("failed to parse dns section: %w", err)
 			}
 			config.ApplyEmptyDnsDefaults(&dnsCfg)
+			// The hot path parses only this section, so it must run the same
+			// value checks a full config load applies through its patches.
+			if err := config.CheckDnsCachePolicy(&dnsCfg); err != nil {
+				return nil, err
+			}
 			return &dnsCfg, nil
 		}
 	}

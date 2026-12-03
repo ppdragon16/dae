@@ -25,16 +25,23 @@ var patches = []patch{
 	patchMustOutbound,
 }
 
-// patchDnsCache validates the DNS cache policy knobs. The no_optimistic_cache
-// entries are syntax-checked where the DNS section compiles (and by
-// `dae validate`): their geosite expansion needs the geo assets, which a plain
-// config parse does not load.
+// patchDnsCache validates the DNS cache policy knobs.
 func patchDnsCache(params *Config) error {
-	if params.Dns.CacheStaleWindow < 0 {
-		return fmt.Errorf("dns cache_stale_window must not be negative (got %q)", params.Dns.CacheStaleWindow)
+	return CheckDnsCachePolicy(&params.Dns)
+}
+
+// CheckDnsCachePolicy validates the DNS cache policy knobs. Exported so the
+// DNS-only hot update (which re-parses just the dns section and does not run
+// the full config patches) applies the same checks as a complete load.
+// The no_optimistic_cache entries are syntax-checked where the DNS section
+// compiles (and by `dae validate`): their geosite expansion needs the geo
+// assets, which a plain config parse does not load.
+func CheckDnsCachePolicy(dns *Dns) error {
+	if dns.CacheStaleWindow < 0 {
+		return fmt.Errorf("dns cache_stale_window must not be negative (got %q)", dns.CacheStaleWindow)
 	}
-	if params.Dns.MinSaveTtl < time.Second {
-		return fmt.Errorf("dns min_save_ttl must be at least 1s (got %q)", params.Dns.MinSaveTtl)
+	if dns.MinSaveTtl < time.Second {
+		return fmt.Errorf("dns min_save_ttl must be at least 1s (got %q)", dns.MinSaveTtl)
 	}
 	return nil
 }
