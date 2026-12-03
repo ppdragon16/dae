@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 )
 
 // TestNoOptimisticCacheMatcher pins that dns.no_optimistic_cache accepts the
@@ -79,5 +80,36 @@ func TestParseNoOptimisticCache(t *testing.T) {
 		if _, err := ParseNoOptimisticCache(bad); err == nil {
 			t.Fatalf("expected an error for %v", bad)
 		}
+	}
+}
+
+// TestDomainSetMatcherMatchDoesNotAllocate pins the per-query cost of the
+// no_optimistic_cache decision: Match must not touch the heap. The result
+// bitmap used to escape through the routing.DomainMatcher interface, costing
+// one 4-byte allocation on every expired cache hit.
+func TestDomainSetMatcherMatchDoesNotAllocate(t *testing.T) {
+	m, err := NewDomainSetMatcher([]*config_parser.Param{
+		{Key: "full", Val: "strict.example.com"},
+		{Key: "suffix", Val: ".bank.example"},
+		{Key: "keyword", Val: "blocked"},
+	})
+	if err != nil {
+		t.Fatalf("NewDomainSetMatcher: %v", err)
+	}
+	d := &Dns{noOptimisticCache: m}
+	for _, qname := range []string{"www.strict.example.com", "cdn.other.example.net"} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if !d.OptimisticCacheAllowed(qname) {
+				t.Fatalf("OptimisticCacheAllowed(%q) = false, want true", qname)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("OptimisticCacheAllowed(%q) allocated %v per call, want 0", qname, allocs)
+		}
+	}
+	// No policy configured (nil matcher) must be free as well.
+	empty := &Dns{}
+	if allocs := testing.AllocsPerRun(100, func() { empty.OptimisticCacheAllowed("any.example") }); allocs != 0 {
+		t.Fatalf("nil matcher allocated %v per call, want 0", allocs)
 	}
 }

@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/common/consts"
-	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/component/routing/domain_matcher"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 )
@@ -18,8 +17,13 @@ import (
 // DomainSetMatcher answers "does this name match any of these domain sets".
 // It is a single-bit DomainMatcher: bit 0 means "matched". Read-only once
 // built, so concurrent Match calls are safe.
+//
+// The matcher is held concretely (not as a routing.DomainMatcher): Match calls
+// it through the concrete method so the one-word result bitmap stays on the
+// caller's stack. Through the interface, slice conversion forced it to the
+// heap and added one 4-byte allocation per query on the expired-cache path.
 type DomainSetMatcher struct {
-	m routing.DomainMatcher
+	m *domain_matcher.AhocorasickSlimtrie
 }
 
 // NewDomainSetMatcher compiles already-optimized domain params (the keys a
