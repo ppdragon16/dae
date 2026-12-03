@@ -610,6 +610,20 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
 Per-class gets/puts/hit rates/occupancy, for spotting a degraded relay or QUIC
 buffer.
 
+To hunt a leak instead of measuring rates, record the caller stacks of every
+buffer get and put, then dump one size class:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=1"
+curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?stacks=4096"
+curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=0"
+```
+
+A get stack whose count exceeds the matching put stack is the leak: the buffer
+is acquired there and never returned. Recording is off by default (a stack
+capture per buffer operation costs microseconds) and stacks accumulate until the
+daemon restarts; `stacks` without tracking answers 503.
+
 ## DNS Enhancements
 
 ### Caching

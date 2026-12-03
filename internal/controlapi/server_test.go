@@ -21,6 +21,7 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/internal/metricshistory"
+	bufpool "github.com/daeuniverse/outbound/pool"
 )
 
 // stubPlane implements Plane for handler tests.
@@ -1931,5 +1932,45 @@ func TestStatusReportsLogLevel(t *testing.T) {
 	s.cfg.LogLevel = "warn"
 	if lvl, blocked := read(); lvl != "warn" || !blocked {
 		t.Fatalf("warn: level=%q blocked=%v", lvl, blocked)
+	}
+}
+
+// TestBufferStackTracking pins the buffer leak-hunting endpoints: stacks are
+// served only while recording is on, ?track=1 starts it, ?track=0 stops it.
+func TestBufferStackTracking(t *testing.T) {
+	s, _, _ := newTestServer(t, "sekrit")
+	if rec := do(t, s, "GET", "/api/buffer?stacks=128", "sekrit", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("stacks with tracking off = %d, want 503", rec.Code)
+	}
+	if rec := do(t, s, "GET", "/api/buffer?track=1", "sekrit", ""); rec.Code != http.StatusOK {
+		t.Fatalf("track=1 = %d, want 200", rec.Code)
+	}
+	defer bufpool.EnableTrackingStack.Store(false)
+	buf := bufpool.GetBuffer(128)
+	bufpool.PutBuffer(buf)
+
+	rec := do(t, s, "GET", "/api/buffer?stacks=128", "sekrit", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stacks while tracking = %d, want 200", rec.Code)
+	}
+	var got struct {
+		Class int `json:"class"`
+		Gets  []struct {
+			Stack string `json:"Stack"`
+			Count int    `json:"Count"`
+		} `json:"gets"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal stacks: %v", err)
+	}
+	if got.Class != 128 || len(got.Gets) == 0 {
+		t.Fatalf("stacks = %+v, want class 128 with recorded gets", got)
+	}
+
+	if rec := do(t, s, "GET", "/api/buffer?track=0", "sekrit", ""); rec.Code != http.StatusOK {
+		t.Fatalf("track=0 = %d, want 200", rec.Code)
+	}
+	if rec := do(t, s, "GET", "/api/buffer?stacks=128", "sekrit", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("stacks after track=0 = %d, want 503", rec.Code)
 	}
 }

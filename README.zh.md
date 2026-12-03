@@ -566,6 +566,18 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
 
 按 class 给出 gets/puts/命中率/占用，用于判断中转与 QUIC 缓冲是否退化。
 
+要查泄漏而不是看速率，可以记录每次 buffer 取/还的调用栈，再导出某个 size class：
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=1"
+curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?stacks=4096"
+curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=0"
+```
+
+某个 get 栈的计数明显大于对应的 put 栈，就是泄漏点：缓冲在那儿被取出、从未归还。
+记录默认关闭（每次取还都抓一次栈，微秒级开销），且栈会累积到进程重启；
+未开启追踪时 `stacks` 返回 503。
+
 ## DNS Enhancements
 
 ### 缓存

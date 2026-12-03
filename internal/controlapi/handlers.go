@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	bufpool "github.com/daeuniverse/outbound/pool"
 	logrus "github.com/sirupsen/logrus"
 )
 
@@ -1288,7 +1289,41 @@ func (s *Server) handleConnectionClose(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleBuffer serves the buffer pool statistics. The stack-tracking
+// diagnostics are opt-in leak-hunting aids:
+//
+//	?track=1        start recording GetBuffer/PutBuffer caller stacks
+//	?track=0        stop recording and drop the stacks collected so far
+//	?stacks=<size>  dump the recorded get/put stacks for one size class
+//
+// Capturing a stack per buffer operation costs microseconds, so recording only
+// runs while explicitly enabled (or when the daemon started with
+// DAE_BUFFER_TRACK_STACK=1); ?stacks without tracking answers 503.
 func (s *Server) handleBuffer(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	switch q.Get("track") {
+	case "1":
+		bufpool.EnableTrackingStack.Store(true)
+		writeJSON(w, http.StatusOK, map[string]any{"tracking": true})
+		return
+	case "0":
+		// Stacks already recorded stay in memory (the pool has no reset
+		// hook); re-enabling tracking resumes counting from them, and they are
+		// only served while tracking is on.
+		bufpool.EnableTrackingStack.Store(false)
+		writeJSON(w, http.StatusOK, map[string]any{"tracking": false})
+		return
+	}
+	if class := queryInt(r, "stacks"); class > 0 {
+		if !bufpool.EnableTrackingStack.Load() {
+			writeErr(w, http.StatusServiceUnavailable, "tracking_disabled",
+				"buffer stack tracking is off; enable it with ?track=1 (or start dae with DAE_BUFFER_TRACK_STACK=1)")
+			return
+		}
+		gets, puts := bufpool.PoolStackTrace(class)
+		writeJSON(w, http.StatusOK, map[string]any{"class": class, "gets": gets, "puts": puts})
+		return
+	}
 	raw := s.plane.BufferStats()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
