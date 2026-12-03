@@ -670,7 +670,12 @@
         if (followToggle.checked) scrollToBottom();
         syncFollow();
       });
-      document.addEventListener('visibilitychange', syncFollow);
+      // 隐藏期间跟随是停的: 回来先补尾部窗口 (服务端流从当前末尾开始, 否则
+      // 隐藏期间写入的行会永远看不到), 再恢复跟随。
+      document.addEventListener('visibilitychange', () => {
+        if (!followAllowed()) { syncFollow(); return; }
+        resyncTail().then(syncFollow).catch(() => syncFollow());
+      });
     });
   </script>
 </body>

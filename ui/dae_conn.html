@@ -561,12 +561,21 @@
       }
     }
 
+    // 定时器集中在这里, 回到页面时重建: 后台标签页的 timer 会被节流, 不重建就得
+    // 等节流后的下一次 (最长一分钟), 用户会以为面板卡住了。
+    let trendTimer = null, listTimer = null;
+    function startTimers() {
+      if (trendTimer) clearInterval(trendTimer);
+      if (listTimer) clearInterval(listTimer);
+      trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
+      listTimer = setInterval(load, 1000);
+    }
+
     function startTrend() {
       if (trendStarted) return;
       trendStarted = true;
       RANGE.init('rangeWindow', () => { renderTrend(); refreshTrend(); });
       refreshTrend();
-      setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
     }
 
     function render() {
@@ -604,7 +613,8 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
       load();
-      setInterval(load, 1000);
+      startTimers();
+      onPageVisible(() => { load(); refreshTrend(); startTimers(); });
     });
   </script>
 </body>

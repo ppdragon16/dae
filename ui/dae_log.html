@@ -748,7 +748,12 @@
         localStorage.setItem('dae.follow', followToggle.checked ? '1' : '0');
         syncFollow();
       });
-      document.addEventListener('visibilitychange', syncFollow);
+      // 隐藏期间跟随是停的 (followAllowed 要求 !document.hidden): 回来不能只重连
+      // 流 —— 服务端从文件当前末尾开始推, 隐藏期间的匹配行会丢, 所以先整份重读。
+      document.addEventListener('visibilitychange', () => {
+        if (!followAllowed()) { syncFollow(); return; }
+        fetchData().then(syncFollow);
+      });
 
       fetchData().then(syncFollow);
     });

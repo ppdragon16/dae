@@ -583,13 +583,21 @@
       }
     }
 
+    // 定时器集中在这里, 回到页面时重建 (后台标签页的 timer 会被节流)
+    let historyTimer = null, pollTimer = null;
+    function startTimers() {
+      if (historyTimer) clearInterval(historyTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      // 历史按 60s 重取即可 (6h 窗口的响应约 150KB); 页面隐藏时跳过
+      historyTimer = setInterval(() => { if (!document.hidden) refreshHistory(); }, 60000);
+      pollTimer = setInterval(poll, 1000);
+    }
+
     function startHistory() {
       if (historyStarted) return;
       historyStarted = true;
       RANGE.init('rangeWindow', () => refreshHistory());
       refreshHistory();
-      // 历史按 60s 重取即可 (6h 窗口的响应约 150KB); 页面隐藏时跳过
-      setInterval(() => { if (!document.hidden) refreshHistory(); }, 60000);
     }
 
     async function poll() {
@@ -623,7 +631,8 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
       poll();
-      setInterval(poll, 1000);
+      startTimers();
+      onPageVisible(() => { poll(); refreshHistory(); startTimers(); });
     });
   </script>
 </body>

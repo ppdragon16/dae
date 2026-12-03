@@ -42,7 +42,7 @@ const doc = {
   // 只返回真正注册过的 id: ensureLayout 的 "if (#body 已存在) return" 才能生效
   getElementById: id => byId[id] || null,
   createElement: el, createElementNS: (_, t) => el(t),
-  addEventListener() {}, body: el('body'),
+  addEventListener(ev, fn) { (doc._ev = doc._ev || {})[ev] = fn; }, body: el('body'),
   querySelector: () => null, querySelectorAll: () => [],
 };
 const store = {};
@@ -77,16 +77,27 @@ for (const id of ['main', 'trend-chart', 'trend-legend', 'trend-now', 'trend-ran
 }
 const src = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
-const apiJSON = async url => (String(url).includes('/api/connections') && !String(url).includes('DELETE')
-  ? { connections: [] } : { closed: 0 });
+const connCalls = [];
+const apiJSON = async url => {
+  if (String(url).includes('/api/connections') && !String(url).includes('DELETE')) {
+    connCalls.push(String(url));
+    return { connections: [] };
+  }
+  return { closed: 0 };
+};
 const apiText = async () => historyText;
 let clientStub =() => '';
 let clientStub2 = () => ({ addr: '', mac: '', name: '' });
 let clientsLoaded = 0;
 let popups = [];
 let lookups = [];
+// onPageVisible 用 api.js 的真实实现 (它只是注册一个 visibilitychange 监听)
+const apiMod = new Function('window','document','fetch','localStorage','location','console','setTimeout','clearTimeout',
+  fs.readFileSync(UI + '/api.js', 'utf8') + '\nreturn { onPageVisible };')(
+  win, doc, async () => ({ ok: true, json: async () => ({}) }), localStorage, win.location, console, () => 0, () => {});
+
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
-  'apiJSON','apiText','clientLabel','describeClient','loadClients','clientPopup','lookupPopup','lookupIPOf',
+  'apiJSON','apiText','clientLabel','describeClient','loadClients','clientPopup','lookupPopup','lookupIPOf','onPageVisible',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
@@ -97,7 +108,11 @@ const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHA
   (el, cell, mac) => { popups.push([cell, mac]); },
   (el, cell, ip) => { lookups.push([cell, ip]); },
   (txt) => (/^\[?[0-9a-f:.]+\]?:?\d*$/.test(String(txt)) && String(txt).indexOf(':') > 0 ? String(txt).replace(/^\[/, '').split(']')[0].split(':')[0] : ''),
+  apiMod.onPageVisible,
   () => 0, () => {}, console, () => {}, () => {}, localStorage);
+
+// 真正触发一次页面启动 (注册 visibilitychange / 起定时器), 再继续手工驱动
+if (doc._ev && doc._ev.DOMContentLoaded) doc._ev.DOMContentLoaded();
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -271,6 +286,15 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   const dst2 = mod.els().tbody.children[0].children[2];
   dst2._click({ stopPropagation() {} });
   eq('已知域名的 dst 不反查', [lookups.length, dst2.classList.contains('lookup-cell')], [0, false]);
+}
+
+// 切回页面: 立刻取一次连接列表 (后台标签页的定时器会被节流, 不能等它醒)
+{
+  const before = connCalls.length;
+  doc.hidden = false;
+  await doc._ev.visibilitychange();
+  await new Promise(r => setTimeout(r, 10));
+  eq('回到页面立刻刷新', connCalls.length > before, true);
 }
 
 // 名字表必须在拉连接之前加载 (否则 clientLabel 永远为空, src 只显示地址)

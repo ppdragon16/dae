@@ -19,6 +19,7 @@ python3 tests/check_dynamic_i18n.py
 node tests/check_narrow.js
 node tests/check_assets.js
 node tests/check_units.js
+node tests/check_visible_refresh.js
 
 echo
 echo '== 行为测试'

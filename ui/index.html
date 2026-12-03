@@ -955,8 +955,12 @@
       }, 10000);
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) return;
-        pollLive();      // 回到前台立即刷新一次
+        // 回到前台立即各补一次; 后台期间定时器被浏览器节流, 不能等它自己醒
+        pollLive();
         pollOutbounds();
+        pollTrends();
+        pollPie();
+        pollDnsCache();
       });
     }
 

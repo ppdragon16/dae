@@ -463,6 +463,19 @@
       }
     }
 
+    // 定时器集中在这里, 回到页面时重建: 后台标签页的 timer 会被浏览器节流, 不重建
+    // 就得等节流后的下一次 —— 这就是"切回来要等半分钟才看到趋势图刷新"的原因。
+    let trendTimer = null, listTimer = null;
+    function startTimers() {
+      if (trendTimer) clearInterval(trendTimer);
+      if (listTimer) clearInterval(listTimer);
+      // 时延指标的每个值在 4 个 network 标签下重复, 6h 窗口响应可达数百 KB,
+      // 所以 60s 一次足够
+      trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
+      // 5s 自动刷新 (与流量页一致); 范围控件与趋势卡片常驻, 不会被重建
+      listTimer = setInterval(() => { if (!document.hidden) load(); }, 5000);
+    }
+
     function startTrend() {
       if (trendStarted) return;
       trendStarted = true;
@@ -470,9 +483,6 @@
       const el = document.getElementById('range-label');
       if (el) el.textContent = RANGE.label();
       refreshTrend();
-      // 时延指标的每个值在 4 个 network 标签下重复, 6h 窗口响应可达数百 KB,
-      // 所以 60s 一次足够
-      setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
     }
 
     function togglePicked(name) {
@@ -942,8 +952,9 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
       load();
-      // 5s 自动刷新 (与流量页一致); 范围控件与趋势卡片常驻, 不会被重建
-      setInterval(() => { if (!document.hidden) load(); }, 5000);
+      startTimers();
+      // 切回页面: 立刻取一次列表和趋势, 再重建定时器 (不等被节流的旧 timer)
+      onPageVisible(() => { load(); refreshTrend(); startTimers(); });
     });
   </script>
 </body>

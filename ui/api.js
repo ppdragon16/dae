@@ -113,6 +113,15 @@ function apiStream(path, handlers) {
   };
 }
 
+// 回到页面时执行一次。后台标签页的定时器会被浏览器节流 (Chrome 对长时间隐藏的
+// 页面可以压到一分钟一次), 所以"回来先刷一次 + 重建定时器"才是即时的。
+function onPageVisible(fn) {
+  if (!document || !document.addEventListener) return;
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) fn();
+  });
+}
+
 // ---- 客户端名字 (GET /api/clients) ----
 // 面板拿源地址标设备名: 名字 -> MAC -> 原地址。整张表一次取回, 之后复用;
 // 拿不到就退回地址, 面板功能不受影响。
