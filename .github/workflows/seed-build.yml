@@ -107,7 +107,7 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang-15 llvm-15
+          sudo apt-get install -y clang-15 llvm-15 zip
 
       - name: Get project dependencies
         run: |
@@ -130,6 +130,20 @@ jobs:
           curl -L -o ./build/geoip.dat https://github.com/v2fly/geoip/releases/latest/download/geoip.dat
           curl -L -o ./build/geosite.dat https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat
 
+      - name: Package UI dashboard
+        # The control API serves the dashboard from api.ui_dir; ship the static
+        # ui/ tree with every build so an artifact is self-sufficient: copy
+        # build/ui to that directory (or unpack dae-ui.zip there). The dashboard
+        # is architecture-independent, so the same copy goes in every job.
+        run: |
+          mkdir -p ./build/ui
+          cp -a ./ui/. ./build/ui/
+          # The ui/tests fixtures are dev-only (make check-ui); keep the
+          # artifact to the files the dashboard actually serves.
+          rm -rf ./build/ui/tests
+          (cd ./build && zip -qr dae-ui.zip ui)
+          echo "packaged $(find ./build/ui -type f | wc -l) dashboard files"
+
       - name: Smoking test
         if: matrix.goarch == 'amd64' && matrix.goamd64 == 'v1'
         run: ./build/dae-$ASSET_NAME --version
@@ -138,7 +152,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: dae-${{ steps.get_filename.outputs.ASSET_NAME }}
-          path: build/*
+          path: build/**
 
       - name: Report result
         # Needs the dae-bot app (GH_APP_ID/GH_APP_PRIVATE_KEY), which this fork
