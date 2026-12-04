@@ -92,9 +92,15 @@ const summaryHtml = cards[0].innerHTML;
 eq('汇总卡标题', summaryHtml.includes(t('buffer.summary')), true);
 eq('两个分栏标题', [summaryHtml.includes(t('buffer.retained')), summaryHtml.includes(t('buffer.inUse'))], [true, true]);
 eq('Retained 数值', /2,535/.test(summaryHtml) && /8\.13 MiB/.test(summaryHtml), true);
+// 计数 + buffers + 圆点绑在一组里, 折行只会落在字节数之前
+eq('计数与圆点成组', (summaryHtml.match(/class="summary-count"/g) || []).length, 2);
 // 4962*4096 + 24*1492 = 20,360,960 B ≈ 19.4 MiB (面板自己算的)
 eq('In use 数值', /4,986/.test(summaryHtml) && /19\.4 MiB/.test(summaryHtml), true);
-eq('两栏都有中转/QUIC 拆分', (summaryHtml.match(/中转池[^<]*QUIC 池/g) || []).length, 2);
+{
+  // 拆分行现在是两个 nowrap span, 中间是分隔符: 两栏各有一份
+  const parts = (summaryHtml.match(/中转池|QUIC 池/g) || []);
+  eq('两栏都有中转/QUIC 拆分', parts.length, 4);
+}
 
 // ---- 中转表: 在用 / 缓存 两列 ----
 const poolHtml = cards[2].innerHTML;

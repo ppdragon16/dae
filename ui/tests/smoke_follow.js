@@ -54,7 +54,7 @@ function loadRawPage() {
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   const fn = new Function('window','document','t','I18N','api','apiStream','performance','setTimeout','clearTimeout',
     'setInterval','console','localStorage', inline + `return { mergeTail, appendLines, rawLines: () => rawLines, setRaw: v => { rawLines = v; } };`);
-  return fn(win, document, (k) => win.I18N.t(k), win.I18N, rawApi, () => ({ close() {} }),
+  return fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, rawApi, () => ({ close() {} }),
     { now: () => 0 }, () => 0, () => {}, () => 0, console, localStorage);
 }
 let rawApiResponses = [];
@@ -82,7 +82,17 @@ raw.setRaw(['l1', 'l2']);
 raw.appendLines(['l3', 'l4']);
 eq('追加后行数', raw.rawLines(), ['l1', 'l2', 'l3', 'l4']);
 eq('只把新行写进 DOM', (document.getElementById('logView')._inserted || '').match(/class="line"/g).length, 2);
-eq('元信息显示增量', /\+2/.test(document.getElementById('logMeta').textContent), true);
+// 追加后只报总行数, 不再带 "+n"
+eq('追加后只显示行数', /^\d+ 行$/.test(document.getElementById('logMeta').textContent), true);
+
+// 加载前就有占位文案 (形状与最终值一致), 避免弹流量提示/加载完成时布局跳动
+{
+  const src = fs.readFileSync(UI + '/dae_log_raw.html', 'utf8');
+  eq('窄屏第二行靠右', /\.toolbar-row-actions \{[^}]*justify-content: flex-end/.test(src) && /\.toolbar-row-actions \{[^}]*flex-wrap: wrap/.test(src), true);
+  eq('find 框有最大宽度', /#findInput \{[^}]*max-width: 22rem/.test(src), true);
+  eq('find 贴右 (宽屏紧贴控件)', /\.toolbar-row-find \{[^}]*justify-content:\s*flex-end/.test(src) && /#findInput \{[^}]*margin-left:\s*auto/.test(src), true);
+  eq('控件行不再预留空白', /#findInfo \{[^}]*min-width:\s*0/.test(src), true);
+}
 
 // 追加时是否跟随滚动: 只有原本在底部才滚
 const logViewEl = document.getElementById('logView');

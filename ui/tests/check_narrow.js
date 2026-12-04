@@ -12,8 +12,8 @@ const bad = (msg) => { fail++; console.log('  FAIL ' + msg); };
 const required = {
   'index.html':        [/\.pie-body svg/],
   'dae_conn.html':     [/\.scroll table\s*\{[^}]*min-width/, /\.toolbar\s*\{[^}]*flex-wrap/],
-  'dae_log.html':      [/\.table-wrap table\s*\{[^}]*min-width/, /\.toolbar \.right\s*\{[^}]*flex-wrap/],
-  'dae_log_raw.html':  [/input\[type="text"\]/],
+  'dae_log.html':      [/\.table-wrap table\s*\{[^}]*min-width/, /\.toolbar-row-main/, /\.toolbar\s*\{[^}]*flex-direction:\s*column/],
+  'dae_log_raw.html':  [/\.toolbar\s*\{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\)/, /\.toolbar-row-actions\s*\{[^}]*grid-column:\s*1 \/ -1/, /\.toolbar-row-actions\s*\{[^}]*flex-wrap:\s*wrap/],
   'dae_dialer.html':   [/\.scroll table\s*\{[^}]*min-width/, /\.group-head\s*\{[^}]*flex-wrap/],
   'dae_buffer.html':   [/\.table-wrap table\s*\{[^}]*min-width/],
   'dae_redir.html':    [/\.row\s*\{[^}]*flex-wrap/],

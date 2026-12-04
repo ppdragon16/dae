@@ -40,6 +40,13 @@ for (const page of PAGES) {
   }
 }
 
+// 窄屏工具栏行数: log / raw log 都压到两行 (meta 与 find 一行, 控件一行)
+for (const page of ['dae_log.html', 'dae_log_raw.html']) {
+  const src = fs.readFileSync(path.join(UI, page), 'utf8');
+  const narrow = /media \(max-width: 620px\)[\s\S]*?\.toolbar-row-actions\s*\{[^}]*grid-column:\s*1 \/ -1|media \(max-width: 620px\)[\s\S]*?\.toolbar\s*\{[^}]*flex-direction:\s*column/.test(src);
+  if (!narrow) bad(`${page}: 窄屏工具栏不是 grid 两行`);
+}
+
 if (problems) {
   console.log(`可见性刷新检查: ${problems} 个问题`);
   process.exit(1);

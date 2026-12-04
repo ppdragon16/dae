@@ -151,15 +151,22 @@
 
     .meta { font-size: 12px; color: var(--grey); }
 
+    /* 宽屏: 三列 grid —— 行数 | 弹性区(find 贴右) | 控件。用显式列宽而不是
+       flex 的 grow/auto-margin 去猜, 免得 find 框停在中间留一截空白。 */
     .toolbar {
-      display: flex;
-      flex-wrap: wrap;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
+      gap: 8px 10px;
     }
-    .toolbar .left { display: flex; align-items: baseline; gap: 10px; }
-    .toolbar .right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .toolbar-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .toolbar-row-meta { grid-column: 1; }
+    .toolbar-row-find { grid-column: 2; justify-content: flex-end; }
+    .toolbar-row-actions { grid-column: 3; justify-content: flex-end; }
+    .toolbar #logMeta { white-space: nowrap; }
+    /* 贴住右端, 从右往左生长, 22rem 封顶 */
+    .toolbar #findInput { flex: 0 1 22rem; max-width: 22rem; margin-left: auto; width: auto; min-width: 0; }
+    .toolbar-info { white-space: nowrap; }
 
     input[type="text"] {
       font-family: var(--font-mono);
@@ -221,7 +228,8 @@
     .switch input:checked + .track { background: var(--green); }
     .switch input:checked + .track::after { transform: translateX(16px); }
 
-    #findInfo { font-size: 12px; color: var(--grey); min-width: 90px; text-align: right; font-variant-numeric: tabular-nums; }
+    /* 不再预留 90px: 空着的时候会在 find 框和控件之间留一道空白 */
+    #findInfo { font-size: 12px; color: var(--grey); min-width: 0; text-align: right; font-variant-numeric: tabular-nums; }
     #findInfo.error { color: var(--red); }
 
     /* 日志正文 */
@@ -269,37 +277,51 @@
     .error { color: var(--red); }
     .hidden { display: none !important; }
 
-    /* 窄屏: find 输入框独占一行, 其余控件折行 */
+    /* 窄屏两行: 行数 + find / findInfo + 上一个 + 下一个 + 跟随 + filter + 重新加载 */
     @media (max-width: 620px) {
       body { padding: 12px; }
       .card { padding: 13px; }
-      input[type="text"] { flex: 1 1 100%; width: 100%; }
-      #findInfo { min-width: 0; text-align: left; }
+      /* 两行: 第一行 行数靠左 + find 占剩余; 第二行控件靠右 (跨满整行) */
+      .toolbar { grid-template-columns: auto minmax(0, 1fr); gap: 8px 6px; }
+      .toolbar-row-actions { grid-column: 1 / -1; flex-wrap: wrap; }
+      .toolbar #findInput { flex: 1 1 auto; max-width: none; }
+      /* 第二行要放 6 个控件 (findInfo/上一个/下一个/跟随/filter/重新加载)。
+         收紧间距、按钮内边距和小开关, 让它们在一行内放下; findInfo 空时不许
+         再占着 90px (那是给 "3/12 处" 预留的, 窄屏上直接把这一行挤换行)。 */
+      .toolbar-row-actions { gap: 4px; }
+      .toolbar-row-actions .switch { font-size: 11.5px; gap: 4px; }
+      .toolbar-row-actions .switch .track { width: 30px; height: 18px; border-radius: 9px; }
+      .toolbar-row-actions .switch .track::after { top: 2px; left: 2px; width: 14px; height: 14px; }
+      .toolbar-row-actions .switch input:checked + .track::after { transform: translateX(12px); }
+      .toolbar-btn { padding: 4px 6px; font-size: 11.5px; }
+      .toolbar-reload { padding: 4px 8px; font-size: 11.5px; }
     }
   </style>
 </head>
 <body>
   <div id="main">
     <div class="card toolbar">
-      <div class="left">
-        <span class="meta" id="logMeta"></span>
+      <div class="toolbar-row toolbar-row-meta">
+        <span class="meta toolbar-meta" id="logMeta"></span>
       </div>
-      <div class="right">
-        <input type="text" id="findInput" placeholder="find（支持正则）…" spellcheck="false" data-i18n-placeholder="raw.findPlaceholder">
-        <span id="findInfo"></span>
-        <button id="prevBtn" title="上一个 (Shift+Enter)" data-i18n="raw.prev" data-i18n-title="raw.prevTitle">上一个</button>
-        <button id="nextBtn" title="下一个 (Enter)" data-i18n="raw.next" data-i18n-title="raw.nextTitle">下一个</button>
-        <label class="switch" title="开：每 2 秒追加新行并滚到底部" data-i18n-title="raw.followTitle">
+      <div class="toolbar-row toolbar-row-find">
+        <input type="text" id="findInput" class="toolbar-find" placeholder="find（支持正则）…" spellcheck="false" data-i18n-placeholder="raw.findPlaceholder">
+      </div>
+      <div class="toolbar-row toolbar-row-actions">
+        <span id="findInfo" class="toolbar-info"></span>
+        <button id="prevBtn" class="toolbar-btn" title="上一个 (Shift+Enter)" data-i18n="raw.prev" data-i18n-title="raw.prevTitle">上一个</button>
+        <button id="nextBtn" class="toolbar-btn" title="下一个 (Enter)" data-i18n="raw.next" data-i18n-title="raw.nextTitle">下一个</button>
+        <label class="switch toolbar-follow" title="开：每 2 秒追加新行并滚到底部" data-i18n-title="raw.followTitle">
           <input type="checkbox" id="followToggle" checked>
           <span class="track"></span>
           <span data-i18n="common.follow">跟随</span>
         </label>
-        <label class="switch" title="开：只显示匹配行；关：高亮匹配文字" data-i18n-title="raw.filterTitle">
+        <label class="switch toolbar-filter" title="开：只显示匹配行；关：高亮匹配文字" data-i18n-title="raw.filterTitle">
           <input type="checkbox" id="filterToggle">
           <span class="track"></span>
           <span data-i18n="raw.filter">filter</span>
         </label>
-        <button id="reloadBtn" class="primary" data-i18n="raw.reload">重新加载</button>
+        <button id="reloadBtn" class="primary toolbar-reload" data-i18n="raw.reload">重新加载</button>
       </div>
     </div>
 
@@ -461,8 +483,9 @@
     // find 状态行: n/total 处 · m 行(命中行数, 过滤时等于可见行数)
     function updateFindInfo(re) {
       if (!findInput.value) {
+        // 行数已经在左边 meta 里了, 这里空着 (以前两处都显示 "N 行")
         findInfo.className = '';
-        findInfo.textContent = t('raw.lines', {n: rawLines.length});
+        findInfo.textContent = '';
         return;
       }
       if (re === null) {
@@ -525,7 +548,6 @@
       let rendering = false;
 
       try {
-        const t0 = performance.now();
         const resp = await api(`/api/log/raw?lines=${MAX_LINES}`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const text = await resp.text();
@@ -534,8 +556,7 @@
         // 末尾换行会产生一个空元素, 去掉
         if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
 
-        const elapsed = Math.round(performance.now() - t0);
-        logMeta.textContent = `${rawLines.length} 行 · ${CHART.fmtBytes(text.length)} · ${elapsed} ms`;
+        logMeta.textContent = t('raw.metaCount', {n: rawLines.length});
 
         scrollAfterRender = followToggle.checked;
         rendering = true;
@@ -594,7 +615,7 @@
       let buf = '';
       for (const line of fresh) buf += '<div class="line">' + (escapeHtml(line) || '&nbsp;') + '</div>';
       logView.insertAdjacentHTML('beforeend', buf);
-      logMeta.textContent = `${rawLines.length} 行 · +${fresh.length}`;
+      logMeta.textContent = t('raw.metaCount', {n: rawLines.length});
       if (stick) scrollToBottom();
     }
 

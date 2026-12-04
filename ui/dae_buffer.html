@@ -188,8 +188,13 @@
     .metric-summary { flex: 1 1 0; min-width: 0; padding: 4px 2px; }
     .metric-summary + .metric-summary { border-left: 1px solid var(--divider-color); padding-left: 14px; }
     .summary-title { font-size: 12px; font-weight: 700; margin-bottom: 4px; }
-    .summary-values { display: flex; align-items: baseline; gap: 6px; }
-    .summary-values .value { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .summary-values { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
+    /* 计数 + buffers + 圆点绑成一组: 折行只会发生在字节数之前 */
+    .summary-count { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+    .summary-values .value { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    /* 拆分行只在分隔符处折行: "中转池 2.7 MiB" / "QUIC 池 72 KiB" 各自完整 */
+    .summary-split { display: flex; flex-wrap: wrap; gap: 2px 4px; }
+    .summary-split span { white-space: nowrap; }
     .summary-values .label { font-size: 11px; color: var(--grey); }
     .summary-values .sep { color: var(--muted); }
     .metric-row { display: flex; gap: 12px; }
@@ -275,22 +280,18 @@
           <div class="metric-summary">
             <div class="summary-title">${t('buffer.retained')}</div>
             <div class="summary-values">
-              <span class="value" style="color:var(--primary-color)">${fmt(retained.buffers)}</span>
-              <span class="label">buffers</span>
-              <span class="sep">·</span>
+              <span class="summary-count"><span class="value" style="color:var(--primary-color)">${fmt(retained.buffers)}</span><span class="label">buffers</span><span class="sep">·</span></span>
               <span class="value">${fmtBytesHuman(retained.bytes)}</span>
             </div>
-            <div class="meta">${t('buffer.split', {userspace: fmtBytesHuman(retained.userspace_bytes), quic: fmtBytesHuman(retained.quic_bytes)})}</div>
+            <div class="meta summary-split"><span>${t('buffer.userspacePart', {v: fmtBytesHuman(retained.userspace_bytes)})}</span><span>·</span><span>${t('buffer.quicPart', {v: fmtBytesHuman(retained.quic_bytes)})}</span></div>
           </div>
           <div class="metric-summary">
             <div class="summary-title">${t('buffer.inUse')}</div>
             <div class="summary-values">
-              <span class="value" style="color:var(--orange)">${fmt(inUse.buffers)}</span>
-              <span class="label">buffers</span>
-              <span class="sep">·</span>
+              <span class="summary-count"><span class="value" style="color:var(--orange)">${fmt(inUse.buffers)}</span><span class="label">buffers</span><span class="sep">·</span></span>
               <span class="value">${fmtBytesHuman(inUse.bytes)}</span>
             </div>
-            <div class="meta">${t('buffer.split', {userspace: fmtBytesHuman(inUse.userspace_bytes), quic: fmtBytesHuman(inUse.quic_bytes)})}</div>
+            <div class="meta summary-split"><span>${t('buffer.userspacePart', {v: fmtBytesHuman(inUse.userspace_bytes)})}</span><span>·</span><span>${t('buffer.quicPart', {v: fmtBytesHuman(inUse.quic_bytes)})}</span></div>
           </div>
         </div>`;
       main.appendChild(summaryCard);

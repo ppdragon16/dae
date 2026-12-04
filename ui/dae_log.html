@@ -143,7 +143,11 @@
       justify-content: space-between;
       gap: 10px;
     }
-    .toolbar .right { display: flex; align-items: center; gap: 10px; }
+    .toolbar-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .toolbar-row-main { flex: 1 1 auto; }
+    .toolbar-row-actions { flex: 0 0 auto; justify-content: flex-end; }
+    /* 行数靠左, raw/follow 靠这一行的右端 (桌面端与搜索框相邻) */
+    .toolbar #log-meta { flex: 1 1 auto; min-width: 0; margin-right: auto; }
 
     /* 自动跟随开关: 与 dae_log_raw 的 filter 开关同一套样式 */
     .switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
@@ -279,8 +283,12 @@
     @media (max-width: 620px) {
       body { padding: 12px; }
       .card { padding: 13px; }
-      .toolbar .right { flex-wrap: wrap; width: 100%; }
-      input[type="search"] { flex: 1 1 140px; width: auto; min-width: 0; }
+      /* 两行: 第一行 meta 靠左 + raw/follow 靠右; 第二行搜索框 + 每页 */
+      .toolbar { flex-direction: column; align-items: stretch; gap: 8px 10px; }
+      .toolbar-row { width: 100%; }
+      .toolbar-row-main { flex: 0 0 auto; }
+      .toolbar #search-input { flex: 1 1 120px; width: auto; min-width: 0; }
+      .toolbar-perpage { white-space: nowrap; }
       /* 列宽交给内容自适应 (width:100% + auto layout): 内容窄就铺满, 内容宽就
          横向滚动。不再强制 720px —— 那会让 time/src 之后永远在屏幕外。 */
       .table-wrap table { min-width: 0; }
@@ -292,18 +300,18 @@
   <div id="main">
     <!-- 工具栏: 标题 + 匹配数 + 搜索 + 每页条数 -->
     <div class="card toolbar">
-      <div>
-        <div class="meta" id="log-meta"></div>
-      </div>
-      <div class="right">
-        <a href="dae_log_raw.html" class="btn-link" title="全量 raw log（支持正则 find）" data-i18n="log.rawLink" data-i18n-title="log.rawLinkTitle">raw 全量</a>
-        <label class="switch" title="开：每 5 秒取一次新日志，停在最新一页" data-i18n-title="log.followTitle">
+      <div class="toolbar-row toolbar-row-main">
+        <div class="meta toolbar-meta" id="log-meta"></div>
+        <a href="dae_log_raw.html" class="btn-link toolbar-raw" title="全量 raw log（支持正则 find）" data-i18n="log.rawLink" data-i18n-title="log.rawLinkTitle">raw 全量</a>
+        <label class="switch toolbar-follow" title="开：每 5 秒取一次新日志，停在最新一页" data-i18n-title="log.followTitle">
           <input type="checkbox" id="followToggle" checked>
           <span class="track"></span>
           <span data-i18n="common.follow">跟随</span>
         </label>
-        <input type="search" id="search-input" placeholder="搜索 time / src / dst / dialer…" data-i18n-placeholder="log.searchPlaceholder">
-        <label class="meta"><span data-i18n="log.perPage">每页</span>
+      </div>
+      <div class="toolbar-row toolbar-row-actions">
+        <input type="search" id="search-input" class="toolbar-search" placeholder="搜索 time / src / dst / dialer…" data-i18n-placeholder="log.searchPlaceholder">
+        <label class="meta toolbar-perpage"><span data-i18n="log.perPage">每页</span>
           <select id="page-size">
             <option value="100">100</option>
             <option value="500">500</option>
