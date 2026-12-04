@@ -114,7 +114,14 @@ jobs:
           install -d ./pkgdir/usr/share/dae/
           curl -L -o ./pkgdir/usr/share/dae/geoip.dat https://github.com/v2fly/geoip/releases/latest/download/geoip.dat
           curl -L -o ./pkgdir/usr/share/dae/geosite.dat https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat
+          # The dashboard is static (no build step); ship it in every package
+          # and archive so api.ui_dir can point at /usr/share/dae/ui (packages)
+          # or ./ui (zip/tar.xz). ui/tests fixtures are dev-only (make check-ui).
+          install -d ./pkgdir/usr/share/dae/ui
+          cp -a ./ui/. ./pkgdir/usr/share/dae/ui/
+          rm -rf ./pkgdir/usr/share/dae/ui/tests
           install -D pkgdir/usr/share/dae/geo{ip,site}.dat install/{dae.service,empty.dae} example.dae -t ./zip/
+          cp -a ./pkgdir/usr/share/dae/ui ./zip/ui
           install -D pkgdir/usr/bin/dae ./zip/dae-$ASSET_NAME
 
       - name: Smoking test
