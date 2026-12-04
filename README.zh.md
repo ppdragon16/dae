@@ -574,6 +574,15 @@ curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?stack
 curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=0"
 ```
 
+```bash
+curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=0"
+```
+
+池子的共享保留字节预算取 cgroup 内存上限、`GOMEMLIMIT` 与物理内存三者中最小的
+四分之一，夹在 8-64 MiB 之间（实验时可用 `DAE_BUFFER_BUDGET_MB` 覆盖）。各 size
+class 共享该预算，热点 class 可以用掉大部分；清扫器一次性丢弃整个过期前缀，空闲
+内存会在一个 TTL 内回落到 warm set，而不是拖几个小时。
+
 某个 get 栈的计数明显大于对应的 put 栈，就是泄漏点：缓冲在那儿被取出、从未归还。
 记录默认关闭（每次取还都抓一次栈，微秒级开销），且栈会累积到进程重启；
 未开启追踪时 `stacks` 返回 503。

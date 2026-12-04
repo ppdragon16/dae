@@ -619,6 +619,17 @@ curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?stack
 curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=0"
 ```
 
+```bash
+curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=0"
+```
+
+The pool's shared retained-byte budget is a quarter of the smallest of the
+cgroup memory limit, `GOMEMLIMIT` and physical memory, clamped to 8-64 MiB
+(`DAE_BUFFER_BUDGET_MB` overrides it for experiments). Classes share the
+budget, so a hot class may use most of it; the sweeper drops the whole expired
+prefix at once, so idle memory falls back to the warm set within one TTL
+instead of over hours.
+
 A get stack whose count exceeds the matching put stack is the leak: the buffer
 is acquired there and never returned. Recording is off by default (a stack
 capture per buffer operation costs microseconds) and stacks accumulate until the
