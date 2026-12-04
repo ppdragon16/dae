@@ -576,7 +576,12 @@ routing {
 	}
 }
 
-func TestResponseParserIpEmptyMixedOperandError(t *testing.T) {
+// TestResponseParserIpEmptyMixedOperand pins that ip(empty) may share its
+// operand list with CIDRs: the operands form a union (an empty answer, or one
+// carrying an address in the CIDRs). That is also the shape the rule merge
+// produces for adjacent ip() rules with the same outbound, and what a geoip:
+// expansion looks like next to ip(empty).
+func TestResponseParserIpEmptyMixedOperand(t *testing.T) {
 	sections, err := config_parser.Parse(`
 global {}
 dns {
@@ -588,7 +593,7 @@ dns {
       fallback: local_dns
     }
     response {
-      ip(empty, 1.2.3.4/32) -> accept
+      ip(empty, 1.2.3.4/32) -> reject
       fallback: accept
     }
   }
@@ -604,10 +609,32 @@ routing {
 	if err != nil {
 		t.Fatalf("config.New: %v", err)
 	}
-	_, err = NewResponseMatcherBuilder(conf.Dns.Routing.Response.Rules,
+	builder, err := NewResponseMatcherBuilder(conf.Dns.Routing.Response.Rules,
 		map[string]uint8{"local_dns": 0}, conf.Dns.Routing.Response.Fallback, nil)
-	if err == nil {
-		t.Fatal("expected ip(empty, cidr) to be rejected")
+	if err != nil {
+		t.Fatalf("ip(empty, cidr) rejected: %v", err)
 	}
-	t.Logf("mixed operand error: %v", err)
+	m, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	cases := []struct {
+		name string
+		ips  []netip.Addr
+		want consts.DnsResponseOutboundIndex
+	}{
+		{"empty answer", nil, consts.DnsResponseOutboundIndex_Reject},
+		{"cidr answer", []netip.Addr{netip.MustParseAddr("1.2.3.4")}, consts.DnsResponseOutboundIndex_Reject},
+		{"other answer", []netip.Addr{netip.MustParseAddr("8.8.8.8")}, consts.DnsResponseOutboundIndex_Accept},
+	}
+	for _, tc := range cases {
+		got, err := m.Match("example.com.", uint16(dnsmessage.TypeA), tc.ips,
+			consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.Addr{}, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: outbound = %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }

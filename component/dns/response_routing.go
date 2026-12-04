@@ -278,21 +278,36 @@ func (b *ResponseMatcherBuilder) addRCode(f *config_parser.Function, values []ui
 
 // ipParser handles ip(<cidr>, ...) and the special operand ip(empty), which
 // matches a response with no answer addresses at all (NODATA / an emptied
-// reject). ip(empty) cannot mix with CIDR operands — the two call for
-// different matchsets.
+// reject). The operands form a union, so ip(empty, <cidr>, ...) matches an
+// empty answer or one carrying an address in the CIDRs. That shape is also
+// what the rule merge produces when adjacent ip() rules share their outbound,
+// and what a geoip: expansion looks like next to ip(empty).
 func (b *ResponseMatcherBuilder) ipParser() routing.FunctionParser {
 	inner := routing.IpParserFactory(b.addIp)
 	return func(f *config_parser.Function, key string, paramValueGroup []string, overrideOutbound *routing.Outbound) (err error) {
+		hasEmpty := false
+		cidrs := make([]string, 0, len(paramValueGroup))
 		for _, v := range paramValueGroup {
-			if !strings.EqualFold(v, "empty") {
+			if strings.EqualFold(v, "empty") {
+				hasEmpty = true
 				continue
 			}
-			if len(paramValueGroup) != 1 {
-				return fmt.Errorf("ip(empty) takes no other operands; write ip(empty) and ip(<cidr>) as separate rules")
-			}
+			cidrs = append(cidrs, v)
+		}
+		if !hasEmpty {
+			return inner(f, key, paramValueGroup, overrideOutbound)
+		}
+		if len(cidrs) == 0 {
 			return b.addIpEmpty(f, overrideOutbound)
 		}
-		return inner(f, key, paramValueGroup, overrideOutbound)
+		// Two matchsets joined by OR: the empty one must not terminate the
+		// subrule, exactly like qtype(a, aaaa) is encoded.
+		orOutbound := *overrideOutbound
+		orOutbound.Name = consts.OutboundLogicalOr.String()
+		if err := b.addIpEmpty(f, &orOutbound); err != nil {
+			return err
+		}
+		return inner(f, key, cidrs, overrideOutbound)
 	}
 }
 

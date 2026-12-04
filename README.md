@@ -812,6 +812,9 @@ Notes:
   `!ip(empty)` keeps the (proxied) re-resolution from firing on every AAAA
   query for a domain that simply has no IPv6; `!ip(empty) && !ip(geoip:cn)`
   upgrades only answers that actually carry a suspicious address.
+  `ip(empty, <cidr>, ...)` is a plain union like any other `ip(...)`: it matches
+  an empty answer or one whose address falls in the CIDRs (adjacent `ip()` rules
+  with the same outbound are merged into exactly this shape).
 - Re-resolved answers are cached like ordinary ones, so subsequent queries hit
   the cache and only re-run the (cheap) response matching.
 - `!` negation, multiple values (`upstream(a, b)` = a OR b), and `&&` chaining
