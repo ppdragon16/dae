@@ -787,10 +787,26 @@ func (c *ControlPlane) InjectBpf(bpf *bpfState) {
 }
 
 // SetConfigState stores config-derived state for subscription updates.
-func (c *ControlPlane) SetConfigState(cfgFile, subscriptionDir string, conf *config.Config) {
+// includes is the entry list readConfig used, so the first subscription update
+// after a full load can reuse the sections that load already parsed instead of
+// parsing them a second time; an empty list (e.g. the suspend config) leaves
+// the cache unprimed.
+func (c *ControlPlane) SetConfigState(cfgFile, subscriptionDir string, conf *config.Config, includes []string) {
 	c.cfgFile = cfgFile
 	c.subscriptionDir = subscriptionDir
 	c.config = conf.Trim()
+	if len(includes) == 0 {
+		c.dynEntries, c.dynFP, c.dynFPValid = nil, 0, false
+		return
+	}
+	// The full load parsed group/node/subscription through the same
+	// SectionParser and the config patches do not touch those sections, so the
+	// values in conf are the ones reparseDynamicSections would produce.
+	if c.dynFP, c.dynFPValid = config.Fingerprint(includes); c.dynFPValid {
+		c.dynEntries = includes
+	} else {
+		c.dynEntries = nil
+	}
 }
 
 func (c *ControlPlane) cacheDnsUpstream(dnsUpstream *dns.Upstream) {

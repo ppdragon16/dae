@@ -64,3 +64,55 @@ func TestApplyDynamicSectionsReusesParsedConfig(t *testing.T) {
 		t.Fatalf("edited config reused the stale parse")
 	}
 }
+
+const dynTestFullConfig = `global {
+}
+routing {
+}
+group {
+  mix {
+    filter: subtag(evo)
+    policy: min_moving_avg(5s, 0.5)
+  }
+}
+`
+
+// TestSetConfigStatePrimesFingerprint pins the startup path: a full load hands
+// the plane the entry files it read, so the first subscription update reuses
+// that load's sections instead of parsing them again.
+func TestSetConfigStatePrimesFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.dae")
+	if err := os.WriteFile(path, []byte(dynTestFullConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	merger := config.NewMerger(path)
+	sections, includes, err := merger.Merge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := config.New(sections)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c := &ControlPlane{}
+	c.SetConfigState(path, dir, conf, includes)
+	if !c.dynFPValid || len(c.dynEntries) == 0 {
+		t.Fatalf("startup load did not prime the fingerprint")
+	}
+	parsed := &c.config.Group[0]
+	if err := c.applyDynamicSections(); err != nil {
+		t.Fatal(err)
+	}
+	if &c.config.Group[0] != parsed {
+		t.Fatalf("first update after startup parsed again")
+	}
+
+	// The suspend path passes no files: the cache must stay unprimed so the
+	// next update parses whatever is on disk.
+	c.SetConfigState(path, dir, conf, nil)
+	if c.dynFPValid || c.dynEntries != nil {
+		t.Fatalf("empty entry list primed the fingerprint")
+	}
+}

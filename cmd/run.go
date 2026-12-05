@@ -121,12 +121,12 @@ var (
 			logger.SetLogger(conf.Global.LogLevel, disableTimestamp, logOpts)
 
 			std.Infof("Include config files: [%v]", strings.Join(includes, ", "))
-			Run(conf, []string{filepath.Dir(cfgFile)})
+			Run(conf, includes, []string{filepath.Dir(cfgFile)})
 		},
 	}
 )
 
-func Run(conf *config.Config, externGeoDataDirs []string) {
+func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 	control.LogFileDir = filepath.Dir(logFile)
 
 	// Remove AbortFile at beginning.
@@ -145,7 +145,7 @@ func Run(conf *config.Config, externGeoDataDirs []string) {
 	if subscriptionDir == "" {
 		subscriptionDir = filepath.Dir(cfgFile)
 	}
-	c.SetConfigState(cfgFile, subscriptionDir, conf)
+	c.SetConfigState(cfgFile, subscriptionDir, conf, includes)
 
 	if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, conf.Global.LogLevel, logFile); err != nil {
 		std.Errorf("Failed to start the control API: %v", err)
@@ -233,6 +233,7 @@ loop:
 				abortConnections = os.Remove(AbortFile) == nil
 				std.Warnln("[Reload] Load new config")
 				var newConf *config.Config
+				var newIncludes []string
 				if isSuspend {
 					isSuspend = false
 					newConf, err = emptyConfig()
@@ -249,15 +250,14 @@ loop:
 					newConf.Global.LanInterface = nil
 					newConf.Global.LogLevel = "warning"
 				} else {
-					var includes []string
-					newConf, includes, err = readConfig(cfgFile)
+					newConf, newIncludes, err = readConfig(cfgFile)
 					if err != nil {
 						std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to reload"))
 						sdnotify.Ready()
 						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
 						continue
 					}
-					std.Infof("Include config files: [%v]", strings.Join(includes, ", "))
+					std.Infof("Include config files: [%v]", strings.Join(newIncludes, ", "))
 				}
 				// New logger.
 				logger.SetLogger(newConf.Global.LogLevel, disableTimestamp, nil)
@@ -302,7 +302,7 @@ loop:
 				if subscriptionDir == "" {
 					subscriptionDir = filepath.Dir(cfgFile)
 				}
-				c.SetConfigState(cfgFile, subscriptionDir, conf)
+				c.SetConfigState(cfgFile, subscriptionDir, conf, newIncludes)
 
 				// Ready to close.
 				if abortConnections {
