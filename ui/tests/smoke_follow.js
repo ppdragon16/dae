@@ -53,7 +53,10 @@ function loadRawPage() {
   const src = fs.readFileSync(UI + '/dae_log_raw.html', 'utf8');
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   const fn = new Function('window','document','t','I18N','api','apiStream','performance','setTimeout','clearTimeout',
-    'setInterval','console','localStorage', inline + `return { mergeTail, appendLines, rawLines: () => rawLines, setRaw: v => { rawLines = v; } };`);
+    'setInterval','console','localStorage', inline + `return { mergeTail, appendLines, render,
+      rawLines: () => rawLines, setRaw: v => { rawLines = v; },
+      findInput: () => findInput, filterToggle: () => filterToggle,
+      followAllowed: () => followAllowed() };`);
   return fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, rawApi, () => ({ close() {} }),
     { now: () => 0 }, () => 0, () => {}, () => 0, console, localStorage);
 }
@@ -92,6 +95,24 @@ eq('追加后只显示行数', /^\d+ 行$/.test(document.getElementById('logMeta
   eq('find 框有最大宽度', /#findInput \{[^}]*max-width: 22rem/.test(src), true);
   eq('find 贴右 (宽屏紧贴控件)', /\.toolbar-row-find \{[^}]*justify-content:\s*flex-end/.test(src) && /#findInput \{[^}]*margin-left:\s*auto/.test(src), true);
   eq('控件行不再预留空白', /#findInfo \{[^}]*min-width:\s*0/.test(src), true);
+}
+
+// 过滤/高亮开着时, 跟随仍然有效: 新行按同一规则过滤后追加
+{
+  const page = loadRawPage();
+  page.setRaw(['l1 a', 'l2 b']);
+  const find = page.findInput();
+  const filter = page.filterToggle();
+  find.value = 'l1';
+  filter.checked = true;
+  eq('过滤开着也允许跟随', page.followAllowed(), true);
+  page.appendLines(['l1 c', 'l9 z']);
+  eq('原始行全部记录', page.rawLines(), ['l1 a', 'l2 b', 'l1 c', 'l9 z']);
+  const html = document.getElementById('logView')._inserted || '';
+  eq('只追加匹配行', (html.match(/l9 z/g) || []).length, 0);
+  eq('匹配行有高亮', /<mark>l1<\/mark> c/.test(html), true);
+  find.value = '';
+  filter.checked = false;
 }
 
 // 追加时是否跟随滚动: 只有原本在底部才滚

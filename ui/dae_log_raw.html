@@ -580,7 +580,10 @@
     let followStream = null;
 
     function followAllowed() {
-      return followToggle.checked && findInput.value === '' && !filterToggle.checked && !document.hidden;
+      // 过滤/高亮只影响"新行怎么画", 不影响要不要跟随 —— 追加时按同样的
+      // find/filter 规则处理即可 (以前这里要求 find 为空且 filter 关, 开了
+      // filter 跟随就静默失效了)。
+      return followToggle.checked && !document.hidden;
     }
 
     // 返回合并后的数组; 没有任何重叠说明文件被轮转/截断, 返回 null
@@ -612,9 +615,27 @@
       // 只有原本就贴在底部时才自动跟随滚动; 用户往上翻看历史时不要抢滚动条
       const stick = atBottom();
       rawLines = rawLines.concat(fresh);
+
+      // 和 render() 用同一套规则: 高亮匹配, filter 开着时只追加匹配行
+      const text = findInput.value;
+      const re = compileFind(text);
+      const filterOn = filterToggle.checked;
       let buf = '';
-      for (const line of fresh) buf += '<div class="line">' + (escapeHtml(line) || '&nbsp;') + '</div>';
-      logView.insertAdjacentHTML('beforeend', buf);
+      let matched = 0;
+      for (const line of fresh) {
+        const { html, matched: hit } = highlightLine(line, re);
+        if (hit) matched++;
+        if (filterOn && re && !hit) continue;
+        buf += '<div class="line">' + (html || '&nbsp;') + '</div>';
+      }
+      if (buf) logView.insertAdjacentHTML('beforeend', buf);
+      if (matched) {
+        // 新 mark 要进索引, 否则 prev/next 的 n/total 还是旧的
+        lastMatchedLines += matched;
+        matchEls = Array.from(logView.querySelectorAll('mark'));
+        updateFindInfo(re);
+        prevBtn.disabled = nextBtn.disabled = matchEls.length === 0;
+      }
       logMeta.textContent = t('raw.metaCount', {n: rawLines.length});
       if (stick) scrollToBottom();
     }
