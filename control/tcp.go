@@ -443,8 +443,9 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 
 const (
 	// relayInitialBufSize is the relay's starting buffer and its shrink floor:
-	// 2K is enough for TCP-level DNS and keeps small flows cheap.
-	relayInitialBufSize = 2 * 1024
+	// 64 bytes keeps an idle connection's footprint minimal, and a flow that
+	// actually carries data doubles it on the first full read.
+	relayInitialBufSize = 64
 	// relayMaxBufSize caps the relay buffer (same as io.Copy's 32K).
 	relayMaxBufSize = 32 * 1024
 )

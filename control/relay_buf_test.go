@@ -14,7 +14,7 @@ func TestNextRelayBufSize(t *testing.T) {
 		want int
 	}{
 		// Grow one step only when a read filled the buffer.
-		{"grow-from-initial", 2 * 1024, 2 * 1024, 4 * 1024},
+		{"grow-from-initial", 64, 64, 128},
 		{"grow-from-4k", 4 * 1024, 4 * 1024, 8 * 1024},
 		{"grow-from-16k", 16 * 1024, 16 * 1024, 32 * 1024},
 		{"stay-at-cap", relayMaxBufSize, relayMaxBufSize, relayMaxBufSize},
@@ -23,10 +23,10 @@ func TestNextRelayBufSize(t *testing.T) {
 		{"keep-at-half", 16 * 1024, 8 * 1024, 16 * 1024},
 		{"shrink-just-below-half", 16 * 1024, 8191, 8 * 1024},
 		// Less than half used shrinks one step.
-		{"shrink-to-the-read-size", 16 * 1024, 100, 2 * 1024},
-		{"shrink-from-cap", 32 * 1024, 100, 2 * 1024},
-		{"shrink-to-floor", 4 * 1024, 100, 2 * 1024},
-		{"floor-never-shrinks", 2 * 1024, 100, 2 * 1024},
+		{"shrink-to-the-read-size", 16 * 1024, 100, 128},
+		{"shrink-from-cap", 32 * 1024, 100, 128},
+		{"shrink-to-floor", 4 * 1024, 100, 128},
+		{"floor-never-shrinks", 64, 100, 64},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
