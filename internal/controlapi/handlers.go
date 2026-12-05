@@ -1015,7 +1015,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleMetricsHistory streams the recorded samples in the dae-internal
-// column-oriented format. window is a duration (30m, 1h, 6h, 24h; default 1h)
+// column-oriented format. window is a duration (30m, 1h, 6h, 24h, 48h; default 1h)
 // and names narrows the columns by metric name.
 func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.History == nil || !s.cfg.History.Enabled() {
@@ -1052,7 +1052,7 @@ func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// parseHistoryWindow accepts Go durations but caps them at 24h: the history is a
+// parseHistoryWindow accepts Go durations but caps them at 48h: the history is a
 // dashboard cache, and a longer window would stream the whole budget.
 func parseHistoryWindow(s string) (time.Duration, error) {
 	if s == "" {
@@ -1060,13 +1060,13 @@ func parseHistoryWindow(s string) (time.Duration, error) {
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return 0, fmt.Errorf("invalid window %q (use 30m, 1h, 6h or 24h)", s)
+		return 0, fmt.Errorf("invalid window %q (use 30m, 1h, 6h, 24h or 48h)", s)
 	}
 	if d <= 0 {
 		return 0, fmt.Errorf("window must be positive")
 	}
-	if d > 24*time.Hour {
-		return 0, fmt.Errorf("window is capped at 24h")
+	if d > 48*time.Hour {
+		return 0, fmt.Errorf("window is capped at 48h")
 	}
 	return d, nil
 }

@@ -99,12 +99,12 @@ const eq = (label, got, want) => {
   eq('DNS 范围', gid['dnsRange'].textContent, '最近 1 小时');
   eq('趋势范围', gid['trendRange'].textContent, '最近 1 小时');
   eq('按钮文案 = 当前范围', btn.children[1].textContent, '最近 1 小时');
-  eq('最大到 24h', winForI18n.RANGE.windows[winForI18n.RANGE.windows.length - 1], '24h');
+  eq('最大到 48h', winForI18n.RANGE.windows[winForI18n.RANGE.windows.length - 1], '48h');
   eq('选中项唯一', menu.children.map(o => o.getAttribute('aria-selected')),
-     ['false', 'false', 'false', 'true', 'false', 'false', 'false', 'false']);
+     ['false', 'false', 'false', 'true', 'false', 'false', 'false', 'false', 'false']);
   eq('菜单默认收起', menu.hidden, true);
   eq('选项文案与按钮一致', menu.children.map(o => o.textContent),
-     ['最近 5 分钟', '最近 15 分钟', '最近 30 分钟', '最近 1 小时', '最近 3 小时', '最近 6 小时', '最近 12 小时', '最近 24 小时']);
+     ['最近 5 分钟', '最近 15 分钟', '最近 30 分钟', '最近 1 小时', '最近 3 小时', '最近 6 小时', '最近 12 小时', '最近 24 小时', '最近 48 小时']);
 
   // 打开下拉, 选 30 分钟: 三个图一起请求, 状态持久化
   btn._handlers.click({ stopPropagation() {} });
@@ -122,7 +122,7 @@ const eq = (label, got, want) => {
   eq('标签随之更新', [gid['pieRange'].textContent, gid['dnsRange'].textContent, gid['trendRange'].textContent],
      ['最近 30 分钟 · 上下行合计', '最近 30 分钟', '最近 30 分钟']);
   eq('选中项切到 30m', menu.children.map(o => o.getAttribute('aria-selected')),
-     ['false', 'false', 'true', 'false', 'false', 'false', 'false', 'false']);
+     ['false', 'false', 'true', 'false', 'false', 'false', 'false', 'false', 'false']);
 
   // 24h 也能选 (服务端上限)
   urls.length = 0;

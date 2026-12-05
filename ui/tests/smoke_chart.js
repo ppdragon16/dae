@@ -149,12 +149,12 @@ const box = gid['seg'];
 const btn = box.children.find(c => c.className === 'range-dd-btn');
 const menu = box.children.find(c => c.className === 'range-dd-menu');
 const opts = menu.children;
-eq('窗口列表 8 档, 最大 24h', RANGE.windows, ['5m', '15m', '30m', '1h', '3h', '6h', '12h', '24h']);
-eq('菜单 = 8 个选项', opts.map(o => o.getAttribute('data-window')), RANGE.windows);
+eq('窗口列表 9 档, 最大 48h', RANGE.windows, ['5m', '15m', '30m', '1h', '3h', '6h', '12h', '24h', '48h']);
+eq('菜单 = 9 个选项', opts.map(o => o.getAttribute('data-window')), RANGE.windows);
 eq('菜单初始收起', menu.hidden, true);
 eq('每个选项都有文案', opts.map(o => o.textContent === 'range.label'), RANGE.windows.map(() => true));
 eq('按钮文案 = 当前范围', btn.children[1].textContent, 'range.label');
-eq('选中项唯一', opts.map(o => o.getAttribute('aria-selected')), ['false', 'false', 'false', 'true', 'false', 'false', 'false', 'false']);
+eq('选中项唯一', opts.map(o => o.getAttribute('aria-selected')), ['false', 'false', 'false', 'true', 'false', 'false', 'false', 'false', 'false']);
 
 // 点按钮 -> 展开; 再点 -> 收起
 btn._handlers.click({ stopPropagation() {} });
@@ -176,7 +176,7 @@ eq('选项文案非空', gid['seg'].children.find(c => c.className === 'range-dd
   .every(o => o.textContent.length > 0), true);
 eq('高亮跟随', gid['seg'].children.find(c => c.className === 'range-dd-menu').children
   .map(o => o.getAttribute('aria-selected')),
-  ['false', 'false', 'false', 'false', 'false', 'true', 'false', 'false']);
+  ['false', 'false', 'false', 'false', 'false', 'true', 'false', 'false', 'false']);
 eq('label()', RANGE.label(), 'range.label');
 
 // perLabelDeltas 的 match 过滤 (上游请求里只看 result="error")

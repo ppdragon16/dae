@@ -1400,7 +1400,8 @@ func TestMetricsHistoryEndpoint(t *testing.T) {
 		t.Fatalf("unrequested column leaked:\n%s", body)
 	}
 
-	for _, q := range []string{"window=abc", "window=-1h", "window=48h"} {
+	// 48h 现在是合法上限, 49h 才超界
+	for _, q := range []string{"window=abc", "window=-1h", "window=49h"} {
 		if rec := do(t, hs, "GET", "/api/metrics/history?"+q, "k", ""); rec.Code != 400 {
 			t.Fatalf("%s: %d, want 400", q, rec.Code)
 		}
@@ -1972,5 +1973,19 @@ func TestBufferStackTracking(t *testing.T) {
 	}
 	if rec := do(t, s, "GET", "/api/buffer?stacks=128", "sekrit", ""); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("stacks after track=0 = %d, want 503", rec.Code)
+	}
+}
+
+// TestHistoryWindowCap pins the boundary the dashboard's range control mirrors:
+// 48h is accepted, anything longer is refused.
+func TestHistoryWindowCap(t *testing.T) {
+	if _, err := parseHistoryWindow("48h"); err != nil {
+		t.Fatalf("48h: %v", err)
+	}
+	if _, err := parseHistoryWindow("24h"); err != nil {
+		t.Fatalf("24h: %v", err)
+	}
+	if _, err := parseHistoryWindow("49h"); err == nil {
+		t.Fatal("49h was accepted")
 	}
 }

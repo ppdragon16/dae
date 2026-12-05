@@ -138,8 +138,11 @@ type sample struct {
 func New(dir string, step time.Duration, maxSizeMB int) *Recorder {
 	r := &Recorder{dir: dir, step: step, maxBytes: int64(maxSizeMB) << 20}
 	if r.maxBytes <= 0 {
-		r.maxBytes = 64 << 20
+		r.maxBytes = 10 << 20 // matches the config default (metrics_history_max_size_mb: 10)
 	}
+	// Apply the budget now: otherwise a lowered limit only takes effect at the next
+	// rotation, which can be hours away (one file holds about six hours of samples).
+	_ = r.enforceRetentionLocked()
 	return r
 }
 

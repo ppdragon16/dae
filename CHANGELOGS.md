@@ -32,7 +32,7 @@ api {
     clients_file: '/etc/dae/clients'
     metrics_history_dir: '/var/run/dae-metrics'
     metrics_history_step: 30s
-    metrics_history_max_size_mb: 64
+    metrics_history_max_size_mb: 10
 }
 ```
 

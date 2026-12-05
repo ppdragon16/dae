@@ -920,7 +920,10 @@
     function startHistory() {
       if (historyStarted) return;
       historyStarted = true;
-      RANGE.init('rangeWindow', () => refreshHistory());
+      // DNS 的 top 表按整点聚合、只保留 24 个槽, 所以这里不给 48h
+      RANGE.init('rangeWindow', () => refreshHistory(), {
+        windows: RANGE.windows.filter(w => w !== '48h'),
+      });
       refreshHistory();
       // 历史 60s 重取一次; 页面隐藏时跳过
       setInterval(() => { if (!document.hidden) refreshHistory(); }, 60000);

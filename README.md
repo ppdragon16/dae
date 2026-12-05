@@ -213,7 +213,7 @@ api {
     # Prometheus replacement).
     metrics_history_dir: '/var/run/dae-metrics'  # empty disables it
     metrics_history_step: 30s
-    metrics_history_max_size_mb: 64              # total budget, oldest dropped first
+    metrics_history_max_size_mb: 10              # total budget, oldest dropped first
     # every series is recorded; the read side can still ask for a subset with ?names=
 }
 ```
@@ -257,7 +257,7 @@ cp -r ui /etc/dae/ui
 ```
 
 `index` shows live counters, the selected dialer's latency per outbound, trends
-over 5m-24h (traffic on a logarithmic axis), and the traffic/DNS-cache
+over 5m-48h (traffic on a logarithmic axis), and the traffic/DNS-cache
 distribution; the log pages can follow the file over a streamed connection; the
 connections and dialers pages plot per-group trends; the DNS page reports query
 rate, cache hit rate, rejects, upstream share and latency, and ranks the top
@@ -348,7 +348,7 @@ dae_rss_kb
 1795927774 4 52652
 ```
 
-- `window` accepts `30m`, `1h`, `6h`, `24h` (default `1h`, capped at `24h`).
+- `window` accepts `30m`, `1h`, `6h`, `24h`, `48h` (default `1h`, capped at `48h`).
 - `names` filters columns by metric name; a name covers all of its label
   combinations. Omit it to get everything (about 1 KiB per sample with the full
   registry).

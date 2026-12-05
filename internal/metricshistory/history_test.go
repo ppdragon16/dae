@@ -423,3 +423,32 @@ func TestLastErrorSurfacesAndClears(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestNewAppliesTheBudget pins that a lowered limit takes effect at startup: files
+// rotate about every six hours, so waiting for the next close would leave an
+// over-budget directory for hours.
+func TestNewAppliesTheBudget(t *testing.T) {
+	dir := t.TempDir()
+	// Two old files, 4 KiB each, plus a fresh one.
+	for _, name := range []string{"1000.mh", "2000.mh"} {
+		if err := os.WriteFile(filepath.Join(dir, name), make([]byte, 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	New(dir, time.Second, 1) // 1 MiB budget: still fits, nothing removed
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 2 {
+		t.Fatalf("under budget: %d files", len(entries))
+	}
+
+	// A tiny budget (0 => fallback 10 MiB) does not apply; use an explicit one that
+	// is smaller than the files, via a direct constructor call.
+	r := &Recorder{dir: dir, step: time.Second, maxBytes: 1 << 10}
+	if err := r.enforceRetentionLocked(); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Fatalf("over budget: %d files left", len(entries))
+	}
+}

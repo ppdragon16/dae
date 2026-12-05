@@ -851,14 +851,18 @@
   }
 
   const RANGE = {
-    // 与服务端 /api/metrics/history 的上限 (24h) 对齐
-    windows: ['5m', '15m', '30m', '1h', '3h', '6h', '12h', '24h'],
+    // 与服务端 /api/metrics/history 的上限 (48h) 对齐。
+    // 页面可以传 opts.windows 收窄 (DNS 面板的 top 表只保留 24 个整点槽)。
+    windows: ['5m', '15m', '30m', '1h', '3h', '6h', '12h', '24h', '48h'],
     current: null,
     onChange: null,
     _els: null,
     _docClick: null,
 
-    init(containerId, onChange) {
+    init(containerId, onChange, opts) {
+      this.windows = (opts && opts.windows && opts.windows.length)
+        ? opts.windows.slice()
+        : RANGE.windows;
       const saved = global.localStorage && global.localStorage.getItem('dae.rangeWindow');
       this.current = this.windows.indexOf(saved) >= 0 ? saved : '1h';
       this.onChange = onChange || null;
