@@ -114,10 +114,20 @@ type ControlPlane struct {
 	subscriptionAutoUpdateInterval time.Duration
 	lastSubHash                    uint64
 	subHash                        maphash.Hash
-	config                         *config.ConfigTrimmed
-	inuseDialers                   []*dialer.Dialer
-	muUpdateSub                    sync.Mutex
-	UpdatingSub                    atomic.Bool
+
+	// dynEntries/dynFP cache the inputs of the last successful dynamic-sections
+	// parse: the files the merge read and a fingerprint of their contents. When
+	// an update finds them unchanged it reuses the parsed Group/Node/Sub
+	// already held by config instead of re-running the grammar parse, which
+	// allocates on the order of 20 MB for a small config and runs every
+	// subscription update. Guarded by muUpdateSub.
+	dynEntries   []string
+	dynFP        uint64
+	dynFPValid   bool
+	config       *config.ConfigTrimmed
+	inuseDialers []*dialer.Dialer
+	muUpdateSub  sync.Mutex
+	UpdatingSub  atomic.Bool
 
 	// DNS update support.
 	UpdatingDns atomic.Bool
@@ -1547,19 +1557,13 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	log.Warnln("[update-sub] Starting subscription update...")
 
 	// Phase 0: Re-read group/node/subscription definitions from config file.
-	// Allows filter/policy/annotation edits without full reload.
-	newGroups, newNodes, newSubs, err := c.reparseDynamicSections()
-	if err != nil {
-		return fmt.Errorf("re-reading config failed (use SIGUSR1 for full reload): %w", err)
+	// Allows filter/policy/annotation edits without full reload; reuses the
+	// last parse when the files did not change.
+	if err := c.applyDynamicSections(); err != nil {
+		return err
 	}
-	if err := validateGroupStructure(c.config.Group, newGroups); err != nil {
-		return fmt.Errorf("group structure changed, use SIGUSR1 for full reload: %w", err)
-	}
-	c.config.Group = newGroups
-	c.config.Node = newNodes
-	c.config.Sub = newSubs
 
-	if err := c.rebuildOutboundRedirects(newGroups); err != nil {
+	if err := c.rebuildOutboundRedirects(c.config.Group); err != nil {
 		return fmt.Errorf("redirect update failed: %w", err)
 	}
 
@@ -1721,37 +1725,70 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	return nil
 }
 
+// applyDynamicSections refreshes the group, node and subscription sections of
+// the live config. When the config entry files still have the fingerprint of
+// the last successful parse it keeps the parsed values instead of running the
+// grammar parse again; filter/policy/annotation edits still take effect because
+// any content change invalidates the fingerprint.
+func (c *ControlPlane) applyDynamicSections() error {
+	if c.dynFPValid {
+		if fp, ok := config.Fingerprint(c.dynEntries); ok && fp == c.dynFP {
+			log.Infoln("[update-sub] config unchanged; reusing parsed sections")
+			return nil
+		}
+	}
+	newGroups, newNodes, newSubs, entries, err := c.reparseDynamicSections()
+	if err != nil {
+		return fmt.Errorf("re-reading config failed (use SIGUSR1 for full reload): %w", err)
+	}
+	if err := validateGroupStructure(c.config.Group, newGroups); err != nil {
+		return fmt.Errorf("group structure changed, use SIGUSR1 for full reload: %w", err)
+	}
+	c.config.Group = newGroups
+	c.config.Node = newNodes
+	c.config.Sub = newSubs
+	// Fingerprint the files this merge read, not the previous set: an include
+	// edit changes the set, and the next check must compare against it.
+	if c.dynFP, c.dynFPValid = config.Fingerprint(entries); c.dynFPValid {
+		c.dynEntries = entries
+	} else {
+		c.dynEntries = nil
+	}
+	return nil
+}
+
 // reparseDynamicSections re-reads the config file and extracts group, node,
 // and subscription sections — the parts that change between subscription updates.
-func (c *ControlPlane) reparseDynamicSections() (groups []config.Group, nodes, subs []config.KeyableString, err error) {
+// It also returns the entry files the merge read, for the fingerprint cache.
+func (c *ControlPlane) reparseDynamicSections() (groups []config.Group, nodes, subs []config.KeyableString, entries []string, err error) {
 	// Merge like every other hot-update path: the split-config layout keeps
 	// group/subscription in included files, so a bare read of the main file
 	// would miss them entirely (reparseDnsSection already merges this way).
 	merger := config.NewMerger(c.cfgFile)
-	sections, _, err := merger.Merge()
+	sections, entries, err := merger.Merge()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to merge config: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to merge config: %w", err)
 	}
 	for _, sec := range sections {
 		switch sec.Name {
 		case "group":
 			if err := config.SectionParser(reflect.ValueOf(&groups), sec); err != nil {
-				return nil, nil, nil, fmt.Errorf("failed to parse group section: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("failed to parse group section: %w", err)
 			}
 		case "node":
 			if err := config.SectionParser(reflect.ValueOf(&nodes), sec); err != nil {
-				return nil, nil, nil, fmt.Errorf("failed to parse node section: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("failed to parse node section: %w", err)
 			}
 		case "subscription":
 			if err := config.SectionParser(reflect.ValueOf(&subs), sec); err != nil {
-				return nil, nil, nil, fmt.Errorf("failed to parse subscription section: %w", err)
+				return nil, nil, nil, nil, fmt.Errorf("failed to parse subscription section: %w", err)
 			}
 		}
 	}
 	if groups == nil {
-		return nil, nil, nil, fmt.Errorf("group section not found in config")
+		return nil, nil, nil, nil, fmt.Errorf("group section not found in config")
 	}
-	return groups, nodes, subs, nil
+	return groups, nodes, subs, entries, nil
 }
 
 // validateGroupStructure ensures the new group layout is compatible with
