@@ -453,17 +453,18 @@ const (
 // into a buffer of cur bytes. The buffer grows one step only when a read filled
 // it completely (n == cur): a partially readable stream may be sender-limited,
 // and doubling on half-full reads would run the buffer up to relayMaxBufSize
-// before the flow needs it. It shrinks one step when a read used less than half
-// the buffer (n < cur/2), so a connection that stops carrying large writes
-// releases the buffer a past burst made it hold instead of keeping it for its
-// whole life. Reads between half and full keep the current size, which is the
-// hysteresis band that stops the two rules from fighting.
+// before the flow needs it. It shrinks to the size at which the read uses at
+// least half of it (halving until n >= cur/2, floored at relayInitialBufSize),
+// so a connection that stops carrying large writes releases the buffer a past
+// burst made it hold instead of keeping it for its whole life. Reads between
+// half and full keep the current size, which is the hysteresis band that stops
+// the two rules from fighting.
 func nextRelayBufSize(cur, n int) int {
 	if n == cur && cur < relayMaxBufSize {
 		return min(cur*2, relayMaxBufSize)
 	}
-	if n < cur/2 && cur > relayInitialBufSize {
-		return max(cur/2, relayInitialBufSize)
+	for cur > relayInitialBufSize && n < cur>>1 {
+		cur = cur >> 1
 	}
 	return cur
 }

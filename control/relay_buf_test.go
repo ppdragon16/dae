@@ -23,8 +23,8 @@ func TestNextRelayBufSize(t *testing.T) {
 		{"keep-at-half", 16 * 1024, 8 * 1024, 16 * 1024},
 		{"shrink-just-below-half", 16 * 1024, 8191, 8 * 1024},
 		// Less than half used shrinks one step.
-		{"shrink-one-step", 16 * 1024, 100, 8 * 1024},
-		{"shrink-from-cap", 32 * 1024, 100, 16 * 1024},
+		{"shrink-to-the-read-size", 16 * 1024, 100, 2 * 1024},
+		{"shrink-from-cap", 32 * 1024, 100, 2 * 1024},
 		{"shrink-to-floor", 4 * 1024, 100, 2 * 1024},
 		{"floor-never-shrinks", 2 * 1024, 100, 2 * 1024},
 	}
