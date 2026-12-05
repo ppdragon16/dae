@@ -622,14 +622,13 @@ curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track
 The pool's shared retained-byte budget is a quarter of the smallest of the
 cgroup memory limit, `GOMEMLIMIT` and physical memory, clamped to 8-64 MiB
 (`DAE_BUFFER_BUDGET_MB` overrides it for experiments). Classes share the
-budget, so a hot class may use most of it. Each class also keeps a small warm
-set (128 KiB worth of buffers) that never expires by time; the oldest entries
-above it are demoted to the GC-cleared fallback after three minutes, and a
-class whose occupancy has stayed at or below a quarter of its ring capacity
-for three consecutive sweeps (90 s apart) has its ring halved, keeping the
-newest half. A burst's ring therefore shrinks back to about four times the
-live occupancy, and an idle class ends up at its initial size instead of
-holding peak memory until the daemon restarts.
+budget, so a hot class may use most of it. Each class protects the newest
+sixteenth of its ring from the three-minute TTL (the oldest entries above it
+are demoted to the GC-cleared fallback), and a class whose occupancy has stayed
+at or below a quarter of its ring capacity for three consecutive sweeps (90 s
+apart) has its ring halved, keeping the newest half. A burst's ring therefore
+shrinks back to about four times the live occupancy, and an idle class ends up
+at its initial size instead of holding peak memory until the daemon restarts.
 
 A get stack whose count exceeds the matching put stack is the leak: the buffer
 is acquired there and never returned. Recording is off by default (a stack
