@@ -77,7 +77,12 @@ func sniffGroup(sniffs ...sniff) (d string, err error) {
 	for _, sniffer := range sniffs {
 		d, err = sniffer()
 		if err == nil {
-			return NormalizeDomain(d), nil
+			// A malformed authority is not a domain: reporting "" as a
+			// successful sniff would hand routing an empty rule key.
+			if d = NormalizeDomain(d); d == "" {
+				return "", ErrNotFound
+			}
+			return d, nil
 		}
 		if err != ErrNotApplicable {
 			return "", err
@@ -272,12 +277,18 @@ func (s *Sniffer) SniffTcpData() (d string, err error) {
 // sniffTcpBuffer mirrors SniffTcp's parser order over an explicit buffer.
 func sniffTcpBuffer(b []byte) (d string, err error) {
 	if d, err = sniffTlsBuffer(b); err == nil {
-		return NormalizeDomain(d), nil
+		if d = NormalizeDomain(d); d == "" {
+			return "", ErrNotFound
+		}
+		return d, nil
 	} else if !errors.Is(err, ErrNotApplicable) {
 		return "", err
 	}
 	if d, err = sniffHTTPBuffer(b); err == nil {
-		return NormalizeDomain(d), nil
+		if d = NormalizeDomain(d); d == "" {
+			return "", ErrNotFound
+		}
+		return d, nil
 	} else if !errors.Is(err, ErrNotApplicable) {
 		return "", err
 	}

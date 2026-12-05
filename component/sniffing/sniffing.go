@@ -9,7 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"strconv"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 var (
@@ -27,14 +31,43 @@ func IsSniffingError(err error) bool {
 	return errors.Is(err, Error)
 }
 
+// NormalizeDomain turns a sniffed TLS SNI or HTTP Host into the domain a
+// routing rule matches, or "" when the authority is malformed. The value comes
+// from the peer and decides routing, so anything the host-header grammar
+// cannot express is rejected rather than trimmed into something that looks
+// valid: a Host of "evil.example\r\nX-Forwarded-Host: internal" must not
+// become a rule lookup for a domain the peer never named.
 func NormalizeDomain(host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if strings.HasSuffix(host, "]") {
-		// Sniffed domain may be like `[2606:4700:20::681a:d1f]`. We should remove the brackets.
-		return strings.Trim(host, "[]")
+	// Trim only real whitespace: \r, \n and the other control bytes have to
+	// survive to be rejected by the host-header check below.
+	host = strings.Trim(host, " \t")
+	if !httpguts.ValidHostHeader(host) {
+		return ""
 	}
-	if domain, _, err := net.SplitHostPort(host); err == nil {
-		return domain
+	host = strings.ToLower(host)
+	if strings.ContainsAny(host, "[]:") {
+		domain, port, err := net.SplitHostPort(host)
+		if err == nil {
+			if port != "" {
+				if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+					return ""
+				}
+			}
+			if !strings.HasPrefix(host, "[") {
+				return strings.TrimSuffix(domain, ".")
+			}
+		} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			// Sniffed domain may be like `[2606:4700:20::681a:d1f]`.
+			domain = host[1 : len(host)-1]
+		} else {
+			domain = host
+		}
+		// Anything with a colon that is not a bracketed IPv6 literal is not a
+		// name a rule can match.
+		if ip, err := netip.ParseAddr(domain); err == nil && ip.Is6() {
+			return domain
+		}
+		return ""
 	}
 	return strings.TrimSuffix(host, ".")
 }

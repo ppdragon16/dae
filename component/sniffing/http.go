@@ -81,7 +81,10 @@ func sniffHTTPHostHeader(data []byte) (string, error) {
 			continue
 		}
 		if bytes.EqualFold(bytes.TrimSpace(key), httpHeaderHost) {
-			host := string(bytes.TrimSpace(value))
+			// Trim horizontal whitespace only: the CR/LF and other control
+			// bytes a hostile Host may carry must reach NormalizeDomain so
+			// they are rejected instead of trimmed into a valid-looking name.
+			host := string(bytes.Trim(value, " \t"))
 			if host == "" {
 				return "", ErrNotFound
 			}
