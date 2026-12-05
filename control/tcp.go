@@ -441,6 +441,33 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	return nil
 }
 
+const (
+	// relayInitialBufSize is the relay's starting buffer and its shrink floor:
+	// 2K is enough for TCP-level DNS and keeps small flows cheap.
+	relayInitialBufSize = 2 * 1024
+	// relayMaxBufSize caps the relay buffer (same as io.Copy's 32K).
+	relayMaxBufSize = 32 * 1024
+)
+
+// nextRelayBufSize returns the relay buffer size to use after reading n bytes
+// into a buffer of cur bytes. The buffer grows one step only when a read filled
+// it completely (n == cur): a partially readable stream may be sender-limited,
+// and doubling on half-full reads would run the buffer up to relayMaxBufSize
+// before the flow needs it. It shrinks one step when a read used less than half
+// the buffer (n < cur/2), so a connection that stops carrying large writes
+// releases the buffer a past burst made it hold instead of keeping it for its
+// whole life. Reads between half and full keep the current size, which is the
+// hysteresis band that stops the two rules from fighting.
+func nextRelayBufSize(cur, n int) int {
+	if n == cur && cur < relayMaxBufSize {
+		return min(cur*2, relayMaxBufSize)
+	}
+	if n < cur/2 && cur > relayInitialBufSize {
+		return max(cur/2, relayInitialBufSize)
+	}
+	return cur
+}
+
 // relayDirection relays src -> dst. readIdle is the caller-shared read
 // bound for this relay session: every re-arm takes time.Now().Add(its
 // current value). RelayTCP initializes it before starting any goroutine
@@ -455,9 +482,8 @@ func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
 	// See https://cs.opensource.google/go/go/+/refs/tags/go1.21.5:src/io/io.go;l=419
 	// Uses a smaller buffer for less memory blooming. And 2K is enough for tcp dns.
 	var err error
-	bufSize := 2 * 1024 // initial 2K, the bufSize will dynamically increase as needed
-	maxBufSize := 32 * 1024
-	buf := pool.GetBuffer(bufSize)
+	curSize := relayInitialBufSize
+	buf := pool.GetBuffer(curSize)
 	for {
 		src.SetReadDeadline(time.Now().Add(time.Duration(readIdle.Load())))
 		n, rerr := src.Read(buf)
@@ -472,10 +498,10 @@ func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
 				}
 				break
 			}
-			bufSize = min(n*2, maxBufSize)
-			if bufSize > len(buf) {
+			if next := nextRelayBufSize(curSize, n); next != curSize {
 				pool.PutBuffer(buf)
-				buf = pool.GetBuffer(bufSize)
+				buf = pool.GetBuffer(next)
+				curSize = next
 			}
 		}
 		if rerr != nil {
