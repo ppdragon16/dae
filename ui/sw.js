@@ -8,7 +8,7 @@
 //
 // /api/ 永远不经过缓存: 这是控制面板, 拿到旧数据比拿不到更糟。
 
-const CACHE = 'dae-ui-v1';
+const CACHE = 'dae-ui-v2';
 const SHELL = [
   './',
   './favicon.svg',
@@ -19,6 +19,7 @@ const SHELL = [
   './api.js',
   './nav.js',
   './chart.js',
+  './explain.js',
 ];
 
 self.addEventListener('install', (event) => {

@@ -46,6 +46,7 @@ Shared scripts (loaded by every page):
 | `theme.js` | auto/light/dark, `?theme=` and localStorage |
 | `nav.js` | top navigation (shared by every page): status/uptime probe, command menu (reload / update-* / restart), language/theme switches |
 | `chart.js` | metrics-history parser, SVG line/donut, toggleable legend, `RANGE` control, and `fmtBytes`/`fmtRate` (the only place sizes and rates are formatted) |
+| `explain.js` | the shared routing-explanation modal behind `EXPLAIN.open()`: one overlay for `/api/explain` answers of any kind (traffic, DNS request/response), plus the circled-? marker (`.explain-mark`) that pages put on a cell |
 
 Conventions worth keeping:
 

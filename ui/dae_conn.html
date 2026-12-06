@@ -13,6 +13,7 @@
   <script src="i18n.js"></script>
   <script src="api.js"></script>
   <script src="chart.js"></script>
+  <script src="explain.js"></script>
   <script src="nav.js"></script>
   <style>
 
@@ -243,107 +244,6 @@
     .loading { color: var(--muted); }
     .error { color: var(--red); }
 
-    /* ---- 路由解释 (点"出口"单元格) ----
-       面板只负责展示服务端算出的结论; 这里不重算任何路由。 */
-    .out.explainable { cursor: pointer; }
-    .out.explainable:hover { color: var(--primary-color); }
-    /* 圆圈里一个问号: 用 CSS 画而不是 emoji, 各平台字体/配色才不会跑偏 */
-    .out.explainable::after {
-      content: '?';
-      display: inline-block;
-      box-sizing: border-box;
-      width: 13px;
-      height: 13px;
-      margin-left: 5px;
-      border: 1px solid currentColor;
-      border-radius: 50%;
-      font-size: 9px;
-      font-weight: 600;
-      line-height: 11px;
-      text-align: center;
-      vertical-align: 1px;
-      opacity: 0.55;
-    }
-    .out.explainable:hover::after { opacity: 0.9; }
-    .ex-overlay {
-      position: fixed; inset: 0; z-index: 60; display: flex; align-items: flex-start;
-      justify-content: center; padding: 24px 12px; overflow-y: auto;
-      background: var(--overlay-bg);
-    }
-    .ex-overlay[hidden] { display: none; }
-    .ex-panel {
-      display: flex; flex-direction: column; width: min(760px, 100%);
-      max-height: calc(100vh - 48px); overflow: hidden;
-      background: var(--card-bg); color: var(--text-color);
-      border-radius: var(--border-radius); box-shadow: var(--shadow-pop);
-    }
-    .ex-head {
-      display: flex; align-items: flex-start; gap: 10px;
-      padding: 14px 16px 10px; border-bottom: 1px solid var(--divider-color);
-    }
-    .ex-title { font-size: 15px; font-weight: 600; }
-    .ex-sub { margin-top: 2px; font-size: 12px; color: var(--grey); word-break: break-all; }
-    .ex-close {
-      flex: none; margin-left: auto; width: 28px; height: 28px; padding: 0;
-      font-size: 18px; line-height: 1; color: var(--grey);
-      background: transparent; border: 0; border-radius: 8px; cursor: pointer;
-    }
-    .ex-close:hover { background: var(--row-hover); }
-    .ex-body { padding: 12px 16px 14px; overflow-y: auto; }
-    .ex-sec + .ex-sec { margin-top: 14px; }
-    .ex-label { margin-bottom: 6px; font-size: 12px; font-weight: 600; color: var(--grey); }
-    .ex-verdict-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
-    .ex-badge { padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-    .ex-badge.kernel_direct { color: var(--ok-fg); background: var(--ok-bg); }
-    .ex-badge.userspace { color: var(--info-fg); background: var(--info-bg); }
-    .ex-badge.drop { color: var(--err-fg); background: var(--err-bg); }
-    .ex-arrow { color: var(--grey); }
-    .ex-chip {
-      padding: 1px 7px; border-radius: 999px; font-size: 11px;
-      color: var(--chip-fg); background: var(--chip-bg);
-    }
-    .ex-rule {
-      padding: 8px 10px; border-radius: 8px; font-family: var(--font-mono); font-size: 12px;
-      background: var(--editor-bg); white-space: pre-wrap; word-break: break-all;
-    }
-    .ex-rule-idx { margin-left: 6px; color: var(--grey); }
-    .ex-steps { display: flex; flex-direction: column; gap: 1px; }
-    .ex-step { border-radius: 8px; }
-    .ex-step > summary {
-      display: flex; align-items: baseline; gap: 8px; padding: 4px 6px;
-      border-radius: 8px; cursor: pointer; list-style: none;
-    }
-    .ex-step > summary::-webkit-details-marker { display: none; }
-    .ex-step > summary:hover { background: var(--row-hover); }
-    .ex-step .st { flex: none; width: 1em; }
-    .ex-step.hit .st { color: var(--green); }
-    .ex-step.miss .st { color: var(--grey); }
-    .ex-expr { font-family: var(--font-mono); font-size: 12px; word-break: break-all; }
-    .ex-out { flex: none; margin-left: auto; font-size: 12px; color: var(--grey); }
-    .ex-conds { padding: 2px 0 6px 26px; }
-    .ex-cond { font-family: var(--font-mono); font-size: 11.5px; color: var(--grey); word-break: break-all; }
-    .ex-cond .hit { color: var(--green); }
-    .ex-cond .miss { color: var(--red); }
-    .ex-kv {
-      display: flex; gap: 8px; padding: 3px 0; font-size: 12px;
-      border-top: 1px solid var(--divider-color);
-    }
-    .ex-kv:first-of-type { border-top: 0; }
-    .ex-kv .k { flex: none; min-width: 8.5em; color: var(--grey); }
-    .ex-kv .v { font-family: var(--font-mono); word-break: break-all; }
-    .ex-src { flex: none; padding: 0 6px; border-radius: 999px; font-size: 11px; color: var(--chip-fg); background: var(--chip-bg); }
-    .ex-notes { margin: 0; padding-left: 18px; font-size: 12px; color: var(--muted); }
-    .ex-notes li { margin: 2px 0; }
-    .ex-loading { padding: 10px 0; font-size: 13px; color: var(--muted); }
-    .ex-err {
-      padding: 10px 12px; border-radius: 8px; font-size: 12.5px;
-      color: var(--err-fg); background: var(--err-bg); word-break: break-all;
-    }
-    .ex-foot {
-      display: flex; justify-content: flex-end; gap: 8px;
-      padding: 10px 16px; border-top: 1px solid var(--divider-color);
-    }
-
     /* 窄屏: 工具栏换行; 8 列连接表不再挤成一团, 保持可读宽度横向滚动 */
     @media (max-width: 620px) {
       body { padding: 12px; }
@@ -354,11 +254,6 @@
       .hd { flex-wrap: wrap; }
       .scroll { -webkit-overflow-scrolling: touch; }
       .scroll table { min-width: 720px; }
-      /* 解释弹窗在手机上占满全屏, 把空间留给步骤列表 */
-      .ex-overlay { padding: 0; }
-      .ex-panel { width: 100%; height: 100%; max-height: 100vh; border-radius: 0; }
-      .ex-kv { flex-wrap: wrap; }
-      .ex-kv .k { min-width: 0; }
     }
   </style>
 </head>
@@ -508,7 +403,12 @@
       const outCell = cells[3];
       outCell.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (outCell._conn) openExplain(outCell._conn);
+        if (!outCell._conn) return;
+        const c = outCell._conn;
+        EXPLAIN.open({
+          request: explainRequestFrom(c),
+          sub: explainSubtitle(c),
+        });
       });
       return { tr: tr, cells: cells };
     }
@@ -532,15 +432,15 @@
       dst.classList.toggle('lookup-cell', !!lookupIp);
       out._conn = c;
       out.textContent = c.outbound || '';
-      out.classList.toggle('explainable', !!c.outbound);
-      out.title = t('conn.explain.hint');
+      out.classList.toggle('explain-mark', !!c.outbound);
+      out.title = t('explain.hint');
       dialer.textContent = c.dialer || '';
       up.textContent = CHART.fmtBytes(c.up);
       down.textContent = CHART.fmtBytes(c.down);
       age.textContent = c.start_unix_ms ? fmtDur(Date.now() - c.start_unix_ms) : '-';
     }
 
-    // ---- 路由解释: 把一行连接交给 /api/explain, 展示它为什么走这个出口 ----
+    // ---- 路由解释: 把这一行交给 /api/explain, 弹窗由 explain.js 显示 ----
     // 面板只发它已经知道的东西 (连接表那一行的 src/mac/dst/domain/network),
     // 服务端会把每个输入连同来源一起回显, 不知道的字段留空而不是编默认值。
     function explainRequestFrom(c) {
@@ -559,249 +459,13 @@
       return { context: ctx, flow: flow };
     }
 
-    // 三种结论各一个横幅; key 写字面量, tests/check_keys.js 才看得见
-    function verdictText(v) {
-      switch (v) {
-        case 'kernel_direct': return t('conn.explain.verdict.kernel_direct');
-        case 'drop': return t('conn.explain.verdict.drop');
-        default: return t('conn.explain.verdict.userspace');
-      }
-    }
-    function sourceText(src) {
-      switch (src) {
-        case 'request': return t('conn.explain.source.request');
-        default: return t('conn.explain.source.unknown');
-      }
-    }
-
-    let explainEl = null;   // 常驻骨架, 反复打开只换内容
-    let explainSeq = 0;     // 只认最后一次请求的结果 (连点时丢弃旧响应)
-    let explainCtrl = null;
-    let explainJSON = null; // 供"复制 JSON"
-
-    function exEl(tag, cls, text) {
-      const n = document.createElement(tag);
-      if (cls) n.className = cls;
-      if (text != null) n.textContent = text;
-      return n;
-    }
-    function exSection(label) {
-      const sec = exEl('div', 'ex-sec');
-      sec.appendChild(exEl('div', 'ex-label', label));
-      return sec;
-    }
-
-    function ensureExplain() {
-      if (explainEl) return explainEl;
-      const over = exEl('div', 'ex-overlay');
-      over.id = 'explain-overlay';
-      over.hidden = true;
-      over.addEventListener('click', (e) => { if (e.target === over) closeExplain(); });
-
-      const panel = exEl('div', 'ex-panel');
-      panel.setAttribute('role', 'dialog');
-      panel.setAttribute('aria-modal', 'true');
-
-      const head = exEl('div', 'ex-head');
-      const headText = exEl('div', null);
-      const title = exEl('div', 'ex-title', t('conn.explain.title'));
-      const sub = exEl('div', 'ex-sub');
-      headText.appendChild(title);
-      headText.appendChild(sub);
-      const closeX = exEl('button', 'ex-close', '×');
-      closeX.type = 'button';
-      closeX.title = t('common.close');
-      closeX.addEventListener('click', closeExplain);
-      head.appendChild(headText);
-      head.appendChild(closeX);
-
-      const body = exEl('div', 'ex-body');
-      const foot = exEl('div', 'ex-foot');
-      const copyBtn = exEl('button', null, t('conn.explain.copy'));
-      copyBtn.type = 'button';
-      copyBtn.addEventListener('click', () => copyExplainJSON(copyBtn));
-      const closeBtn = exEl('button', null, t('common.close'));
-      closeBtn.type = 'button';
-      closeBtn.addEventListener('click', closeExplain);
-      foot.appendChild(copyBtn);
-      foot.appendChild(closeBtn);
-
-      panel.appendChild(head);
-      panel.appendChild(body);
-      panel.appendChild(foot);
-      over.appendChild(panel);
-      document.body.appendChild(over);
-      explainEl = { over: over, sub: sub, body: body };
-      return explainEl;
-    }
-
-    function openExplain(c) {
-      const els = ensureExplain();
-      const seq = ++explainSeq;
-      if (explainCtrl) explainCtrl.abort();
-      explainCtrl = typeof AbortController === 'function' ? new AbortController() : null;
-      explainJSON = null;
-      els.over.hidden = false;
-      document.body.style.overflow = 'hidden';
-      els.sub.textContent = t('conn.explain.subtitle', {
+    function explainSubtitle(c) {
+      return t('explain.subtitle', {
         net: c.network || 'tcp',
         dst: (c.domain ? c.domain + ' · ' : '') + splitAddr(c.dst).host,
         src: clientLabel(c.src, c.mac) || splitAddr(c.src).host,
       });
-      els.body.textContent = '';
-      els.body.appendChild(exEl('div', 'ex-loading', t('conn.explain.loading')));
-
-      const opts = {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(explainRequestFrom(c)),
-      };
-      if (explainCtrl) opts.signal = explainCtrl.signal;
-      apiJSON('/api/explain', opts).then((res) => {
-        if (seq !== explainSeq) return;
-        explainJSON = res;
-        renderExplain(res);
-      }).catch((err) => {
-        if (seq !== explainSeq) return;
-        els.body.textContent = '';
-        els.body.appendChild(exEl('div', 'ex-err', t('conn.explain.failed', { msg: err.message })));
-      });
     }
-
-    function closeExplain() {
-      if (!explainEl) return;
-      explainSeq++;                       // 在途响应作废
-      if (explainCtrl) { explainCtrl.abort(); explainCtrl = null; }
-      explainEl.over.hidden = true;
-      document.body.style.overflow = '';
-    }
-
-    function renderExplain(res) {
-      const els = ensureExplain();
-      const d = res.decision || {};
-      els.body.textContent = '';
-
-      // 决策: 结论 + 出口 (+ 运行时重定向后的生效出口)
-      const dec = exSection(t('conn.explain.decision'));
-      const row = exEl('div', 'ex-verdict-row');
-      row.appendChild(exEl('span', 'ex-badge ' + (d.verdict || 'userspace'), verdictText(d.verdict)));
-      const chain = exEl('span');
-      chain.appendChild(exEl('span', null, t('conn.explain.outbound') + ' '));
-      chain.appendChild(exEl('strong', null, d.outbound || '—'));
-      row.appendChild(chain);
-      if (d.effective_outbound && d.effective_outbound !== d.outbound) {
-        row.appendChild(exEl('span', 'ex-arrow', '→'));
-        row.appendChild(exEl('span', null, t('conn.explain.effective') + ' ' + d.effective_outbound));
-      }
-      if (d.must) row.appendChild(exEl('span', 'ex-chip', t('conn.explain.must')));
-      if (d.mark) row.appendChild(exEl('span', 'ex-chip', t('conn.explain.mark') + ' ' + d.mark));
-      dec.appendChild(row);
-      els.body.appendChild(dec);
-
-      // 命中规则 (fallback 也在这里说明)
-      const ruleSec = exSection(t('conn.explain.rule'));
-      const ruleText = exEl('div', 'ex-rule');
-      if (d.rule) {
-        if (d.rule.fallback) {
-          ruleText.appendChild(exEl('div', null, t('conn.explain.fallback')));
-          ruleText.appendChild(exEl('div', null, d.rule.text || ''));
-        } else {
-          ruleText.appendChild(exEl('div', null, d.rule.text || ''));
-          ruleText.appendChild(exEl('span', 'ex-rule-idx', '#' + d.rule.index));
-        }
-      } else {
-        ruleText.textContent = t('conn.explain.unknownValue');
-      }
-      ruleSec.appendChild(ruleText);
-      els.body.appendChild(ruleSec);
-
-      // 匹配过程: 每条规则一行, 命中的默认展开条件
-      const steps = res.steps || [];
-      if (steps.length) {
-        const stepSec = exSection(t('conn.explain.steps', { n: steps.length }));
-        const list = exEl('div', 'ex-steps');
-        steps.forEach((st) => {
-          const item = document.createElement('details');
-          item.className = 'ex-step ' + (st.matched ? 'hit' : 'miss');
-          if (st.matched) item.setAttribute('open', '');
-          const sum = document.createElement('summary');
-          sum.appendChild(exEl('span', 'st', st.matched ? '✓' : '✗'));
-          sum.appendChild(exEl('span', 'ex-expr', st.expression || ''));
-          sum.appendChild(exEl('span', 'ex-out', st.outbound || ''));
-          item.appendChild(sum);
-          const conds = st.conditions || [];
-          if (conds.length) {
-            const box = exEl('div', 'ex-conds');
-            conds.forEach((cd) => {
-              const line = exEl('div', 'ex-cond');
-              const state = cd.evaluated ? (cd.hit ? 'hit' : 'miss') : '';
-              line.appendChild(exEl('span', state, cd.evaluated ? (cd.hit ? '✓ ' : '✗ ') : '· '));
-              line.appendChild(exEl('span', null, cd.expression || ''));
-              if (cd.negated) line.appendChild(exEl('span', null, ' (' + t('conn.explain.condNegated') + ')'));
-              if (!cd.evaluated) line.appendChild(exEl('span', null, ' (' + t('conn.explain.condSkipped') + ')'));
-              box.appendChild(line);
-            });
-            item.appendChild(box);
-          }
-          list.appendChild(item);
-        });
-        stepSec.appendChild(list);
-        els.body.appendChild(stepSec);
-      }
-
-      // 输入来源: 每个输入值连同它的出处一起给出, 未知就是未知
-      const fields = res.context || [];
-      if (fields.length) {
-        const inSec = exSection(t('conn.explain.inputs'));
-        fields.forEach((f) => {
-          const kv = exEl('div', 'ex-kv');
-          kv.appendChild(exEl('span', 'k', f.name));
-          kv.appendChild(exEl('span', 'v', f.value || t('conn.explain.unknownValue')));
-          kv.appendChild(exEl('span', 'ex-src ' + (f.source || ''), sourceText(f.source)));
-          inSec.appendChild(kv);
-        });
-        els.body.appendChild(inSec);
-      }
-
-      const notes = res.notes || [];
-      if (notes.length) {
-        const noteSec = exSection(t('conn.explain.notes'));
-        const ul = exEl('ul', 'ex-notes');
-        notes.forEach((n) => ul.appendChild(exEl('li', null, n)));
-        noteSec.appendChild(ul);
-        els.body.appendChild(noteSec);
-      }
-    }
-
-    function copyExplainJSON(btn) {
-      if (!explainJSON) return;
-      const text = JSON.stringify(explainJSON, null, 2);
-      const done = () => {
-        btn.textContent = t('conn.explain.copied');
-        setTimeout(() => { btn.textContent = t('conn.explain.copy'); }, 1200);
-      };
-      const fallback = () => {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        let ok = false;
-        try { ok = document.execCommand('copy'); } catch (_) {}
-        document.body.removeChild(ta);
-        btn.textContent = ok ? t('conn.explain.copied') : t('conn.explain.copyFailed');
-        setTimeout(() => { btn.textContent = t('conn.explain.copy'); }, 1200);
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done, fallback);
-      } else {
-        fallback();
-      }
-    }
-
-    // Esc 关闭; 弹窗打开时页面仍每秒刷新, 但解释是一份快照, 不跟着变
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeExplain(); });
 
     function syncRows(visible) {
       const { tbody, rows } = connEls;

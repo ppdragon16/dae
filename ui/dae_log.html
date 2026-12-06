@@ -13,6 +13,7 @@
   <script src="i18n.js"></script>
   <script src="api.js"></script>
   <script src="nav.js"></script>
+  <script src="explain.js"></script>
   <style>
 
     :root {
@@ -58,6 +59,7 @@
       --shadow: 0 4px 6px rgba(0,0,0,0.05);
       --shadow-lift: 0 6px 10px rgba(0,0,0,0.08);
       --shadow-pop: 0 8px 24px rgba(0,0,0,0.16);
+      --overlay-bg: rgba(0, 0, 0, 0.38);
     }
 
     /* 深色: 与上面一一对应, 只换颜色值 */
@@ -102,6 +104,7 @@
       --shadow: 0 4px 10px rgba(0,0,0,0.45);
       --shadow-lift: 0 6px 14px rgba(0,0,0,0.55);
       --shadow-pop: 0 8px 28px rgba(0,0,0,0.6);
+      --overlay-bg: rgba(0, 0, 0, 0.6);
     }
 
     * { box-sizing: border-box; }
@@ -567,7 +570,17 @@
         // mac="..." 是这条连接真实的来源网卡, 比邻居表可靠 (IPv6 邻居表项
         // 会过期); 它不作为一列显示, 只用来给 src 找名字, 也可被搜索命中。
         const mac = (line.match(/mac="([^"]+)"/) || [])[1] || '';
-        return [time, src, dst, qnameOrNetwork, dialer, mac];
+        // 解释路由要的字段: ip="..." 是真正拨号的目标地址 (域名的日志行也有),
+        // sniffed 是嗅探到的域名, qtype 是 DNS 查询类型。
+        const row = [time, src, dst, qnameOrNetwork, dialer, mac];
+        // 解释用的附加字段挂在数组上: 搜索/排序只遍历字符串单元格。
+        row.extra = {
+          ip: (line.match(/\bip="([^"]+)"/) || [])[1] || '',
+          sniffed: (line.match(/\bsniffed=([^ ]+)/) || [])[1] || '',
+          qtype: (line.match(/\bqtype=(\d+)/) || [])[1] || '',
+          network: (line.match(/\bnetwork=([^ ]+)/) || [])[1] || '',
+        };
+        return row;
       }
 
       function processData(textData) {
@@ -616,6 +629,81 @@
         return (row[1] || '').startsWith('[DNS');
       }
 
+      // ---- 路由解释: 点 dialer 单元格 ----
+      // 日志行里带着解释所需的一切: src/mac 是客户端, ip="..." 是真正拨号的
+      // 目标地址 (域名行也有), sniffed/qname 是名字证据。
+      function splitHostPort(s) {
+        const m = String(s || '').trim().match(/^\[?(.*?)\]?:(\d+)$/);
+        return m ? { host: m[1], port: m[2] } : { host: String(s || '').trim(), port: '' };
+      }
+      // msg="[TCP4] 1.2.3.4:5678 <-> host:443" 的两端带着 [TCP4] 前缀
+      function stripTypePrefix(s) {
+        return String(s || '').replace(/^\[[A-Z0-9]+\]\s*/, '').trim();
+      }
+      function isIpAddr(host) {
+        return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.indexOf(':') >= 0;
+      }
+
+      // 一行日志 -> /api/explain 的请求; 无法解释时返回 { error }。
+      function explainRequestFromRow(row) {
+        const srcRaw = stripTypePrefix(row[1]);
+        const dstRaw = stripTypePrefix(row[2]);
+        const name = row[3] || '';
+        const dialer = row[4] || '';
+        const mac = row[5] || '';
+        const extra = row.extra || {};
+        const src = splitHostPort(srcRaw);
+        const ctx = {};
+        if (src.host) ctx.source_ip = src.host;
+        if (src.port) ctx.source_port = Number(src.port);
+        if (mac) ctx.mac = mac;
+
+        if (rowIsDns(row)) {
+          if (!name) return { error: '', dialer: dialer };
+          const dns = { qname: name };
+          if (extra.qtype) dns.qtype = extra.qtype;
+          return { request: { kind: 'dns-request', context: ctx, dns: dns }, dialer: dialer };
+        }
+
+        const proto = String(extra.network || '').replace(/[46]$/, '') || 'tcp';
+        // 目的地址优先用拨号目标 (ip="..."), 否则看 msg 里的目标是不是 IP
+        let dest = splitHostPort(extra.ip || '');
+        if (!dest.host || !dest.port) dest = splitHostPort(dstRaw);
+        const msgHost = splitHostPort(dstRaw).host;
+        let domain = extra.sniffed || '';
+        if (!domain && msgHost && !isIpAddr(msgHost)) domain = msgHost;
+        if (!dest.host || !isIpAddr(dest.host) || !dest.port) {
+          return { error: t('explain.noDestIp', { dst: dstRaw || '?' }), dialer: dialer };
+        }
+        const flow = { protocol: proto, destination: { ip: dest.host, port: Number(dest.port) } };
+        if (domain) flow.domain = domain;
+        return { request: { context: ctx, flow: flow }, dialer: dialer };
+      }
+
+      // 副标题: 协议 + 目标 + 来源 (与连接面板同一句式)
+      function explainSubtitleFromRow(row) {
+        const src = splitHostPort(stripTypePrefix(row[1]));
+        const dst = splitHostPort(stripTypePrefix(row[2]));
+        const extra = row.extra || {};
+        const who = clientLabel(stripTypePrefix(row[1]), row[5]) || src.host;
+        if (rowIsDns(row)) {
+          const qtype = extra.qtype ? 'type ' + extra.qtype : 'DNS';
+          return t('explain.subtitle', { net: 'DNS', dst: (row[3] || '') + ' (' + qtype + ')', src: who });
+        }
+        const proto = String(extra.network || '').replace(/[46]$/, '') || 'tcp';
+        const name = extra.sniffed ? extra.sniffed + ' · ' + (dst.host || '') : (dst.host || '');
+        return t('explain.subtitle', { net: proto, dst: name, src: who });
+      }
+
+      function openRowExplain(row) {
+        const built = explainRequestFromRow(row);
+        if (!built.request) {
+          EXPLAIN.fail(explainSubtitleFromRow(row), built.error || t('explain.noDestIp', { dst: '?' }));
+          return;
+        }
+        EXPLAIN.open({ request: built.request, sub: explainSubtitleFromRow(row) });
+      }
+
       function renderTableHeader() {
         tableHeader.innerHTML = '';
         HEADERS.forEach(h => {
@@ -640,6 +728,15 @@
             if (cellIndex === 0) td.className = 'time';
             if (cellIndex === 3) td.className = 'qn';
             if (cellIndex === 2) td.className = 'dst';
+            if (cellIndex === 4) {
+              // dialer 列: 点开解释这一行的路由 (DNS 行解释 DNS 路由)
+              td.classList.add('explain-mark');
+              td.title = t('explain.hint');
+              td.addEventListener('click', (e) => {
+                e.stopPropagation();
+                openRowExplain(row);
+              });
+            }
 
             if (cellIndex === 0 && narrowQuery && narrowQuery.matches) {
               // "Dec 02 13:02:25" -> "13:02:25": 手机上省下的宽度给 src/dst

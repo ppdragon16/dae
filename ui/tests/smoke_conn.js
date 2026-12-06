@@ -121,12 +121,17 @@ const apiMod = new Function('window','document','fetch','localStorage','location
 
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
   'apiJSON','apiText','clientLabel','describeClient','loadClients','clientPopup','lookupPopup','lookupIPOf','onPageVisible',
-  'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
+  'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','EXPLAIN',
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; },
-    explainRequestFrom, openExplain, closeExplain,
-    explainState: () => ({ json: explainJSON, el: explainEl }) };`);
+    explainRequestFrom, explainSubtitle };`);
+const explainOpens = [];
+const EXPLAIN = {
+  open(opts) { explainOpens.push(opts); },
+  fail(sub, msg) { explainOpens.push({ failed: msg, sub }); },
+  close() {},
+};
 const pageArgs = [win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
   apiJSON, apiText, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
   () => { clientsLoaded++; return Promise.resolve({}); },
@@ -134,7 +139,7 @@ const pageArgs = [win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.
   (el, cell, ip) => { lookups.push([cell, ip]); },
   (txt) => (/^\[?[0-9a-f:.]+\]?:?\d*$/.test(String(txt)) && String(txt).indexOf(':') > 0 ? String(txt).replace(/^\[/, '').split(']')[0].split(':')[0] : ''),
   apiMod.onPageVisible,
-  () => 0, () => {}, console, () => {}, () => {}, localStorage];
+  () => 0, () => {}, console, () => {}, () => {}, localStorage, EXPLAIN];
 const mod = fn(...pageArgs);
 
 // 真正触发一次页面启动 (注册 visibilitychange / 起定时器), 再继续手工驱动
@@ -365,51 +370,18 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   ]);
   mod.render();
   const outCell = mod.els().tbody.children[0].children[3];
-  eq('出口单元格标记为可解释', outCell.classList.contains('explainable'), true);
-  eq('出口单元格带提示', outCell.title, win.I18N.t('conn.explain.hint'));
+  eq('出口单元格标记为可解释', outCell.classList.contains('explain-mark'), true);
+  eq('出口单元格带提示', outCell.title, win.I18N.t('explain.hint'));
 
-  explainCalls.length = 0;
+  explainOpens.length = 0;
   outCell._click({ stopPropagation() {} });
-  await new Promise(r => setTimeout(r, 10));
-  eq('点击后调用了一次 /api/explain', explainCalls.length, 1);
-  eq('请求来自这一行', explainCalls[0], {
+  eq('点击后交给 EXPLAIN.open 一次', explainOpens.length, 1);
+  eq('请求来自这一行', explainOpens[0].request, {
     context: { source_ip: '192.168.16.14', source_port: 51553, mac: 'aa:bb:cc:dd:ee:ff' },
     flow: { protocol: 'tcp', destination: { ip: '1.1.1.1', port: 443 }, domain: 'a.example' },
   });
-
-  const st = mod.explainState();
-  eq('弹窗可见', st.el.over.hidden, false);
-  eq('记下了这次响应', st.json && st.json.generation, 7);
-
-  // 弹窗内容: 决策徽章 / 命中规则 / 步骤数 / 说明
-  const texts = [];
-  const walkNode = (n) => {
-    if (!n || typeof n !== 'object') return;
-    if (typeof n.textContent === 'string' && n.textContent) texts.push(n.textContent);
-    (n.children || []).forEach(walkNode);
-  };
-  walkNode(st.el.body);
-  const has = (x) => texts.some(s2 => s2.includes(x));
-  eq('徽章 = 用户态转发', has(win.I18N.t('conn.explain.verdict.userspace')), true);
-  eq('显示生效出口', has('us'), true);
-  eq('命中规则带参数', has('mac(84:2f:57:96:08:94) -> mix'), true);
-  eq('未命中规则也在', has('ip(10.0.0.0/8) -> direct'), true);
-  eq('条件行', has('mac_set(#2)'), true);
-  eq('输入来源表', has(win.I18N.t('conn.explain.source.request')), true);
-  eq('未知输入显示未知', has(win.I18N.t('conn.explain.source.unknown')), true);
-  eq('说明', has('runtime redirect'), true);
-  let badgeClass = '';
-  const findBadge = (n) => {
-    if (!n || typeof n !== 'object') return;
-    if (typeof n.className === 'string' && n.className.indexOf('ex-badge') === 0) badgeClass = n.className;
-    (n.children || []).forEach(findBadge);
-  };
-  findBadge(st.el.body);
-  eq('徽章 class 跟着 verdict', badgeClass, 'ex-badge userspace');
-
-  mod.closeExplain();
-  eq('关闭后隐藏', st.el.over.hidden, true);
-  eq('关闭后恢复页面滚动', doc.body.style.overflow, '');
+  eq('副标题带协议/目标/来源', String(explainOpens[0].sub).indexOf('tcp') === 0, true);
+  eq('出口单元格带 explain-mark', outCell.classList.contains('explain-mark'), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

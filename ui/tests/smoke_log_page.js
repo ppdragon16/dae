@@ -88,7 +88,7 @@ function bootPage(opts) {
       };
     }
     urls.push(u);
-    const matches = LINES.filter(l => l.includes('<->'));
+    const matches = (options.lines || LINES).filter(l => l.includes('<->'));
     return { ok: true, status: 200, text: async () => matches.join('\n') + '\n', headers: { get: () => String(matches.length) } };
   };
   const api = async (url) => fetchStub(url);
@@ -117,16 +117,22 @@ const NAV = window.NAV;
   // 调试钩子: 注在页面闭包内部 (启动代码之后), 让测试能看到 follow 的内部状态
   inline = inline.replace('      fetchData().then(syncFollow);\n    });',
     '      fetchData().then(syncFollow);\n' +
-    '      window.__dbg = { followAllowed, startFollow, stopFollow, syncFollow, appendRows, currentPage: () => currentPage, allData: () => allData, followChecked: () => followToggle.checked, hasStream: () => !!followStream, parseLogLine, filteredData: () => filteredData };\n' +
+    '      window.__dbg = { followAllowed, startFollow, stopFollow, syncFollow, appendRows, currentPage: () => currentPage, allData: () => allData, followChecked: () => followToggle.checked, hasStream: () => !!followStream, parseLogLine, explainRequestFromRow, explainSubtitleFromRow, filteredData: () => filteredData };\n' +
     '    });');
 
 
   const fn = new Function('window','document','api','apiJSON','apiStream','fetch','localStorage','navigator',
-    'history','location','URL','URLSearchParams','matchMedia','setTimeout','clearTimeout','setInterval','console',
+    'history','location','URL','URLSearchParams','matchMedia','setTimeout','clearTimeout','setInterval','console','EXPLAIN',
     shared + '\n;\n' + prelude + inline);
+  win.__explainOpens = [];
+  const explainStub = {
+    open(opts) { win.__explainOpens.push(opts); },
+    fail(sub, msg) { win.__explainOpens.push({ sub: sub, msg: msg }); },
+    close() {},
+  };
   fn(win, doc, api, async () => ({}), apiStream, fetchStub, win.localStorage, win.navigator,
     win.history, win.location, URL, URLSearchParams, win.matchMedia,
-    (f) => setTimeout(f, 0), clearTimeout, () => 0, console);
+    (f) => setTimeout(f, 0), clearTimeout, () => 0, console, explainStub);
   return { win, doc, byId, urls, streams, fire: () => doc._ev.DOMContentLoaded && doc._ev.DOMContentLoaded() };
 }
 
@@ -226,6 +232,59 @@ const flush = () => new Promise(r => setTimeout(r, 30));
   await flush();
   eq('被拒绝时显示服务端原因', /log_level is "warn"/.test(blocked.byId['error-section'].textContent), true);
   eq('被拒绝时不渲染表格', blocked.byId['table-body'].children.length, 0);
+
+  // ---- 点 dialer 单元格 = 解释这一行的路由 ----
+  {
+    const TCP_DOMAIN = 'time="Dec 02 13:02:26" level=info msg="[TCP4] 192.168.16.180:31043 <-> example.com:443" network=tcp4 sniffed=example.com ip="93.184.216.34:443" mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d';
+    const TCP_DIRECT = 'time="Dec 02 13:02:27" level=info msg="[TCP4] 192.168.16.180:31040 <-> 8.8.8.8:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=direct policy=p dialer=d';
+    const DNS_LINE = 'time="Dec 02 13:02:28" level=info msg="[DNS] 192.168.16.180:5353 <-> 1.1.1.1:53 (192.168.16.254:53)" network=udp4 mac="c0:1c:6a:79:06:11" outbound=us policy=p dialer=d qname=addons-pa.clients6.google.com. qtype=28';
+    const TCP_NO_IP = 'time="Dec 02 13:02:29" level=info msg="[TCP4] 192.168.16.180:31044 <-> no-ip.example:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d';
+
+    const page = bootPage({ lines: [TCP_DOMAIN, TCP_DIRECT, DNS_LINE, TCP_NO_IP] });
+    page.fire();
+    await flush();
+    const dbg = page.win.__dbg;
+
+    const built = dbg.explainRequestFromRow(dbg.parseLogLine(TCP_DOMAIN));
+    eq('域名行: 用 ip= 作为目的地址', built.request && built.request.flow, {
+      protocol: 'tcp', destination: { ip: '93.184.216.34', port: 443 }, domain: 'example.com',
+    });
+    eq('域名行: 客户端地址/MAC', built.request && built.request.context,
+      { source_ip: '192.168.16.180', source_port: 31043, mac: 'c0:1c:6a:79:06:11' });
+
+    const directBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(TCP_DIRECT));
+    eq('直连行: 目的地址取自目标列', directBuilt.request && directBuilt.request.flow.destination,
+      { ip: '8.8.8.8', port: 443 });
+    eq('直连行: 没有域名证据时不带 domain', 'domain' in (directBuilt.request || {}).flow, false);
+
+    const dnsBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(DNS_LINE));
+    eq('DNS 行: kind 是 dns-request', dnsBuilt.request && dnsBuilt.request.kind, 'dns-request');
+    eq('DNS 行: qname/qtype', dnsBuilt.request && dnsBuilt.request.dns,
+      { qname: 'addons-pa.clients6.google.com', qtype: '28' });
+    eq('DNS 行: 客户端身份也带上', dnsBuilt.request && dnsBuilt.request.context.mac, 'c0:1c:6a:79:06:11');
+    eq('DNS 行副标题提到 DNS', /DNS/.test(dbg.explainSubtitleFromRow(dbg.parseLogLine(DNS_LINE))), true);
+
+    const noIpBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(TCP_NO_IP));
+    eq('缺目标 IP 的行: 不构造请求', !!noIpBuilt.request, false);
+    eq('缺目标 IP 的行: 给出原因', /no-ip\.example/.test(noIpBuilt.error), true);
+
+    // 表格是最新在前: [0]=TCP_NO_IP, [1]=DNS, [2]=TCP_DIRECT, [3]=TCP_DOMAIN
+    const rows = page.byId['table-body'].children;
+    const dialer = (i) => rows[i].children[4];
+    eq('dialer 单元格带 explain-mark', dialer(1).classList.contains('explain-mark'), true);
+
+    page.win.__explainOpens.length = 0;
+    dialer(1)._ev.click({ stopPropagation() {} });
+    eq('点 DNS 行的 dialer -> EXPLAIN.open 一次', page.win.__explainOpens.length, 1);
+    eq('交给弹窗的是 dns-request', page.win.__explainOpens[0].request.kind, 'dns-request');
+
+    dialer(2)._ev.click({ stopPropagation() {} });
+    eq('点直连行 -> traffic 请求', page.win.__explainOpens[1].request.kind, undefined);
+    eq('直连行的目的地址', page.win.__explainOpens[1].request.flow.destination, { ip: '8.8.8.8', port: 443 });
+
+    dialer(0)._ev.click({ stopPropagation() {} });
+    eq('缺 IP 的行 -> EXPLAIN.fail', typeof page.win.__explainOpens[2].msg, 'string');
+  }
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
