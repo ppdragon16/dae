@@ -293,6 +293,7 @@ func (m *RequestMatcher) MatchExplain(
 	srcMac [6]byte,
 	srcIp netip.Addr,
 ) (upstreamIndex consts.DnsRequestOutboundIndex, steps []MatchStep, err error) {
+	steps = make([]MatchStep, 0, len(m.matches))
 	upstreamIndex, err = m.match(qName, qType, srcMac, srcIp, &steps)
 	return upstreamIndex, steps, err
 }

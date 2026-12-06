@@ -440,6 +440,7 @@ func (m *ResponseMatcher) MatchExplain(
 	srcIp netip.Addr,
 	rcode uint16,
 ) (upstreamIndex consts.DnsResponseOutboundIndex, steps []MatchStep, err error) {
+	steps = make([]MatchStep, 0, len(m.matches))
 	upstreamIndex, err = m.match(qName, qType, ips, upstream, srcMac, srcIp, rcode, &steps)
 	return upstreamIndex, steps, err
 }

@@ -266,7 +266,7 @@ func (snap *explainSnapshot) name(request bool, index uint8) string {
 // render groups the match-set trace into one step per rule and picks the
 // deciding rule (the last one).
 func (snap *explainSnapshot) render(request bool, steps []MatchStep, rules []string, fallback string) (*ExplainRule, []ExplainStep) {
-	var out []ExplainStep
+	out := make([]ExplainStep, 0, len(steps))
 	var conditions []ExplainCondition
 	for _, step := range steps {
 		conditions = append(conditions, ExplainCondition{

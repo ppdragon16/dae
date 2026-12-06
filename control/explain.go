@@ -540,6 +540,7 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, needAnswer b
 		return nil, fmt.Errorf("dns.qname is required")
 	}
 	in := &dnsExplainInput{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	in.fields = make([]controlapi.ExplainField, 0, 10)
 	in.fields = append(in.fields,
 		controlapi.ExplainField{Name: "dns.qname", Value: qname, Source: "request"},
 		controlapi.ExplainField{Name: "dns.qtype", Value: "A", Source: "default"})
@@ -592,22 +593,25 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, needAnswer b
 		in.from = from
 		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.from_upstream", Value: req.DNS.FromUpstream, Source: "request"})
 
-		for _, raw := range req.DNS.Answers {
+		in.answers = make([]netip.Addr, 0, len(req.DNS.Answers))
+		var scratch [256]byte
+		answersText := scratch[:0]
+		for i, raw := range req.DNS.Answers {
 			addr, err := netip.ParseAddr(strings.TrimSpace(raw))
 			if err != nil {
 				return nil, fmt.Errorf("dns.answers: %w", err)
 			}
 			in.answers = append(in.answers, addr)
-		}
-		answersText := make([]string, 0, len(in.answers))
-		for _, addr := range in.answers {
-			answersText = append(answersText, addr.String())
+			if i > 0 {
+				answersText = append(answersText, ", "...)
+			}
+			answersText = addr.AppendTo(answersText)
 		}
 		source := "request"
 		if len(in.answers) == 0 {
 			source = "default"
 		}
-		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.answers", Value: strings.Join(answersText, ", "), Source: source})
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.answers", Value: string(answersText), Source: source})
 
 		rcode, defaulted, err := parseDNSRCode(req.DNS.RCode)
 		if err != nil {
@@ -643,23 +647,24 @@ func parseDNSQType(raw string) (uint16, error) {
 
 // parseDNSRCode accepts a number or a response-code name. The second return
 // value reports that the caller omitted it (NOERROR).
+//
+// This runs on the explain path, so it parses the raw JSON token instead of
+// going through encoding/json (which allocates a Number and reflection state
+// per call), and it compares names without allocating.
 func parseDNSRCode(raw json.RawMessage) (rcode uint16, defaulted bool, err error) {
 	text := strings.TrimSpace(string(raw))
 	if text == "" || text == "null" {
 		return 0, true, nil
 	}
-	var num json.Number
-	if err := json.Unmarshal(raw, &num); err == nil {
-		v, err := strconv.ParseUint(num.String(), 0, 16)
-		if err != nil {
-			return 0, false, fmt.Errorf("dns.rcode: %w", err)
-		}
+	if v, err := strconv.ParseUint(text, 0, 16); err == nil {
 		return uint16(v), false, nil
 	}
-	var name string
-	if err := json.Unmarshal(raw, &name); err == nil {
-		if r, ok := dnsmessage.StringToRcode[strings.ToUpper(name)]; ok {
-			return uint16(r), false, nil
+	if len(text) >= 2 && text[0] == '"' && text[len(text)-1] == '"' {
+		name := text[1 : len(text)-1]
+		for n, r := range dnsmessage.StringToRcode {
+			if strings.EqualFold(n, name) {
+				return uint16(r), false, nil
+			}
 		}
 		if v, err := strconv.ParseUint(name, 0, 16); err == nil {
 			return uint16(v), false, nil
@@ -671,7 +676,7 @@ func parseDNSRCode(raw json.RawMessage) (rcode uint16, defaulted bool, err error
 
 func dnsRcodeText(rcode uint16) string {
 	if name, ok := dnsmessage.RcodeToString[int(rcode)]; ok {
-		return fmt.Sprintf("%s (%d)", name, rcode)
+		return strings.ToLower(name) + " (" + strconv.Itoa(int(rcode)) + ")"
 	}
 	return strconv.Itoa(int(rcode))
 }
@@ -690,6 +695,7 @@ func dnsDecision(out *dns.DnsExplain) *controlapi.ExplainDNSDecision {
 			Fallback: out.Rule.Fallback,
 		}
 	}
+	d.Steps = make([]controlapi.ExplainStep, 0, len(out.Steps))
 	for _, step := range out.Steps {
 		conditions := make([]controlapi.ExplainCondition, 0, len(step.Conditions))
 		for _, cond := range step.Conditions {
