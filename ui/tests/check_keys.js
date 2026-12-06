@@ -8,6 +8,12 @@ const RANGE_WINDOWS = (() => {
   return m ? [...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]) : [];
 })();
 const { zh, en } = require('./check_i18n.js');
+// explain.js 的备注 code (服务端只给符号, 文案在 i18n)
+const NOTE_CODES = (() => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'explain.js'), 'utf8');
+  const m = /NOTE_CODES\s*=\s*\[([^\]]+)\]/.exec(src);
+  return m ? [...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]) : [];
+})();
 const pages = ['index.html','dae_conf.html','dae_log.html','dae_log_raw.html','dae_conn.html',
                'dae_traffic.html','dae_dns.html','dae_dialer.html','dae_buffer.html','dae_redir.html','dae_static.html',
                'theme.js', 'nav.js', 'chart.js', 'api.js', 'explain.js'];
@@ -24,6 +30,8 @@ for (const p of pages) {
   if (/t\('range\.' \+/.test(s)) { RANGE_WINDOWS.forEach(k => used.add('range.' + k)); }
   // theme.js 用 t('theme.' + mode) 拼 key
   if (/t\('theme\.' \+/.test(s)) { ['theme.auto','theme.light','theme.dark'].forEach(k => used.add(k)); }
+  // explain.js 用 t('explain.note.' + code) 拼 key: code 列表以 NOTE_CODES 为准
+  if (/'explain\.note\.' \+/.test(s)) { NOTE_CODES.forEach(c => used.add('explain.note.' + c)); }
   // nav.js 把 key 存在数据里 (nameKey)
   for (const m of s.matchAll(/nameKey:\s*'([^']+)'/g)) used.add(m[1]);
   if (!p.endsWith('.js')) {
@@ -35,6 +43,7 @@ for (const p of pages) {
 }
 used.delete('theme.');   // t('theme.' + m) 的拼接前缀
 used.delete('range.');   // t('range.' + w) 的拼接前缀
+used.delete('explain.note.'); // t('explain.note.' + code) 的拼接前缀
 const missing = [...used].filter(k => !(k in zh) || !(k in en)).sort();
 if (missing.length) { console.log('页面用到但词典缺失:', missing); problems += missing.length; }
 const unused = Object.keys(zh).filter(k => !used.has(k)).sort();

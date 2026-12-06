@@ -241,13 +241,11 @@ func (c *ControlPlane) explainTraffic(req controlapi.ExplainRequest) (controlapi
 	}
 
 	if domain == "" {
-		res.Notes = append(res.Notes,
-			"no domain evidence: domain rules could not match, so this flow is explained by IP/port/interface rules")
+		res.Notes = append(res.Notes, note("NO_DOMAIN_EVIDENCE"))
 	}
 	if decision.EffectiveOutbound != "" {
-		res.Notes = append(res.Notes,
-			fmt.Sprintf("a runtime redirect (outbound %s -> %s) applies on top of the matched rule",
-				decision.Outbound, decision.EffectiveOutbound))
+		res.Notes = append(res.Notes, note("RUNTIME_REDIRECT",
+			"from", decision.Outbound, "to", decision.EffectiveOutbound))
 	}
 	return res, nil
 }
@@ -492,20 +490,16 @@ func (c *ControlPlane) explainDNSRequest(req controlapi.ExplainRequest) (control
 	}
 	res.DNS = decision
 	if in.qtypeDefaulted {
-		res.Notes = append(res.Notes,
-			"dns.qtype was omitted and treated as A; pass it to ask about another type")
+		res.Notes = append(res.Notes, note("QTYPE_DEFAULTED"))
 	}
 	if routing.HasResponseRules() {
-		res.Notes = append(res.Notes,
-			"this is the request stage only: dns.routing.response can accept the answer or re-query another upstream (use kind=dns-lookup to see that stage)")
+		res.Notes = append(res.Notes, note("REQUEST_STAGE_ONLY"))
 	}
 	switch out.Verdict {
 	case "reject":
-		res.Notes = append(res.Notes,
-			"the query is rejected locally: no upstream is asked and the client gets an empty answer")
+		res.Notes = append(res.Notes, note("QUERY_REJECTED"))
 	case "asis":
-		res.Notes = append(res.Notes,
-			"the query is resolved as-is by the resolver the client chose, bypassing dns.upstream")
+		res.Notes = append(res.Notes, note("QUERY_ASIS"))
 	}
 	return res, nil
 }
@@ -528,22 +522,18 @@ func (c *ControlPlane) explainDNSResponse(req controlapi.ExplainRequest) (contro
 	res.Context = in.fields
 	res.DNS = dnsDecision(out)
 	if in.qtypeDefaulted {
-		res.Notes = append(res.Notes,
-			"dns.qtype was omitted and treated as A; pass it to ask about another type")
+		res.Notes = append(res.Notes, note("QTYPE_DEFAULTED"))
 	}
 	if !routing.HasResponseRules() {
-		res.Notes = append(res.Notes,
-			"dns.routing.response has no rules, so the fallback decided this answer")
+		res.Notes = append(res.Notes, note("NO_RESPONSE_RULES"))
 	}
 	switch out.Verdict {
 	case "accept":
-		res.Notes = append(res.Notes, "the answer is accepted and returned to the client")
+		res.Notes = append(res.Notes, note("ANSWER_ACCEPTED"))
 	case "reject":
-		res.Notes = append(res.Notes,
-			"the answer is dropped; the client gets an empty response instead")
+		res.Notes = append(res.Notes, note("ANSWER_DROPPED"))
 	case "reroute":
-		res.Notes = append(res.Notes,
-			fmt.Sprintf("the answer is not accepted; the query is asked again at upstream %q", out.Upstream))
+		res.Notes = append(res.Notes, note("ANSWER_REQUERIED", "upstream", out.Upstream))
 	}
 	return res, nil
 }
@@ -914,33 +904,29 @@ func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controla
 		}
 	}
 	if !canInferReroute && in.observed.IsValid() && transportName != "" {
-		res.Notes = append(res.Notes, fmt.Sprintf(
-			"the observed server %s was not compared against the chosen upstream %q: it answers in process or its address is not known yet",
-			in.observed, transportName))
+		res.Notes = append(res.Notes, note("OBSERVED_NOT_COMPARED",
+			"server", in.observed.String(), "upstream", transportName))
 	}
 	if in.observed.IsValid() && canInferReroute {
 		observedUpstreams := routing.ExplainUpstreamsByServer(in.observed)
 		switch {
 		case len(observedUpstreams) == 0:
-			res.Notes = append(res.Notes, fmt.Sprintf(
-				"dns.observed_server %s belongs to no configured upstream (the query may have gone to an as-is resolver)",
-				in.observed))
+			res.Notes = append(res.Notes, note("OBSERVED_SERVER_UNKNOWN",
+				"server", in.observed.String()))
 		case !dnsServersContain(transportServers, in.observed) && dnsServersResolved(transportServers):
 			if len(observedUpstreams) > 1 {
 				names := make([]string, 0, len(observedUpstreams))
 				for _, up := range observedUpstreams {
 					names = append(names, up.Name)
 				}
-				res.Notes = append(res.Notes, fmt.Sprintf(
-					"dns.observed_server %s belongs to several upstreams (%s); the log line cannot say which one, so the first is reported",
-					in.observed, strings.Join(names, ", ")))
+				res.Notes = append(res.Notes, note("OBSERVED_SERVER_AMBIGUOUS",
+					"server", in.observed.String(), "upstreams", strings.Join(names, ", ")))
 			}
 			decision.Reroute = &controlapi.ExplainDNSReroute{
 				From:    transportName,
 				To:      observedUpstreams[0].Name,
 				Assumed: true,
-				Note: "the query was sent to this server, so a dns.routing.response rule re-queried another upstream; " +
-					"its answer-based conditions cannot be evaluated without the answer",
+				Note:    explainNote("REROUTE_INFERRED", "from", transportName, "to", observedUpstreams[0].Name),
 			}
 			transportName = observedUpstreams[0].Name
 			if id, ok := routing.UpstreamIndex(transportName); ok {
@@ -961,8 +947,7 @@ func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controla
 	res.Context = in.fields
 	res.DNS = decision
 	if !in.answersGiven {
-		res.Notes = append(res.Notes,
-			"the response routing was not evaluated: pass dns.answers (and dns.rcode) to see whether an answer is accepted or re-queried")
+		res.Notes = append(res.Notes, note("RESPONSE_ROUTING_NOT_EVAL"))
 	}
 	return res, nil
 }
@@ -1040,7 +1025,7 @@ func (c *ControlPlane) dnsTransport(
 		}
 		if server.Static {
 			target.Verdict = "static"
-			target.Note = "served from the static entry in process: no query is sent and no dialer is involved"
+			target.Note = explainNote("STATIC_ANSWER", "entry", target.Server)
 			transport.Members = append(transport.Members, target)
 			continue
 		}
@@ -1052,20 +1037,20 @@ func (c *ControlPlane) dnsTransport(
 				target.EffectiveOutbound = effective
 				target.Verdict = explainVerdict(to)
 			}
-			target.Note = "pinned by a via() binding: the traffic routing is not consulted"
+			target.Note = explainNote("VIA_BINDING", "outbound", target.Outbound)
 			transport.Members = append(transport.Members, target)
 			continue
 		}
 		if !server.Addr.IsValid() {
 			target.Verdict = "unknown"
-			target.Note = "the upstream's address is not resolved yet, so the traffic routing cannot be evaluated"
+			target.Note = explainNote("UPSTREAM_UNRESOLVED")
 			transport.Members = append(transport.Members, target)
 			continue
 		}
 		matcher, ruleTexts, fallbackText, _ := c.routingSnapshot()
 		if matcher == nil {
 			target.Verdict = "unknown"
-			target.Note = "traffic routing is not available"
+			target.Note = explainNote("TRAFFIC_ROUTING_UNAVAILABLE")
 			transport.Members = append(transport.Members, target)
 			continue
 		}
@@ -1107,4 +1092,31 @@ func serverDisplay(server dns.UpstreamServer) string {
 		return server.Member
 	}
 	return server.Name
+}
+
+// ---- notes ----
+//
+// Notes are user-facing remarks, and the panel is translated. Each one carries a
+// stable code plus the arguments its translated text needs; message is the
+// English rendering for callers without a dictionary (curl, a CLI, an older
+// panel that does not know the code).
+
+// explainNote is note for fields that hold an *ExplainNote.
+func explainNote(code string, kv ...string) *controlapi.ExplainNote {
+	n := note(code, kv...)
+	return &n
+}
+
+// note builds a note from a stable code and key/value argument pairs. The code
+// is what the reader's UI translates; no prose is built here (see
+// ExplainNote).
+func note(code string, kv ...string) controlapi.ExplainNote {
+	n := controlapi.ExplainNote{Code: code}
+	if len(kv) > 0 {
+		n.Args = make(map[string]string, len(kv)/2)
+		for i := 0; i+1 < len(kv); i += 2 {
+			n.Args[kv[i]] = kv[i+1]
+		}
+	}
+	return n
 }

@@ -37,7 +37,7 @@ func TestExplainWireShape(t *testing.T) {
 				{Expression: "port(443)", Evaluated: true, Hit: false, Negated: true},
 			},
 		}},
-		Notes: []string{"a runtime redirect applies"},
+		Notes: []ExplainNote{{Code: "RUNTIME_REDIRECT", Args: map[string]string{"from": "win10", "to": "mix"}}},
 	}
 	raw, err := json.Marshal(res)
 	if err != nil {
@@ -46,6 +46,7 @@ func TestExplainWireShape(t *testing.T) {
 	body := string(raw)
 	for _, want := range []string{
 		`"schema":1`,
+		`"notes":[{"code":"RUNTIME_REDIRECT","args":{"from":"win10","to":"mix"}}]`,
 		`"generation":12`,
 		`"context":[`,
 		`"name":"destination.ip"`,

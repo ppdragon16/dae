@@ -103,7 +103,7 @@ const body = () => byId['explain-overlay'].children[0].children[1];
       { rule: 3, expression: 'mac(84:2f:57:96:08:94) -> mix', outbound: 'mix', matched: true,
         conditions: [{ expression: 'mac_set(#2)', evaluated: true, hit: true }] },
     ],
-    notes: ['a runtime redirect (outbound mix -> us) applies on top of the matched rule'],
+    notes: [{ code: 'RUNTIME_REDIRECT', args: { from: 'mix', to: 'us' } }],
   };
   win.EXPLAIN.open({ request: { flow: { protocol: 'tcp', destination: { ip: '1.1.1.1', port: 443 } } }, sub: 'tcp · 1.1.1.1' });
   await flush();
@@ -115,7 +115,8 @@ const body = () => byId['explain-overlay'].children[0].children[1];
   eq('traffic: 命中规则', texts.indexOf('mac(84:2f:57:96:08:94) -> mix') >= 0, true);
   eq('traffic: 步骤与条件', texts.indexOf('ip_set(#1)') >= 0, true);
   eq('traffic: 输入来源', texts.indexOf(t('explain.source.request')) >= 0, true);
-  eq('traffic: 说明', texts.indexOf('runtime redirect') >= 0, true);
+  eq('traffic: 说明按 code 翻译', texts.indexOf(t('explain.note.RUNTIME_REDIRECT', { from: 'mix', to: 'us' })) >= 0, true);
+  eq('traffic: 不显示英文原文', texts.indexOf('applies on top of the matched rule'), -1);
   eq('traffic: 徽章 class', findClass(body(), 'ex-badge')[0].className.indexOf('userspace') >= 0, true);
 
   // ---- dns-request ----
@@ -213,6 +214,21 @@ const body = () => byId['explain-overlay'].children[0].children[1];
   eq('lookup: 成员的 outbound', texts.indexOf('mix') >= 0, true);
   eq('lookup: 观测标记', texts.indexOf(t('explain.dns.observed')) >= 0, true);
   eq('lookup: 传输用的流量规则', texts.indexOf('ip(geoip:private) -> direct') >= 0, true);
+
+  // ---- 备注: 未知 code 回退英文, 旧版字符串仍可渲染 ----
+  respond = {
+    schema: 1, kind: 'traffic', generation: 1,
+    context: [], decision: { verdict: 'proxy', outbound: 'mix' }, steps: [],
+    notes: [
+      { code: 'SOME_FUTURE_NOTE' },
+      'legacy plain string note',
+    ],
+  };
+  win.EXPLAIN.open({ request: { kind: 'traffic' }, sub: 'note' });
+  await flush();
+  texts = collectText(body()).join(' | ');
+  eq('未知 code 显示 code 本身', texts.indexOf('SOME_FUTURE_NOTE') >= 0, true);
+  eq('旧版字符串 note 仍显示', texts.indexOf('legacy plain string note') >= 0, true);
 
   // ---- 失败与本地拒绝 ----
   win.EXPLAIN.open({ request: {}, sub: 'x' });

@@ -195,8 +195,8 @@ routing {
 	if res.Decision.Verdict != "userspace" {
 		t.Fatalf("verdict = %q, want userspace for a redirect to a group", res.Decision.Verdict)
 	}
-	if len(res.Notes) == 0 || !strings.Contains(strings.Join(res.Notes, " "), "redirect") {
-		t.Fatalf("notes = %v, want a redirect note", res.Notes)
+	if !hasNote(res.Notes, "RUNTIME_REDIRECT") {
+		t.Fatalf("notes = %v, want a runtime_redirect note", res.Notes)
 	}
 
 	// A redirect to direct changes what the flow really does, so the verdict
@@ -678,8 +678,8 @@ func TestExplainDNSLookupChain(t *testing.T) {
 	if member.Rule == nil || !strings.Contains(member.Rule.Text, "fallback") {
 		t.Fatalf("transport rule = %+v, want the traffic fallback", member.Rule)
 	}
-	if !strings.Contains(strings.Join(res.Notes, " "), "response routing was not evaluated") {
-		t.Fatalf("notes = %v, want the un-evaluated-response note", res.Notes)
+	if !hasNote(res.Notes, "RESPONSE_ROUTING_NOT_EVAL") {
+		t.Fatalf("notes = %v, want the response_not_evaluated note", res.Notes)
 	}
 
 	// With the answer the response stage runs; this fixture's fallback accepts.
@@ -836,8 +836,8 @@ dns {
 		t.Fatalf("transport = %+v, want one member", res.DNS.Transport)
 	}
 	member := res.DNS.Transport.Members[0]
-	if member.Verdict != "static" || !strings.Contains(member.Note, "static entry") {
-		t.Fatalf("member = %+v, want the static answer explained", member)
+	if member.Verdict != "static" || member.Note == nil || member.Note.Code != "STATIC_ANSWER" {
+		t.Fatalf("member = %+v, want the static answer explained by code", member)
 	}
 }
 
@@ -885,8 +885,8 @@ dns {
 	if res.DNS.Reroute != nil {
 		t.Fatalf("reroute = %+v, want none for a static winner", res.DNS.Reroute)
 	}
-	if !strings.Contains(strings.Join(res.Notes, " "), "not compared") {
-		t.Fatalf("notes = %v, want an explanation for skipping the comparison", res.Notes)
+	if !hasNote(res.Notes, "OBSERVED_NOT_COMPARED") {
+		t.Fatalf("notes = %v, want the observed_not_compared note", res.Notes)
 	}
 }
 
@@ -913,4 +913,14 @@ func TestChooseBestDnsDialerStaticEntry(t *testing.T) {
 	if out.Target.IsValid() {
 		t.Fatalf("target = %v, want zero for a static answer", out.Target)
 	}
+}
+
+// hasNote reports whether the explanation carries a note with that code.
+func hasNote(notes []controlapi.ExplainNote, code string) bool {
+	for _, n := range notes {
+		if n.Code == code {
+			return true
+		}
+	}
+	return false
 }

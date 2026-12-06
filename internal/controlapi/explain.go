@@ -85,6 +85,17 @@ type ExplainTarget struct {
 	Port int    `json:"port"`
 }
 
+// ExplainNote is one remark about an explanation, as a stable code plus the
+// data its text needs. The endpoint does not carry prose: the reader's language
+// belongs to the reader, and every UI already owns a dictionary (a caller
+// without one can use the code as-is). Codes are upper snake case, e.g.
+// RESPONSE_ROUTING_NOT_EVAL.
+type ExplainNote struct {
+	Code string `json:"code"`
+	// Args fills the placeholders of the text the UI renders.
+	Args map[string]string `json:"args,omitempty"`
+}
+
 // ExplainField reports one evaluated input and where its value came from, so a
 // panel can say "not known" instead of pretending the caller supplied it.
 type ExplainField struct {
@@ -155,7 +166,7 @@ type ExplainDNSTransportTarget struct {
 	Observed bool `json:"observed,omitempty"`
 	// Note explains a verdict that did not come from the traffic routing (a
 	// via() binding, an unresolved address).
-	Note string `json:"note,omitempty"`
+	Note *ExplainNote `json:"note,omitempty"`
 }
 
 // ExplainDNSTransport is the upstream -> outbound/dialer segment of a DNS
@@ -175,7 +186,7 @@ type ExplainDNSReroute struct {
 	// rather than decided by an evaluated response rule.
 	Assumed bool            `json:"assumed,omitempty"`
 	Rule    *ExplainRuleRef `json:"rule,omitempty"`
-	Note    string          `json:"note,omitempty"`
+	Note    *ExplainNote    `json:"note,omitempty"`
 }
 
 // ExplainDNSDecision is the outcome of a DNS routing explanation.
@@ -242,6 +253,7 @@ type ExplainResult struct {
 	// DNS so the two cannot be confused.
 	Steps []ExplainStep `json:"steps,omitempty"`
 	// DNS is set for kind dns-request / dns-response.
-	DNS   *ExplainDNSDecision `json:"dns,omitempty"`
-	Notes []string            `json:"notes,omitempty"`
+	DNS *ExplainDNSDecision `json:"dns,omitempty"`
+	// Notes are remarks, each with a stable code so a UI can translate them.
+	Notes []ExplainNote `json:"notes,omitempty"`
 }

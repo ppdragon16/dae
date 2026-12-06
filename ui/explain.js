@@ -345,11 +345,35 @@
     return sec;
   }
 
+  // 服务端备注的 code: 文案在 i18n 的 explain.note.<code>. 服务端只给符号,
+  // 不给句子. 这里显式列出已知 code, 好让 check_keys.js 的 key 审计看得见
+  // (动态拼 key 它扫不到).
+  const NOTE_CODES = [
+    'NO_DOMAIN_EVIDENCE', 'RUNTIME_REDIRECT', 'QTYPE_DEFAULTED', 'REQUEST_STAGE_ONLY',
+    'QUERY_REJECTED', 'QUERY_ASIS', 'NO_RESPONSE_RULES', 'ANSWER_ACCEPTED',
+    'ANSWER_DROPPED', 'ANSWER_REQUERIED', 'OBSERVED_NOT_COMPARED',
+    'OBSERVED_SERVER_UNKNOWN', 'OBSERVED_SERVER_AMBIGUOUS', 'RESPONSE_ROUTING_NOT_EVAL',
+    'REROUTE_INFERRED', 'VIA_BINDING', 'STATIC_ANSWER', 'UPSTREAM_UNRESOLVED',
+    'TRAFFIC_ROUTING_UNAVAILABLE',
+  ];
+
+  // 不认识的 code 就显示 code 本身 (比空白更有用, 也便于发现漏翻译).
+  function noteText(n) {
+    if (!n) return '';
+    if (typeof n === 'string') return n; // 更早的服务端直接把句子放在 notes 里
+    const key = 'explain.note.' + n.code;
+    const text = _t(key, n.args || {});
+    return text === key ? n.code : text;
+  }
+
   function notesSection(notes) {
     if (!notes || !notes.length) return null;
     const sec = section(_t('explain.notes'));
     const ul = exEl('ul', 'ex-notes');
-    notes.forEach((n) => ul.appendChild(exEl('li', null, n)));
+    notes.forEach((n) => {
+      const text = noteText(n);
+      if (text) ul.appendChild(exEl('li', null, text));
+    });
     sec.appendChild(ul);
     return sec;
   }
@@ -404,7 +428,7 @@
       if (d.reroute.rule) {
         sec.appendChild(exEl('div', 'ex-rule', d.reroute.rule.text || ''));
       }
-      if (d.reroute.note) sec.appendChild(exEl('div', 'ex-note', d.reroute.note));
+      if (d.reroute.note) sec.appendChild(exEl('div', 'ex-note', noteText(d.reroute.note)));
       els.body.appendChild(sec);
     }
 
@@ -424,7 +448,7 @@
         kv.appendChild(value);
         sec.appendChild(kv);
         if (m.rule) sec.appendChild(exEl('div', 'ex-cond', '→ ' + (m.rule.text || '') + (m.rule.fallback ? '' : '  #' + m.rule.index)));
-        if (m.note) sec.appendChild(exEl('div', 'ex-note', m.note));
+        if (m.note) sec.appendChild(exEl('div', 'ex-note', noteText(m.note)));
       });
       els.body.appendChild(sec);
     }
