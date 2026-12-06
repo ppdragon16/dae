@@ -119,8 +119,8 @@ const mod = fn(win, doc, fetchImpl, win.localStorage, win.location, console, () 
   eq('未解析的 src 也能点', !/if \(label\) \{\s*\/\/ 手机上没有 hover/.test(logSrc), true);
   eq('log 搜索包含设备名/MAC', /function rowMatches\(row, term\)/.test(logSrc) && /describeClient\(row\[1\], row\[5\]\)/.test(logSrc), true);
   // 三个入口 (首屏/搜索/跟随追加) 共用 applySearchFilter → rowMatches
-  // 定义 1 处 + 三个入口 (首屏/搜索/跟随追加) 共用
-  eq('过滤统一到 applySearchFilter', (logSrc.match(/applySearchFilter\(\)/g) || []).length, 4);
+  // 定义 1 处 + 四个入口 (首屏/搜索/跟随追加/名字表到达) 共用
+  eq('过滤统一到 applySearchFilter', (logSrc.match(/applySearchFilter\(\)/g) || []).length, 5);
   eq('谓词只在 applySearchFilter 里调用',
      (logSrc.match(/rowMatches\(row, term\)/g) || []).length -
      (logSrc.match(/function rowMatches\(row, term\)/g) || []).length, 1);

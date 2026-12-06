@@ -527,8 +527,13 @@
             : t('log.matched', {n: total});
 
           processData(lines.join('\n'));
-          // 名字表到了再画一次, 首屏不用等它
-          loadClients().then(() => { if (allData.length) updateTable(); }).catch(() => {});
+          // 名字表到了要"重新过滤"再画: 按设备名搜索时, 首屏过滤跑在名字表之前,
+          // filteredData 会是空的 (刷新后搜索框里的词还在但结果为空就是这个)。
+          loadClients().then(() => {
+            if (!allData.length) return;
+            applySearchFilter();
+            updateTable();
+          }).catch(() => {});
         } catch (error) {
           showError(t('log.fetchFailed', {msg: error.message}));
         } finally {

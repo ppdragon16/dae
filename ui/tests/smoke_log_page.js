@@ -57,7 +57,7 @@ function bootPage(opts) {
 
   const win = {
     document: doc, localStorage: { getItem: () => null, setItem() {} },
-    location: { pathname: '/ui/dae_log.html', search: '', href: '', hash: '' },
+    location: { pathname: '/ui/dae_log.html', search: '', href: '', hash: options.hash || '' },
     navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
     history: { replaceState() {} }, URLSearchParams, URL,
     addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout, setInterval: () => 0,
@@ -69,6 +69,11 @@ function bootPage(opts) {
   const fetchStub = async (url) => {
     const u = String(url);
     if (u.includes('/api/status')) return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    if (u.includes('/api/clients')) {
+      return { ok: true, status: 200, json: async () => ({ clients: {
+        '192.168.16.180': { name: 'Pixel-9-Pro-XL', mac: 'c0:1c:6a:79:06:11', source: 'lease' },
+      } }) };
+    }
     if (options.blocked) {
       return {
         ok: false, status: 409,
@@ -195,6 +200,24 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     find.value = '';
     find._ev.input();
     await flush();
+  }
+
+  // ---- 带 hash 刷新: 搜索词从 URL 恢复, 首屏就要按它过滤 ----
+  {
+    const page2 = bootPage({ hash: '#q=example' });
+    page2.fire();
+    await flush();
+    const find2 = page2.byId['search-input'];
+    eq('hash 恢复了搜索词', find2.value, 'example');
+    const body2 = page2.byId['table-body'];
+    eq('恢复的搜索词有结果', body2.children.length, 1);
+  }
+  {
+    // 按"设备名"搜索: 首屏过滤跑在 /api/clients 之前, 名字表到达后必须重新过滤
+    const page3 = bootPage({ hash: '#q=pixel' });
+    page3.fire();
+    await new Promise(r => setTimeout(r, 60));
+    eq('按设备名搜索有结果', page3.byId['table-body'].children.length, 3);
   }
 
   // ---- log_level 高于 info: 服务端拒绝, 面板把原因显示出来 ----
