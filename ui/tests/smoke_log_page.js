@@ -51,6 +51,9 @@ function bootPage(opts) {
   byId['body'] = el('div');
   byId['page-size'] = el('select');
   byId['page-size'].value = '100';
+  // markup 里跟随默认是开的 (桩的 checked 默认 false)
+  byId['followToggle'] = el('input');
+  byId['followToggle'].checked = true;
 
   const win = {
     document: doc, localStorage: { getItem: () => null, setItem() {} },
@@ -73,12 +76,22 @@ function bootPage(opts) {
         text: async () => '',
       };
     }
+    if (u.includes('stream=1')) {
+      return {
+        ok: true, status: 200,
+        body: { getReader: () => ({ read: () => new Promise(() => {}) }) },
+      };
+    }
     urls.push(u);
     const matches = LINES.filter(l => l.includes('<->'));
     return { ok: true, status: 200, text: async () => matches.join('\n') + '\n', headers: { get: () => String(matches.length) } };
   };
   const api = async (url) => fetchStub(url);
-  const apiStream = () => ({ close() {} });
+  const streams = [];
+  const apiStream = (url, handlers) => {
+    streams.push({ url: String(url), handlers: handlers || {} });
+    return { close() {} };
+  };
 
   // 浏览器里这些脚本共用一个全局作用域: 在测试里也拼成同一个函数体, 页面代码
   // 才能看到 api.js 里的 clientLabel/attachSrcCell 等 (否则会像真实环境一样报错)。
@@ -95,14 +108,21 @@ const THEME = window.THEME;
 const NAV = window.NAV;
 `;
   const src = fs.readFileSync(UI + '/dae_log.html', 'utf8');
-  const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
+  let inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
+  // 调试钩子: 注在页面闭包内部 (启动代码之后), 让测试能看到 follow 的内部状态
+  inline = inline.replace('      fetchData().then(syncFollow);\n    });',
+    '      fetchData().then(syncFollow);\n' +
+    '      window.__dbg = { followAllowed, startFollow, stopFollow, syncFollow, appendRows, currentPage: () => currentPage, allData: () => allData, followChecked: () => followToggle.checked, hasStream: () => !!followStream, parseLogLine, filteredData: () => filteredData };\n' +
+    '    });');
+
+
   const fn = new Function('window','document','api','apiJSON','apiStream','fetch','localStorage','navigator',
     'history','location','URL','URLSearchParams','matchMedia','setTimeout','clearTimeout','setInterval','console',
     shared + '\n;\n' + prelude + inline);
   fn(win, doc, api, async () => ({}), apiStream, fetchStub, win.localStorage, win.navigator,
     win.history, win.location, URL, URLSearchParams, win.matchMedia,
     (f) => setTimeout(f, 0), clearTimeout, () => 0, console);
-  return { doc, byId, urls, fire: () => doc._ev.DOMContentLoaded && doc._ev.DOMContentLoaded() };
+  return { win, doc, byId, urls, streams, fire: () => doc._ev.DOMContentLoaded && doc._ev.DOMContentLoaded() };
 }
 
 let fail = 0;
@@ -149,6 +169,33 @@ const flush = () => new Promise(r => setTimeout(r, 30));
   eq('新单元格再点仍只有一个 popup', (doc.body.children || []).filter(c => c.id === 'client-popup').length, 1);
 
   eq('没有错误提示', byId['error-section'].classList.contains('hidden'), true);
+
+  // ---- 搜索词 + 跟随: 打字不该让 follow 停掉; 追加的行按同一谓词过滤 ----
+  {
+    const dbg = page.win.__dbg;
+    eq('首屏后跟随已启动', dbg.hasStream(), true);
+    eq('跟随条件含搜索时为真', dbg.followAllowed(), true);
+
+    const find = byId['search-input'];
+    find.value = 'example';
+    find._ev.input();
+    await flush();
+    eq('搜索生效 (只剩 1 行)', byId['table-body'].children.length, 1);
+    eq('输入搜索词后仍允许跟随', dbg.followAllowed(), true);
+
+    const before = byId['table-body'].children.length;
+    dbg.appendRows([
+      'time="Dec 02 13:02:30" level=info msg="[TCP4] 192.168.16.180:1 <-> example.net:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
+      'time="Dec 02 13:02:31" level=info msg="[TCP4] 192.168.16.180:2 <-> other.org:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
+    ]);
+    await flush();
+    eq('追加只显示匹配行', byId['table-body'].children.length, before + 1);
+    eq('全量数据仍保留两行', dbg.allData().length, 5);
+
+    find.value = '';
+    find._ev.input();
+    await flush();
+  }
 
   // ---- log_level 高于 info: 服务端拒绝, 面板把原因显示出来 ----
   const blocked = bootPage({ blocked: true });

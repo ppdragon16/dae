@@ -118,7 +118,12 @@ const mod = fn(win, doc, fetchImpl, win.localStorage, win.location, console, () 
   // 地址没解析出来时也要能点开 popup (手机没有 hover)
   eq('未解析的 src 也能点', !/if \(label\) \{\s*\/\/ 手机上没有 hover/.test(logSrc), true);
   eq('log 搜索包含设备名/MAC', /function rowMatches\(row, term\)/.test(logSrc) && /describeClient\(row\[1\], row\[5\]\)/.test(logSrc), true);
-  eq('两条过滤路径共用谓词', (logSrc.match(/rowMatches\(row, searchTerm\)/g) || []).length, 2);
+  // 三个入口 (首屏/搜索/跟随追加) 共用 applySearchFilter → rowMatches
+  // 定义 1 处 + 三个入口 (首屏/搜索/跟随追加) 共用
+  eq('过滤统一到 applySearchFilter', (logSrc.match(/applySearchFilter\(\)/g) || []).length, 4);
+  eq('谓词只在 applySearchFilter 里调用',
+     (logSrc.match(/rowMatches\(row, term\)/g) || []).length -
+     (logSrc.match(/function rowMatches\(row, term\)/g) || []).length, 1);
   eq('日志行自带 MAC 参与解析', /mac="\(\[\^"\]\+\)"/.test(logSrc) && /clientLabel\(cell, row\[5\]\)/.test(logSrc), true);
   eq('conn 页 src 用 clientLabel (带行内 MAC)', /clientLabel\(c\.src, c\.mac\)/.test(connSrc), true);
 

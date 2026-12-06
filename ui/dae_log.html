@@ -449,11 +449,22 @@
       let followRows = 0;
 
       function followAllowed() {
+        // 搜索词只影响"追加的行要不要显示", 不影响要不要跟随 —— 新行进来后按
+        // 同一个谓词重新过滤即可 (以前这里要求搜索框为空, 打字跟随就静默停了)。
         return followToggle.checked &&
-          searchInput.value.trim() === '' &&
           currentPage === 1 &&
           !document.hidden &&
           allData.length > 0;
+      }
+
+      // 按当前搜索词重建 filteredData; 三个入口 (首屏/搜索/跟随追加) 共用一份
+      // 逻辑, 免得跟随追加时把过滤结果覆盖成全量。
+      function applySearchFilter() {
+        const term = searchInput.value.toLowerCase().trim();
+        filteredData = term
+          ? allData.filter(row => rowMatches(row, term))
+          : [...allData];
+        return term;
       }
 
       function appendRows(lines) {
@@ -465,7 +476,7 @@
         if (!fresh.length) return;
         allData = allData.concat(fresh);
         if (allData.length > MAX_ROWS) allData = allData.slice(-MAX_ROWS);
-        filteredData = [...allData];
+        applySearchFilter();
         followRows += fresh.length;
         logMetaSpan.textContent = t('log.matched', {n: allData.length});
         updateTable();
@@ -563,11 +574,7 @@
           }
 
           allData = lines.map(parseLogLine).filter(row => row !== null);
-
-          const searchTerm = searchInput.value.toLowerCase().trim();
-          filteredData = searchTerm
-            ? allData.filter(row => rowMatches(row, searchTerm))
-            : [...allData];
+          applySearchFilter();
 
           updateTable();
           showTable();
@@ -725,12 +732,7 @@
       }
 
       function handleSearch() {
-        const searchTerm = searchInput.value.toLowerCase().trim();
-        setHashParam('q', searchTerm);
-
-        filteredData = searchTerm
-          ? allData.filter(row => rowMatches(row, searchTerm))
-          : [...allData];
+        setHashParam('q', applySearchFilter());
 
         currentPage = 1;
         updateTable();
