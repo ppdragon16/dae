@@ -193,6 +193,17 @@ type UpstreamResolver struct {
 	init               uint32
 }
 
+// peekUpstream returns the resolved upstream if the daemon already dialed it
+// once, without triggering a resolution. The explain endpoint uses it so that
+// asking a question never sends a DNS query (GetUpstream would resolve a
+// hostname upstream, blocking up to its timeout).
+func (u *UpstreamResolver) peekUpstream() *Upstream {
+	if atomic.LoadUint32(&u.init) != 1 {
+		return nil
+	}
+	return u.upstream
+}
+
 func (u *UpstreamResolver) GetUpstream() (_ *Upstream, err error) {
 	if atomic.LoadUint32(&u.init) == 1 {
 		return u.upstream, nil

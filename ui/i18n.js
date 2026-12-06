@@ -210,6 +210,12 @@
     'explain.dns.verdict.asis': '客户端直连',
     'explain.dns.verdict.accept': '接受应答',
     'explain.dns.verdict.reroute': '换上游重查',
+    'explain.dns.rerouteTitle': '改道',
+    'explain.dns.assumed': '推断',
+    'explain.dns.transport': '传输段: {upstream} 怎么被拨出',
+    'explain.dns.observed': '日志所示',
+    'explain.dns.stageRequest': '请求阶段 (dns.routing.request)',
+    'explain.dns.stageResponse': '应答阶段 (dns.routing.response)',
     'explain.noDestIp': '这条日志没有目标 IP（{dst}）。路由规则按地址匹配, 缺少地址无法解释; 连接面板里的同一行一定带 IP。',
 
     // ---- 流量页 ----
@@ -538,6 +544,12 @@
     'explain.dns.verdict.asis': 'Client resolver',
     'explain.dns.verdict.accept': 'Accepted',
     'explain.dns.verdict.reroute': 'Re-query',
+    'explain.dns.rerouteTitle': 'Re-routed',
+    'explain.dns.assumed': 'inferred',
+    'explain.dns.transport': 'Transport: how {upstream} is dialed',
+    'explain.dns.observed': 'observed',
+    'explain.dns.stageRequest': 'Request stage (dns.routing.request)',
+    'explain.dns.stageResponse': 'Response stage (dns.routing.response)',
     'explain.noDestIp': 'This log line has no destination address ({dst}). Routing rules match on addresses, so without one there is nothing to explain; the same row in the connections panel always carries it.',
 
     'chart.logScale': 'log',

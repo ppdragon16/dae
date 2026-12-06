@@ -150,3 +150,49 @@ func TestExplainWireShapeDNSKinds(t *testing.T) {
 		t.Fatalf("a DNS answer carries a traffic decision:\n%s", body)
 	}
 }
+
+// TestExplainWireShapeDNSLookup pins the chain fields: stages, the assumed
+// reroute and the transport members, which is what tells "why did this DNS
+// query go through that outbound" apart from "which upstream was chosen".
+func TestExplainWireShapeDNSLookup(t *testing.T) {
+	res := ExplainResult{
+		Schema:     ExplainSchemaVersion,
+		Kind:       "dns-lookup",
+		Generation: 4,
+		DNS: &ExplainDNSDecision{
+			Verdict: "reroute", Upstream: "race_dns",
+			Stages: []ExplainDNSStage{
+				{Stage: "request", Verdict: "upstream", Upstream: "cn_dns",
+					Rule: &ExplainRuleRef{Index: 11, Text: "fallback -> cn_dns", Fallback: true}},
+				{Stage: "response", Verdict: "reroute", Upstream: "race_dns", FromUpstream: "cn_dns"},
+			},
+			Reroute: &ExplainDNSReroute{From: "cn_dns", To: "race_dns", Assumed: true},
+			Transport: &ExplainDNSTransport{Upstream: "race_dns", Members: []ExplainDNSTransportTarget{
+				{Server: "1.1.1.1:53", Member: "cf_dns", Verdict: "userspace", Outbound: "mix", Observed: true},
+				{Server: "8.8.8.8:53", Member: "g_dns", Verdict: "userspace", Outbound: "mix"},
+			}},
+		},
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	body := string(raw)
+	for _, want := range []string{
+		`"kind":"dns-lookup"`,
+		`"stages":[`,
+		`"stage":"request"`,
+		`"stage":"response"`,
+		`"reroute":{`,
+		`"assumed":true`,
+		`"transport":{`,
+		`"members":[`,
+		`"server":"1.1.1.1:53"`,
+		`"member":"cf_dns"`,
+		`"observed":true`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("result is missing %s:\n%s", want, body)
+		}
+	}
+}

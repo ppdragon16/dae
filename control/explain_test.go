@@ -614,3 +614,134 @@ routing {
 		t.Fatalf("kind=%q decision=%+v", res.Kind, res.Decision)
 	}
 }
+
+// explainPlaneWithDNS builds a plane that can explain both kinds.
+func explainPlaneWithDNS(t *testing.T) *ControlPlane {
+	t.Helper()
+	c := explainPlane(t, `
+routing {
+    domain(suffix: example.com) && port(443) -> proxy
+    fallback: direct
+}
+`, []string{"domain(suffix: example.com) && port(443) -> proxy"}, "direct",
+		"direct", "block", "proxy")
+	d := mustDNS(t, dnsExplainConfig)
+	// Simulate a daemon that has used its upstreams: the transport explanation
+	// deliberately never resolves an upstream itself (that would send a query),
+	// so addresses are only known once something dialed them.
+	for i := uint8(0); i < 2; i++ {
+		if _, err := d.GetUpstream(consts.DnsRequestOutboundIndex(i)); err != nil {
+			t.Fatalf("GetUpstream(%d): %v", i, err)
+		}
+	}
+	c.dnsController = &DnsController{routing: d}
+	return c
+}
+
+// TestExplainDNSLookupChain pins the whole lookup: request routing, the answer's
+// response stage, and the transport that carries the query to the upstream.
+func TestExplainDNSLookupChain(t *testing.T) {
+	c := explainPlaneWithDNS(t)
+	base := controlapi.ExplainRequest{
+		Kind:    "dns-lookup",
+		Context: controlapi.ExplainContext{MAC: "84:2f:57:96:08:94", SourceIP: "192.168.16.5"},
+		DNS:     &controlapi.ExplainDNS{QName: "www.cn.example", QType: "A"},
+	}
+
+	// Without the answer only the request stage runs, and the transport shows
+	// how the chosen upstream is dialed (traffic routing here: direct).
+	res, err := c.Explain(base)
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if res.Kind != "dns-lookup" {
+		t.Fatalf("kind = %q", res.Kind)
+	}
+	if len(res.DNS.Stages) != 1 || res.DNS.Stages[0].Stage != "request" {
+		t.Fatalf("stages = %+v, want just the request stage", res.DNS.Stages)
+	}
+	if res.DNS.Upstream != "cn_dns" {
+		t.Fatalf("upstream = %q, want cn_dns", res.DNS.Upstream)
+	}
+	if res.DNS.Transport == nil || len(res.DNS.Transport.Members) != 1 {
+		t.Fatalf("transport = %+v, want one server", res.DNS.Transport)
+	}
+	member := res.DNS.Transport.Members[0]
+	if member.Server != "223.5.5.5:53" {
+		t.Fatalf("transport server = %q, want 223.5.5.5:53", member.Server)
+	}
+	if member.Outbound != "direct" || member.Verdict != "kernel_direct" {
+		t.Fatalf("transport = %+v, want direct", member)
+	}
+	if member.Rule == nil || !strings.Contains(member.Rule.Text, "fallback") {
+		t.Fatalf("transport rule = %+v, want the traffic fallback", member.Rule)
+	}
+	if !strings.Contains(strings.Join(res.Notes, " "), "response routing was not evaluated") {
+		t.Fatalf("notes = %v, want the un-evaluated-response note", res.Notes)
+	}
+
+	// With the answer the response stage runs; this fixture's fallback accepts.
+	withAnswer := base
+	withAnswer.DNS = &controlapi.ExplainDNS{QName: "www.cn.example", QType: "A", Answers: []string{"1.2.3.4"}}
+	res, err = c.Explain(withAnswer)
+	if err != nil {
+		t.Fatalf("Explain(answer): %v", err)
+	}
+	if len(res.DNS.Stages) != 2 || res.DNS.Stages[1].Stage != "response" {
+		t.Fatalf("stages = %+v, want request + response", res.DNS.Stages)
+	}
+	if res.DNS.Stages[1].Verdict != "accept" || res.DNS.Stages[1].FromUpstream != "cn_dns" {
+		t.Fatalf("response stage = %+v, want accept from cn_dns", res.DNS.Stages[1])
+	}
+	// Accepted answer: the transport still describes the upstream that answered.
+	if res.DNS.Transport == nil || res.DNS.Transport.Upstream != "cn_dns" {
+		t.Fatalf("transport = %+v, want cn_dns", res.DNS.Transport)
+	}
+
+	// The observed server proves a re-query: request routing picked cn_dns, the
+	// query went to cf_dns's 1.1.1.1, so a response rule rerouted it.
+	observed := base
+	observed.DNS = &controlapi.ExplainDNS{QName: "www.cn.example", QType: "A", ObservedServer: "1.1.1.1:53"}
+	res, err = c.Explain(observed)
+	if err != nil {
+		t.Fatalf("Explain(observed): %v", err)
+	}
+	if res.DNS.Reroute == nil || !res.DNS.Reroute.Assumed {
+		t.Fatalf("reroute = %+v, want an assumed reroute", res.DNS.Reroute)
+	}
+	if res.DNS.Reroute.From != "cn_dns" || res.DNS.Reroute.To != "cf_dns" {
+		t.Fatalf("reroute = %+v, want cn_dns -> cf_dns", res.DNS.Reroute)
+	}
+	if res.DNS.Transport == nil || res.DNS.Transport.Upstream != "cf_dns" {
+		t.Fatalf("transport = %+v, want cf_dns", res.DNS.Transport)
+	}
+	if got := res.DNS.Transport.Members[0].Server; got != "1.1.1.1:53" {
+		t.Fatalf("transport server = %q, want the observed one", got)
+	}
+	if !res.DNS.Transport.Members[0].Observed {
+		t.Fatal("the observed server is not marked")
+	}
+
+	// A rejected request has no transport at all.
+	reject := base
+	reject.DNS = &controlapi.ExplainDNS{QName: "1.0.0.127.in-addr.arpa", QType: "PTR"}
+	res, err = c.Explain(reject)
+	if err != nil {
+		t.Fatalf("Explain(reject): %v", err)
+	}
+	if res.DNS.Verdict != "reject" || res.DNS.Transport != nil {
+		t.Fatalf("decision = %+v, want reject without transport", res.DNS)
+	}
+}
+
+// TestExplainDNSLookupValidation pins the lookup-only input checks.
+func TestExplainDNSLookupValidation(t *testing.T) {
+	c := explainPlaneWithDNS(t)
+	_, err := c.Explain(controlapi.ExplainRequest{
+		Kind: "dns-lookup",
+		DNS:  &controlapi.ExplainDNS{QName: "a.example", ObservedServer: "not-an-address"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "dns.observed_server") {
+		t.Fatalf("error = %v, want it to reject the observed server", err)
+	}
+}

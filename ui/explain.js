@@ -271,7 +271,7 @@
   function render(res) {
     const els = ensure();
     els.body.textContent = '';
-    if (res.kind === 'dns-request' || res.kind === 'dns-response') renderDNS(res);
+    if (res.kind === 'dns-request' || res.kind === 'dns-response' || res.kind === 'dns-lookup') renderDNS(res);
     else renderTraffic(res);
   }
 
@@ -381,8 +381,63 @@
   function renderDNS(res) {
     const els = ensure();
     const d = res.dns || {};
+
+    // 链式解释 (dns-lookup) 有 stages: 逐段列出 request / response
+    if (d.stages && d.stages.length) {
+      renderDNSStages(d);
+    } else {
+      els.body.appendChild(decisionSection(_t('explain.decision'), dnsDecisionNodes(d, true)));
+      els.body.appendChild(ruleSection(d.rule));
+      const steps = stepsSection(d.steps, 'upstream');
+      if (steps) els.body.appendChild(steps);
+    }
+
+    // 改道: 观测到的服务器说明查询被 response 规则改到了另一个 upstream
+    if (d.reroute) {
+      const sec = section(_t('explain.dns.rerouteTitle'));
+      const row = exEl('div', 'ex-verdict-row');
+      row.appendChild(exEl('strong', null, d.reroute.from || '?'));
+      row.appendChild(exEl('span', 'ex-arrow', '→'));
+      row.appendChild(exEl('strong', null, d.reroute.to || '?'));
+      if (d.reroute.assumed) row.appendChild(exEl('span', 'ex-chip', _t('explain.dns.assumed')));
+      sec.appendChild(row);
+      if (d.reroute.rule) {
+        sec.appendChild(exEl('div', 'ex-rule', d.reroute.rule.text || ''));
+      }
+      if (d.reroute.note) sec.appendChild(exEl('div', 'ex-note', d.reroute.note));
+      els.body.appendChild(sec);
+    }
+
+    // 传输段: upstream 是怎么被拨出去的 (via 绑定, 或者流量路由)
+    if (d.transport && d.transport.members && d.transport.members.length) {
+      const sec = section(_t('explain.dns.transport', { upstream: d.transport.upstream || '' }));
+      d.transport.members.forEach((m) => {
+        const kv = exEl('div', 'ex-kv');
+        const label = m.member ? m.server + ' (' + m.member + ')' : m.server;
+        const name = exEl('span', 'v', label);
+        if (m.observed) name.appendChild(exEl('span', 'ex-chip', _t('explain.dns.observed')));
+        kv.appendChild(name);
+        const value = exEl('span', 'k');
+        value.textContent = m.outbound
+          ? m.outbound + (m.effective_outbound ? ' → ' + m.effective_outbound : '')
+          : m.verdict;
+        kv.appendChild(value);
+        sec.appendChild(kv);
+        if (m.rule) sec.appendChild(exEl('div', 'ex-cond', '→ ' + (m.rule.text || '') + (m.rule.fallback ? '' : '  #' + m.rule.index)));
+        if (m.note) sec.appendChild(exEl('div', 'ex-note', m.note));
+      });
+      els.body.appendChild(sec);
+    }
+
+    const inputs = inputsSection(res.context);
+    if (inputs) els.body.appendChild(inputs);
+    const notes = notesSection(res.notes);
+    if (notes) els.body.appendChild(notes);
+  }
+
+  function dnsDecisionNodes(d, withFrom) {
     const nodes = [exEl('span', 'ex-badge ' + (d.verdict || 'upstream'), dnsVerdictText(d.verdict))];
-    if (d.from_upstream) {
+    if (withFrom && d.from_upstream) {
       nodes.push(exEl('span', null, _t('explain.dns.from') + ' '));
       nodes.push(exEl('strong', null, d.from_upstream));
     }
@@ -394,14 +449,39 @@
       nodes.push(exEl('span', null, _t('explain.dns.upstream') + ' '));
       nodes.push(exEl('strong', null, d.upstream));
     }
-    els.body.appendChild(decisionSection(_t('explain.decision'), nodes));
-    els.body.appendChild(ruleSection(d.rule));
-    const steps = stepsSection(d.steps, 'upstream');
-    if (steps) els.body.appendChild(steps);
-    const inputs = inputsSection(res.context);
-    if (inputs) els.body.appendChild(inputs);
-    const notes = notesSection(res.notes);
-    if (notes) els.body.appendChild(notes);
+    return nodes;
+  }
+
+  // 每段一个标题 + 决策行 + 命中规则 + 步骤
+  function renderDNSStages(d) {
+    const els = ensure();
+    d.stages.forEach((stage, i) => {
+      const title = stage.stage === 'response'
+        ? _t('explain.dns.stageResponse')
+        : _t('explain.dns.stageRequest');
+      const sec = section(i === 0 ? _t('explain.decision') + ' · ' + title : title);
+      const row = exEl('div', 'ex-verdict-row');
+      dnsDecisionNodes(stage, false).forEach((n) => row.appendChild(n));
+      if (stage.from_upstream) {
+        row.appendChild(exEl('span', null, _t('explain.dns.from') + ' '));
+        row.appendChild(exEl('strong', null, stage.from_upstream));
+      }
+      sec.appendChild(row);
+      if (stage.rule) {
+        const box = exEl('div', 'ex-rule');
+        if (stage.rule.fallback) {
+          box.appendChild(exEl('div', null, _t('explain.fallback')));
+          box.appendChild(exEl('div', null, stage.rule.text || ''));
+        } else {
+          box.appendChild(exEl('div', null, stage.rule.text || ''));
+          box.appendChild(exEl('span', 'ex-rule-idx', '#' + stage.rule.index));
+        }
+        sec.appendChild(box);
+      }
+      els.body.appendChild(sec);
+      const steps = stepsSection(stage.steps, 'upstream');
+      if (steps) els.body.appendChild(steps);
+    });
   }
 
   // ---- 复制 JSON ----
@@ -434,6 +514,13 @@
 
   // Esc 关闭; 弹窗是快照, 不随页面刷新变化
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+
+  // 标记样式要在首屏就存在: 问号是单元格的静态装饰, 不能等到第一次点击
+  // (弹窗骨架按需创建) 才注入, 否则刷新后表格里的问号会不见。
+  injectStyle();
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', injectStyle);
+  }
 
   global.EXPLAIN = { open: open, fail: fail, close: close };
 })(typeof window !== 'undefined' ? window : globalThis);

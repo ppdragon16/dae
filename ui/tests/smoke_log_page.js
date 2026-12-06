@@ -238,9 +238,11 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     const TCP_DOMAIN = 'time="Dec 02 13:02:26" level=info msg="[TCP4] 192.168.16.180:31043 <-> example.com:443" network=tcp4 sniffed=example.com ip="93.184.216.34:443" mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d';
     const TCP_DIRECT = 'time="Dec 02 13:02:27" level=info msg="[TCP4] 192.168.16.180:31040 <-> 8.8.8.8:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=direct policy=p dialer=d';
     const DNS_LINE = 'time="Dec 02 13:02:28" level=info msg="[DNS] 192.168.16.180:5353 <-> 1.1.1.1:53 (192.168.16.254:53)" network=udp4 mac="c0:1c:6a:79:06:11" outbound=us policy=p dialer=d qname=addons-pa.clients6.google.com. qtype=28';
+    // 同一客户端端口的升级行: 带着被丢弃的应答
+    const DNS_UPGRADE = 'time="Dec 02 13:02:28" level=info msg="[DNS] 192.168.16.180:5353 <-> race://race_dns:0 (upgrade from udp://223.5.5.5:53)" qname=addons-pa.clients6.google.com. qtype=28 depth=1 rcode=NOERROR ips="142.250.1.1,142.250.1.2" ttl=60';
     const TCP_NO_IP = 'time="Dec 02 13:02:29" level=info msg="[TCP4] 192.168.16.180:31044 <-> no-ip.example:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d';
 
-    const page = bootPage({ lines: [TCP_DOMAIN, TCP_DIRECT, DNS_LINE, TCP_NO_IP] });
+    const page = bootPage({ lines: [TCP_DOMAIN, TCP_DIRECT, DNS_LINE, TCP_NO_IP, DNS_UPGRADE] });
     page.fire();
     await flush();
     const dbg = page.win.__dbg;
@@ -258,9 +260,13 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     eq('直连行: 没有域名证据时不带 domain', 'domain' in (directBuilt.request || {}).flow, false);
 
     const dnsBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(DNS_LINE));
-    eq('DNS 行: kind 是 dns-request', dnsBuilt.request && dnsBuilt.request.kind, 'dns-request');
-    eq('DNS 行: qname/qtype', dnsBuilt.request && dnsBuilt.request.dns,
-      { qname: 'addons-pa.clients6.google.com', qtype: '28' });
+    eq('DNS 行: kind 是 dns-lookup', dnsBuilt.request && dnsBuilt.request.kind, 'dns-lookup');
+    eq('DNS 行: qname/qtype', dnsBuilt.request && dnsBuilt.request.dns.qname + '/' + dnsBuilt.request.dns.qtype,
+      'addons-pa.clients6.google.com/28');
+    eq('DNS 行: 带上观测到的服务器', dnsBuilt.request && dnsBuilt.request.dns.observed_server, '1.1.1.1:53');
+    eq('DNS 行: 从升级行取到应答', dnsBuilt.request && dnsBuilt.request.dns.answers,
+      ['142.250.1.1', '142.250.1.2']);
+    eq('DNS 行: 应答码', dnsBuilt.request && dnsBuilt.request.dns.rcode, 'NOERROR');
     eq('DNS 行: 客户端身份也带上', dnsBuilt.request && dnsBuilt.request.context.mac, 'c0:1c:6a:79:06:11');
     eq('DNS 行副标题提到 DNS', /DNS/.test(dbg.explainSubtitleFromRow(dbg.parseLogLine(DNS_LINE))), true);
 
@@ -276,7 +282,7 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     page.win.__explainOpens.length = 0;
     dialer(1)._ev.click({ stopPropagation() {} });
     eq('点 DNS 行的 dialer -> EXPLAIN.open 一次', page.win.__explainOpens.length, 1);
-    eq('交给弹窗的是 dns-request', page.win.__explainOpens[0].request.kind, 'dns-request');
+    eq('交给弹窗的是 dns-lookup', page.win.__explainOpens[0].request.kind, 'dns-lookup');
 
     dialer(2)._ev.click({ stopPropagation() {} });
     eq('点直连行 -> traffic 请求', page.win.__explainOpens[1].request.kind, undefined);

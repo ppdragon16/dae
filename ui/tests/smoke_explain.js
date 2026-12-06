@@ -166,6 +166,54 @@ const body = () => byId['explain-overlay'].children[0].children[1];
   eq('dns-response: 换到哪个上游', texts.indexOf('race_dns') >= 0, true);
   eq('dns-response: 条件渲染', texts.indexOf('upstream(cn_dns)') >= 0, true);
 
+  // ---- dns-lookup: 链式 + 改道 + 传输段 ----
+  respond = {
+    schema: 1, kind: 'dns-lookup', generation: 3,
+    context: [{ name: 'dns.qname', value: 'dns.msftncsi.com', source: 'request' },
+              { name: 'dns.observed_server', value: '1.1.1.1:53', source: 'request' }],
+    dns: {
+      verdict: 'reroute', upstream: 'race_dns', from_upstream: 'cn_dns',
+      rule: { index: 3, text: 'qtype(a, aaaa) && upstream(cn_dns) -> race_dns' },
+      steps: [{ rule: 3, expression: 'qtype(a, aaaa) && upstream(cn_dns) -> race_dns', upstream: 'race_dns',
+        matched: true, conditions: [{ expression: 'upstream(cn_dns)', evaluated: true, hit: true }] }],
+      stages: [
+        { stage: 'request', verdict: 'upstream', upstream: 'cn_dns',
+          rule: { index: 11, text: 'fallback -> cn_dns', fallback: true },
+          steps: [{ rule: 11, expression: 'fallback -> cn_dns', upstream: 'cn_dns', matched: true, fallback: true,
+            conditions: [{ expression: 'fallback', evaluated: true, hit: true }] }] },
+        { stage: 'response', verdict: 'reroute', upstream: 'race_dns', from_upstream: 'cn_dns',
+          rule: { index: 3, text: 'qtype(a, aaaa) && upstream(cn_dns) -> race_dns' },
+          steps: [{ rule: 3, expression: 'qtype(a, aaaa) && upstream(cn_dns) -> race_dns', upstream: 'race_dns',
+            matched: true, conditions: [{ expression: 'upstream(cn_dns)', evaluated: true, hit: true }] }] },
+      ],
+      reroute: { from: 'cn_dns', to: 'race_dns', assumed: true,
+        note: 'the query was sent to this server, so a dns.routing.response rule re-queried another upstream' },
+      transport: {
+        upstream: 'race_dns',
+        members: [
+          { server: '1.1.1.1:53', member: 'cf_dns', verdict: 'userspace', outbound: 'mix', observed: true,
+            rule: { index: 2, text: 'ip(geoip:private) -> direct' } },
+          { server: '8.8.8.8:53', member: 'g_dns', verdict: 'userspace', outbound: 'mix' },
+        ],
+      },
+    },
+    notes: [],
+  };
+  win.EXPLAIN.open({ request: { kind: 'dns-lookup', dns: { qname: 'dns.msftncsi.com' } }, sub: 'DNS' });
+  await flush();
+  texts = collectText(body()).join(' | ');
+  eq('lookup: 两个阶段都渲染', texts.indexOf(t('explain.dns.stageRequest')) >= 0 &&
+      texts.indexOf(t('explain.dns.stageResponse')) >= 0, true);
+  eq('lookup: 请求阶段的上游', texts.indexOf('cn_dns') >= 0, true);
+  eq('lookup: 应答阶段换到 race_dns', texts.indexOf('race_dns') >= 0, true);
+  eq('lookup: 改道区块', texts.indexOf(t('explain.dns.rerouteTitle')) >= 0, true);
+  eq('lookup: 推断标记', texts.indexOf(t('explain.dns.assumed')) >= 0, true);
+  eq('lookup: 传输段标题', texts.indexOf('race_dns') >= 0 && texts.indexOf(t('explain.dns.transport', { upstream: 'race_dns' })) >= 0, true);
+  eq('lookup: 两个成员', texts.indexOf('1.1.1.1:53') >= 0 && texts.indexOf('8.8.8.8:53') >= 0, true);
+  eq('lookup: 成员的 outbound', texts.indexOf('mix') >= 0, true);
+  eq('lookup: 观测标记', texts.indexOf(t('explain.dns.observed')) >= 0, true);
+  eq('lookup: 传输用的流量规则', texts.indexOf('ip(geoip:private) -> direct') >= 0, true);
+
   // ---- 失败与本地拒绝 ----
   win.EXPLAIN.open({ request: {}, sub: 'x' });
   await flush();

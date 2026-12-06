@@ -68,9 +68,11 @@ func (c *ControlPlane) Explain(req controlapi.ExplainRequest) (controlapi.Explai
 		return c.explainDNSRequest(req)
 	case "dns-response":
 		return c.explainDNSResponse(req)
+	case "dns-lookup":
+		return c.explainDNSLookup(req)
 	default:
 		return controlapi.ExplainResult{}, fmt.Errorf(
-			"kind must be traffic, dns-request or dns-response, got %q", req.Kind)
+			"kind must be traffic, dns-request, dns-response or dns-lookup, got %q", req.Kind)
 	}
 }
 
@@ -185,18 +187,7 @@ func (c *ControlPlane) explainTraffic(req controlapi.ExplainRequest) (controlapi
 
 	// Evaluate. The matcher pointer is swapped by updateRouting under this
 	// mutex, so reading it here cannot race with a reload.
-	c.muUpdateRouting.Lock()
-	matcher := c.routingMatcher
-	var ruleTexts []string
-	if texts := c.routingRuleTexts.Load(); texts != nil {
-		ruleTexts = *texts
-	}
-	fallbackText := ""
-	if fb := c.routingFallbackText.Load(); fb != nil {
-		fallbackText = *fb
-	}
-	generation := c.routingGeneration.Load()
-	c.muUpdateRouting.Unlock()
+	matcher, ruleTexts, fallbackText, generation := c.routingSnapshot()
 
 	if matcher == nil {
 		return res, fmt.Errorf("routing is not available")
@@ -444,10 +435,17 @@ type dnsExplainInput struct {
 	qtype          uint16
 	qtypeDefaulted bool
 	mac            [6]byte
+	bMac           [16]byte // the client MAC in the datapath's 16-byte slot
 	srcIP          netip.Addr
+	sourcePort     uint16
+	ifindex        uint32
+	pname          [16]uint8
+	dscp           uint8
 	answers        []netip.Addr
+	answersGiven   bool // the caller supplied dns.answers / dns.rcode
 	from           consts.DnsRequestOutboundIndex
 	rcode          uint16
+	observed       netip.AddrPort // server a log line showed the query went to
 	fields         []controlapi.ExplainField
 }
 
@@ -464,7 +462,7 @@ func (c *ControlPlane) explainDNSRequest(req controlapi.ExplainRequest) (control
 	if routing == nil {
 		return res, fmt.Errorf("DNS routing is not available")
 	}
-	in, err := c.parseDNSInput(req, false)
+	in, err := c.parseDNSInput(req, dnsModeRequest)
 	if err != nil {
 		return res, err
 	}
@@ -474,10 +472,22 @@ func (c *ControlPlane) explainDNSRequest(req controlapi.ExplainRequest) (control
 	}
 	res.Generation = out.Generation
 	res.Context = in.fields
-	res.DNS = dnsDecision(out)
+	decision := dnsDecision(out)
+	if out.Verdict == "upstream" {
+		transport, err := c.dnsTransport(in, routing, out.UpstreamID, out.Upstream, in.observed)
+		if err != nil {
+			return res, err
+		}
+		decision.Transport = transport
+	}
+	res.DNS = decision
 	if in.qtypeDefaulted {
 		res.Notes = append(res.Notes,
 			"dns.qtype was omitted and treated as A; pass it to ask about another type")
+	}
+	if routing.HasResponseRules() {
+		res.Notes = append(res.Notes,
+			"this is the request stage only: dns.routing.response can accept the answer or re-query another upstream (use kind=dns-lookup to see that stage)")
 	}
 	switch out.Verdict {
 	case "reject":
@@ -496,7 +506,7 @@ func (c *ControlPlane) explainDNSResponse(req controlapi.ExplainRequest) (contro
 	if routing == nil {
 		return res, fmt.Errorf("DNS routing is not available")
 	}
-	in, err := c.parseDNSInput(req, true)
+	in, err := c.parseDNSInput(req, dnsModeResponse)
 	if err != nil {
 		return res, err
 	}
@@ -531,7 +541,14 @@ func (c *ControlPlane) explainDNSResponse(req controlapi.ExplainRequest) (contro
 // parseDNSInput validates and parses the DNS side of a request. The client
 // identity (MAC, source address) is shared with the traffic kind, because
 // dns.routing can match on it as well.
-func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, needAnswer bool) (*dnsExplainInput, error) {
+// DNS input modes: what a kind needs parsed from the request.
+const (
+	dnsModeRequest  = iota // qname/qtype/client only
+	dnsModeResponse        // + from_upstream (required) + answers + rcode
+	dnsModeLookup          // + answers/rcode when given + observed_server
+)
+
+func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, mode int) (*dnsExplainInput, error) {
 	if req.DNS == nil {
 		return nil, fmt.Errorf("dns is required for kind %q", req.Kind)
 	}
@@ -565,9 +582,43 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, needAnswer b
 			hw = hw[len(hw)-6:]
 		}
 		copy(in.mac[:], hw)
+		copy(in.bMac[10:], hw)
 		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.mac", Value: req.Context.MAC, Source: "request"})
 	} else {
 		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.mac", Source: "unknown"})
+	}
+	if req.Context.SourcePort != nil {
+		if *req.Context.SourcePort <= 0 || *req.Context.SourcePort > 65535 {
+			return nil, fmt.Errorf("context.source_port must be 1-65535, got %d", *req.Context.SourcePort)
+		}
+		in.sourcePort = uint16(*req.Context.SourcePort)
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.source_port", Value: strconv.Itoa(*req.Context.SourcePort), Source: "request"})
+	} else {
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.source_port", Source: "unknown"})
+	}
+	if req.Context.IfIndex != nil {
+		in.ifindex = *req.Context.IfIndex
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.ifindex", Value: strconv.FormatUint(uint64(in.ifindex), 10), Source: "request"})
+	} else {
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.ifindex", Source: "unknown"})
+	}
+	if req.Context.ProcessName != "" {
+		if len(req.Context.ProcessName) > len(in.pname) {
+			return nil, fmt.Errorf("context.process_name is longer than %d bytes", len(in.pname))
+		}
+		copy(in.pname[:], req.Context.ProcessName)
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.process_name", Value: req.Context.ProcessName, Source: "request"})
+	} else {
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.process_name", Source: "unknown"})
+	}
+	if req.Context.DSCP != nil {
+		if *req.Context.DSCP < 0 || *req.Context.DSCP > 63 {
+			return nil, fmt.Errorf("context.dscp must be 0-63, got %d", *req.Context.DSCP)
+		}
+		in.dscp = uint8(*req.Context.DSCP)
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.dscp", Value: strconv.Itoa(int(in.dscp)), Source: "request"})
+	} else {
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.dscp", Source: "unknown"})
 	}
 	if req.Context.SourceIP != "" {
 		addr, err := netip.ParseAddr(req.Context.SourceIP)
@@ -580,7 +631,7 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, needAnswer b
 		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.source_ip", Source: "unknown"})
 	}
 
-	if needAnswer {
+	if mode == dnsModeResponse {
 		routing := c.dnsRouting()
 		if strings.TrimSpace(req.DNS.FromUpstream) == "" {
 			return nil, fmt.Errorf("dns.from_upstream is required: response rules match the upstream that answered")
@@ -592,6 +643,10 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, needAnswer b
 		}
 		in.from = from
 		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.from_upstream", Value: req.DNS.FromUpstream, Source: "request"})
+	}
+
+	if mode == dnsModeResponse || req.DNS.Answers != nil || req.DNS.RCode != nil {
+		in.answersGiven = true
 
 		in.answers = make([]netip.Addr, 0, len(req.DNS.Answers))
 		var scratch [256]byte
@@ -624,7 +679,28 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, needAnswer b
 		}
 		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.rcode", Value: dnsRcodeText(in.rcode), Source: rcodeSource})
 	}
+	if strings.TrimSpace(req.DNS.ObservedServer) != "" {
+		observed, err := parseObservedServer(req.DNS.ObservedServer)
+		if err != nil {
+			return nil, err
+		}
+		in.observed = observed
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.observed_server", Value: observed.String(), Source: "request"})
+	}
 	return in, nil
+}
+
+// parseObservedServer parses the DNS server a log line named. A bare address is
+// taken as port 53, which is what a resolver is.
+func parseObservedServer(raw string) (netip.AddrPort, error) {
+	text := strings.TrimSpace(raw)
+	if addrPort, err := netip.ParseAddrPort(text); err == nil {
+		return addrPort, nil
+	}
+	if addr, err := netip.ParseAddr(text); err == nil {
+		return netip.AddrPortFrom(addr, 53), nil
+	}
+	return netip.AddrPort{}, fmt.Errorf("dns.observed_server %q is not an address[:port]", raw)
 }
 
 // dnsQTypeText renders a qtype for the context table.
@@ -716,4 +792,251 @@ func dnsDecision(out *dns.DnsExplain) *controlapi.ExplainDNSDecision {
 		})
 	}
 	return d
+}
+
+// routingSnapshot reads the live matcher and the texts published with it in one
+// critical section, so a rule text can never be paired with a decision from a
+// different generation.
+func (c *ControlPlane) routingSnapshot() (*RoutingMatcher, []string, string, uint32) {
+	c.muUpdateRouting.Lock()
+	defer c.muUpdateRouting.Unlock()
+	matcher := c.routingMatcher
+	var ruleTexts []string
+	if texts := c.routingRuleTexts.Load(); texts != nil {
+		ruleTexts = *texts
+	}
+	fallbackText := ""
+	if fb := c.routingFallbackText.Load(); fb != nil {
+		fallbackText = *fb
+	}
+	return matcher, ruleTexts, fallbackText, c.routingGeneration.Load()
+}
+
+// explainDNSLookup explains the whole DNS lookup a query goes through, not one
+// table at a time:
+//
+//  1. dns.routing.request picks the upstream for the query (or rejects it, or
+//     leaves it to the client's own resolver);
+//  2. if the caller supplied the answer, dns.routing.response judges it: it can
+//     accept it, drop it, or ask another upstream -- that is the "upgrade" a
+//     log line shows as `(upgrade from udp://223.5.5.5:53)`;
+//  3. the chosen upstream is then dialed: through a via() binding, or through
+//     the traffic routing -- which is where the outbound and dialer a log line
+//     prints come from.
+//
+// A caller that only knows what a log line shows can pass observed_server: when
+// it belongs to another upstream than the chain reached, the query was
+// re-routed by the response rules, and that is reported as an assumed reroute
+// (the rule itself needs the answer to be evaluated).
+func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controlapi.ExplainResult, error) {
+	res := controlapi.ExplainResult{Schema: controlapi.ExplainSchemaVersion, Kind: "dns-lookup"}
+	routing := c.dnsRouting()
+	if routing == nil {
+		return res, fmt.Errorf("DNS routing is not available")
+	}
+	in, err := c.parseDNSInput(req, dnsModeLookup)
+	if err != nil {
+		return res, err
+	}
+	reqOut, err := routing.ExplainRequest(in.qname, in.qtype, in.mac, in.srcIP)
+	if err != nil {
+		return res, err
+	}
+	stages := []controlapi.ExplainDNSStage{dnsStage("request", "", reqOut)}
+	last := reqOut
+
+	// Stage 2 runs only when the answer is known; a lookup explain must not
+	// pretend the response rules were evaluated.
+	if in.answersGiven && reqOut.Verdict == "upstream" {
+		respOut, err := routing.ExplainResponse(in.qname, in.qtype, in.answers,
+			consts.DnsRequestOutboundIndex(reqOut.UpstreamID), in.mac, in.srcIP, in.rcode)
+		if err != nil {
+			return res, err
+		}
+		stages = append(stages, dnsStage("response", reqOut.Upstream, respOut))
+		last = respOut
+	}
+
+	decision := dnsDecision(last)
+	decision.Stages = stages
+
+	// Which upstream do we describe the transport for? The one the chain
+	// reached -- unless the caller saw the query going to a different server,
+	// in which case the response routing re-queried it and that server's
+	// upstream is the one really dialed.
+	transportID := last.UpstreamID
+	transportName := last.Upstream
+	switch last.Verdict {
+	case "accept", "reject":
+		// No further query happens: the transport belongs to the upstream whose
+		// answer was judged.
+		transportID, transportName = reqOut.UpstreamID, reqOut.Upstream
+	case "asis":
+		transportID, transportName = 0, ""
+	}
+	if in.observed.IsValid() {
+		observedUpstreams := routing.ExplainUpstreamsByServer(in.observed)
+		switch {
+		case len(observedUpstreams) == 0:
+			res.Notes = append(res.Notes, fmt.Sprintf(
+				"dns.observed_server %s belongs to no configured upstream (the query may have gone to an as-is resolver)",
+				in.observed))
+		case !dnsServersContain(routing, transportID, in.observed):
+			if len(observedUpstreams) > 1 {
+				names := make([]string, 0, len(observedUpstreams))
+				for _, up := range observedUpstreams {
+					names = append(names, up.Name)
+				}
+				res.Notes = append(res.Notes, fmt.Sprintf(
+					"dns.observed_server %s belongs to several upstreams (%s); the log line cannot say which one, so the first is reported",
+					in.observed, strings.Join(names, ", ")))
+			}
+			decision.Reroute = &controlapi.ExplainDNSReroute{
+				From:    transportName,
+				To:      observedUpstreams[0].Name,
+				Assumed: true,
+				Note: "the query was sent to this server, so a dns.routing.response rule re-queried another upstream; " +
+					"its answer-based conditions cannot be evaluated without the answer",
+			}
+			transportName = observedUpstreams[0].Name
+			if id, ok := dnsServerUpstreamID(routing, in.observed); ok {
+				transportID = id
+			}
+		}
+	}
+	if transportName != "" {
+		transport, err := c.dnsTransport(in, routing, transportID, transportName, in.observed)
+		if err != nil {
+			return res, err
+		}
+		decision.Transport = transport
+	}
+
+	res.Generation = reqOut.Generation
+	res.Context = in.fields
+	res.DNS = decision
+	if !in.answersGiven {
+		res.Notes = append(res.Notes,
+			"the response routing was not evaluated: pass dns.answers (and dns.rcode) to see whether an answer is accepted or re-queried")
+	}
+	return res, nil
+}
+
+// dnsStage renders one chain stage.
+func dnsStage(stage, from string, out *dns.DnsExplain) controlapi.ExplainDNSStage {
+	decision := dnsDecision(out)
+	return controlapi.ExplainDNSStage{
+		Stage:        stage,
+		Verdict:      out.Verdict,
+		Upstream:     out.Upstream,
+		FromUpstream: from,
+		Rule:         decision.Rule,
+		Steps:        decision.Steps,
+	}
+}
+
+// dnsServersContain reports whether the upstream's servers include the address.
+func dnsServersContain(routing *dns.Dns, upstreamID uint8, addrPort netip.AddrPort) bool {
+	for _, server := range routing.ExplainUpstreamServers(upstreamID) {
+		if server.Addr == addrPort {
+			return true
+		}
+	}
+	return false
+}
+
+// dnsServerUpstreamID finds the upstream index a dialed server belongs to.
+func dnsServerUpstreamID(routing *dns.Dns, addrPort netip.AddrPort) (uint8, bool) {
+	for _, server := range routing.ExplainUpstreamsByServer(addrPort) {
+		if idx, ok := routing.UpstreamIndex(server.Name); ok {
+			return uint8(idx), true
+		}
+	}
+	return 0, false
+}
+
+// dnsTransport explains the segment after routing: how the chosen upstream is
+// dialed. A via() binding fixes the outbound; otherwise the traffic routing
+// decides for the upstream's address -- the same decision the daemon makes when
+// it sends the query, which is where a log line's outbound and dialer come from.
+func (c *ControlPlane) dnsTransport(
+	in *dnsExplainInput, routing *dns.Dns, upstreamID uint8, upstreamName string, observed netip.AddrPort,
+) (*controlapi.ExplainDNSTransport, error) {
+	servers := routing.ExplainUpstreamServers(upstreamID)
+	if len(servers) == 0 {
+		return nil, nil
+	}
+	transport := &controlapi.ExplainDNSTransport{Upstream: upstreamName, Members: make([]controlapi.ExplainDNSTransportTarget, 0, len(servers))}
+	for _, server := range servers {
+		target := controlapi.ExplainDNSTransportTarget{
+			Server:   serverDisplay(server),
+			Member:   server.Member,
+			Observed: observed.IsValid() && server.Addr == observed,
+		}
+		if server.ViaOutbound != 0xFF {
+			idx := consts.OutboundIndex(server.ViaOutbound)
+			target.Verdict = explainVerdict(idx)
+			target.Outbound = c.outboundName(idx)
+			if effective, to, ok := c.effectiveOutbound(idx); ok {
+				target.EffectiveOutbound = effective
+				target.Verdict = explainVerdict(to)
+			}
+			target.Note = "pinned by a via() binding: the traffic routing is not consulted"
+			transport.Members = append(transport.Members, target)
+			continue
+		}
+		if !server.Addr.IsValid() {
+			target.Verdict = "unknown"
+			target.Note = "the upstream's address is not resolved yet, so the traffic routing cannot be evaluated"
+			transport.Members = append(transport.Members, target)
+			continue
+		}
+		matcher, ruleTexts, fallbackText, _ := c.routingSnapshot()
+		if matcher == nil {
+			target.Verdict = "unknown"
+			target.Note = "traffic routing is not available"
+			transport.Members = append(transport.Members, target)
+			continue
+		}
+		outbound, mark, must, steps, err := matcher.MatchExplain(
+			in.srcIP.As16(),
+			server.Addr.Addr().As16(),
+			in.sourcePort,
+			server.Addr.Port(),
+			consts.IpVersionFromAddr(server.Addr.Addr()),
+			consts.L4ProtoType_UDP,
+			server.Hostname,
+			in.pname,
+			in.ifindex,
+			in.dscp,
+			in.bMac,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("traffic routing for %s: %w", target.Server, err)
+		}
+		target.Verdict = explainVerdict(outbound)
+		target.Outbound = c.outboundName(outbound)
+		target.Mark = mark
+		target.Must = must
+		if effective, to, ok := c.effectiveOutbound(outbound); ok {
+			target.EffectiveOutbound = effective
+			target.Verdict = explainVerdict(to)
+		}
+		if steps := explainSteps(steps, ruleTexts, fallbackText, c); len(steps) > 0 {
+			last := steps[len(steps)-1]
+			target.Rule = &controlapi.ExplainRuleRef{Index: last.Rule, Text: last.Expression, Fallback: last.Fallback}
+		}
+		transport.Members = append(transport.Members, target)
+	}
+	return transport, nil
+}
+
+func serverDisplay(server dns.UpstreamServer) string {
+	if server.Addr.IsValid() {
+		return server.Addr.String()
+	}
+	if server.Member != "" {
+		return server.Member
+	}
+	return server.Name
 }

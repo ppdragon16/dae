@@ -85,6 +85,9 @@ type DnsExplain struct {
 	// Upstream is the resolved name of the winner: an upstream tag, a static
 	// entry name, or one of the verdict words above.
 	Upstream string
+	// UpstreamID is the winner's index, so a caller can chain another stage
+	// (the response routing needs the upstream that answered).
+	UpstreamID uint8
 	// FromUpstream names the upstream whose answer was being evaluated; only
 	// set for response routing.
 	FromUpstream string
@@ -195,6 +198,7 @@ func (s *Dns) ExplainRequest(qname string, qtype uint16, srcMac [6]byte, srcIp n
 		Kind:       "dns-request",
 		Verdict:    "upstream",
 		Upstream:   snap.name(true, uint8(index)),
+		UpstreamID: uint8(index),
 		Generation: snap.generation,
 	}
 	switch index {
@@ -226,6 +230,7 @@ func (s *Dns) ExplainResponse(
 		Kind:         "dns-response",
 		Verdict:      "reroute",
 		Upstream:     snap.name(false, uint8(index)),
+		UpstreamID:   uint8(index),
 		FromUpstream: snap.name(true, uint8(from)),
 		Generation:   snap.generation,
 	}
@@ -348,4 +353,167 @@ func dnsRcodeName(rcode uint16) string {
 		return strings.ToLower(name)
 	}
 	return fmt.Sprintf("%d", rcode)
+}
+
+// UpstreamServer is one concrete server an upstream sends queries to, as the
+// explain endpoint reports it. A race group has one entry per member.
+type UpstreamServer struct {
+	// Name is the config tag the query is routed to: the group tag for a race
+	// member, the upstream tag otherwise.
+	Name string
+	// Member is the race member's config tag; empty for a plain upstream.
+	Member string
+	// Hostname is the upstream's configured host, which is what the traffic
+	// routing sees as the domain when dialing it.
+	Hostname string
+	// Addr is the dialed server, zero while the upstream has not been resolved
+	// yet (a hostname upstream resolves on first use).
+	Addr netip.AddrPort
+	// ViaOutbound is the outbound index of a via() binding, or 0xFF when the
+	// traffic routing decides how this server is reached.
+	ViaOutbound uint8
+	// Label is the upstream's own label ("udp://1.1.1.1:53"), the same string a
+	// log line prints, so a caller can match them.
+	Label string
+}
+
+const viaUnbound uint8 = 0xFF
+
+// ExplainUpstreamServers lists the servers the given upstream would be dialed
+// as. It never triggers a resolution: an upstream the daemon has not dialed yet
+// is reported without an address, because asking a question must not send a DNS
+// query.
+func (s *Dns) ExplainUpstreamServers(index uint8) []UpstreamServer {
+	if int(index) >= len(s.upstream) {
+		return nil
+	}
+	snap := s.explainSnapshot()
+	groupTag := upstreamTagAt(snap, index)
+	s.raceMu.RLock()
+	g := s.raceGroups[index]
+	var members []*Upstream
+	if g != nil {
+		members = g.Members
+	}
+	s.raceMu.RUnlock()
+	if g != nil {
+		if members == nil {
+			// Not dialed yet: report the member tags without addresses.
+			servers := make([]UpstreamServer, 0, len(g.Indices))
+			for _, subIdx := range g.Indices {
+				servers = append(servers, UpstreamServer{
+					Name:        groupTag,
+					Member:      upstreamTagAt(snap, subIdx),
+					ViaOutbound: viaUnbound,
+				})
+			}
+			return servers
+		}
+		servers := make([]UpstreamServer, 0, len(members))
+		for _, member := range members {
+			server := serverOf(member)
+			server.Name = groupTag
+			server.Member = s.upstreamTag(member, snap)
+			servers = append(servers, server)
+		}
+		return servers
+	}
+	resolver := s.upstream[index]
+	server := UpstreamServer{
+		Name:        groupTag,
+		Hostname:    resolver.Raw.Hostname(),
+		Label:       resolver.Raw.String(),
+		ViaOutbound: viaUnbound,
+	}
+	if up := resolver.peekUpstream(); up != nil {
+		server = serverOf(up)
+		server.Name = groupTag
+	}
+	return []UpstreamServer{server}
+}
+
+func upstreamTagAt(snap *explainSnapshot, index uint8) string {
+	if snap != nil && int(index) < len(snap.names) {
+		return snap.names[index]
+	}
+	return fmt.Sprintf("#%d", index)
+}
+
+func serverOf(up *Upstream) UpstreamServer {
+	server := UpstreamServer{
+		Name:        up.Hostname,
+		Hostname:    up.Hostname,
+		Label:       up.Label,
+		ViaOutbound: viaUnbound,
+	}
+	if uint8(up.Outbound) != viaUnbound {
+		server.ViaOutbound = uint8(up.Outbound)
+	}
+	switch {
+	case up.Ip4.IsValid():
+		server.Addr = netip.AddrPortFrom(up.Ip4, up.Port)
+	case up.Ip6.IsValid():
+		server.Addr = netip.AddrPortFrom(up.Ip6, up.Port)
+	}
+	return server
+}
+
+// upstreamTag resolves a resolver's config tag through the published snapshot.
+func (s *Dns) upstreamTag(up *Upstream, snap *explainSnapshot) string {
+	if snap == nil || up == nil {
+		return ""
+	}
+	s.upstream2IndexMu.Lock()
+	idx, ok := s.upstream2Index[up]
+	s.upstream2IndexMu.Unlock()
+	if !ok || idx < 0 || idx >= len(snap.names) {
+		return ""
+	}
+	return snap.names[idx]
+}
+
+// ExplainUpstreamsByServer finds the upstream (or race group) a dialed server
+// belongs to. Groups are reported before plain upstreams, so a caller can tell
+// "sent to 1.1.1.1" from "sent to cf_dns, a member of race_dns".
+func (s *Dns) ExplainUpstreamsByServer(addrPort netip.AddrPort) []UpstreamServer {
+	var out []UpstreamServer
+	s.raceMu.RLock()
+	groups := make([]uint8, 0, len(s.raceGroups))
+	for idx := range s.raceGroups {
+		groups = append(groups, idx)
+	}
+	s.raceMu.RUnlock()
+	for _, idx := range groups {
+		for _, server := range s.ExplainUpstreamServers(idx) {
+			if server.Addr == addrPort {
+				out = append(out, server)
+			}
+		}
+	}
+	snap := s.explainSnapshot()
+	for i, resolver := range s.upstream {
+		up := resolver.peekUpstream()
+		if up == nil || up.RaceGroup != nil {
+			continue
+		}
+		server := serverOf(up)
+		if server.Addr != addrPort {
+			continue
+		}
+		covered := false
+		for _, prev := range out {
+			if prev.Member != "" && prev.Member == s.upstreamTag(up, snap) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		if snap != nil && i < len(snap.names) {
+			server.Name = snap.names[i]
+		}
+		out = append(out, server)
+	}
+	return out
 }

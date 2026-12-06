@@ -392,6 +392,7 @@
 
       // 数据和分页状态
       let allData = [];
+    let rawLogLines = [];   // 原始行, 供解释时按客户端端口找升级行里的应答
       let filteredData = [];
       let currentPage = 1;
       let pageSize = parseInt(pageSizeSelect.value);
@@ -588,6 +589,7 @@
           const lines = textData.split('\n')
             .map(line => line.trim())
             .filter(line => line.length > 0);
+          rawLogLines = lines;
 
           if (lines.length === 0) {
             throw new Error(t('log.dataEmpty'));
@@ -640,6 +642,11 @@
       function stripTypePrefix(s) {
         return String(s || '').replace(/^\[[A-Z0-9]+\]\s*/, '').trim();
       }
+      // DNS 行的目标是 "1.1.1.1:53 (192.168.16.254:53)": 括号里是本地监听地址,
+      // 只取前面那一段。
+      function dnsServerOf(row) {
+        return stripTypePrefix(row[2]).split(/\s+/)[0];
+      }
       function isIpAddr(host) {
         return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.indexOf(':') >= 0;
       }
@@ -662,7 +669,19 @@
           if (!name) return { error: '', dialer: dialer };
           const dns = { qname: name };
           if (extra.qtype) dns.qtype = extra.qtype;
-          return { request: { kind: 'dns-request', context: ctx, dns: dns }, dialer: dialer };
+          // 日志里看到了查询实际发到哪台服务器: 据此可以发现 dns.response 把
+          // 查询改道到了别的 upstream (请求阶段只看 dns.routing.request 会以为
+          // 走的是第一个 upstream)。
+          const server = splitHostPort(dnsServerOf(row));
+          if (server.host && isIpAddr(server.host)) {
+            dns.observed_server = server.host + (server.port ? ':' + server.port : ':53');
+          }
+          const answer = findUpgradeAnswer(row, name);
+          if (answer) {
+            if (answer.ips.length) dns.answers = answer.ips;
+            if (answer.rcode) dns.rcode = answer.rcode;
+          }
+          return { request: { kind: 'dns-lookup', context: ctx, dns: dns }, dialer: dialer };
         }
 
         const proto = String(extra.network || '').replace(/[46]$/, '') || 'tcp';
@@ -680,6 +699,26 @@
         return { request: { context: ctx, flow: flow }, dialer: dialer };
       }
 
+      // 同一客户端端口的升级行带着被丢弃的应答: `(upgrade from ...)`
+      // 加上 ips="..." / rcode=...。用它可以真正跑一遍 dns.response。
+      function findUpgradeAnswer(row, qname) {
+        const port = splitHostPort(stripTypePrefix(row[1])).port;
+        if (!port) return null;
+        for (const line of rawLogLines) {
+          if (line.indexOf('(upgrade from') < 0) continue;
+          const msg = (line.match(/msg="([^"]+)"/) || [])[1] || '';
+          const m = msg.match(/\[DNS\] \[?([^\]]*)\]?:(\d+) <->/);
+          if (!m || m[2] !== port) continue;
+          const qn = (line.match(/qname=([^ ]+?)\.? /) || [])[1] || '';
+          if (qn !== qname) continue;
+          const ipsRaw = (line.match(/\bips="([^"]*)"/) || [])[1] || '';
+          const ips = ipsRaw.split(',').map(x => x.trim()).filter(Boolean);
+          const rcode = (line.match(/\brcode=([A-Z0-9]+)/) || [])[1] || '';
+          return { ips: ips, rcode: rcode };
+        }
+        return null;
+      }
+
       // 副标题: 协议 + 目标 + 来源 (与连接面板同一句式)
       function explainSubtitleFromRow(row) {
         const src = splitHostPort(stripTypePrefix(row[1]));
@@ -688,7 +727,9 @@
         const who = clientLabel(stripTypePrefix(row[1]), row[5]) || src.host;
         if (rowIsDns(row)) {
           const qtype = extra.qtype ? 'type ' + extra.qtype : 'DNS';
-          return t('explain.subtitle', { net: 'DNS', dst: (row[3] || '') + ' (' + qtype + ')', src: who });
+          const server = splitHostPort(dnsServerOf(row)).host;
+          const dst = (row[3] || '') + ' (' + qtype + ')' + (server ? ' → ' + server : '');
+          return t('explain.subtitle', { net: 'DNS', dst: dst, src: who });
         }
         const proto = String(extra.network || '').replace(/[46]$/, '') || 'tcp';
         const name = extra.sniffed ? extra.sniffed + ' · ' + (dst.host || '') : (dst.host || '');
