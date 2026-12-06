@@ -468,11 +468,30 @@
     // ---- 顶部连接数趋势: 一条 all (全部连接) + 每个 outbound|subtag 一条 ----
     // 默认只显示 all; 点图例可以单独看某几个分组。
     const ALL_KEY = '__all__';
+    const HIDDEN_KEY = 'dae.connHidden';   // 记住图例里关掉了哪些 (跨刷新)
     const hiddenGroup = new Set();
+
+    // 图例选择记在 localStorage: 刷新/换页回来还是同样的几条线
+    function loadHiddenGroups() {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      try {
+        const list = JSON.parse(localStorage.getItem(HIDDEN_KEY) || 'null');
+        if (!Array.isArray(list)) return;
+        list.filter(n => typeof n === 'string' && n).forEach(n => hiddenGroup.add(n));
+        // 有记忆就不再套用"首次默认只显示 all" (否则用户的选择会被覆盖)
+        trendDefaulted = true;
+      } catch (_) {}
+    }
+
+    function saveHiddenGroups() {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      try { localStorage.setItem(HIDDEN_KEY, JSON.stringify([...hiddenGroup])); } catch (_) {}
+    }
     let trendBlocks = null;
     let trendBusy = false;
     let trendStarted = false;
     let trendDefaulted = false;
+    loadHiddenGroups();   // 在 let 声明之后调用 (函数里会写 trendDefaulted)
 
     function renderTrend() {
       const svg = document.getElementById('trend-chart');
@@ -537,6 +556,7 @@
         fmt: v => String(Math.round(v)),
         onToggle: (name) => {
           if (hiddenGroup.has(name)) hiddenGroup.delete(name); else hiddenGroup.add(name);
+          saveHiddenGroups();
           renderTrend();
         },
       });

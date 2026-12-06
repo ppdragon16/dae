@@ -102,14 +102,15 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; } };`);
-const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
+const pageArgs = [win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
   apiJSON, apiText, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
   () => { clientsLoaded++; return Promise.resolve({}); },
   (el, cell, mac) => { popups.push([cell, mac]); },
   (el, cell, ip) => { lookups.push([cell, ip]); },
   (txt) => (/^\[?[0-9a-f:.]+\]?:?\d*$/.test(String(txt)) && String(txt).indexOf(':') > 0 ? String(txt).replace(/^\[/, '').split(']')[0].split(':')[0] : ''),
   apiMod.onPageVisible,
-  () => 0, () => {}, console, () => {}, () => {}, localStorage);
+  () => 0, () => {}, console, () => {}, () => {}, localStorage];
+const mod = fn(...pageArgs);
 
 // 真正触发一次页面启动 (注册 visibilitychange / 起定时器), 再继续手工驱动
 if (doc._ev && doc._ev.DOMContentLoaded) doc._ev.DOMContentLoaded();
@@ -172,6 +173,7 @@ setTimeout(async () => {
   eq('打开一个分组后两条线', paths(), 4);
   eq('all 可见时右上角仍是总数', byId['trend-now'].textContent, '25');
   eq('隐藏集合只剩 mix|evo', mod.hidden().sort(), ['mix|evo']);
+  eq('选择写入 localStorage', JSON.parse(store['dae.connHidden']).sort(), mod.hidden().sort());
 
   // 关掉 all: 只剩 us|ddo, 右上角 = 该组末值
   byId['trend-legend'].children[0]._click();
@@ -295,6 +297,16 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   await doc._ev.visibilitychange();
   await new Promise(r => setTimeout(r, 10));
   eq('回到页面立刻刷新', connCalls.length > before, true);
+}
+
+// 图例选择持久化: 关掉的项记下来, 重新打开页面仍然关着
+{
+  store['dae.connHidden'] = JSON.stringify(['mix|evo']);
+  const mod2 = fn(...pageArgs);     // 重新执行页面脚本 = 刷新
+  mod2.render();
+  eq('加载时恢复上次关掉的分组', mod2.hidden().sort(), ['mix|evo']);
+  eq('有记忆时不套用默认(只显示 all)', mod2.hidden().indexOf('us|ddo'), -1);
+  delete store['dae.connHidden'];
 }
 
 // 名字表必须在拉连接之前加载 (否则 clientLabel 永远为空, src 只显示地址)
