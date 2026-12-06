@@ -405,14 +405,16 @@
       prevPageButton.addEventListener('click', () => { goToPrevPage(); syncFollow(); });
       nextPageButton.addEventListener('click', () => { goToNextPage(); syncFollow(); });
 
-      // 取数据: 服务端按 "<->" 过滤, 只回传匹配行; X-Total-Matched 是匹配总数。
+      // 取数据: 服务端按 "->" 过滤, 只回传带箭头的连接行; X-Total-Matched 是匹配总数。
+      // 用 "->" 而不是 "<->": 降级连接是 "src <-(fallback)-> dst", 里面没有连续的
+      // "<->", 按 "<->" 过滤会让所有降级流量在服务端就被筛掉。
       // per_page 的服务端上限是 500, 而日志里常有几千条匹配, 所以从最后一页
       // 往前翻, 累计到 MAX_ROWS 条为止 (每页都只是一次顺序扫描, 1MB 的日志很快)。
       const PER_PAGE = 500;
       const MAX_ROWS = 5000;
 
       async function fetchPage(page) {
-        const url = '/api/log/events?q=' + encodeURIComponent('<->') +
+        const url = '/api/log/events?q=' + encodeURIComponent('->') +
           '&per_page=' + PER_PAGE + '&page=' + page;
         const resp = await api(url);
         if (!resp.ok) {
@@ -495,7 +497,7 @@
         // 跟随"匹配行"的流: 服务端用同一个 LogFilter 过滤, 首屏和增量口径一致。
         // 以前跟的是原始尾部, 诊断行 ([NOT ALIVE --> ALIVE]、Group re-selects
         // dialer…) 会被当成连接混进来, 刷新又消失。
-        followStream = apiStream('/api/log/events?q=' + encodeURIComponent('<->') + '&stream=1', {
+        followStream = apiStream('/api/log/events?q=' + encodeURIComponent('->') + '&stream=1', {
           onMessage: (msg) => {
             if (msg.type === 'append') { appendRows(msg.lines); return; }
             if (msg.type === 'reset') {       // 日志轮转: 整份重读
@@ -561,9 +563,13 @@
         const msg = (line.match(/msg="([^"]+)"/) || [])[1] || '';
         let dialer = (line.match(/dialer="([^"]+)"/) || [])[1];
         if (dialer === undefined) dialer = (line.match(/dialer=([^ ]+)/) || [])[1];
+        // 更早的 daemon 在兜底行上只给 fallbackDialer, 没有 dialer。
+        if (dialer === undefined) dialer = (line.match(/fallbackDialer="([^"]+)"/) || [])[1];
+        if (dialer === undefined) dialer = (line.match(/fallbackDialer=([^ ]+)/) || [])[1];
         if (dialer === undefined) return null;
 
-        const arrow = msg.match(/(.*) <-> (.*)/);
+        // 兜底行的箭头是 <-(fallback)->; 两种都按同一条连接解析。
+        const arrow = msg.match(/(.*?) (?:<->|<-\(fallback\)->) (.*)/);
         let src, dst, qnameOrNetwork;
         if (arrow) {
           src = arrow[1].trim();
@@ -587,6 +593,9 @@
           sniffed: (line.match(/\bsniffed=([^ ]+)/) || [])[1] || '',
           qtype: (line.match(/\bqtype=(\d+)/) || [])[1] || '',
           network: (line.match(/\bnetwork=([^ ]+)/) || [])[1] || '',
+          // 兜底连接: 路由选中的组 (实际服务的是 dialer 列那个)
+          fallbackOf: (line.match(/\boriginalOutbound="([^"]+)"/) || [])[1] ||
+            (line.match(/\boriginalOutbound=([^ ]+)/) || [])[1] || '',
         };
         return row;
       }
@@ -772,7 +781,9 @@
           return t('explain.subtitle', { net: 'DNS', dst: dst, src: who });
         }
         const proto = String(extra.network || '').replace(/[46]$/, '') || 'tcp';
-        const name = extra.sniffed ? extra.sniffed + ' · ' + (dst.host || '') : (dst.host || '');
+        let name = extra.sniffed ? extra.sniffed + ' · ' + (dst.host || '') : (dst.host || '');
+        // 兜底连接: 说明这是哪个组退下来的 (实际服务的是 dialer 列)
+        if (extra.fallbackOf) name += ' · ' + t('explain.fallbackOf', { outbound: extra.fallbackOf });
         return t('explain.subtitle', { net: proto, dst: name, src: who });
       }
 

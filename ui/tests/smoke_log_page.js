@@ -260,13 +260,16 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     const DNS_LINE = 'time="Dec 02 13:02:28" level=info msg="[DNS] 192.168.16.180:5353 <-> 1.1.1.1:53 (192.168.16.254:53)" network=udp4 mac="c0:1c:6a:79:06:11" outbound=us policy=p dialer=d qname=addons-pa.clients6.google.com. qtype=28';
     // 静态应答行: 下一跳是 static://<entry>, 不是服务器地址
     const DNS_STATIC_LINE = 'time="Dec 02 13:02:31" level=info msg="[DNS] 192.168.16.180:5353 <-> static://nas (192.168.16.254:53)" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=direct policy=p dialer=direct qname=x.nas.lan. qtype=1';
+    // 兜底行: 箭头是 <-(fallback)->, 老 daemon 只给 fallbackDialer
+    const TCP_FALLBACK = 'time="Dec 02 13:02:32" level=info msg="[TCP4] 192.168.16.180:5566 <-(fallback)-> example.com:443" network=tcp4 sniffed=example.com ip="1.2.3.4:443" mac="c0:1c:6a:79:06:11" outbound=fbmix policy=p dialer=fbmix_dialer originalOutbound=us originalPolicy=p fallbackDialer=fbmix_dialer';
+    const TCP_FALLBACK_OLD = 'time="Dec 02 13:02:33" level=info msg="[TCP6] [2001:db8::1]:5567 <-(fallback)-> legacy.example.com:443" network=tcp6 ip="[2001:db8::2]:443" mac="c0:1c:6a:79:06:12" originalOutbound=us originalPolicy=p fallbackDialer=legacy_fb';
     // DoT 行: 前缀是 [DNS(TCP)], 不能把它当成地址的一部分
     const DNS_TCP_LINE = 'time="Dec 02 13:02:30" level=info msg="[DNS(TCP)] 192.168.16.14:58129 <-> 223.5.5.5:53 (192.168.16.254:53)" network=tcp4 mac="e0:d4:64:c4:1d:64" outbound=direct policy=p dialer=d qname=dsh6.ppdn.us. qtype=65';
     // 同一客户端端口的升级行: 带着被丢弃的应答
     const DNS_UPGRADE = 'time="Dec 02 13:02:28" level=info msg="[DNS] 192.168.16.180:5353 <-> race://race_dns:0 (upgrade from udp://223.5.5.5:53)" qname=addons-pa.clients6.google.com. qtype=28 depth=1 rcode=NOERROR ips="142.250.1.1,142.250.1.2" ttl=60';
     const TCP_NO_IP = 'time="Dec 02 13:02:29" level=info msg="[TCP4] 192.168.16.180:31044 <-> no-ip.example:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d';
 
-    const page = bootPage({ lines: [TCP_DOMAIN, TCP_DIRECT, DNS_LINE, TCP_NO_IP, DNS_UPGRADE, DNS_TCP_LINE] });
+    const page = bootPage({ lines: [TCP_DOMAIN, TCP_DIRECT, DNS_LINE, TCP_NO_IP, DNS_UPGRADE, DNS_TCP_LINE, TCP_FALLBACK, TCP_FALLBACK_OLD] });
     page.fire();
     await flush();
     const dbg = page.win.__dbg;
@@ -304,6 +307,15 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     const staticBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(DNS_STATIC_LINE));
     eq('静态应答行: 不把 static:// 当服务器', 'observed_server' in (staticBuilt.request || {}).dns, false);
     eq('静态应答行: qname 正常', staticBuilt.request && staticBuilt.request.dns.qname, 'x.nas.lan');
+
+    const fbRow = dbg.parseLogLine(TCP_FALLBACK);
+    eq('兜底行: 解析出 src/dst', !!fbRow && fbRow[1].endsWith('192.168.16.180:5566') && fbRow[2], 'example.com:443');
+    eq('兜底行: dialer 列取实际服务的 dialer', fbRow && fbRow[4], 'fbmix_dialer');
+    eq('兜底行: 记录原组', fbRow && fbRow.extra.fallbackOf, 'us');
+    const fbOld = dbg.parseLogLine(TCP_FALLBACK_OLD);
+    eq('老格式兜底行: 用 fallbackDialer 作 dialer', fbOld && fbOld[4], 'legacy_fb');
+    eq('老格式兜底行: 原组', fbOld && fbOld.extra.fallbackOf, 'us');
+    eq('兜底行副标题提到原组', dbg.explainSubtitleFromRow(fbRow).indexOf('兜底自 us') >= 0, true);
 
     const noIpBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(TCP_NO_IP));
     eq('缺目标 IP 的行: 不构造请求', !!noIpBuilt.request, false);
