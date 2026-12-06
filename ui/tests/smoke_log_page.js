@@ -181,6 +181,26 @@ const flush = () => new Promise(r => setTimeout(r, 30));
 
   eq('没有错误提示', byId['error-section'].classList.contains('hidden'), true);
 
+  // ---- 长域名: dst / qname 列中间省略, 尾巴保留最后两段, 全文进 title ----
+  {
+    const longDst = 'b2607f8b048001000006895d8ac110feba61f000000f4d0ffff3300.proxy.googlers.com:443';
+    const longQn = 'e.0.0.0.7.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.b.2.2.7.8.8.0.4.2.ip6.arpa';
+    const page4 = bootPage({ lines: [
+      'time="Dec 02 13:02:40" level=info msg="[TCP4] 192.168.16.180:1 <-> ' + longDst +
+        '" network=tcp4 qname="' + longQn + '" mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
+    ] });
+    page4.fire();
+    await flush();
+    const tds = page4.byId['table-body'].children[0].children;
+    eq('dst 中间省略', tds[2].textContent.indexOf('…') > 0, true);
+    eq('dst 保留注册域+端口', /googlers\.com:443$/.test(tds[2].textContent), true);
+    eq('dst 全文进 title', tds[2].title, longDst);
+    eq('dst 不撑宽', tds[2].textContent.length <= 40, true);
+    eq('qname 中间省略', tds[3].textContent.indexOf('…') > 0, true);
+    eq('qname 保留 ip6.arpa', /ip6\.arpa$/.test(tds[3].textContent), true);
+    eq('qname 全文进 title', tds[3].title, longQn);
+  }
+
   // ---- 搜索词 + 跟随: 打字不该让 follow 停掉; 追加的行按同一谓词过滤 ----
   {
     const dbg = page.win.__dbg;

@@ -547,6 +547,13 @@
         }
       }
 
+      // qname 在日志里可能带引号 (`qname="_dns.resolver.arpa."`), 末尾的点也要去掉:
+      // 面板里显示的是域名本身, 不是日志语法。
+      function cleanQname(m) {
+        const v = m && m[1] ? m[1] : '';
+        return v.replace(/^"|"$/g, '').replace(/\.$/, '');
+      }
+
       // 把一条原始日志行拆成 5 列: time, src, dst, qname/network, dialer。
       // 与旧 uwsgi show_logs 相同的语义: 没有 dialer 的行丢弃。
       function parseLogLine(line) {
@@ -561,12 +568,12 @@
         if (arrow) {
           src = arrow[1].trim();
           dst = arrow[2].trim();
-          const qn = line.match(/qname=([^ ]+?)\.? /);
-          qnameOrNetwork = qn ? qn[1] : ((line.match(/network=([^ ]+)/) || [])[1] || '');
+          qnameOrNetwork = cleanQname(line.match(/qname=([^ ]+?)\.? /)) ||
+            ((line.match(/network=([^ ]+)/) || [])[1] || '');
         } else {
           src = msg;
           dst = '';
-          qnameOrNetwork = (line.match(/qname=([^ ]+?)\.? /) || [])[1] || '';
+          qnameOrNetwork = cleanQname(line.match(/qname=([^ ]+?)\.? /));
         }
         // mac="..." 是这条连接真实的来源网卡, 比邻居表可靠 (IPv6 邻居表项
         // 会过期); 它不作为一列显示, 只用来给 src 找名字, 也可被搜索命中。
@@ -606,6 +613,33 @@
       }
 
       const HEADERS = ['time', 'src', 'dst', 'qname/network', 'dialer'];
+
+      // 这些列的内容可能是超长域名 (ip6.arpa 反查、googlers 反代前缀), 直接把列
+      // 撑宽会让整张表横向滚动。超过这个长度就中间省略。
+      const TRUNC_LEN = 40;
+
+      // 中间省略, 省略号落在"倒数第二个点"之前, 尾巴保留最后两段 (注册域 + TLD,
+      // 端口算在最后一段里):
+      //   ...1.b.2.2.7.8.8.0.4.2.ip6.arpa   -> e.0.0.0.7…ip6.arpa
+      //   ...proxy.googlers.com:443         -> b2607f8b04…googlers.com:443
+      // 头最多 10 个字符: 够认出是哪台/哪个前缀, 又不至于把列撑宽。
+      const HEAD_MAX = 10;
+      function midEllipsis(text, maxLen) {
+        if (!text || text.length <= maxLen) return text;
+        let tail = '';
+        const dots = [];
+        for (let i = 0; i < text.length; i++) if (text[i] === '.') dots.push(i);
+        if (dots.length >= 2) tail = text.slice(dots[dots.length - 2] + 1);
+        // 没有点, 或者光"最后两段"就装不下: 退回普通中间省略
+        if (!tail || tail.length > maxLen - 5) {
+          const keep = Math.max(3, Math.floor((maxLen - 1) / 2));
+          return text.slice(0, keep) + '…' + text.slice(-keep);
+        }
+        const want = Math.min(HEAD_MAX, maxLen - tail.length - 1);
+        // 头部末尾的点去掉, 免得出现 "e.0.0.0.7.…ip6.arpa"
+        const head = text.slice(0, Math.max(3, want)).replace(/\.+$/, '');
+        return head + '…' + tail;
+      }
 
       function updateTable() {
         if (filteredData.length === 0) {
@@ -792,6 +826,12 @@
               // 连"这是哪个 IP/端口的 IPv6"都看不到 (手机没有 hover)。
               td.dataset.clientKey = describeClient(cell, row[5]).addr || '';
               attachSrcCell(td, cell, row[5]);
+            } else if (cellIndex === 2 || cellIndex === 3) {
+              // dst / qname/network: 长域名中间省略, 完整值留在 title (手机上
+              // dst 还能点开 popup 看全文)
+              const shown = midEllipsis(cell, TRUNC_LEN);
+              td.textContent = shown;
+              if (shown !== cell) td.title = cell;
             } else {
               td.textContent = cell;
             }
