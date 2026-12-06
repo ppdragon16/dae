@@ -78,7 +78,30 @@ for (const id of ['main', 'trend-chart', 'trend-legend', 'trend-now', 'trend-ran
 const src = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const connCalls = [];
-const apiJSON = async url => {
+const explainCalls = [];
+const EXPLAIN_FIXTURE = {
+  schema: 1, generation: 7,
+  context: [
+    { name: 'destination.ip', value: '1.1.1.1', source: 'request' },
+    { name: 'domain', source: 'unknown' },
+  ],
+  decision: {
+    verdict: 'userspace', outbound: 'mix', effective_outbound: 'us', mark: 0, must: false,
+    rule: { index: 3, text: "mac(84:2f:57:96:08:94) -> mix" },
+  },
+  steps: [
+    { rule: 0, expression: 'ip(10.0.0.0/8) -> direct', outbound: 'direct', matched: false,
+      conditions: [{ expression: 'ip_set(#1)', evaluated: true, hit: false }] },
+    { rule: 3, expression: "mac(84:2f:57:96:08:94) -> mix", outbound: 'mix', matched: true,
+      conditions: [{ expression: 'mac_set(#2)', evaluated: true, hit: true }] },
+  ],
+  notes: ['a runtime redirect (outbound mix -> us) applies on top of the matched rule'],
+};
+const apiJSON = async (url, opts) => {
+  if (String(url) === '/api/explain') {
+    explainCalls.push(JSON.parse(opts.body));
+    return EXPLAIN_FIXTURE;
+  }
   if (String(url).includes('/api/connections') && !String(url).includes('DELETE')) {
     connCalls.push(String(url));
     return { connections: [] };
@@ -101,7 +124,9 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
-    setConns: v => { allConnections = v; } };`);
+    setConns: v => { allConnections = v; },
+    explainRequestFrom, openExplain, closeExplain,
+    explainState: () => ({ json: explainJSON, el: explainEl }) };`);
 const pageArgs = [win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
   apiJSON, apiText, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
   () => { clientsLoaded++; return Promise.resolve({}); },
@@ -314,6 +339,77 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   const before = clientsLoaded;
   await mod.load();
   eq('load() 会加载名字表', clientsLoaded > before, true);
+}
+
+// ---- 路由解释: 点"出口" = 把这一行交给 /api/explain, 弹窗展示快照 ----
+{
+  // 请求只带已知字段; 不知道的留空 (不编默认值)
+  const v4 = mod.explainRequestFrom({ network: 'tcp', mac: 'aa:bb:cc:dd:ee:ff',
+    src: '192.168.16.14:51553', dst: '1.1.1.1:443', domain: 'a.example' });
+  eq('解释请求: v4', v4, {
+    context: { source_ip: '192.168.16.14', source_port: 51553, mac: 'aa:bb:cc:dd:ee:ff' },
+    flow: { protocol: 'tcp', destination: { ip: '1.1.1.1', port: 443 }, domain: 'a.example' },
+  });
+
+  const v6 = mod.explainRequestFrom({ network: 'udp', src: '[2408:8207::1]:59647',
+    dst: '[2607:f8b0::81]:443', domain: '', mac: '' });
+  eq('解释请求: v6 去方括号, 无域名/MAC 时省略字段', v6, {
+    context: { source_ip: '2408:8207::1', source_port: 59647 },
+    flow: { protocol: 'udp', destination: { ip: '2607:f8b0::81', port: 443 } },
+  });
+
+  // 点出口单元格 → 打开弹窗; 行数据来自连接表那一行
+  mod.setConns([
+    { id: 31, network: 'tcp', src: '192.168.16.14:51553', dst: '1.1.1.1:443', domain: 'a.example',
+      outbound: 'mix', dialer: 'evo', up: 1, down: 2, start_unix_ms: Date.now() - 1000, mac: 'aa:bb:cc:dd:ee:ff' },
+  ]);
+  mod.render();
+  const outCell = mod.els().tbody.children[0].children[3];
+  eq('出口单元格标记为可解释', outCell.classList.contains('explainable'), true);
+  eq('出口单元格带提示', outCell.title, win.I18N.t('conn.explain.hint'));
+
+  explainCalls.length = 0;
+  outCell._click({ stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 10));
+  eq('点击后调用了一次 /api/explain', explainCalls.length, 1);
+  eq('请求来自这一行', explainCalls[0], {
+    context: { source_ip: '192.168.16.14', source_port: 51553, mac: 'aa:bb:cc:dd:ee:ff' },
+    flow: { protocol: 'tcp', destination: { ip: '1.1.1.1', port: 443 }, domain: 'a.example' },
+  });
+
+  const st = mod.explainState();
+  eq('弹窗可见', st.el.over.hidden, false);
+  eq('记下了这次响应', st.json && st.json.generation, 7);
+
+  // 弹窗内容: 决策徽章 / 命中规则 / 步骤数 / 说明
+  const texts = [];
+  const walkNode = (n) => {
+    if (!n || typeof n !== 'object') return;
+    if (typeof n.textContent === 'string' && n.textContent) texts.push(n.textContent);
+    (n.children || []).forEach(walkNode);
+  };
+  walkNode(st.el.body);
+  const has = (x) => texts.some(s2 => s2.includes(x));
+  eq('徽章 = 用户态转发', has(win.I18N.t('conn.explain.verdict.userspace')), true);
+  eq('显示生效出口', has('us'), true);
+  eq('命中规则带参数', has('mac(84:2f:57:96:08:94) -> mix'), true);
+  eq('未命中规则也在', has('ip(10.0.0.0/8) -> direct'), true);
+  eq('条件行', has('mac_set(#2)'), true);
+  eq('输入来源表', has(win.I18N.t('conn.explain.source.request')), true);
+  eq('未知输入显示未知', has(win.I18N.t('conn.explain.source.unknown')), true);
+  eq('说明', has('runtime redirect'), true);
+  let badgeClass = '';
+  const findBadge = (n) => {
+    if (!n || typeof n !== 'object') return;
+    if (typeof n.className === 'string' && n.className.indexOf('ex-badge') === 0) badgeClass = n.className;
+    (n.children || []).forEach(findBadge);
+  };
+  findBadge(st.el.body);
+  eq('徽章 class 跟着 verdict', badgeClass, 'ex-badge userspace');
+
+  mod.closeExplain();
+  eq('关闭后隐藏', st.el.over.hidden, true);
+  eq('关闭后恢复页面滚动', doc.body.style.overflow, '');
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
