@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sort"
 	"sync"
 
 	"github.com/daeuniverse/dae/common"
@@ -139,6 +140,28 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 			return nil, err
 		}
 	}
+	// Register every declared upstream exactly once, before the rules are
+	// compiled. Doing it from the rules instead (as this used to) had two
+	// consequences: an upstream that is only named by a fallback or by a
+	// response rule could not be loaded at all ("upstream not found"), and each
+	// additional rule that named the same plain upstream created a second
+	// resolver for it, with its own health/counter identity. Sorted so the
+	// indices do not depend on map iteration order.
+	declared := make([]string, 0, len(predefinedUpstreamNames))
+	for name := range predefinedUpstreamNames {
+		if _, exists := upstreamName2Id[name]; exists {
+			continue // race-group tags are already compiled
+		}
+		declared = append(declared, name)
+	}
+	sort.Strings(declared)
+	for _, name := range declared {
+		index, err := s.addUpstreamResolver(predefinedUpstreamNames[name], 0xFF, opt)
+		if err != nil {
+			return nil, err
+		}
+		upstreamName2Id[name] = index
+	}
 	for _, rule := range dns.Routing.Request.Rules {
 		var urlKey string
 		var rawURL *url.URL
@@ -187,30 +210,18 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 			upstreamName2Id[upstreamName] = shadowIdx
 			continue
 		}
-		if rawURL, ok = predefinedUpstreamNames[urlKey]; !ok {
-			return nil, fmt.Errorf("undefined upstream name in dns routing rules: %s", upstreamName)
+		// A plain or static() reference to a declared upstream is already
+		// registered above; only a via-bound shadow needs its own resolver.
+		if upstreamName == urlKey {
+			if _, exists := upstreamName2Id[upstreamName]; exists {
+				continue
+			}
 		}
-		currentUpstreamIndex := len(s.upstream)
-		if currentUpstreamIndex >= int(consts.OutboundUserDefinedMax) {
-			return nil, fmt.Errorf("too many upstreams")
+		index, err := s.addUpstreamResolver(rawURL, outboundIdx, opt)
+		if err != nil {
+			return nil, err
 		}
-		r := &UpstreamResolver{
-			Raw:     rawURL,
-			Network: opt.UpstreamResolverNetwork,
-			FinishInitCallback: func(i int, outbound uint8) func(raw *url.URL, upstream *Upstream) {
-				return func(raw *url.URL, upstream *Upstream) {
-					upstream.Outbound = consts.OutboundIndex(outbound)
-					opt.UpstreamReadyCallback(upstream)
-					s.upstream2IndexMu.Lock()
-					s.upstream2Index[upstream] = i
-					s.upstream2IndexMu.Unlock()
-				}
-			}(len(s.upstream), outboundIdx),
-			mu:       sync.Mutex{},
-			upstream: nil,
-		}
-		upstreamName2Id[upstreamName] = uint8(len(s.upstream))
-		s.upstream = append(s.upstream, r)
+		upstreamName2Id[upstreamName] = index
 	}
 
 	// Optimize routings.
@@ -640,4 +651,30 @@ func (s *Dns) ResponseSelect(qname string, qtype uint16, ips []netip.Addr, rcode
 		upstream = nil
 	}
 	return upstreamIndex, upstream, nil
+}
+
+// addUpstreamResolver appends one upstream resolver and returns the index the
+// name-to-id map should record. outbound is the via binding (0xFF for none).
+func (s *Dns) addUpstreamResolver(rawURL *url.URL, outbound uint8, opt *NewOption) (uint8, error) {
+	if len(s.upstream) >= int(consts.OutboundUserDefinedMax) {
+		return 0, fmt.Errorf("too many upstreams")
+	}
+	index := uint8(len(s.upstream))
+	r := &UpstreamResolver{
+		Raw:     rawURL,
+		Network: opt.UpstreamResolverNetwork,
+		FinishInitCallback: func(i int, outbound uint8) func(raw *url.URL, upstream *Upstream) {
+			return func(raw *url.URL, upstream *Upstream) {
+				upstream.Outbound = consts.OutboundIndex(outbound)
+				opt.UpstreamReadyCallback(upstream)
+				s.upstream2IndexMu.Lock()
+				s.upstream2Index[upstream] = i
+				s.upstream2IndexMu.Unlock()
+			}
+		}(int(index), outbound),
+		mu:       sync.Mutex{},
+		upstream: nil,
+	}
+	s.upstream = append(s.upstream, r)
+	return index, nil
 }

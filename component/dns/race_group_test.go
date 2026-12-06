@@ -347,9 +347,11 @@ func TestSingleMemberRaceGroupNormalizedToPlainUpstream(t *testing.T) {
 	if len(s.raceGroups) != 0 {
 		t.Fatalf("single-member group is still registered as a race group")
 	}
-	// The member resolver plus the rule's own reference - exactly what a
-	// declared upstream referenced from a rule produces.
-	if len(s.upstream) != 2 {
-		t.Fatalf("got %d resolvers, want the member and the rule's reference", len(s.upstream))
+	// Normalized to one plain upstream, registered once. The rule that names it
+	// must reuse that resolver: registering from the rules used to give every
+	// extra reference its own duplicate resolver (with its own health/counter
+	// identity).
+	if len(s.upstream) != 1 {
+		t.Fatalf("got %d resolvers, want the single normalized upstream", len(s.upstream))
 	}
 }
