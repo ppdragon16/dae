@@ -88,14 +88,17 @@ func LogDial(
 		buf = appendBool(buf, "controlPlaneRoute", true)
 	}
 
+	// A fallback row reports both sides: "outbound" is the group that actually
+	// serves, "originalOutbound" the one routing chose. Consumers that key on
+	// outbound/dialer (the panel) see the row either way; the original fields
+	// stay for readers that want the whole story.
+	buf = appendStr(buf, "outbound", outbound)
+	buf = appendStr(buf, "policy", policy)
+	buf = appendStr(buf, "dialer", dialerName)
 	if fallback {
 		buf = appendStr(buf, "originalOutbound", originalOutbound)
 		buf = appendStr(buf, "originalPolicy", originalPolicy)
 		buf = appendStr(buf, "fallbackDialer", fallbackDialer)
-	} else {
-		buf = appendStr(buf, "outbound", outbound)
-		buf = appendStr(buf, "policy", policy)
-		buf = appendStr(buf, "dialer", dialerName)
 	}
 
 	buf = append(buf, '\n')

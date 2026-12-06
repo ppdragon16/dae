@@ -115,9 +115,9 @@ func TestLogDialFallback(t *testing.T) {
 		false, // controlPlaneRoute
 		false, // fallbackIpVersion
 		"1.2.3.4:443",
-		true,       // fallback
-		"", "", "", // not used when fallback=true
-		"orig-out", "orig-policy", "fb-dialer",
+		true,                               // fallback
+		"fb-out", "fb-policy", "fb-dialer", // the group that actually serves
+		"orig-out", "orig-policy", "fb-dialer", // the group routing chose
 	)
 
 	output := buf.String()
@@ -125,6 +125,11 @@ func TestLogDialFallback(t *testing.T) {
 
 	checks := []string{
 		`<-(fallback)->`,
+		// The serving side is reported too, so consumers that key on
+		// outbound/dialer (the log panel) still see the row.
+		`outbound=fb-out`,
+		`policy=fb-policy`,
+		`dialer=fb-dialer`,
 		`originalOutbound=orig-out`,
 		`originalPolicy=orig-policy`,
 		`fallbackDialer=fb-dialer`,
@@ -134,13 +139,8 @@ func TestLogDialFallback(t *testing.T) {
 			t.Errorf("output missing %q", check)
 		}
 	}
-
-	// Should NOT contain non-fallback-specific fields
-	if strings.Contains(output, ` outbound=`) {
-		t.Error("fallback output should not contain outbound=")
-	}
-	if strings.Contains(output, ` dialer=`) {
-		t.Error("fallback output should not contain dialer=")
+	if strings.Contains(output, ` outbound=orig-out`) {
+		t.Error("fallback output must not report the routed group as the serving outbound")
 	}
 }
 
