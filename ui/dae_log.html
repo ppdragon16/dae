@@ -672,9 +672,10 @@
         const m = String(s || '').trim().match(/^\[?(.*?)\]?:(\d+)$/);
         return m ? { host: m[1], port: m[2] } : { host: String(s || '').trim(), port: '' };
       }
-      // msg="[TCP4] 1.2.3.4:5678 <-> host:443" 的两端带着 [TCP4] 前缀
+      // msg="[TCP4] 1.2.3.4:5678 <-> host:443" 的两端带着类型前缀:
+      // [TCP4] / [UDP6] / [DNS] / [DNS(TCP)] —— 括号里还可能有传输层。
       function stripTypePrefix(s) {
-        return String(s || '').replace(/^\[[A-Z0-9]+\]\s*/, '').trim();
+        return String(s || '').replace(/^\[[^\]]*\]\s*/, '').trim();
       }
       // DNS 行的目标是 "1.1.1.1:53 (192.168.16.254:53)": 括号里是本地监听地址,
       // 只取前面那一段。
@@ -703,6 +704,8 @@
           if (!name) return { error: '', dialer: dialer };
           const dns = { qname: name };
           if (extra.qtype) dns.qtype = extra.qtype;
+          const transport = String(extra.network || '').replace(/[46]$/, '');
+          if (transport) dns.protocol = transport;
           // 日志里看到了查询实际发到哪台服务器: 据此可以发现 dns.response 把
           // 查询改道到了别的 upstream (请求阶段只看 dns.routing.request 会以为
           // 走的是第一个 upstream)。

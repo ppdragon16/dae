@@ -42,6 +42,10 @@ type ExplainDNS struct {
 	// RCode is the response code, 0 (NOERROR) when omitted. A name such as
 	// "NXDOMAIN" is accepted too.
 	RCode json.RawMessage `json:"rcode,omitempty"`
+	// Protocol is the transport the DNS query used, "udp" (default) or "tcp".
+	// It only matters for the transport stage: the traffic routing can match on
+	// the l4 protocol of the packet carrying the query.
+	Protocol string `json:"protocol,omitempty"`
 	// ObservedServer is the DNS server a log line shows the query was actually
 	// sent to ("1.1.1.1:53"). kind dns-lookup uses it to notice that the
 	// response routing re-queried another upstream than the request routing

@@ -453,7 +453,8 @@ type dnsExplainInput struct {
 	answersGiven   bool // the caller supplied dns.answers / dns.rcode
 	from           consts.DnsRequestOutboundIndex
 	rcode          uint16
-	observed       netip.AddrPort // server a log line showed the query went to
+	observed       netip.AddrPort     // server a log line showed the query went to
+	dnsProto       consts.L4ProtoType // transport of the DNS query (udp by default)
 	fields         []controlapi.ExplainField
 }
 
@@ -565,8 +566,17 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, mode int) (*
 	if qname == "" {
 		return nil, fmt.Errorf("dns.qname is required")
 	}
-	in := &dnsExplainInput{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	in := &dnsExplainInput{qname: qname, qtype: uint16(dnsmessage.TypeA), dnsProto: consts.L4ProtoType_UDP}
 	in.fields = make([]controlapi.ExplainField, 0, 16)
+	switch proto := strings.ToLower(strings.TrimSpace(req.DNS.Protocol)); proto {
+	case "", "udp", "udp4", "udp6":
+		in.dnsProto = consts.L4ProtoType_UDP
+	case "tcp", "tcp4", "tcp6":
+		in.dnsProto = consts.L4ProtoType_TCP
+	default:
+		return nil, fmt.Errorf("dns.protocol must be udp or tcp, got %q", req.DNS.Protocol)
+	}
+
 	in.fields = append(in.fields,
 		controlapi.ExplainField{Name: "dns.qname", Value: qname, Source: "request"},
 		controlapi.ExplainField{Name: "dns.qtype", Value: "A", Source: "default"})
@@ -629,6 +639,7 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, mode int) (*
 	} else {
 		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.dscp", Source: "unknown"})
 	}
+	in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.protocol", Value: l4ProtoText(uint8(in.dnsProto)), Source: "request"})
 	if req.Context.SourceIP != "" {
 		addr, err := netip.ParseAddr(req.Context.SourceIP)
 		if err != nil {
@@ -1030,7 +1041,7 @@ func (c *ControlPlane) dnsTransport(
 			in.sourcePort,
 			server.Addr.Port(),
 			consts.IpVersionFromAddr(server.Addr.Addr()),
-			consts.L4ProtoType_UDP,
+			in.dnsProto,
 			server.Hostname,
 			in.pname,
 			in.ifindex,

@@ -258,11 +258,13 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     const TCP_DOMAIN = 'time="Dec 02 13:02:26" level=info msg="[TCP4] 192.168.16.180:31043 <-> example.com:443" network=tcp4 sniffed=example.com ip="93.184.216.34:443" mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d';
     const TCP_DIRECT = 'time="Dec 02 13:02:27" level=info msg="[TCP4] 192.168.16.180:31040 <-> 8.8.8.8:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=direct policy=p dialer=d';
     const DNS_LINE = 'time="Dec 02 13:02:28" level=info msg="[DNS] 192.168.16.180:5353 <-> 1.1.1.1:53 (192.168.16.254:53)" network=udp4 mac="c0:1c:6a:79:06:11" outbound=us policy=p dialer=d qname=addons-pa.clients6.google.com. qtype=28';
+    // DoT 行: 前缀是 [DNS(TCP)], 不能把它当成地址的一部分
+    const DNS_TCP_LINE = 'time="Dec 02 13:02:30" level=info msg="[DNS(TCP)] 192.168.16.14:58129 <-> 223.5.5.5:53 (192.168.16.254:53)" network=tcp4 mac="e0:d4:64:c4:1d:64" outbound=direct policy=p dialer=d qname=dsh6.ppdn.us. qtype=65';
     // 同一客户端端口的升级行: 带着被丢弃的应答
     const DNS_UPGRADE = 'time="Dec 02 13:02:28" level=info msg="[DNS] 192.168.16.180:5353 <-> race://race_dns:0 (upgrade from udp://223.5.5.5:53)" qname=addons-pa.clients6.google.com. qtype=28 depth=1 rcode=NOERROR ips="142.250.1.1,142.250.1.2" ttl=60';
     const TCP_NO_IP = 'time="Dec 02 13:02:29" level=info msg="[TCP4] 192.168.16.180:31044 <-> no-ip.example:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d';
 
-    const page = bootPage({ lines: [TCP_DOMAIN, TCP_DIRECT, DNS_LINE, TCP_NO_IP, DNS_UPGRADE] });
+    const page = bootPage({ lines: [TCP_DOMAIN, TCP_DIRECT, DNS_LINE, TCP_NO_IP, DNS_UPGRADE, DNS_TCP_LINE] });
     page.fire();
     await flush();
     const dbg = page.win.__dbg;
@@ -290,25 +292,33 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     eq('DNS 行: 客户端身份也带上', dnsBuilt.request && dnsBuilt.request.context.mac, 'c0:1c:6a:79:06:11');
     eq('DNS 行副标题提到 DNS', /DNS/.test(dbg.explainSubtitleFromRow(dbg.parseLogLine(DNS_LINE))), true);
 
+    const tcpBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(DNS_TCP_LINE));
+    eq('[DNS(TCP)] 行的 source_ip 不含前缀', tcpBuilt.request && tcpBuilt.request.context.source_ip, '192.168.16.14');
+    eq('[DNS(TCP)] 行的 source_port', tcpBuilt.request && tcpBuilt.request.context.source_port, 58129);
+    eq('[DNS(TCP)] 行的 observed_server', tcpBuilt.request && tcpBuilt.request.dns.observed_server, '223.5.5.5:53');
+    eq('[DNS(TCP)] 行带上传输协议', tcpBuilt.request && tcpBuilt.request.dns.protocol, 'tcp');
+    eq('DNS 行默认协议', dnsBuilt.request && dnsBuilt.request.dns.protocol, 'udp');
+
     const noIpBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(TCP_NO_IP));
     eq('缺目标 IP 的行: 不构造请求', !!noIpBuilt.request, false);
     eq('缺目标 IP 的行: 给出原因', /no-ip\.example/.test(noIpBuilt.error), true);
 
-    // 表格是最新在前: [0]=TCP_NO_IP, [1]=DNS, [2]=TCP_DIRECT, [3]=TCP_DOMAIN
+    // 表格是最新在前, 且没有 dialer 的行 (升级行) 被丢掉:
+    // [0]=DNS_TCP, [1]=TCP_NO_IP, [2]=DNS, [3]=TCP_DIRECT, [4]=TCP_DOMAIN
     const rows = page.byId['table-body'].children;
     const dialer = (i) => rows[i].children[4];
-    eq('dialer 单元格带 explain-mark', dialer(1).classList.contains('explain-mark'), true);
+    eq('dialer 单元格带 explain-mark', dialer(2).classList.contains('explain-mark'), true);
 
     page.win.__explainOpens.length = 0;
-    dialer(1)._ev.click({ stopPropagation() {} });
+    dialer(2)._ev.click({ stopPropagation() {} });
     eq('点 DNS 行的 dialer -> EXPLAIN.open 一次', page.win.__explainOpens.length, 1);
     eq('交给弹窗的是 dns-lookup', page.win.__explainOpens[0].request.kind, 'dns-lookup');
 
-    dialer(2)._ev.click({ stopPropagation() {} });
+    dialer(3)._ev.click({ stopPropagation() {} });
     eq('点直连行 -> traffic 请求', page.win.__explainOpens[1].request.kind, undefined);
     eq('直连行的目的地址', page.win.__explainOpens[1].request.flow.destination, { ip: '8.8.8.8', port: 443 });
 
-    dialer(0)._ev.click({ stopPropagation() {} });
+    dialer(1)._ev.click({ stopPropagation() {} });
     eq('缺 IP 的行 -> EXPLAIN.fail', typeof page.win.__explainOpens[2].msg, 'string');
   }
 

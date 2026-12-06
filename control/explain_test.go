@@ -745,3 +745,51 @@ func TestExplainDNSLookupValidation(t *testing.T) {
 		t.Fatalf("error = %v, want it to reject the observed server", err)
 	}
 }
+
+// TestExplainDNSLookupTransportProtocol pins that the transport stage evaluates
+// the traffic routing for the protocol the DNS query used: a tcp-only rule must
+// not apply to a udp query, and vice versa.
+func TestExplainDNSLookupTransportProtocol(t *testing.T) {
+	c := explainPlane(t, `
+routing {
+    l4proto(udp) -> proxy
+    fallback: direct
+}
+`, []string{"l4proto(udp) -> proxy"}, "direct", "direct", "block", "proxy")
+	d := mustDNS(t, dnsExplainConfig)
+	for i := uint8(0); i < 2; i++ {
+		if _, err := d.GetUpstream(consts.DnsRequestOutboundIndex(i)); err != nil {
+			t.Fatalf("GetUpstream(%d): %v", i, err)
+		}
+	}
+	c.dnsController = &DnsController{routing: d}
+
+	base := controlapi.ExplainRequest{
+		Kind:    "dns-lookup",
+		Context: controlapi.ExplainContext{MAC: "84:2f:57:96:08:94", SourceIP: "192.168.16.5"},
+		DNS:     &controlapi.ExplainDNS{QName: "www.cn.example", QType: "A"},
+	}
+	udpRes, err := c.Explain(base)
+	if err != nil {
+		t.Fatalf("Explain(udp): %v", err)
+	}
+	if got := udpRes.DNS.Transport.Members[0].Outbound; got != "proxy" {
+		t.Fatalf("udp transport outbound = %q, want proxy (l4proto(udp) rule)", got)
+	}
+
+	tcp := base
+	tcp.DNS = &controlapi.ExplainDNS{QName: "www.cn.example", QType: "A", Protocol: "tcp"}
+	tcpRes, err := c.Explain(tcp)
+	if err != nil {
+		t.Fatalf("Explain(tcp): %v", err)
+	}
+	if got := tcpRes.DNS.Transport.Members[0].Outbound; got != "direct" {
+		t.Fatalf("tcp transport outbound = %q, want direct (udp rule must not apply)", got)
+	}
+
+	bad := base
+	bad.DNS = &controlapi.ExplainDNS{QName: "www.cn.example", Protocol: "icmp"}
+	if _, err := c.Explain(bad); err == nil || !strings.Contains(err.Error(), "dns.protocol") {
+		t.Fatalf("error = %v, want it to reject the protocol", err)
+	}
+}
