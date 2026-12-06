@@ -4,6 +4,7 @@ package controlapi
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -266,6 +267,39 @@ func (m *LineMatcher) Match(line []byte) bool {
 	return true
 }
 
+// completeTailLen returns how many bytes from start to EOF make up whole lines.
+// A log whose last line has not been terminated yet counts up to the previous
+// newline, so readers never see a half-written record.
+func completeTailLen(file *os.File, size, start int64) int64 {
+	if size <= start {
+		return 0
+	}
+	// Fast path: the file ends with a newline.
+	var last [1]byte
+	if _, err := file.ReadAt(last[:], size-1); err == nil && last[0] == '\n' {
+		return size - start
+	}
+	// Walk backwards for the last newline (at most a line's worth of bytes).
+	const chunk = 4096
+	buf := make([]byte, chunk)
+	end := size - 1
+	for end >= start {
+		from := end - chunk + 1
+		if from < start {
+			from = start
+		}
+		n := end - from + 1
+		if _, err := file.ReadAt(buf[:n], from); err != nil {
+			return 0
+		}
+		if i := bytes.LastIndexByte(buf[:n], '\n'); i >= 0 {
+			return from + int64(i) + 1 - start
+		}
+		end = from - 1
+	}
+	return 0
+}
+
 func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, out *[]LogEvent) (int, error) {
 	file, err := os.Open(f.logPath)
 	if err != nil {
@@ -273,17 +307,28 @@ func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, o
 	}
 	defer file.Close()
 
-	if st, err := file.Stat(); err == nil && st.Size() > logEventsMaxBytes {
-		if _, err := file.Seek(-logEventsMaxBytes, io.SeekEnd); err != nil {
-			return 0, err
+	// The tail we scan: the last window, and never a half-written line. The
+	// writer appends one entry per Write, but a request that lands mid-Write (or
+	// a process killed mid-line) would otherwise hand the last line out cut in
+	// half -- the panel parses that line and shows a truncated record.
+	var reader io.Reader = file
+	if st, err := file.Stat(); err == nil {
+		start := int64(0)
+		if st.Size() > logEventsMaxBytes {
+			start = st.Size() - logEventsMaxBytes
+			if _, err := file.Seek(start, io.SeekStart); err != nil {
+				return 0, err
+			}
 		}
+		limit := completeTailLen(file, st.Size(), start)
+		reader = io.LimitReader(file, limit)
 	}
 	matcher, err := NewLineMatcher(filter)
 	if err != nil {
 		return 0, err
 	}
 
-	sc, release := newLogScanner(file)
+	sc, release := newLogScanner(reader)
 	defer release()
 	total, idx := 0, 0
 	for sc.Scan() {

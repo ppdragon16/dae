@@ -1989,3 +1989,38 @@ func TestHistoryWindowCap(t *testing.T) {
 		t.Fatal("49h was accepted")
 	}
 }
+
+// TestLogEventsSkipsAPartialTail pins the tail rule: a request that lands while the
+// last line is still being written must not hand that half line out. The panel
+// parses every line it receives, so a cut record shows up as a truncated row.
+func TestLogEventsSkipsAPartialTail(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	logPath := filepath.Join(dir, "dae.log")
+	_ = os.WriteFile(cfg, []byte("global {\n  log_level: info\n}\n"), 0o640)
+	complete := `time="Dec 06 10:00:00" level=info msg="[TCP4] 1.2.3.4:1 <-> example.com:443" dialer=d1` + "\n"
+	partial := `time="Dec 06 10:00:01" level=info msg="[TCP4] 1.2.3.4:2 <-> exa`
+	_ = os.WriteFile(logPath, []byte(complete+partial), 0o640)
+
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, logPath, nil))
+	rec := do(t, s, "GET", "/api/log/events?q=%3C-%3E&per_page=50&page=1", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "10:00:01") || strings.Contains(body, "exa\n") {
+		t.Fatalf("partial line was served: %q", body)
+	}
+	if !strings.Contains(body, "10:00:00") {
+		t.Fatalf("complete line missing: %q", body)
+	}
+	if got := strings.Count(body, "\n"); got != 1 {
+		t.Fatalf("served %d lines, want 1", got)
+	}
+	// Once the newline lands, the line is whole and shows up.
+	_ = os.WriteFile(logPath, []byte(complete+partial+"mple.com:443\" dialer=d1\n"), 0o640)
+	rec = do(t, s, "GET", "/api/log/events?q=%3C-%3E&per_page=50&page=1", "k", "")
+	if !strings.Contains(rec.Body.String(), "10:00:01") {
+		t.Fatalf("completed line still hidden: %q", rec.Body.String())
+	}
+}

@@ -798,7 +798,11 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Page", strconv.Itoa(page))
 		w.Header().Set("X-Per-Page", strconv.Itoa(perPage))
 		w.WriteHeader(http.StatusOK)
-		_ = s.files.LogEventsPage(w, filter, total) // headers already sent
+		// The headers are out, so a scan failure can only truncate the body; log it
+		// instead of swallowing it, otherwise the panel just shows fewer lines.
+		if err := s.files.LogEventsPage(w, filter, total); err != nil {
+			logrus.WithError(err).Error("control api: /api/log/events body truncated")
+		}
 		return
 	}
 
