@@ -23,6 +23,16 @@ var patches = []patch{
 	patchEmptyDns,
 	patchDnsCache,
 	patchMustOutbound,
+	patchUnexpectedExitBehavior,
+}
+
+// patchUnexpectedExitBehavior rejects a typo at `dae validate` time instead of
+// at startup, where it would only surface after the eBPF programs are attached.
+func patchUnexpectedExitBehavior(params *Config) error {
+	if _, err := consts.ParseCrashBehavior(params.Global.UnexpectedExitBehavior); err != nil {
+		return err
+	}
+	return nil
 }
 
 // patchDnsCache validates the DNS cache policy knobs.

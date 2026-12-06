@@ -9,6 +9,23 @@ global {
     #dial_target_override: false # default: true
     #reroute_mode: 'none' # default: while_needed
     sniff_verify_mode: 'none' # default: loose
+
+    # What the eBPF datapath does when dae dies without unwinding (panic,
+    # SIGKILL, OOM kill): the kernel keeps the TC hooks attached, so something
+    # has to decide for the traffic dae can no longer handle.
+    #   bypass          - keep every packet flowing. Proxied flows silently
+    #                     degrade to direct (fail-open).
+    #   block           - drop everything except DNS. No traffic can escape
+    #                     unproxied (fail-closed).
+    #   respect_routing - keep the flows the kernel already classified as
+    #                     direct, including a no_connectivity_behavior: direct
+    #                     fallback while an outbound group has no live node, and
+    #                     drop the flows that would have needed dae (proxied,
+    #                     sniffed or rerouted). DNS always passes, because a LAN
+    #                     without name resolution is worse than the leak.
+    # Either block mode takes effect immediately: the exit is noticed by an
+    # eBPF tracepoint, not by the next dae startup.
+    #unexpected_exit_behavior: 'bypass' # default: bypass
     allow_insecure: false
     tls_implementation: utls
     utls_imitate: chrome_auto

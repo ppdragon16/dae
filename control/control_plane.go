@@ -214,6 +214,13 @@ func NewControlPlane(
 		return nil, err
 	}
 
+	// Validate the crash policy before any datapath work: a typo must not be
+	// discovered after the programs are attached.
+	crashBehavior, err := consts.ParseCrashBehavior(global.UnexpectedExitBehavior)
+	if err != nil {
+		return nil, common.Wrap(err, "unexpected_exit_behavior")
+	}
+
 	/// Load pre-compiled programs and maps into the kernel.
 	if _bpf == nil {
 		log.Infof("Loading eBPF programs and maps into the kernel...")
@@ -258,6 +265,21 @@ func NewControlPlane(
 		}
 	}
 	log.Infof("Loaded eBPF programs and maps")
+	// Publish the crash policy to the data path before anything can redirect:
+	// on a reload the map is inherited from the running generation, so it has
+	// to be rewritten from the new config every time, not only on a fresh load.
+	if err = bpf.CrashBehaviorMap.Update(uint32(0), uint8(crashBehavior), ebpf.UpdateAny); err != nil {
+		return nil, common.Wrap(err, "set unexpected_exit_behavior")
+	}
+	// exited_map is a two-state contract: 0 while an alive control plane owns
+	// the datapath, 1 once sched_process_exit has seen it go away. The exit
+	// tracepoint is the only writer of 1, and a fresh load starts from an empty
+	// map, but state it explicitly so a reused map can never leave the datapath
+	// in a crash mode after a restart. (Reload keeps the process, so a planned
+	// reload never trips the tracepoint and needs no separate STOPPING state.)
+	if err = bpf.ExitedMap.Update(uint32(0), uint8(0), ebpf.UpdateAny); err != nil {
+		return nil, common.Wrap(err, "reset exited_map")
+	}
 	core := newControlPlaneCore(
 		bpf,
 		&kernelVersion,

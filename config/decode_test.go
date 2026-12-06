@@ -195,3 +195,45 @@ func TestDnsCachePolicyDefaultsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+// TestUnexpectedExitBehavior pins the knob's contract: it defaults to the
+// legacy bypass when omitted, accepts the three documented values, and rejects
+// a typo at config-load time (so `dae validate` catches it before the eBPF
+// programs are attached).
+func TestUnexpectedExitBehavior(t *testing.T) {
+	parse := func(global string) (*Config, error) {
+		sections, err := config_parser.Parse(global + `
+routing {
+  fallback: direct
+}
+`)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return New(sections)
+	}
+
+	conf, err := parse("global {}")
+	if err != nil {
+		t.Fatalf("default config rejected: %v", err)
+	}
+	if conf.Global.UnexpectedExitBehavior != "bypass" {
+		t.Fatalf("default unexpected_exit_behavior = %q, want bypass", conf.Global.UnexpectedExitBehavior)
+	}
+
+	for _, mode := range []string{"bypass", "block", "respect_routing"} {
+		conf, err := parse("global { unexpected_exit_behavior: " + mode + " }")
+		if err != nil {
+			t.Fatalf("%s rejected: %v", mode, err)
+		}
+		if conf.Global.UnexpectedExitBehavior != mode {
+			t.Fatalf("unexpected_exit_behavior = %q, want %q", conf.Global.UnexpectedExitBehavior, mode)
+		}
+	}
+
+	if _, err := parse("global { unexpected_exit_behavior: allow }"); err == nil {
+		t.Fatal("invalid unexpected_exit_behavior was accepted")
+	} else if !strings.Contains(err.Error(), "unexpected_exit_behavior") {
+		t.Fatalf("error = %v, want it to name the knob", err)
+	}
+}

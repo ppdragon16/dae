@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -183,6 +184,30 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 	// already been closed by that reload. Capturing c at defer time made the
 	// shutdown close a dead plane a second time.
 	defer func() { exit(c) }()
+	// A panic must not unwind into exit(): closing the plane detaches the TC
+	// hooks, and with no hooks attached every flow - including the proxied ones
+	// - leaves as plain direct traffic. Leaving the datapath in place lets the
+	// eBPF exit tracepoint mark the control plane gone, so
+	// global.unexpected_exit_behavior decides what happens instead (bypass,
+	// block or respect_routing). Registered after the defer above so it runs
+	// first; os.Exit skips the detach.
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		std.Errorf("dae panicked: %v\n%s", r, debug.Stack())
+		// bypass keeps the historical fail-open: the hooks are detached and
+		// traffic leaves direct, so the usual cleanup still runs (it also
+		// removes the daens mount and restores sysctls). The two fail-closed
+		// modes are the ones that need the datapath left in place.
+		mode, err := consts.ParseCrashBehavior(conf.Global.UnexpectedExitBehavior)
+		if err != nil || mode == consts.CrashBehavior_Bypass {
+			return
+		}
+		std.Errorf("Leaving the eBPF datapath attached: unexpected_exit_behavior=%v takes over.", mode)
+		os.Exit(1)
+	}()
 
 	reloadingErr := error(nil)
 	isSuspend := false

@@ -503,6 +503,23 @@ struct {
     __type(value, __u8);
 } exited_map SEC(".maps");
 
+// Unexpected-exit behavior of the data path, written by the control plane from
+// global.unexpected_exit_behavior. It is a map rather than a PARAM constant
+// because a reload must be able to change it without reloading the programs.
+// MUST SYNC WITH common/consts/control.go (CrashBehavior).
+enum crash_behavior {
+    CRASH_BEHAVIOR_BYPASS = 0,          // legacy: let every packet through
+    CRASH_BEHAVIOR_BLOCK = 1,           // drop everything but DNS
+    CRASH_BEHAVIOR_RESPECT_ROUTING = 2, // keep kernel-direct flows, drop the rest
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u8);
+} crash_behavior_map SEC(".maps");
+
 // Per-CPU scratch maps to stay under 512-byte stack limit.
 
 struct parse_transport_ctx {
@@ -1798,12 +1815,37 @@ u32 check_connectivity_map(struct routing_result *routing_result, struct __sk_bu
 	return *alive;
 }
 
+// crash_mode reports the configured unexpected-exit behavior. It is only
+// consulted once the control plane is known to be gone.
+static __always_inline __u8 crash_mode(void)
+{
+	__u8 *behavior = bpf_map_lookup_elem(&crash_behavior_map, &zero_key);
+	return behavior ? *behavior : CRASH_BEHAVIOR_BYPASS;
+}
+
 // Routing and redirect the packet back.
 static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 link_h_len)
 {
-	__u8 *exited = bpf_map_lookup_elem(&exited_map, &zero_key);
-	if (exited && *exited) {
-		return TC_ACT_PIPE;
+	// The control plane's exit is recorded by a tracepoint (handle_exit). What
+	// the data path does next is a policy decision:
+	//   bypass          - legacy behavior, everything keeps going (fail-open)
+	//   block           - drop everything except DNS (fail-closed)
+	//   respect_routing - keep the flows the kernel already classified as
+	//                     direct (including a no_connectivity_behavior: direct
+	//                     fallback) and drop the ones that would have had to
+	//                     reach the control plane
+	// The decision needs the parsed packet (DNS is recognized by port 53), so
+	// the crash check happens below rather than returning here.
+	bool crashed = false;
+	__u8 crash_behavior = CRASH_BEHAVIOR_BYPASS;
+	{
+		__u8 *exited = bpf_map_lookup_elem(&exited_map, &zero_key);
+		if (exited && *exited) {
+			crashed = true;
+			crash_behavior = crash_mode();
+			if (crash_behavior == CRASH_BEHAVIOR_BYPASS)
+				return TC_ACT_PIPE;
+		}
 	}
 
 	// Parse packet using scratch map + fast path.
@@ -1850,6 +1892,15 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	bool isdns = tuples.five.dport == bpf_htons(53) && (l4proto == IPPROTO_UDP || l4proto == IPPROTO_TCP);
 	struct routing_result *routing_result = NULL;
 
+	// DNS stays reachable in every crash mode: the control plane cannot answer
+	// queries any more, and a LAN without name resolution is worse than the
+	// leak these modes exist to prevent. Leaving the packet untouched keeps
+	// whatever mark it already carries, so it follows its normal route.
+	if (crashed && isdns)
+		return TC_ACT_PIPE;
+	if (crashed && crash_behavior == CRASH_BEHAVIOR_BLOCK)
+		return TC_ACT_SHOT;
+
 	if (l4proto == IPPROTO_TCP && !(tcph.syn && !tcph.ack)) {
 		// Established TCP Connection.
 		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &tuples.five);
@@ -1860,6 +1911,9 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 				routing_result->state = STATE_CLOSING;
 			if (routing_result->outbound == OUTBOUND_DIRECT)
 				goto direct;
+			// The flow was proxied: no control plane is left to relay it.
+			if (crashed)
+				goto block;
 			goto control_plane;
 		}
 
@@ -1886,6 +1940,9 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 				goto block;
 			default:
 				// Check connectivity — redirect based on alive state.
+				// A group whose nodes are all down and that degrades to
+				// direct (no_connectivity_behavior: direct) reports 1 here, so
+				// such a flow counts as direct in a crash mode as well.
 				if (!isdns) {
 					switch (check_connectivity_map(routing_result, skb, l4proto)) {
 					case 1:
@@ -1894,6 +1951,9 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 						goto block;
 					}
 				}
+				// A proxied flow has no control plane left to relay it.
+				if (crashed)
+					goto block;
 				goto control_plane;
 			}
 		}
@@ -2031,6 +2091,9 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 
 	if (!isdns) {
 		// Check connectivity — redirect based on alive state.
+		// A group degraded to direct (no_connectivity_behavior: direct)
+		// reports 1 and is kept in a crash mode, matching what the control
+		// plane would have done had it been alive.
 
 		switch (check_connectivity_map(routing_result, skb, l4proto)) {
 		case 1:
@@ -2039,6 +2102,12 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 			goto block;
 		}
 	}
+
+	// Only flows the kernel can still prove direct are kept once the control
+	// plane is gone; anything that would need it (proxied, sniffed, rerouted)
+	// is dropped instead of silently falling through to a direct path.
+	if (crashed)
+		goto block;
 
 	// TCP proxy traffic should be saved.
 	if (l4proto == IPPROTO_TCP) {
@@ -2055,6 +2124,10 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		}
 	}
 control_plane:
+	// A crash mode cannot hand anything to the control plane: reaching this
+	// label with the daemon gone would redirect into a dead listener.
+	if (crashed)
+		goto block;
 	// Assign to control plane.
 	// Set cb[] before prep so dae0peer_ingress can filter on TPROXY_MARK.
 	skb->cb[0] = TPROXY_MARK;

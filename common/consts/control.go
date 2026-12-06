@@ -38,3 +38,47 @@ func VerifyRerouteMode(mode string) {
 		panic(fmt.Sprintf("unsupported reroute mode: %v", mode))
 	}
 }
+
+// CrashBehavior is global.unexpected_exit_behavior: what the eBPF data path
+// does once the control plane is gone (a panic, a SIGKILL). Values MUST SYNC
+// WITH control/kern/tproxy.c (enum crash_behavior).
+type CrashBehavior uint8
+
+const (
+	// CrashBehavior_Bypass keeps the legacy behavior: every packet keeps
+	// flowing, so proxied traffic silently degrades to direct. Fail-open.
+	CrashBehavior_Bypass CrashBehavior = iota
+	// CrashBehavior_Block drops everything except DNS. Fail-closed.
+	CrashBehavior_Block
+	// CrashBehavior_RespectRouting keeps the flows the kernel already proved
+	// direct (including a no_connectivity_behavior: direct fallback) and drops
+	// the ones that would have needed the control plane. DNS always passes.
+	CrashBehavior_RespectRouting
+)
+
+func (b CrashBehavior) String() string {
+	switch b {
+	case CrashBehavior_Bypass:
+		return "bypass"
+	case CrashBehavior_Block:
+		return "block"
+	case CrashBehavior_RespectRouting:
+		return "respect_routing"
+	default:
+		return fmt.Sprintf("unknown(%d)", uint8(b))
+	}
+}
+
+// ParseCrashBehavior maps the configuration string to its datapath value.
+func ParseCrashBehavior(s string) (CrashBehavior, error) {
+	switch s {
+	case "bypass":
+		return CrashBehavior_Bypass, nil
+	case "block":
+		return CrashBehavior_Block, nil
+	case "respect_routing":
+		return CrashBehavior_RespectRouting, nil
+	default:
+		return 0, fmt.Errorf("unsupported unexpected_exit_behavior: %q; expect bypass, block or respect_routing", s)
+	}
+}
