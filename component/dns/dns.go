@@ -10,9 +10,10 @@ import (
 	"maps"
 	"net/netip"
 	"net/url"
-	"strings"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/assets"
@@ -41,6 +42,13 @@ type Dns struct {
 	// Upstream are filled lazily on first use under raceMu.
 	raceGroups map[uint8]*raceGroup
 	raceMu     sync.RWMutex
+
+	// explain holds the rendered DNS rules and upstream names the explain
+	// endpoint reports, published once the matchers are built (the rule AST is
+	// not retained afterwards). explainGeneration lets a reader notice a
+	// rebuild.
+	explain           atomic.Pointer[explainSnapshot]
+	explainGeneration atomic.Uint32
 }
 
 // raceGroup is one compiled race group. Tag is the declared name (also the
@@ -140,6 +148,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 			return nil, err
 		}
 	}
+
 	// Register every declared upstream exactly once, before the rules are
 	// compiled. Doing it from the rules instead (as this used to) had two
 	// consequences: an upstream that is only named by a fallback or by a
@@ -210,6 +219,9 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 			upstreamName2Id[upstreamName] = shadowIdx
 			continue
 		}
+		if rawURL, ok = predefinedUpstreamNames[urlKey]; !ok {
+			return nil, fmt.Errorf("undefined upstream name in dns routing rules: %s", upstreamName)
+		}
 		// A plain or static() reference to a declared upstream is already
 		// registered above; only a via-bound shadow needs its own resolver.
 		if upstreamName == urlKey {
@@ -267,6 +279,9 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 	if err != nil {
 		return nil, fmt.Errorf("failed to build DNS response routing: %w", err)
 	}
+	// Publish what the explain endpoint needs to describe these two matchers:
+	// the rendered rules, the fallbacks and the upstream index->name table.
+	s.publishExplain(dns.Routing.Request, dns.Routing.Response, upstreamName2Id)
 	// Compile the cache policy's domain sets with the same expansion routing
 	// rules get, so geosite:/suffix:/keyword:/regex: all behave identically.
 	if len(dns.NoOptimisticCache) > 0 {

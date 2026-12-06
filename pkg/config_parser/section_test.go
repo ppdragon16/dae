@@ -6,6 +6,7 @@
 package config_parser
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -162,4 +163,45 @@ func findParamByKey(t *testing.T, sections []*Section, key string) *Param {
 	}
 	t.Fatalf("param %q not found", key)
 	return nil
+}
+
+// TestDisplayStringCapsDatasetRules pins the payload bound used by the explain
+// endpoint: the loader expands a dataset rule into thousands of CIDRs, and a
+// rule text carrying all of them would be repeated in every explanation.
+func TestDisplayStringCapsDatasetRules(t *testing.T) {
+	params := make([]*Param, 0, 40)
+	for i := 0; i < 40; i++ {
+		params = append(params, &Param{Val: fmt.Sprintf("10.%d.0.0/16", i)})
+	}
+	rule := &RoutingRule{
+		AndFunctions: []*Function{{Name: "ip", Params: params}},
+		Outbound:     Function{Name: "direct"},
+	}
+	text := rule.DisplayString()
+	if !strings.Contains(text, "...") {
+		t.Fatalf("DisplayString = %q, want a truncation marker", text)
+	}
+	if strings.Count(text, "/16") > 6 {
+		t.Fatalf("DisplayString = %q, want at most a handful of params", text)
+	}
+	if !strings.HasSuffix(text, " -> direct") {
+		t.Fatalf("DisplayString = %q, want the outbound", text)
+	}
+
+	// A small rule is rendered in full, parameters included; an empty parameter
+	// list loses its parens.
+	small := &RoutingRule{
+		AndFunctions: []*Function{{Name: "mac", Params: []*Param{{Val: "84:2f:57:96:08:94"}}}},
+		Outbound:     Function{Name: "work"},
+	}
+	if got := small.DisplayString(); got != "mac(84:2f:57:96:08:94) -> work" {
+		t.Fatalf("DisplayString = %q", got)
+	}
+	neg := &RoutingRule{
+		AndFunctions: []*Function{{Name: "qname", Not: true, Params: []*Param{{Val: "exact.example.com"}}}},
+		Outbound:     Function{Name: "reject"},
+	}
+	if got := neg.DisplayString(); got != "!qname(exact.example.com) -> reject" {
+		t.Fatalf("DisplayString = %q", got)
+	}
 }

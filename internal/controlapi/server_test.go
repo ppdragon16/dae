@@ -2050,7 +2050,7 @@ func TestExplainHandler(t *testing.T) {
 	plane.explainResult = ExplainResult{
 		Schema:     ExplainSchemaVersion,
 		Generation: 7,
-		Decision:   ExplainDecision{Verdict: "userspace", Outbound: "proxy"},
+		Decision:   &ExplainDecision{Verdict: "userspace", Outbound: "proxy"},
 		Steps:      []ExplainStep{{Rule: 0, Matched: true, Expression: "domain(suffix: example.com) -> proxy"}},
 	}
 

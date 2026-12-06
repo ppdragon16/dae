@@ -43,9 +43,10 @@ type Plane interface {
 	ResolvePriorityOwner(outbound, dialerName, subtag string) (lineIndex, dialersOnLine int, spec string, err error)
 	// Lookup
 	LookupDomainsByIP(ipStr string) ([]LookupResult, error)
-	// Explain evaluates the live routing matcher for a flow description without
-	// touching the datapath or any cache, and reports the rule that decided it
-	// together with the per-condition trace.
+	// Explain evaluates a live routing matcher -- traffic, DNS request or DNS
+	// response, according to the request kind -- without touching the datapath
+	// or any cache, and reports the rule that decided it together with the
+	// per-condition trace.
 	Explain(req ExplainRequest) (ExplainResult, error)
 	// Static entries
 	StaticEntries() map[string]StaticEntry

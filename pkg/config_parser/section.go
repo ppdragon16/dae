@@ -223,6 +223,27 @@ type RoutingRule struct {
 	Outbound     Function
 }
 
+// DisplayString renders the rule for a UI or a log: the parameters are shown,
+// but each function's list is capped at five values plus "...", and an empty
+// parameter list loses its parens. It is the form the explain endpoint reports
+// for both traffic and DNS rules, so the two read the same way.
+//
+// The cap matters after the loader expands datasets: one
+// `dip(geoip:cn) -> direct` becomes thousands of CIDRs, which would otherwise
+// put kilobytes of text into every explanation.
+func (r *RoutingRule) DisplayString() string {
+	var builder strings.Builder
+	for i, f := range r.AndFunctions {
+		if i != 0 {
+			builder.WriteString(" && ")
+		}
+		builder.WriteString(f.String(false, false, true))
+	}
+	builder.WriteString(" -> ")
+	builder.WriteString(r.Outbound.String(false, false, true))
+	return builder.String()
+}
+
 func (r *RoutingRule) String(replaceParamWithN bool, compact bool, quoteVal bool) string {
 	var builder strings.Builder
 	var n int

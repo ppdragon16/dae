@@ -426,16 +426,58 @@ func (m *ResponseMatcher) Match(
 	srcIp netip.Addr,
 	rcode uint16,
 ) (upstreamIndex consts.DnsResponseOutboundIndex, err error) {
+	return m.match(qName, qType, ips, upstream, srcMac, srcIp, rcode, nil)
+}
+
+// MatchExplain is Match plus a per-match-set trace for the explain endpoint.
+// The decision itself is identical: both go through match().
+func (m *ResponseMatcher) MatchExplain(
+	qName string,
+	qType uint16,
+	ips []netip.Addr,
+	upstream consts.DnsRequestOutboundIndex,
+	srcMac [6]byte,
+	srcIp netip.Addr,
+	rcode uint16,
+) (upstreamIndex consts.DnsResponseOutboundIndex, steps []MatchStep, err error) {
+	upstreamIndex, err = m.match(qName, qType, ips, upstream, srcMac, srcIp, rcode, &steps)
+	return upstreamIndex, steps, err
+}
+
+func (m *ResponseMatcher) match(
+	qName string,
+	qType uint16,
+	ips []netip.Addr,
+	upstream consts.DnsRequestOutboundIndex,
+	srcMac [6]byte,
+	srcIp netip.Addr,
+	rcode uint16,
+	trace *[]MatchStep,
+) (upstreamIndex consts.DnsResponseOutboundIndex, err error) {
 	domainMatchBitmap := common.ObtainDomainBitmap()
 	defer common.RecycleDomainBitmap(domainMatchBitmap)
-	if qName != "" {
-		m.domainMatcher.MatchDomainBitmapInplace(qName, domainMatchBitmap)
-	}
+	// Always fetch: this call is also what clears the pooled bitmap (see the
+	// request matcher).
+	m.domainMatcher.MatchDomainBitmapInplace(qName, domainMatchBitmap)
 	goodSubrule := false
 	badRule := false
+	ruleIndex := -1
 	for i, match := range m.matches {
+		var step MatchStep
+		if trace != nil {
+			step = MatchStep{
+				Index:    i,
+				Type:     match.Type,
+				Not:      match.Not,
+				Upstream: match.Upstream,
+				Value:    match.Value,
+			}
+		}
 		if badRule || goodSubrule {
 			goto beforeNextLoop
+		}
+		if trace != nil {
+			step.Evaluated = true
 		}
 		switch match.Type {
 		case consts.MatchType_DomainSet:
@@ -476,6 +518,9 @@ func (m *ResponseMatcher) Match(
 			return 0, fmt.Errorf("unknown match type: %v", match.Type)
 		}
 	beforeNextLoop:
+		if trace != nil {
+			step.Hit = goodSubrule
+		}
 		upstream := consts.DnsResponseOutboundIndex(match.Upstream)
 		if upstream != consts.DnsResponseOutboundIndex_LogicalOr {
 			// This match_set reaches the end of subrule.
@@ -495,10 +540,21 @@ func (m *ResponseMatcher) Match(
 			consts.DnsResponseOutboundIndex_LogicalMask {
 			// Tail of a rule (line).
 			// Decide whether to hit.
+			ruleIndex++
+			if trace != nil {
+				step.Tail = true
+				step.RuleIndex = ruleIndex
+				step.RuleMatched = !badRule
+				*trace = append(*trace, step)
+			}
 			if !badRule {
 				return upstream, nil
 			}
 			badRule = false
+			continue
+		}
+		if trace != nil {
+			*trace = append(*trace, step)
 		}
 	}
 	return 0, fmt.Errorf("no match set hit")

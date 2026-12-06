@@ -4,15 +4,19 @@ package control
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/internal/controlapi"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	dnsmessage "github.com/miekg/dns"
 )
 
 // routingTexts renders the routing rules and the fallback into the form the
@@ -26,31 +30,13 @@ import (
 func routingTexts(rules []*config_parser.RoutingRule, fallback config.FunctionOrString) ([]string, string) {
 	texts := make([]string, len(rules))
 	for i, rule := range rules {
-		texts[i] = renderRule(rule)
+		texts[i] = rule.DisplayString()
 	}
 	fb := ""
 	if f := config.FunctionOrStringToFunction(fallback); f != nil {
 		fb = f.String(false, false, true)
 	}
 	return texts, fb
-}
-
-// renderRule renders a rule for the endpoint: parameters are shown, but each
-// function's list is capped at Function.String's limit with a trailing "...".
-// The cap matters after the loader expands datasets -- a single
-// `dip(geoip:cn) -> direct` becomes thousands of CIDRs and would otherwise put
-// kilobytes of text into every step of every response.
-func renderRule(rule *config_parser.RoutingRule) string {
-	var b strings.Builder
-	for i, f := range rule.AndFunctions {
-		if i > 0 {
-			b.WriteString(" && ")
-		}
-		b.WriteString(f.String(false, false, false))
-	}
-	b.WriteString(" -> ")
-	b.WriteString(rule.Outbound.String(false, false, true))
-	return b.String()
 }
 
 // publishRoutingSnapshot stores what the explain endpoint needs to describe the
@@ -70,11 +56,27 @@ func (c *ControlPlane) publishRoutingTexts(texts []string, fallbackText string) 
 	c.routingGeneration.Add(1)
 }
 
-// Explain evaluates the live routing matcher for a described flow. It is
-// read-only: the matcher is consulted the same way the dial path consults it,
-// but no dial, cache write, health report or kernel map is touched.
+// Explain answers a routing question by kind: the traffic routing table, the
+// DNS request routing, or the DNS response routing. All three are read-only:
+// the matchers are consulted the same way their live callers consult them, but
+// no dial, cache write, health report or kernel map is touched.
 func (c *ControlPlane) Explain(req controlapi.ExplainRequest) (controlapi.ExplainResult, error) {
-	res := controlapi.ExplainResult{Schema: controlapi.ExplainSchemaVersion}
+	switch kind := strings.ToLower(strings.TrimSpace(req.Kind)); kind {
+	case "", "traffic":
+		return c.explainTraffic(req)
+	case "dns-request":
+		return c.explainDNSRequest(req)
+	case "dns-response":
+		return c.explainDNSResponse(req)
+	default:
+		return controlapi.ExplainResult{}, fmt.Errorf(
+			"kind must be traffic, dns-request or dns-response, got %q", req.Kind)
+	}
+}
+
+// explainTraffic answers "why does this flow take this outbound".
+func (c *ControlPlane) explainTraffic(req controlapi.ExplainRequest) (controlapi.ExplainResult, error) {
+	res := controlapi.ExplainResult{Schema: controlapi.ExplainSchemaVersion, Kind: "traffic"}
 
 	// DNS cache lookups (domain -> IP) and the matcher snapshot are both read
 	// under their own guards; nothing below mutates plane state.
@@ -219,22 +221,23 @@ func (c *ControlPlane) Explain(req controlapi.ExplainRequest) (controlapi.Explai
 	}
 
 	res.Context = fields
-	res.Decision = controlapi.ExplainDecision{
+	decision := &controlapi.ExplainDecision{
 		Outbound: c.outboundName(outbound),
 		Mark:     mark,
 		Must:     must,
 	}
-	res.Decision.Verdict = explainVerdict(outbound)
+	res.Decision = decision
+	decision.Verdict = explainVerdict(outbound)
 	if effective, to, ok := c.effectiveOutbound(outbound); ok {
-		res.Decision.EffectiveOutbound = effective
+		decision.EffectiveOutbound = effective
 		// A redirect can change what the flow really does (proxy -> direct or
 		// proxy -> block), so the verdict follows the effective target.
-		res.Decision.Verdict = explainVerdict(to)
+		decision.Verdict = explainVerdict(to)
 	}
 	res.Steps = explainSteps(steps, ruleTexts, fallbackText, c)
 	if len(res.Steps) > 0 {
 		last := res.Steps[len(res.Steps)-1]
-		res.Decision.Rule = &controlapi.ExplainRuleRef{
+		decision.Rule = &controlapi.ExplainRuleRef{
 			Index:    last.Rule,
 			Text:     last.Expression,
 			Fallback: last.Fallback,
@@ -245,10 +248,10 @@ func (c *ControlPlane) Explain(req controlapi.ExplainRequest) (controlapi.Explai
 		res.Notes = append(res.Notes,
 			"no domain evidence: domain rules could not match, so this flow is explained by IP/port/interface rules")
 	}
-	if res.Decision.EffectiveOutbound != "" {
+	if decision.EffectiveOutbound != "" {
 		res.Notes = append(res.Notes,
 			fmt.Sprintf("a runtime redirect (outbound %s -> %s) applies on top of the matched rule",
-				res.Decision.Outbound, res.Decision.EffectiveOutbound))
+				decision.Outbound, decision.EffectiveOutbound))
 	}
 	return res, nil
 }
@@ -424,4 +427,287 @@ func ipVersionText(v uint8) string {
 		return fmt.Sprint(v)
 	}
 	return strings.Join(parts, "|")
+}
+
+// ---- DNS routing ----
+//
+// dae has two routing tables beyond the traffic one, and they answer different
+// questions: dns.routing.request decides which upstream serves a query (or that
+// it is rejected / resolved as-is), and dns.routing.response decides what to do
+// with an answer (accept it, reject it, or ask another upstream). Both are
+// explained here; neither is the traffic routing matcher, and mixing them would
+// produce answers about the wrong table.
+
+// dnsExplainInput is the parsed DNS side of an explain request.
+type dnsExplainInput struct {
+	qname          string
+	qtype          uint16
+	qtypeDefaulted bool
+	mac            [6]byte
+	srcIP          netip.Addr
+	answers        []netip.Addr
+	from           consts.DnsRequestOutboundIndex
+	rcode          uint16
+	fields         []controlapi.ExplainField
+}
+
+func (c *ControlPlane) dnsRouting() *dns.Dns {
+	if c.dnsController == nil {
+		return nil
+	}
+	return c.dnsController.routing
+}
+
+func (c *ControlPlane) explainDNSRequest(req controlapi.ExplainRequest) (controlapi.ExplainResult, error) {
+	res := controlapi.ExplainResult{Schema: controlapi.ExplainSchemaVersion, Kind: "dns-request"}
+	routing := c.dnsRouting()
+	if routing == nil {
+		return res, fmt.Errorf("DNS routing is not available")
+	}
+	in, err := c.parseDNSInput(req, false)
+	if err != nil {
+		return res, err
+	}
+	out, err := routing.ExplainRequest(in.qname, in.qtype, in.mac, in.srcIP)
+	if err != nil {
+		return res, err
+	}
+	res.Generation = out.Generation
+	res.Context = in.fields
+	res.DNS = dnsDecision(out)
+	if in.qtypeDefaulted {
+		res.Notes = append(res.Notes,
+			"dns.qtype was omitted and treated as A; pass it to ask about another type")
+	}
+	switch out.Verdict {
+	case "reject":
+		res.Notes = append(res.Notes,
+			"the query is rejected locally: no upstream is asked and the client gets an empty answer")
+	case "asis":
+		res.Notes = append(res.Notes,
+			"the query is resolved as-is by the resolver the client chose, bypassing dns.upstream")
+	}
+	return res, nil
+}
+
+func (c *ControlPlane) explainDNSResponse(req controlapi.ExplainRequest) (controlapi.ExplainResult, error) {
+	res := controlapi.ExplainResult{Schema: controlapi.ExplainSchemaVersion, Kind: "dns-response"}
+	routing := c.dnsRouting()
+	if routing == nil {
+		return res, fmt.Errorf("DNS routing is not available")
+	}
+	in, err := c.parseDNSInput(req, true)
+	if err != nil {
+		return res, err
+	}
+	out, err := routing.ExplainResponse(in.qname, in.qtype, in.answers, in.from, in.mac, in.srcIP, in.rcode)
+	if err != nil {
+		return res, err
+	}
+	res.Generation = out.Generation
+	res.Context = in.fields
+	res.DNS = dnsDecision(out)
+	if in.qtypeDefaulted {
+		res.Notes = append(res.Notes,
+			"dns.qtype was omitted and treated as A; pass it to ask about another type")
+	}
+	if !routing.HasResponseRules() {
+		res.Notes = append(res.Notes,
+			"dns.routing.response has no rules, so the fallback decided this answer")
+	}
+	switch out.Verdict {
+	case "accept":
+		res.Notes = append(res.Notes, "the answer is accepted and returned to the client")
+	case "reject":
+		res.Notes = append(res.Notes,
+			"the answer is dropped; the client gets an empty response instead")
+	case "reroute":
+		res.Notes = append(res.Notes,
+			fmt.Sprintf("the answer is not accepted; the query is asked again at upstream %q", out.Upstream))
+	}
+	return res, nil
+}
+
+// parseDNSInput validates and parses the DNS side of a request. The client
+// identity (MAC, source address) is shared with the traffic kind, because
+// dns.routing can match on it as well.
+func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, needAnswer bool) (*dnsExplainInput, error) {
+	if req.DNS == nil {
+		return nil, fmt.Errorf("dns is required for kind %q", req.Kind)
+	}
+	qname := strings.TrimSuffix(strings.TrimSpace(req.DNS.QName), ".")
+	if qname == "" {
+		return nil, fmt.Errorf("dns.qname is required")
+	}
+	in := &dnsExplainInput{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	in.fields = append(in.fields,
+		controlapi.ExplainField{Name: "dns.qname", Value: qname, Source: "request"},
+		controlapi.ExplainField{Name: "dns.qtype", Value: "A", Source: "default"})
+	if qt := strings.TrimSpace(req.DNS.QType); qt != "" {
+		qtype, err := parseDNSQType(qt)
+		if err != nil {
+			return nil, err
+		}
+		in.qtype = qtype
+		in.qtypeDefaulted = false
+		in.fields[len(in.fields)-1] = controlapi.ExplainField{Name: "dns.qtype", Value: dnsQTypeText(in.qtype), Source: "request"}
+	} else {
+		in.qtypeDefaulted = true
+	}
+
+	if req.Context.MAC != "" {
+		hw, err := net.ParseMAC(req.Context.MAC)
+		if err != nil {
+			return nil, fmt.Errorf("context.mac: %w", err)
+		}
+		if len(hw) >= 6 {
+			hw = hw[len(hw)-6:]
+		}
+		copy(in.mac[:], hw)
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.mac", Value: req.Context.MAC, Source: "request"})
+	} else {
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.mac", Source: "unknown"})
+	}
+	if req.Context.SourceIP != "" {
+		addr, err := netip.ParseAddr(req.Context.SourceIP)
+		if err != nil {
+			return nil, fmt.Errorf("context.source_ip: %w", err)
+		}
+		in.srcIP = addr
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.source_ip", Value: addr.String(), Source: "request"})
+	} else {
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "client.source_ip", Source: "unknown"})
+	}
+
+	if needAnswer {
+		routing := c.dnsRouting()
+		if strings.TrimSpace(req.DNS.FromUpstream) == "" {
+			return nil, fmt.Errorf("dns.from_upstream is required: response rules match the upstream that answered")
+		}
+		from, ok := routing.UpstreamIndex(req.DNS.FromUpstream)
+		if !ok {
+			return nil, fmt.Errorf("dns.from_upstream %q is not a dns.upstream tag, a static entry or \"asis\"",
+				req.DNS.FromUpstream)
+		}
+		in.from = from
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.from_upstream", Value: req.DNS.FromUpstream, Source: "request"})
+
+		for _, raw := range req.DNS.Answers {
+			addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+			if err != nil {
+				return nil, fmt.Errorf("dns.answers: %w", err)
+			}
+			in.answers = append(in.answers, addr)
+		}
+		answersText := make([]string, 0, len(in.answers))
+		for _, addr := range in.answers {
+			answersText = append(answersText, addr.String())
+		}
+		source := "request"
+		if len(in.answers) == 0 {
+			source = "default"
+		}
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.answers", Value: strings.Join(answersText, ", "), Source: source})
+
+		rcode, defaulted, err := parseDNSRCode(req.DNS.RCode)
+		if err != nil {
+			return nil, err
+		}
+		in.rcode = rcode
+		rcodeSource := "request"
+		if defaulted {
+			rcodeSource = "default"
+		}
+		in.fields = append(in.fields, controlapi.ExplainField{Name: "dns.rcode", Value: dnsRcodeText(in.rcode), Source: rcodeSource})
+	}
+	return in, nil
+}
+
+// dnsQTypeText renders a qtype for the context table.
+func dnsQTypeText(qtype uint16) string {
+	if name, ok := dnsmessage.TypeToString[qtype]; ok {
+		return strings.ToLower(name)
+	}
+	return strconv.Itoa(int(qtype))
+}
+
+func parseDNSQType(raw string) (uint16, error) {
+	if t, ok := dnsmessage.StringToType[strings.ToUpper(raw)]; ok {
+		return t, nil
+	}
+	if v, err := strconv.ParseUint(raw, 0, 16); err == nil {
+		return uint16(v), nil
+	}
+	return 0, fmt.Errorf("dns.qtype %q is not a DNS type name or number", raw)
+}
+
+// parseDNSRCode accepts a number or a response-code name. The second return
+// value reports that the caller omitted it (NOERROR).
+func parseDNSRCode(raw json.RawMessage) (rcode uint16, defaulted bool, err error) {
+	text := strings.TrimSpace(string(raw))
+	if text == "" || text == "null" {
+		return 0, true, nil
+	}
+	var num json.Number
+	if err := json.Unmarshal(raw, &num); err == nil {
+		v, err := strconv.ParseUint(num.String(), 0, 16)
+		if err != nil {
+			return 0, false, fmt.Errorf("dns.rcode: %w", err)
+		}
+		return uint16(v), false, nil
+	}
+	var name string
+	if err := json.Unmarshal(raw, &name); err == nil {
+		if r, ok := dnsmessage.StringToRcode[strings.ToUpper(name)]; ok {
+			return uint16(r), false, nil
+		}
+		if v, err := strconv.ParseUint(name, 0, 16); err == nil {
+			return uint16(v), false, nil
+		}
+		return 0, false, fmt.Errorf("dns.rcode %q is not a response-code name or number", name)
+	}
+	return 0, false, fmt.Errorf("dns.rcode must be a number or a response-code name")
+}
+
+func dnsRcodeText(rcode uint16) string {
+	if name, ok := dnsmessage.RcodeToString[int(rcode)]; ok {
+		return fmt.Sprintf("%s (%d)", name, rcode)
+	}
+	return strconv.Itoa(int(rcode))
+}
+
+// dnsDecision maps the DNS package's explanation onto the wire shape.
+func dnsDecision(out *dns.DnsExplain) *controlapi.ExplainDNSDecision {
+	d := &controlapi.ExplainDNSDecision{
+		Verdict:      out.Verdict,
+		Upstream:     out.Upstream,
+		FromUpstream: out.FromUpstream,
+	}
+	if out.Rule != nil {
+		d.Rule = &controlapi.ExplainRuleRef{
+			Index:    out.Rule.Index,
+			Text:     out.Rule.Text,
+			Fallback: out.Rule.Fallback,
+		}
+	}
+	for _, step := range out.Steps {
+		conditions := make([]controlapi.ExplainCondition, 0, len(step.Conditions))
+		for _, cond := range step.Conditions {
+			conditions = append(conditions, controlapi.ExplainCondition{
+				Expression: cond.Expression,
+				Evaluated:  cond.Evaluated,
+				Hit:        cond.Hit,
+				Negated:    cond.Negated,
+			})
+		}
+		d.Steps = append(d.Steps, controlapi.ExplainStep{
+			Rule:       step.Rule,
+			Expression: step.Expression,
+			Upstream:   step.Upstream,
+			Matched:    step.Matched,
+			Fallback:   step.Fallback,
+			Conditions: conditions,
+		})
+	}
+	return d
 }

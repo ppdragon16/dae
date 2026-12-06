@@ -6,12 +6,15 @@
 package control
 
 import (
-	"fmt"
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/internal/controlapi"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 )
@@ -340,41 +343,274 @@ routing {
 	}
 }
 
-// TestRenderRuleCapsDatasetRules pins the payload bound: the loader expands a
-// dataset rule into thousands of CIDRs, and a rule text with all of them would
-// be repeated in every step of every response.
-func TestRenderRuleCapsDatasetRules(t *testing.T) {
-	params := make([]*config_parser.Param, 0, 40)
-	for i := 0; i < 40; i++ {
-		params = append(params, &config_parser.Param{Val: fmt.Sprintf("10.%d.0.0/16", i)})
+// mustDNS builds a Dns from config text, the way the daemon loads it.
+func mustDNS(t *testing.T, text string) *dns.Dns {
+	t.Helper()
+	sections, err := config_parser.Parse(text)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
 	}
-	rule := &config_parser.RoutingRule{
-		AndFunctions: []*config_parser.Function{{
-			Name:   "ip",
-			Params: params,
-		}},
-		Outbound: config_parser.Function{Name: "direct"},
+	var dnsCfg config.Dns
+	found := false
+	for _, sec := range sections {
+		if sec.Name != "dns" {
+			continue
+		}
+		if err := config.SectionParser(reflect.ValueOf(&dnsCfg), sec); err != nil {
+			t.Fatalf("SectionParser: %v", err)
+		}
+		found = true
 	}
-	text := renderRule(rule)
-	if !strings.Contains(text, "...") {
-		t.Fatalf("renderRule = %q, want a truncation marker", text)
+	if !found {
+		t.Fatal("config has no dns section")
 	}
-	if strings.Count(text, "/16") > 6 {
-		t.Fatalf("renderRule = %q, want at most a handful of params", text)
+	d, err := dns.New(&dnsCfg, &dns.NewOption{UpstreamReadyCallback: func(*dns.Upstream) {}}, map[string]uint8{})
+	if err != nil {
+		t.Fatalf("dns.New: %v", err)
 	}
-	if !strings.HasSuffix(text, " -> direct") {
-		t.Fatalf("renderRule = %q, want the outbound", text)
+	return d
+}
+
+const dnsExplainConfig = `
+dns {
+  upstream {
+    cn_dns: 'udp://223.5.5.5:53'
+    cf_dns: 'udp://1.1.1.1:53'
+  }
+  routing {
+    request {
+      qtype(ptr) -> reject
+      qname(suffix: cn.example) -> cn_dns
+      fallback: cf_dns
+    }
+    response {
+      rcode(nxdomain) -> accept
+      ip(empty) -> reject
+      fallback: accept
+    }
+  }
+}
+`
+
+func dnsExplainPlane(t *testing.T) *ControlPlane {
+	t.Helper()
+	return &ControlPlane{dnsController: &DnsController{routing: mustDNS(t, dnsExplainConfig)}}
+}
+
+// TestExplainDNSRequest pins the DNS request kind end to end through Explain:
+// the kind dispatch, the upstream, the deciding rule, the trace and where each
+// input came from.
+func TestExplainDNSRequest(t *testing.T) {
+	c := dnsExplainPlane(t)
+	req := controlapi.ExplainRequest{
+		Kind: "dns-request",
+		Context: controlapi.ExplainContext{
+			MAC:      "84:2f:57:96:08:94",
+			SourceIP: "192.168.16.5",
+		},
+		DNS: &controlapi.ExplainDNS{QName: "www.cn.example", QType: "a"},
+	}
+	res, err := c.Explain(req)
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if res.Kind != "dns-request" {
+		t.Fatalf("kind = %q", res.Kind)
+	}
+	if res.DNS == nil || res.DNS.Verdict != "upstream" || res.DNS.Upstream != "cn_dns" {
+		t.Fatalf("dns decision = %+v, want upstream cn_dns", res.DNS)
+	}
+	if res.DNS.Rule == nil || !strings.Contains(res.DNS.Rule.Text, "qname(suffix: cn.example)") {
+		t.Fatalf("rule = %+v, want the qname rule", res.DNS.Rule)
+	}
+	// The trace stops at the rule that decided: the ptr rule was evaluated and
+	// missed, the qname rule matched, and the fallback was never reached.
+	if len(res.DNS.Steps) != 2 {
+		t.Fatalf("steps = %d, want the two rules up to the match", len(res.DNS.Steps))
+	}
+	if last := res.DNS.Steps[len(res.DNS.Steps)-1]; !last.Matched || last.Fallback {
+		t.Fatalf("last step = %+v, want the matched qname rule", last)
+	}
+	if res.Generation == 0 {
+		t.Fatal("generation is not set")
+	}
+	fields := map[string]controlapi.ExplainField{}
+	for _, f := range res.Context {
+		fields[f.Name] = f
+	}
+	if fields["dns.qname"].Value != "www.cn.example" || fields["dns.qname"].Source != "request" {
+		t.Fatalf("qname field = %+v", fields["dns.qname"])
+	}
+	if fields["dns.qtype"].Value != "a" || fields["dns.qtype"].Source != "request" {
+		t.Fatalf("qtype field = %+v", fields["dns.qtype"])
+	}
+	if fields["client.mac"].Source != "request" || fields["client.source_ip"].Source != "request" {
+		t.Fatalf("client fields = %+v", fields)
 	}
 
-	// A small rule is rendered in full, parameters included.
-	small := &config_parser.RoutingRule{
-		AndFunctions: []*config_parser.Function{{
-			Name:   "mac",
-			Params: []*config_parser.Param{{Val: "84:2f:57:96:08:94"}},
-		}},
-		Outbound: config_parser.Function{Name: "work"},
+	// A reject rule is reported with the verdict word, not an upstream.
+	req.DNS.QName = "1.0.0.127.in-addr.arpa."
+	req.DNS.QType = "PTR" // name form: the pointer record type
+	res, err = c.Explain(req)
+	if err != nil {
+		t.Fatalf("Explain(ptr): %v", err)
 	}
-	if got := renderRule(small); got != "mac(84:2f:57:96:08:94) -> work" {
-		t.Fatalf("renderRule = %q", got)
+	if res.DNS.Verdict != "reject" || res.DNS.Upstream != "reject" {
+		t.Fatalf("dns decision = %+v, want reject", res.DNS)
+	}
+	if len(res.DNS.Steps) == 0 || !res.DNS.Steps[len(res.DNS.Steps)-1].Matched {
+		t.Fatalf("steps = %+v, want the deciding rule matched", res.DNS.Steps)
+	}
+}
+
+// TestExplainDNSResponse pins the response kind: an answer can be accepted,
+// rejected or sent to another upstream, and the answer's inputs are reported.
+func TestExplainDNSResponse(t *testing.T) {
+	c := dnsExplainPlane(t)
+	base := controlapi.ExplainRequest{
+		Kind:    "dns-response",
+		Context: controlapi.ExplainContext{MAC: "84:2f:57:96:08:94", SourceIP: "192.168.16.5"},
+		DNS: &controlapi.ExplainDNS{
+			QName:        "www.example.com",
+			QType:        "AAAA",
+			Answers:      []string{"2001:db8::1"},
+			FromUpstream: "cn_dns",
+		},
+	}
+	res, err := c.Explain(base)
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if res.Kind != "dns-response" || res.DNS.Verdict != "accept" {
+		t.Fatalf("kind=%q dns=%+v", res.Kind, res.DNS)
+	}
+	if res.DNS.FromUpstream != "cn_dns" {
+		t.Fatalf("from = %q, want cn_dns", res.DNS.FromUpstream)
+	}
+	// The rule that accepted is reported with its conditions.
+	conds := strings.Join(condExpressions(res.DNS.Steps), " ")
+	if !strings.Contains(conds, "qtype(aaaa)") && !strings.Contains(conds, "ip_empty()") {
+		t.Fatalf("conditions = %v, want the evaluated conditions", condExpressions(res.DNS.Steps))
+	}
+
+	// NXDOMAIN is accepted by the first response rule.
+	base.DNS.Answers = nil
+	base.DNS.RCode = json.RawMessage(`"NXDOMAIN"`)
+	res, err = c.Explain(base)
+	if err != nil {
+		t.Fatalf("Explain(nxdomain): %v", err)
+	}
+	if res.DNS.Verdict != "accept" || res.DNS.Rule.Index != 0 {
+		t.Fatalf("dns decision = %+v, want accept by rule 0", res.DNS)
+	}
+
+	// An empty non-NXDOMAIN answer is rejected.
+	base.DNS.RCode = nil
+	res, err = c.Explain(base)
+	if err != nil {
+		t.Fatalf("Explain(empty): %v", err)
+	}
+	if res.DNS.Verdict != "reject" || res.DNS.Rule.Index != 1 {
+		t.Fatalf("dns decision = %+v, want reject by rule 1", res.DNS)
+	}
+}
+
+func condExpressions(steps []controlapi.ExplainStep) []string {
+	var out []string
+	for _, step := range steps {
+		for _, cond := range step.Conditions {
+			out = append(out, cond.Expression)
+		}
+	}
+	return out
+}
+
+// TestExplainDNSValidation pins the rejected DNS requests: the endpoint must
+// name what is missing instead of explaining the wrong table.
+func TestExplainDNSValidation(t *testing.T) {
+	c := dnsExplainPlane(t)
+	cases := []struct {
+		name string
+		req  controlapi.ExplainRequest
+		want string
+	}{
+		{
+			name: "unknown kind",
+			req:  controlapi.ExplainRequest{Kind: "dns"},
+			want: "kind must be",
+		},
+		{
+			name: "missing dns block",
+			req:  controlapi.ExplainRequest{Kind: "dns-request"},
+			want: "dns is required",
+		},
+		{
+			name: "missing qname",
+			req:  controlapi.ExplainRequest{Kind: "dns-request", DNS: &controlapi.ExplainDNS{QName: " . "}},
+			want: "dns.qname is required",
+		},
+		{
+			name: "bad qtype",
+			req:  controlapi.ExplainRequest{Kind: "dns-request", DNS: &controlapi.ExplainDNS{QName: "a.example", QType: "nope"}},
+			want: "dns.qtype",
+		},
+		{
+			name: "response without from_upstream",
+			req: controlapi.ExplainRequest{Kind: "dns-response",
+				DNS: &controlapi.ExplainDNS{QName: "a.example", QType: "A"}},
+			want: "dns.from_upstream is required",
+		},
+		{
+			name: "response with unknown from_upstream",
+			req: controlapi.ExplainRequest{Kind: "dns-response",
+				DNS: &controlapi.ExplainDNS{QName: "a.example", FromUpstream: "nope_dns"}},
+			want: "is not a dns.upstream tag",
+		},
+		{
+			name: "bad answer",
+			req: controlapi.ExplainRequest{Kind: "dns-response",
+				DNS: &controlapi.ExplainDNS{QName: "a.example", FromUpstream: "cn_dns", Answers: []string{"not-an-ip"}}},
+			want: "dns.answers",
+		},
+		{
+			name: "bad rcode",
+			req: controlapi.ExplainRequest{Kind: "dns-response",
+				DNS: &controlapi.ExplainDNS{QName: "a.example", FromUpstream: "cn_dns", RCode: json.RawMessage(`"NOPE"`)}},
+			want: "dns.rcode",
+		},
+		{
+			name: "bad mac",
+			req: controlapi.ExplainRequest{Kind: "dns-request", Context: controlapi.ExplainContext{MAC: "zz"},
+				DNS: &controlapi.ExplainDNS{QName: "a.example"}},
+			want: "context.mac",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := c.Explain(tc.req)
+			if err == nil {
+				t.Fatalf("%s was accepted", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestExplainTrafficKindIsTheDefault pins that omitting kind keeps the traffic
+// behaviour, so the panel that predates the DNS kinds is unaffected.
+func TestExplainTrafficKindIsTheDefault(t *testing.T) {
+	c := explainPlane(t, `
+routing {
+    fallback: direct
+}
+`, nil, "direct", "direct", "block", "proxy")
+	res, err := c.Explain(explainReq("1.2.3.4", "", 443, "tcp"))
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if res.Kind != "traffic" || res.Decision == nil || res.Decision.Verdict != "kernel_direct" {
+		t.Fatalf("kind=%q decision=%+v", res.Kind, res.Decision)
 	}
 }

@@ -821,9 +821,11 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 
 // ---- diagnostics ----
 
-// handleExplain answers "why would this flow take this path". It is read-only:
-// the request describes a flow, the plane evaluates the live matcher, and
-// nothing about the datapath, the DNS cache or a dialer's health changes.
+// handleExplain answers "why would this take this path": a traffic flow's
+// outbound, which upstream would serve a DNS query, or what happens to a DNS
+// answer. It is read-only: the request describes the inputs, the plane
+// evaluates the live matcher, and nothing about the datapath, the DNS cache or
+// a dialer's health changes.
 func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 	var req ExplainRequest
 	if err := readJSONBody(r, &req, 64<<10); err != nil {

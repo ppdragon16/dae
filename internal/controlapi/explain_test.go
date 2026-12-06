@@ -19,7 +19,7 @@ func TestExplainWireShape(t *testing.T) {
 			{Name: "destination.ip", Value: "93.184.216.34", Source: "request"},
 			{Name: "domain", Value: "", Source: "unknown"},
 		},
-		Decision: ExplainDecision{
+		Decision: &ExplainDecision{
 			Verdict:           "userspace",
 			Outbound:          "proxy",
 			EffectiveOutbound: "sg",
@@ -68,5 +68,85 @@ func TestExplainWireShape(t *testing.T) {
 	// panel can show "not known" instead of silently omitting the row.
 	if !strings.Contains(body, `"source":"unknown"`) {
 		t.Fatalf("unknown inputs are not reported:\n%s", body)
+	}
+}
+
+// TestExplainWireShapeDNSKinds pins the JSON of the DNS kinds: the request
+// carries a `dns` block, the answer is nested under `dns` (so it cannot be
+// confused with the traffic `decision` and `steps`), and the kind is echoed.
+func TestExplainWireShapeDNSKinds(t *testing.T) {
+	req := ExplainRequest{
+		Kind: "dns-response",
+		DNS: &ExplainDNS{
+			QName:        "www.example.com",
+			QType:        "AAAA",
+			Answers:      []string{"2001:db8::1"},
+			FromUpstream: "cn_dns",
+			RCode:        json.RawMessage(`"NXDOMAIN"`),
+		},
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	body := string(raw)
+	for _, want := range []string{
+		`"kind":"dns-response"`,
+		`"dns":{`,
+		`"qname":"www.example.com"`,
+		`"qtype":"AAAA"`,
+		`"answers":["2001:db8::1"]`,
+		`"from_upstream":"cn_dns"`,
+		`"rcode":"NXDOMAIN"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("request is missing %s:\n%s", want, body)
+		}
+	}
+
+	res := ExplainResult{
+		Schema:     ExplainSchemaVersion,
+		Kind:       "dns-response",
+		Generation: 3,
+		Context:    []ExplainField{{Name: "dns.qname", Value: "www.example.com", Source: "request"}},
+		DNS: &ExplainDNSDecision{
+			Verdict:      "reroute",
+			Upstream:     "cf_dns",
+			FromUpstream: "cn_dns",
+			Rule:         &ExplainRuleRef{Index: 0, Text: "qtype(aaaa) && upstream(cn_dns) -> cf_dns"},
+			Steps: []ExplainStep{{
+				Rule:       0,
+				Expression: "qtype(aaaa) && upstream(cn_dns) -> cf_dns",
+				Upstream:   "cf_dns",
+				Matched:    true,
+				Conditions: []ExplainCondition{
+					{Expression: "qtype(aaaa)", Evaluated: true, Hit: true},
+					{Expression: "upstream(cn_dns)", Evaluated: true, Hit: true},
+				},
+			}},
+		},
+	}
+	raw, err = json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal result: %v", err)
+	}
+	body = string(raw)
+	for _, want := range []string{
+		`"kind":"dns-response"`,
+		`"dns":{`,
+		`"verdict":"reroute"`,
+		`"upstream":"cf_dns"`,
+		`"from_upstream":"cn_dns"`,
+		`"steps":[`,
+		`"expression":"upstream(cn_dns)"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("result is missing %s:\n%s", want, body)
+		}
+	}
+	// A DNS answer has no traffic decision, so the field must be absent rather
+	// than an empty object that a panel would try to render.
+	if strings.Contains(body, `"decision"`) {
+		t.Fatalf("a DNS answer carries a traffic decision:\n%s", body)
 	}
 }

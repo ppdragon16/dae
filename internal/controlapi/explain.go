@@ -2,6 +2,8 @@
 
 package controlapi
 
+import "encoding/json"
+
 // ExplainSchemaVersion is the wire version of /api/explain. Bump it whenever a
 // field changes meaning, so a panel that renders the step tree can refuse a
 // response it does not understand instead of showing a wrong explanation.
@@ -12,8 +14,34 @@ const ExplainSchemaVersion = 1
 // has source, MAC, destination and domain for a live flow -- and everything it
 // leaves empty is reported back as unknown rather than silently defaulted.
 type ExplainRequest struct {
+	// Kind selects what is being explained:
+	//   "" / "traffic"  - the traffic routing table (routing {}), the default
+	//   "dns-request"   - which upstream serves a DNS query (dns.routing.request)
+	//   "dns-response"  - what happens to an answer (dns.routing.response)
+	Kind string `json:"kind,omitempty"`
+	// Context and Flow describe a traffic flow (kind traffic).
 	Context ExplainContext `json:"context"`
 	Flow    ExplainFlow    `json:"flow"`
+	// DNS describes a DNS query or answer (kind dns-request / dns-response).
+	DNS *ExplainDNS `json:"dns,omitempty"`
+}
+
+// ExplainDNS is the DNS side of a query. The client identity (MAC and source
+// address) comes from Context, because dns.routing can match on it too.
+type ExplainDNS struct {
+	// QName is the queried name. The trailing dot is optional and a different
+	// case does not matter.
+	QName string `json:"qname"`
+	// QType is "A" (default), another type name, or its number.
+	QType string `json:"qtype,omitempty"`
+	// Answers are the addresses an upstream returned; only meaningful for
+	// dns-response (an empty list is how an empty answer is explained).
+	Answers []string `json:"answers,omitempty"`
+	// FromUpstream names the upstream that answered (dns-response only).
+	FromUpstream string `json:"from_upstream,omitempty"`
+	// RCode is the response code, 0 (NOERROR) when omitted. A name such as
+	// "NXDOMAIN" is accepted too.
+	RCode json.RawMessage `json:"rcode,omitempty"`
 }
 
 // ExplainContext describes the client side and the ingress path. It mirrors the
@@ -85,6 +113,22 @@ type ExplainDecision struct {
 	Rule              *ExplainRuleRef `json:"rule,omitempty"`
 }
 
+// ExplainDNSDecision is the outcome of a DNS routing explanation.
+type ExplainDNSDecision struct {
+	// Verdict is the routing outcome: for a request "upstream", "reject" or
+	// "asis"; for a response "accept", "reject" or "reroute".
+	Verdict string `json:"verdict"`
+	// Upstream is the resolved winner: an upstream tag, a static entry name, or
+	// one of the verdict words.
+	Upstream string `json:"upstream,omitempty"`
+	// FromUpstream names the upstream whose answer was evaluated (dns-response).
+	FromUpstream string `json:"from_upstream,omitempty"`
+	// Rule is the deciding rule; Fallback on it is set when the fallback line
+	// decided (there is still a rule entry then, carrying the fallback text).
+	Rule  *ExplainRuleRef `json:"rule,omitempty"`
+	Steps []ExplainStep   `json:"steps,omitempty"`
+}
+
 // ExplainCondition is one condition of a rule, with its raw predicate result.
 type ExplainCondition struct {
 	Expression string `json:"expression"`
@@ -98,9 +142,11 @@ type ExplainCondition struct {
 // ExplainStep is the evaluation of one routing rule (one config line). Steps
 // are ordered as the matcher evaluated them; the last one is the match.
 type ExplainStep struct {
-	Rule       int                `json:"rule"`
-	Expression string             `json:"expression"`
+	Rule       int    `json:"rule"`
+	Expression string `json:"expression"`
+	// Outbound is the traffic rule's target; Upstream is a DNS rule's target.
 	Outbound   string             `json:"outbound,omitempty"`
+	Upstream   string             `json:"upstream,omitempty"`
 	Matched    bool               `json:"matched"`
 	Fallback   bool               `json:"fallback,omitempty"`
 	Conditions []ExplainCondition `json:"conditions,omitempty"`
@@ -109,10 +155,19 @@ type ExplainStep struct {
 // ExplainResult is the answer. Generation lets a panel detect that a reload
 // happened between the connection it shows and this explanation.
 type ExplainResult struct {
-	Schema     int             `json:"schema"`
-	Generation uint32          `json:"generation"`
-	Context    []ExplainField  `json:"context"`
-	Decision   ExplainDecision `json:"decision"`
-	Steps      []ExplainStep   `json:"steps"`
-	Notes      []string        `json:"notes,omitempty"`
+	Schema int `json:"schema"`
+	// Kind echoes the request kind: "traffic", "dns-request" or "dns-response".
+	Kind string `json:"kind"`
+	// Generation counts rebuilds of the routing config that produced this
+	// answer, so a caller can notice that the rule set changed.
+	Generation uint32         `json:"generation"`
+	Context    []ExplainField `json:"context"`
+	// Decision is set for kind traffic.
+	Decision *ExplainDecision `json:"decision,omitempty"`
+	// Steps is the traffic match trace (Decision rules); DNS steps live under
+	// DNS so the two cannot be confused.
+	Steps []ExplainStep `json:"steps,omitempty"`
+	// DNS is set for kind dns-request / dns-response.
+	DNS   *ExplainDNSDecision `json:"dns,omitempty"`
+	Notes []string            `json:"notes,omitempty"`
 }
