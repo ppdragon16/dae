@@ -1010,6 +1010,12 @@ func (c *ControlPlane) dnsTransport(
 			Member:   server.Member,
 			Observed: observed.IsValid() && server.Addr == observed,
 		}
+		if server.Static {
+			target.Verdict = "static"
+			target.Note = "served from the static entry in process: no query is sent and no dialer is involved"
+			transport.Members = append(transport.Members, target)
+			continue
+		}
 		if server.ViaOutbound != 0xFF {
 			idx := consts.OutboundIndex(server.ViaOutbound)
 			target.Verdict = explainVerdict(idx)

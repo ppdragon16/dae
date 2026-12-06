@@ -793,3 +793,48 @@ routing {
 		t.Fatalf("error = %v, want it to reject the protocol", err)
 	}
 }
+
+// TestExplainStaticUpstreamTransport pins that a static entry is reported as
+// such: its answer is generated in process, so there is no outbound or dialer
+// to explain and saying "not resolved yet" would be wrong.
+func TestExplainStaticUpstreamTransport(t *testing.T) {
+	d := mustDNS(t, `
+dns {
+  upstream {
+    cn_dns: 'udp://223.5.5.5:53'
+  }
+  static {
+    nas {
+      a: '192.168.16.42'
+    }
+  }
+  routing {
+    request {
+      qname(suffix: nas.lan) -> static(nas)
+      fallback: cn_dns
+    }
+    response {
+      fallback: accept
+    }
+  }
+}
+`)
+	c := &ControlPlane{dnsController: &DnsController{routing: d}}
+	res, err := c.Explain(controlapi.ExplainRequest{
+		Kind: "dns-lookup",
+		DNS:  &controlapi.ExplainDNS{QName: "x.nas.lan", QType: "A"},
+	})
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if res.DNS.Verdict != "upstream" || res.DNS.Upstream != "nas" {
+		t.Fatalf("decision = %+v, want the static entry", res.DNS)
+	}
+	if res.DNS.Transport == nil || len(res.DNS.Transport.Members) != 1 {
+		t.Fatalf("transport = %+v, want one member", res.DNS.Transport)
+	}
+	member := res.DNS.Transport.Members[0]
+	if member.Verdict != "static" || !strings.Contains(member.Note, "static entry") {
+		t.Fatalf("member = %+v, want the static answer explained", member)
+	}
+}

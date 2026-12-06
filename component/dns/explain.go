@@ -374,6 +374,9 @@ type UpstreamServer struct {
 	// ViaOutbound is the outbound index of a via() binding, or 0xFF when the
 	// traffic routing decides how this server is reached.
 	ViaOutbound uint8
+	// Static is set for a static entry: the answer is generated in process and
+	// no query is sent anywhere.
+	Static bool
 	// Label is the upstream's own label ("udp://1.1.1.1:53"), the same string a
 	// log line prints, so a caller can match them.
 	Label string
@@ -426,6 +429,9 @@ func (s *Dns) ExplainUpstreamServers(index uint8) []UpstreamServer {
 		Hostname:    resolver.Raw.Hostname(),
 		Label:       resolver.Raw.String(),
 		ViaOutbound: viaUnbound,
+		// A static entry is never dialed, so it never initializes: its scheme is
+		// the only clue that no query is sent anywhere.
+		Static: resolver.Raw.Scheme == string(UpstreamScheme_Static),
 	}
 	if up := resolver.peekUpstream(); up != nil {
 		server = serverOf(up)
@@ -451,6 +457,7 @@ func serverOf(up *Upstream) UpstreamServer {
 	if uint8(up.Outbound) != viaUnbound {
 		server.ViaOutbound = uint8(up.Outbound)
 	}
+	server.Static = up.Scheme == UpstreamScheme_Static
 	switch {
 	case up.Ip4.IsValid():
 		server.Addr = netip.AddrPortFrom(up.Ip4, up.Port)
