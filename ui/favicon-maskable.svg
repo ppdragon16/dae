@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- maskable 版本: 同样的图形, 但画布按 64x64 留出安全区 (Android 会裁成圆形).
+       32x32 的 favicon 放大到中间 40x40 的区域, 四周用底色补满. -->
+  <rect width="64" height="64" fill="#007AFF"/>
+  <g transform="translate(12 12) scale(1.25)">
+    <rect width="32" height="32" rx="7" fill="#007AFF"/>
+    <path d="M10.5 32c0-7.2 1.6-12.2 6.9-15.7l4 2.5c-4.1 2.7-5.3 7-4.9 13.2z" fill="#fff"/>
+    <circle cx="20" cy="13" r="6.2" fill="#fff"/>
+    <path d="M25 10.4c2.4-.4 4.4.6 5.6 1.9-1 1.4-3 2.4-5.6 2.3z" fill="#FF9F0A"/>
+    <circle cx="25.2" cy="9.6" r="1.5" fill="#FF9F0A"/>
+  </g>
+</svg>

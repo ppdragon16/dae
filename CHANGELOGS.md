@@ -36,6 +36,7 @@ api {
 }
 ```
 
+- The dashboard is installable: `ui/manifest.webmanifest` plus a network-first `ui/sw.js` (API responses are never cached) mean Chrome offers "Install app" on the HTTPS URL, and the installed window is the overview in standalone mode
 - Clients: address -> device name (`name` from the host's leases/static hosts/neighbour table, else its MAC, else nothing); `/api/clients` plus `api.clients_file` for what the host cannot identify
 - Connections: list/filter, streamed deltas (`?stream=1`), close by id or by filter
 - Traffic: cumulative counters plus `?stream=1` deltas; rates are computed client-side from the delta and the client's own elapsed time

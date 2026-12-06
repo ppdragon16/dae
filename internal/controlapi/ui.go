@@ -4,11 +4,19 @@ package controlapi
 
 import (
 	"errors"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+// The dashboard is installable (PWA): the manifest must be served with its own
+// media type. Go's mime table only knows it when the host has a mime.types that
+// lists it, which is not something to depend on.
+func init() {
+	_ = mime.AddExtensionType(".webmanifest", "application/manifest+json")
+}
 
 // ErrUIDirNotDirectory is returned when api.ui_dir names something that is not
 // a directory.

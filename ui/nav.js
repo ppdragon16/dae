@@ -348,6 +348,23 @@
     { cmd: 'restart',  path: '/api/system/restart',        labelKey: 'action.restart', danger: true }
   ];
 
+  // ---- PWA: 注册 service worker ----
+  //
+  // Chrome 的 "Install app" 需要 manifest + 一个带 fetch 处理的 service worker。
+  // 只在安全上下文注册 (https 或 localhost): 局域网 http:// 访问时注册会失败,
+  // 面板照常工作, 只是没有安装入口。
+  function registerServiceWorker() {
+    if (!('serviceWorker' in global.navigator)) return;
+    var loc = global.location || {};
+    var secure = loc.protocol === 'https:' || loc.hostname === 'localhost' ||
+      loc.hostname === '127.0.0.1';
+    if (!secure) return;
+    try {
+      // sw.js 与页面同目录, scope 默认就是 /ui/
+      global.navigator.serviceWorker.register('sw.js').catch(function () {});
+    } catch (_) {}
+  }
+
   // ---- 状态探测 (所有页面共用) ----
   //
   // 顶栏在所有页面都有状态点, 探测就放在这里: 页面不需要各写一份, 需要知道结果
@@ -430,6 +447,7 @@
   function startStatusProbe() {
     if (statusProbed) return;
     statusProbed = true;
+    registerServiceWorker();
     probeStatus(false);
     if (typeof global.setInterval === 'function') {
       global.setInterval(function () {
