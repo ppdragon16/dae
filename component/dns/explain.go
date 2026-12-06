@@ -152,7 +152,7 @@ func renderRules(rules []*config_parser.RoutingRule) []string {
 
 func renderFallback(fallback config.FunctionOrString) string {
 	if f := config.FunctionOrStringToFunction(fallback); f != nil {
-		return f.String(false, false, true)
+		return "fallback -> " + f.String(false, false, true)
 	}
 	return ""
 }
@@ -301,12 +301,14 @@ func (snap *explainSnapshot) render(request bool, steps []MatchStep, rules []str
 	return &ExplainRule{Index: last.Rule, Text: last.Expression, Fallback: last.Fallback}, out
 }
 
+// ruleText returns the rendered rule line. The fallback text already carries its
+// "fallback -> " prefix (rendered once at publish time).
 func ruleText(index int, fallback bool, rules []string, fallbackText string) string {
 	if fallback || index >= len(rules) {
 		if fallbackText == "" {
 			return "fallback"
 		}
-		return "fallback -> " + fallbackText
+		return fallbackText
 	}
 	return rules[index]
 }

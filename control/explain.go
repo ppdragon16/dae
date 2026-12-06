@@ -51,6 +51,11 @@ func (c *ControlPlane) publishRoutingSnapshot(rules []*config_parser.RoutingRule
 // publishRoutingTexts is publishRoutingSnapshot for callers that already
 // rendered the rules (the initial build renders before the plane exists).
 func (c *ControlPlane) publishRoutingTexts(texts []string, fallbackText string) {
+	// The fallback line is stored with its "fallback -> " prefix so an
+	// explanation can return it as-is instead of concatenating per request.
+	if fallbackText != "" {
+		fallbackText = "fallback -> " + fallbackText
+	}
 	c.routingRuleTexts.Store(&texts)
 	c.routingFallbackText.Store(&fallbackText)
 	c.routingGeneration.Add(1)
@@ -335,12 +340,15 @@ func explainSteps(steps []MatchStep, ruleTexts []string, fallbackText string, c 
 	return out
 }
 
+// explainRuleText returns the rendered rule line. The fallback text is rendered
+// once when the snapshot is published (with its "fallback -> " prefix), so this
+// does not allocate.
 func explainRuleText(index int, fallback bool, ruleTexts []string, fallbackText string) string {
 	if fallback || index >= len(ruleTexts) {
 		if fallbackText == "" {
 			return "fallback"
 		}
-		return "fallback -> " + fallbackText
+		return fallbackText
 	}
 	return ruleTexts[index]
 }
@@ -474,7 +482,8 @@ func (c *ControlPlane) explainDNSRequest(req controlapi.ExplainRequest) (control
 	res.Context = in.fields
 	decision := dnsDecision(out)
 	if out.Verdict == "upstream" {
-		transport, err := c.dnsTransport(in, routing, out.UpstreamID, out.Upstream, in.observed)
+		servers := routing.ExplainUpstreamServers(out.UpstreamID)
+		transport, err := c.dnsTransport(in, servers, out.Upstream, in.observed)
 		if err != nil {
 			return res, err
 		}
@@ -557,7 +566,7 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, mode int) (*
 		return nil, fmt.Errorf("dns.qname is required")
 	}
 	in := &dnsExplainInput{qname: qname, qtype: uint16(dnsmessage.TypeA)}
-	in.fields = make([]controlapi.ExplainField, 0, 10)
+	in.fields = make([]controlapi.ExplainField, 0, 16)
 	in.fields = append(in.fields,
 		controlapi.ExplainField{Name: "dns.qname", Value: qname, Source: "request"},
 		controlapi.ExplainField{Name: "dns.qtype", Value: "A", Source: "default"})
@@ -842,7 +851,8 @@ func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controla
 	if err != nil {
 		return res, err
 	}
-	stages := []controlapi.ExplainDNSStage{dnsStage("request", "", reqOut)}
+	stages := make([]controlapi.ExplainDNSStage, 0, 2)
+	stages = append(stages, dnsStage("request", "", reqOut))
 	last := reqOut
 
 	// Stage 2 runs only when the answer is known; a lookup explain must not
@@ -874,6 +884,12 @@ func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controla
 	case "asis":
 		transportID, transportName = 0, ""
 	}
+	// Enumerate the transport target's servers once: the observed-server check
+	// and the transport table both need them.
+	var transportServers []dns.UpstreamServer
+	if transportName != "" {
+		transportServers = routing.ExplainUpstreamServers(transportID)
+	}
 	if in.observed.IsValid() {
 		observedUpstreams := routing.ExplainUpstreamsByServer(in.observed)
 		switch {
@@ -881,7 +897,7 @@ func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controla
 			res.Notes = append(res.Notes, fmt.Sprintf(
 				"dns.observed_server %s belongs to no configured upstream (the query may have gone to an as-is resolver)",
 				in.observed))
-		case !dnsServersContain(routing, transportID, in.observed):
+		case !dnsServersContain(transportServers, in.observed):
 			if len(observedUpstreams) > 1 {
 				names := make([]string, 0, len(observedUpstreams))
 				for _, up := range observedUpstreams {
@@ -899,13 +915,14 @@ func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controla
 					"its answer-based conditions cannot be evaluated without the answer",
 			}
 			transportName = observedUpstreams[0].Name
-			if id, ok := dnsServerUpstreamID(routing, in.observed); ok {
-				transportID = id
+			if id, ok := routing.UpstreamIndex(transportName); ok {
+				transportID = uint8(id)
+				transportServers = routing.ExplainUpstreamServers(transportID)
 			}
 		}
 	}
 	if transportName != "" {
-		transport, err := c.dnsTransport(in, routing, transportID, transportName, in.observed)
+		transport, err := c.dnsTransport(in, transportServers, transportName, in.observed)
 		if err != nil {
 			return res, err
 		}
@@ -935,9 +952,9 @@ func dnsStage(stage, from string, out *dns.DnsExplain) controlapi.ExplainDNSStag
 	}
 }
 
-// dnsServersContain reports whether the upstream's servers include the address.
-func dnsServersContain(routing *dns.Dns, upstreamID uint8, addrPort netip.AddrPort) bool {
-	for _, server := range routing.ExplainUpstreamServers(upstreamID) {
+// dnsServersContain reports whether any of the upstream's servers is the address.
+func dnsServersContain(servers []dns.UpstreamServer, addrPort netip.AddrPort) bool {
+	for _, server := range servers {
 		if server.Addr == addrPort {
 			return true
 		}
@@ -945,14 +962,24 @@ func dnsServersContain(routing *dns.Dns, upstreamID uint8, addrPort netip.AddrPo
 	return false
 }
 
-// dnsServerUpstreamID finds the upstream index a dialed server belongs to.
-func dnsServerUpstreamID(routing *dns.Dns, addrPort netip.AddrPort) (uint8, bool) {
-	for _, server := range routing.ExplainUpstreamsByServer(addrPort) {
-		if idx, ok := routing.UpstreamIndex(server.Name); ok {
-			return uint8(idx), true
+// decidingRuleRef renders only the rule that decided a traffic evaluation, for
+// cases that need the rule identity but not the whole step tree (the transport
+// stage: one entry per upstream server, and the trace there can carry dozens of
+// rules).
+func decidingRuleRef(steps []MatchStep, ruleTexts []string, fallbackText string) *controlapi.ExplainRuleRef {
+	for i := len(steps) - 1; i >= 0; i-- {
+		step := steps[i]
+		if !step.Tail || !step.RuleMatched {
+			continue
+		}
+		fallback := step.RuleIndex >= len(ruleTexts)
+		return &controlapi.ExplainRuleRef{
+			Index:    step.RuleIndex,
+			Text:     explainRuleText(step.RuleIndex, fallback, ruleTexts, fallbackText),
+			Fallback: fallback,
 		}
 	}
-	return 0, false
+	return nil
 }
 
 // dnsTransport explains the segment after routing: how the chosen upstream is
@@ -960,9 +987,8 @@ func dnsServerUpstreamID(routing *dns.Dns, addrPort netip.AddrPort) (uint8, bool
 // decides for the upstream's address -- the same decision the daemon makes when
 // it sends the query, which is where a log line's outbound and dialer come from.
 func (c *ControlPlane) dnsTransport(
-	in *dnsExplainInput, routing *dns.Dns, upstreamID uint8, upstreamName string, observed netip.AddrPort,
+	in *dnsExplainInput, servers []dns.UpstreamServer, upstreamName string, observed netip.AddrPort,
 ) (*controlapi.ExplainDNSTransport, error) {
-	servers := routing.ExplainUpstreamServers(upstreamID)
 	if len(servers) == 0 {
 		return nil, nil
 	}
@@ -1022,10 +1048,7 @@ func (c *ControlPlane) dnsTransport(
 			target.EffectiveOutbound = effective
 			target.Verdict = explainVerdict(to)
 		}
-		if steps := explainSteps(steps, ruleTexts, fallbackText, c); len(steps) > 0 {
-			last := steps[len(steps)-1]
-			target.Rule = &controlapi.ExplainRuleRef{Index: last.Rule, Text: last.Expression, Fallback: last.Fallback}
-		}
+		target.Rule = decidingRuleRef(steps, ruleTexts, fallbackText)
 		transport.Members = append(transport.Members, target)
 	}
 	return transport, nil
