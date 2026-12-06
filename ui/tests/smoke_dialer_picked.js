@@ -60,7 +60,7 @@ const metricsText = '';
 const historyText = '#schema 1\ndae_check_latency{outbound="us",subtag="a",dialer="d1",network="tcp4"}\n#samples\n1000 10\n1030 11\n';
 
 // 每次"打开页面"都重新加载页面脚本, 共用一个 localStorage
-function loadPage(store) {
+function loadPage(store, rows) {
   allRows = [];
   const doc = makeDoc();
   const localStorage = {
@@ -86,8 +86,8 @@ function loadPage(store) {
     inline + 'return { render, picked, togglePicked, loadPicked, savePicked, RANGE };');
   const apiText = async url => (String(url).includes('/api/metrics/history') ? historyText : metricsText);
   const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
-    async () => priorities, apiText, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
-  mod.render(priorities, metricsText);
+    async () => (rows || priorities), apiText, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
+  mod.render(rows || priorities, metricsText);
   return { mod, doc, store };
 }
 
@@ -185,7 +185,21 @@ const store = {};
 
   const store4 = { 'dae.dialerPicked': '["d1","d2","d3","d1","d1","d1"]' };
   const b = loadPage(store4);
-  eq('超过 4 个截断且去重', b.mod.picked.size <= 4, true);
+  eq('超过上限截断且去重', b.mod.picked.size <= 8, true);
+}
+
+// 7) 上限 8: 依次选 10 个, 只能进 8 个
+{
+  const many = { outbound: 'us', dialers: [] };
+  for (let i = 0; i < 10; i++) {
+    many.dialers.push({ name: 'n' + i, subtag: '', current_priority: 1, cond_priority: '', add_latency_ms: 0,
+      alive: true, networks: 't64', owner: 'us#' + i, priority_spec: '1', priority_set: true });
+  }
+  const storeMany = { 'dae.dialerPicked': '[]' };   // 从空开始, 不触发默认选择
+  const { mod } = loadPage(storeMany, [many]);
+  for (let i = 0; i < 10; i++) mod.togglePicked('n' + i);
+  eq('最多 8 条', mod.picked.size, 8);
+  eq('前 8 个被选中', [...mod.picked], ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

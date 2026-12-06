@@ -365,7 +365,9 @@
     }
 
     // ---- 时延趋势: 点表格行选中 dialer, 画 moving(实线) + current(虚线) ----
-    const MAX_PICKED = 4;
+    // 调色板有 8 种颜色 (CHART.pieColor 按 8 取模), 所以最多画 8 条还能区分;
+    // 再多就得靠虚线区分同色线, 那时再改这里。
+    const MAX_PICKED = 8;
     // 选中的 dialer 记在 localStorage 里, 刷新/换页回来还画同样的几条线。
     // 存的是名字 (与趋势图按 dialer 名过滤同一套标识); 空数组也记, 表示"用户全取消了"。
     const PICK_KEY = 'dae.dialerPicked';
@@ -489,7 +491,7 @@
       if (picked.has(name)) {
         picked.delete(name);
       } else {
-        if (picked.size >= MAX_PICKED) return; // 超过 4 条画不下
+        if (picked.size >= MAX_PICKED) return; // 最多 8 条 (调色板用完)
         picked.add(name);
       }
       savePicked();
