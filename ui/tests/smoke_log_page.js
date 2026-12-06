@@ -258,6 +258,8 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     const TCP_DOMAIN = 'time="Dec 02 13:02:26" level=info msg="[TCP4] 192.168.16.180:31043 <-> example.com:443" network=tcp4 sniffed=example.com ip="93.184.216.34:443" mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d';
     const TCP_DIRECT = 'time="Dec 02 13:02:27" level=info msg="[TCP4] 192.168.16.180:31040 <-> 8.8.8.8:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=direct policy=p dialer=d';
     const DNS_LINE = 'time="Dec 02 13:02:28" level=info msg="[DNS] 192.168.16.180:5353 <-> 1.1.1.1:53 (192.168.16.254:53)" network=udp4 mac="c0:1c:6a:79:06:11" outbound=us policy=p dialer=d qname=addons-pa.clients6.google.com. qtype=28';
+    // 静态应答行: 下一跳是 static://<entry>, 不是服务器地址
+    const DNS_STATIC_LINE = 'time="Dec 02 13:02:31" level=info msg="[DNS] 192.168.16.180:5353 <-> static://nas (192.168.16.254:53)" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=direct policy=p dialer=direct qname=x.nas.lan. qtype=1';
     // DoT 行: 前缀是 [DNS(TCP)], 不能把它当成地址的一部分
     const DNS_TCP_LINE = 'time="Dec 02 13:02:30" level=info msg="[DNS(TCP)] 192.168.16.14:58129 <-> 223.5.5.5:53 (192.168.16.254:53)" network=tcp4 mac="e0:d4:64:c4:1d:64" outbound=direct policy=p dialer=d qname=dsh6.ppdn.us. qtype=65';
     // 同一客户端端口的升级行: 带着被丢弃的应答
@@ -298,6 +300,10 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     eq('[DNS(TCP)] 行的 observed_server', tcpBuilt.request && tcpBuilt.request.dns.observed_server, '223.5.5.5:53');
     eq('[DNS(TCP)] 行带上传输协议', tcpBuilt.request && tcpBuilt.request.dns.protocol, 'tcp');
     eq('DNS 行默认协议', dnsBuilt.request && dnsBuilt.request.dns.protocol, 'udp');
+
+    const staticBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(DNS_STATIC_LINE));
+    eq('静态应答行: 不把 static:// 当服务器', 'observed_server' in (staticBuilt.request || {}).dns, false);
+    eq('静态应答行: qname 正常', staticBuilt.request && staticBuilt.request.dns.qname, 'x.nas.lan');
 
     const noIpBuilt = dbg.explainRequestFromRow(dbg.parseLogLine(TCP_NO_IP));
     eq('缺目标 IP 的行: 不构造请求', !!noIpBuilt.request, false);

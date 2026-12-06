@@ -1390,11 +1390,20 @@ func (c *ControlPlane) chooseBestDnsDialer(
 	dnsUpstream *dns.Upstream,
 	outArg *dialArgument,
 ) error {
+	// The argument is pooled and reused across queries and across the rounds of
+	// one lookup, so both fields must start clean: a stale static entry would
+	// label a forwarded query as static, and a stale target is what made a
+	// static answer print a random earlier upstream.
+	outArg.staticEntry = ""
 	if dnsUpstream.Scheme == dns.UpstreamScheme_Static {
 		// Makes dummy dial argument to avoid panic (e.g. when priting logs).
 		outArg.networkType = common.IndexToNetworkType(0)
 		outArg.Outbound = c.outbounds[0]
 		outArg.Dialer = c.outbounds[0].Dialers[0]
+		// Nothing is dialed, so there is no target: the log names the entry
+		// instead (see logDnsResponse).
+		outArg.Target = netip.AddrPort{}
+		outArg.staticEntry = dnsUpstream.Hostname
 		return nil
 	}
 	/// Choose the best l4proto+ipversion dialer, and change taregt DNS to the best ipversion DNS upstream for DNS request.

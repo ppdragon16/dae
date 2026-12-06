@@ -215,6 +215,10 @@ type dialArgument struct {
 	Dialer      *dialer.Dialer
 	Outbound    *outbound.DialerGroup
 	Target      netip.AddrPort
+	// staticEntry names the static entry when the upstream answers in process
+	// (no target is dialed); empty otherwise. Pooled with the struct, so it is
+	// reset on every chooseBestDnsDialer call.
+	staticEntry string
 	// mark        uint32
 }
 
@@ -1316,6 +1320,7 @@ func (c *DnsController) logDnsResponse(req *dnsRequest, dialArgument *dialArgume
 		req.Src, req.Dst,
 		req.isTcp,
 		dialArgument.Target,
+		dialArgument.staticEntry,
 		dialArgument.networkType.String(),
 		dialArgument.Outbound.Name,
 		string(dialArgument.Outbound.GetSelectionPolicy()),

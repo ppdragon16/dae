@@ -682,8 +682,11 @@
       function dnsServerOf(row) {
         return stripTypePrefix(row[2]).split(/\s+/)[0];
       }
+      // 只认真正的地址: 只要出现冒号就当 IPv6 会把 "static://nas" 也算进去。
       function isIpAddr(host) {
-        return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.indexOf(':') >= 0;
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return true;
+        if (!/^[0-9a-fA-F:.]+$/.test(host)) return false;
+        return (host.match(/:/g) || []).length >= 2;
       }
 
       // 一行日志 -> /api/explain 的请求; 无法解释时返回 { error }。

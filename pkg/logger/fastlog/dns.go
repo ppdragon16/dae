@@ -24,6 +24,7 @@ func LogDnsResponse(
 	src, dst netip.AddrPort, // source and original destination
 	isTcp bool,
 	actualTarget netip.AddrPort, // the actual upstream target dialed
+	staticEntry string, // set for a static answer: no target is dialed
 	network string, // e.g. "udp4", "tcp6"
 	outbound, policy, dialerName string,
 	qname string,
@@ -54,9 +55,20 @@ func LogDnsResponse(
 	}
 	buf = appendSource(buf, src, dst.Addr())
 	buf = append(buf, " <-> "...)
-	if actualTarget == dst {
+	switch {
+	case staticEntry != "":
+		// A static answer is generated in process: there is no dial target, and
+		// printing one (it used to come from the recycled dial argument) told
+		// readers -- and the explain panel -- that the query went to a real
+		// upstream.
+		buf = append(buf, "static://"...)
+		buf = append(buf, staticEntry...)
+		buf = append(buf, " ("...)
+		buf = appendAddrPort(buf, dst)
+		buf = append(buf, ')')
+	case actualTarget == dst:
 		buf = appendAddrPort(buf, actualTarget)
-	} else {
+	default:
 		buf = appendAddrPort(buf, actualTarget)
 		buf = append(buf, " ("...)
 		buf = appendAddrPort(buf, dst)

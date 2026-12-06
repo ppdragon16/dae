@@ -901,14 +901,31 @@ func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controla
 	if transportName != "" {
 		transportServers = routing.ExplainUpstreamServers(transportID)
 	}
-	if in.observed.IsValid() {
+	// A reroute can only be *inferred* from the observed server when the chain's
+	// own servers are known to compare against: a static entry answers in
+	// process (no query is sent anywhere, and its log line has no server), and a
+	// hostname upstream that was never dialed has no address yet. Claiming a
+	// reroute in those cases would be a guess dressed as a finding.
+	canInferReroute := len(transportServers) > 0
+	for _, server := range transportServers {
+		if server.Static {
+			canInferReroute = false
+			break
+		}
+	}
+	if !canInferReroute && in.observed.IsValid() && transportName != "" {
+		res.Notes = append(res.Notes, fmt.Sprintf(
+			"the observed server %s was not compared against the chosen upstream %q: it answers in process or its address is not known yet",
+			in.observed, transportName))
+	}
+	if in.observed.IsValid() && canInferReroute {
 		observedUpstreams := routing.ExplainUpstreamsByServer(in.observed)
 		switch {
 		case len(observedUpstreams) == 0:
 			res.Notes = append(res.Notes, fmt.Sprintf(
 				"dns.observed_server %s belongs to no configured upstream (the query may have gone to an as-is resolver)",
 				in.observed))
-		case !dnsServersContain(transportServers, in.observed):
+		case !dnsServersContain(transportServers, in.observed) && dnsServersResolved(transportServers):
 			if len(observedUpstreams) > 1 {
 				names := make([]string, 0, len(observedUpstreams))
 				for _, up := range observedUpstreams {
@@ -961,6 +978,17 @@ func dnsStage(stage, from string, out *dns.DnsExplain) controlapi.ExplainDNSStag
 		Rule:         decision.Rule,
 		Steps:        decision.Steps,
 	}
+}
+
+// dnsServersResolved reports whether at least one server of the upstream has an
+// address, i.e. the upstream was dialed and can be compared to an observed one.
+func dnsServersResolved(servers []dns.UpstreamServer) bool {
+	for _, server := range servers {
+		if server.Addr.IsValid() {
+			return true
+		}
+	}
+	return false
 }
 
 // dnsServersContain reports whether any of the upstream's servers is the address.

@@ -7,6 +7,7 @@ package control
 
 import (
 	"encoding/json"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/internal/controlapi"
 	"github.com/daeuniverse/dae/pkg/config_parser"
@@ -836,5 +838,79 @@ dns {
 	member := res.DNS.Transport.Members[0]
 	if member.Verdict != "static" || !strings.Contains(member.Note, "static entry") {
 		t.Fatalf("member = %+v, want the static answer explained", member)
+	}
+}
+
+// TestExplainStaticWinnerDoesNotInferReroute pins that an observed server never
+// turns into a reroute claim when the chosen upstream is a static entry: the
+// static answer is generated in process, so a forwarded query for the same name
+// was not "re-routed from" it (and the log line of a static answer used to
+// carry a recycled upstream address, which is how this was first reported).
+func TestExplainStaticWinnerDoesNotInferReroute(t *testing.T) {
+	d := mustDNS(t, `
+dns {
+  upstream {
+    cn_dns: 'udp://223.5.5.5:53'
+  }
+  static {
+    nas {
+      a: '192.168.16.42'
+    }
+  }
+  routing {
+    request {
+      qname(suffix: nas.lan) -> static(nas)
+      fallback: cn_dns
+    }
+    response {
+      fallback: accept
+    }
+  }
+}
+`)
+	if _, err := d.GetUpstream(consts.DnsRequestOutboundIndex(0)); err != nil { // cn_dns
+		t.Fatalf("GetUpstream: %v", err)
+	}
+	c := &ControlPlane{dnsController: &DnsController{routing: d}}
+	res, err := c.Explain(controlapi.ExplainRequest{
+		Kind: "dns-lookup",
+		DNS:  &controlapi.ExplainDNS{QName: "x.nas.lan", QType: "A", ObservedServer: "223.5.5.5:53"},
+	})
+	if err != nil {
+		t.Fatalf("Explain: %v", err)
+	}
+	if res.DNS.Upstream != "nas" {
+		t.Fatalf("upstream = %q, want nas", res.DNS.Upstream)
+	}
+	if res.DNS.Reroute != nil {
+		t.Fatalf("reroute = %+v, want none for a static winner", res.DNS.Reroute)
+	}
+	if !strings.Contains(strings.Join(res.Notes, " "), "not compared") {
+		t.Fatalf("notes = %v, want an explanation for skipping the comparison", res.Notes)
+	}
+}
+
+// TestChooseBestDnsDialerStaticEntry pins what a static answer leaves in the
+// pooled dial argument: no target (nothing is dialed) and the entry name, which
+// is what the log line reports instead of an address. The previous values must
+// not survive, or a forwarded query would be labelled with them.
+func TestChooseBestDnsDialerStaticEntry(t *testing.T) {
+	c := &ControlPlane{outbounds: []*outbound.DialerGroup{{
+		Name:    "direct",
+		Dialers: []*dialer.Dialer{{}},
+	}}}
+	out := &dialArgument{
+		Target:      netip.MustParseAddrPort("1.1.1.1:53"),
+		staticEntry: "stale",
+	}
+	static := &dns.Upstream{Scheme: dns.UpstreamScheme_Static, Hostname: "nas"}
+	if err := c.chooseBestDnsDialer(nil, static, out); err != nil {
+		t.Fatalf("chooseBestDnsDialer: %v", err)
+	}
+	if out.staticEntry != "nas" {
+		t.Fatalf("staticEntry = %q, want nas", out.staticEntry)
+	}
+	if out.Target.IsValid() {
+		t.Fatalf("target = %v, want zero for a static answer", out.Target)
 	}
 }

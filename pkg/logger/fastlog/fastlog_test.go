@@ -201,6 +201,7 @@ func TestLogDnsResponseFormat(t *testing.T) {
 		mustAddrPort("8.8.8.8:53"),
 		false,                      // not TCP
 		mustAddrPort("8.8.8.8:53"), // same as dst
+		"",                         // not a static answer
 		"udp4", "my-out", "min_moving_avg", "my-dialer",
 		"example.com", 1,
 		makePname("curl"), makeMac("aa:bb:cc:dd:ee:ff"),
@@ -242,6 +243,7 @@ func TestLogDnsResponseTcp(t *testing.T) {
 		mustAddrPort("8.8.8.8:53"),
 		true, // TCP
 		mustAddrPort("8.8.8.8:53"),
+		"", // not a static answer
 		"tcp4", "my-out", "min_moving_avg", "my-dialer",
 		"example.com", 1,
 		makePname("curl"), makeMac("aa:bb:cc:dd:ee:ff"),
@@ -265,6 +267,7 @@ func TestLogDnsResponseDifferentTarget(t *testing.T) {
 		mustAddrPort("8.8.8.8:53"),
 		false,
 		mustAddrPort("1.1.1.1:53"), // different actual target
+		"",                         // not a static answer
 		"udp4", "my-out", "min_moving_avg", "my-dialer",
 		"example.com", 1,
 		makePname("curl"), makeMac("aa:bb:cc:dd:ee:ff"),
@@ -287,6 +290,7 @@ func TestLogDnsResponseReject(t *testing.T) {
 		mustAddrPort("8.8.8.8:53"),
 		false,
 		mustAddrPort("8.8.8.8:53"),
+		"", // not a static answer
 		"udp4", "my-out", "min_moving_avg", "my-dialer",
 		"example.com", 1,
 		makePname("curl"), makeMac("aa:bb:cc:dd:ee:ff"),
@@ -408,6 +412,7 @@ func TestUtf8Encoding(t *testing.T) {
 		mustAddrPort("8.8.8.8:53"),
 		false,
 		mustAddrPort("8.8.8.8:53"),
+		"", // not a static answer
 		"udp4", "my-out", "min_moving_avg", "my-dialer",
 		"中文.example.com", 1,
 		makePname("curl"), makeMac("aa:bb:cc:dd:ee:ff"),
@@ -608,6 +613,7 @@ func BenchmarkFastLogDnsResponse(b *testing.B) {
 			mustAddrPort("8.8.8.8:53"),
 			false,
 			mustAddrPort("8.8.8.8:53"),
+			"", // not a static answer
 			"udp4", "my-out", "min_moving_avg", "my-dialer",
 			"example.com", 1,
 			makePname("curl"), makeMac("aa:bb:cc:dd:ee:ff"),
@@ -801,5 +807,35 @@ func TestLogDnsUpgradeTruncation(t *testing.T) {
 	}
 	if !strings.Contains(output, "depth=3") {
 		t.Errorf("output missing depth=3:\n%s", output)
+	}
+}
+
+// TestLogDnsResponseStaticAnswer pins that a static answer logs its entry, not a
+// dial target: the target used to come from the recycled dial argument, so the
+// line named a random earlier upstream and the explain panel believed it.
+func TestLogDnsResponseStaticAnswer(t *testing.T) {
+	log.SetLevel(log.InfoLevel) // another test may have lowered the level
+	var buf bytes.Buffer
+	Configure(&buf)
+
+	LogDnsResponse(
+		mustAddrPort("192.168.1.1:54321"),
+		mustAddrPort("192.168.1.1:53"),
+		false,
+		netip.AddrPort{}, // nothing is dialed
+		"nas",            // static entry
+		"tcp4", "direct", "fixed", "direct",
+		"nas.lan", 1,
+		makePname(""), makeMac("aa:bb:cc:dd:ee:ff"),
+		0, 2, 0,
+		true,
+	)
+
+	output := buf.String()
+	if !strings.Contains(output, `<-> static://nas (192.168.1.1:53)`) {
+		t.Fatalf("static answer did not name its entry:\n%s", output)
+	}
+	if strings.Contains(output, "0.0.0.0") || strings.Contains(output, "<-> :0") {
+		t.Fatalf("static answer printed a dial target:\n%s", output)
 	}
 }
