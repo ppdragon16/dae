@@ -30,6 +30,37 @@ func (m *RoutingMatcher) Release() {
 }
 
 // Match is modified from kern/tproxy.c; please keep sync.
+// MatchStep records the evaluation of one compiled match set, so the explain
+// endpoint can show why a rule did or did not hit instead of only which
+// outbound was chosen. A rule (one config line) is a run of match sets that
+// ends at the one whose Outbound is a real outbound rather than a logical
+// marker.
+type MatchStep struct {
+	// Index is the position in the compiled match-set list.
+	Index int
+	// Type is a consts.MatchType.
+	Type uint8
+	// Not is set for a negated function.
+	Not bool
+	// Evaluated is false when an earlier condition already decided the rule,
+	// so this one was skipped.
+	Evaluated bool
+	// Hit is the raw predicate result (before Not is applied).
+	Hit bool
+	// Tail marks the last match set of a rule.
+	Tail bool
+	// RuleIndex is the config rule this match set belongs to; valid on Tail.
+	RuleIndex int
+	// RuleMatched is the rule's verdict; valid on Tail.
+	RuleMatched bool
+	// Outbound and Mark are the values carried by this match set.
+	Outbound uint8
+	Mark     uint32
+	// Value is the match set's 16-byte payload: a set index for the set
+	// matchers, a port range, a proto/version bitmask or a process name.
+	Value [16]byte
+}
+
 func (m *RoutingMatcher) Match(
 	sourceAddr [16]byte,
 	destAddr [16]byte,
@@ -43,6 +74,47 @@ func (m *RoutingMatcher) Match(
 	tos uint8,
 	mac [16]byte,
 ) (outboundIndex consts.OutboundIndex, mark uint32, must bool, err error) {
+	outboundIndex, mark, must, _, err = m.match(sourceAddr, destAddr, sourcePort, destPort,
+		ipVersion, l4proto, domain, processName, ifindex, tos, mac, nil)
+	return outboundIndex, mark, must, err
+}
+
+// MatchExplain is Match plus a per-match-set trace, used by the explain
+// endpoint. The decision itself is identical: both go through match().
+func (m *RoutingMatcher) MatchExplain(
+	sourceAddr [16]byte,
+	destAddr [16]byte,
+	sourcePort uint16,
+	destPort uint16,
+	ipVersion consts.IpVersionType,
+	l4proto consts.L4ProtoType,
+	domain string,
+	processName [16]uint8,
+	ifindex uint32,
+	tos uint8,
+	mac [16]byte,
+) (outboundIndex consts.OutboundIndex, mark uint32, must bool, steps []MatchStep, err error) {
+	// Assign rather than return the call directly: the trace is filled through
+	// &steps, and a direct return would overwrite it with match's empty slot.
+	outboundIndex, mark, must, _, err = m.match(sourceAddr, destAddr, sourcePort, destPort,
+		ipVersion, l4proto, domain, processName, ifindex, tos, mac, &steps)
+	return outboundIndex, mark, must, steps, err
+}
+
+func (m *RoutingMatcher) match(
+	sourceAddr [16]byte,
+	destAddr [16]byte,
+	sourcePort uint16,
+	destPort uint16,
+	ipVersion consts.IpVersionType,
+	l4proto consts.L4ProtoType,
+	domain string,
+	processName [16]uint8,
+	ifindex uint32,
+	tos uint8,
+	mac [16]byte,
+	trace *[]MatchStep,
+) (outboundIndex consts.OutboundIndex, mark uint32, must bool, _ []MatchStep, err error) {
 	var bin128s [consts.MatchType_Mac + 1][16]byte
 	bin128s[consts.MatchType_IpSet] = destAddr
 	bin128s[consts.MatchType_SourceIpSet] = sourceAddr
@@ -50,13 +122,34 @@ func (m *RoutingMatcher) Match(
 
 	domainMatchBitmap := common.ObtainDomainBitmap()
 	defer common.RecycleDomainBitmap(domainMatchBitmap)
-	bitmapFetched := domain == ""
+	// The bitmap comes from a pool and is not zeroed on recycle, and
+	// MatchDomainBitmapInplace is what clears it (it also handles the empty
+	// domain by clearing and returning). Starting from "already fetched" when
+	// the domain is empty used to leave the previous call's bits in place, so a
+	// flow with no verified domain could match a domain rule from an unrelated
+	// earlier evaluation.
+	bitmapFetched := false
 
 	goodSubrule := false
 	badRule := false
+	ruleIndex := -1
 	for i, match := range m.matches {
+		var step MatchStep
+		if trace != nil {
+			step = MatchStep{
+				Index:    i,
+				Type:     match.Type,
+				Not:      match.Not,
+				Outbound: match.Outbound,
+				Mark:     match.Mark,
+				Value:    match.Value,
+			}
+		}
 		if badRule || goodSubrule {
 			goto beforeNextLoop
+		}
+		if trace != nil {
+			step.Evaluated = true
 		}
 		switch consts.MatchType(match.Type) {
 		case consts.MatchType_IpSet, consts.MatchType_SourceIpSet, consts.MatchType_Mac:
@@ -110,9 +203,12 @@ func (m *RoutingMatcher) Match(
 		case consts.MatchType_Fallback:
 			goodSubrule = true
 		default:
-			return 0, 0, false, fmt.Errorf("unknown match type: %v", match.Type)
+			return 0, 0, false, nil, fmt.Errorf("unknown match type: %v", match.Type)
 		}
 	beforeNextLoop:
+		if trace != nil {
+			step.Hit = goodSubrule
+		}
 		outbound := consts.OutboundIndex(match.Outbound)
 		if outbound != consts.OutboundLogicalOr {
 			// This match_set reaches the end of subrule.
@@ -132,21 +228,39 @@ func (m *RoutingMatcher) Match(
 			consts.OutboundLogicalMask {
 			// Tail of a rule (line).
 			// Decide whether to hit.
+			ruleIndex++
+			if trace != nil {
+				step.Tail = true
+				step.RuleIndex = ruleIndex
+				step.RuleMatched = !badRule
+			}
 			if !badRule {
 				if outbound == consts.OutboundControlPlaneRouting {
+					if trace != nil {
+						*trace = append(*trace, step)
+					}
 					continue
 				}
 				if outbound == consts.OutboundMustRules {
 					must = true
+					if trace != nil {
+						*trace = append(*trace, step)
+					}
 					continue
 				}
 				if must {
 					match.Must = true
 				}
-				return outbound, match.Mark, match.Must, nil
+				if trace != nil {
+					*trace = append(*trace, step)
+				}
+				return outbound, match.Mark, match.Must, nil, nil
 			}
 			badRule = false
 		}
+		if trace != nil {
+			*trace = append(*trace, step)
+		}
 	}
-	return 0, 0, false, fmt.Errorf("no match set hit")
+	return 0, 0, false, nil, fmt.Errorf("no match set hit")
 }

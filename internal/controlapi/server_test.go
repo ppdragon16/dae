@@ -40,6 +40,10 @@ type stubPlane struct {
 	prioOwnerErr     error
 	// filterLine is what FilterLineText reports; "" means "unknown, skip".
 	filterLine string
+	// explainResult/explainErr/explainSeen drive the /api/explain handler.
+	explainResult ExplainResult
+	explainErr    error
+	explainSeen   ExplainRequest
 }
 
 // FilterLineText reports the canned filter line; "" means "do not check".
@@ -89,6 +93,19 @@ func (p *stubPlane) SetPriority(outbound, dialer, subtag, pri string) (int, erro
 	}
 	return 2, nil
 }
+
+// explainResult is what Explain returns; explainErr forces the error path.
+func (p *stubPlane) Explain(req ExplainRequest) (ExplainResult, error) {
+	if p.explainErr != nil {
+		return ExplainResult{}, p.explainErr
+	}
+	p.explainSeen = req
+	if p.explainResult.Schema == 0 {
+		return ExplainResult{Schema: ExplainSchemaVersion}, nil
+	}
+	return p.explainResult, nil
+}
+
 func (p *stubPlane) LookupDomainsByIP(ip string) ([]LookupResult, error) {
 	res, ok := p.lookup[ip]
 	if !ok {
@@ -2022,5 +2039,54 @@ func TestLogEventsSkipsAPartialTail(t *testing.T) {
 	rec = do(t, s, "GET", "/api/log/events?q=%3C-%3E&per_page=50&page=1", "k", "")
 	if !strings.Contains(rec.Body.String(), "10:00:01") {
 		t.Fatalf("completed line still hidden: %q", rec.Body.String())
+	}
+}
+
+// TestExplainHandler pins the /api/explain wiring: POST only, the body is
+// forwarded to the plane unchanged, and a plane error becomes a 400 with the
+// reason instead of an empty explanation.
+func TestExplainHandler(t *testing.T) {
+	srv, plane, _ := newTestServer(t, "t0ken")
+	plane.explainResult = ExplainResult{
+		Schema:     ExplainSchemaVersion,
+		Generation: 7,
+		Decision:   ExplainDecision{Verdict: "userspace", Outbound: "proxy"},
+		Steps:      []ExplainStep{{Rule: 0, Matched: true, Expression: "domain(suffix: example.com) -> proxy"}},
+	}
+
+	body := `{"context":{"source_ip":"192.168.1.5","mac":"aa:bb:cc:dd:ee:ff"},` +
+		`"flow":{"protocol":"tcp","destination":{"ip":"93.184.216.34","port":443},"domain":"api.example.com"}}`
+	rec := do(t, srv, http.MethodPost, "/api/explain", "t0ken", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var got ExplainResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Schema != ExplainSchemaVersion || got.Generation != 7 || got.Decision.Outbound != "proxy" {
+		t.Fatalf("result = %+v", got)
+	}
+	if plane.explainSeen.Flow.Destination.IP != "93.184.216.34" || plane.explainSeen.Flow.Destination.Port != 443 {
+		t.Fatalf("plane saw %+v", plane.explainSeen)
+	}
+	if plane.explainSeen.Context.MAC != "aa:bb:cc:dd:ee:ff" || plane.explainSeen.Flow.Domain != "api.example.com" {
+		t.Fatalf("plane saw %+v", plane.explainSeen)
+	}
+
+	// A rejected flow must surface the reason.
+	plane.explainErr = fmt.Errorf("flow.destination.ip is required")
+	rec = do(t, srv, http.MethodPost, "/api/explain", "t0ken", `{"flow":{"destination":{"port":443}}}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "destination.ip") {
+		t.Fatalf("body = %s, want the plane's reason", rec.Body.String())
+	}
+
+	// Malformed JSON is a 400 too.
+	rec = do(t, srv, http.MethodPost, "/api/explain", "t0ken", `{`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed JSON status = %d, want 400", rec.Code)
 	}
 }

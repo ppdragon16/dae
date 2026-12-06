@@ -73,6 +73,14 @@ type ControlPlane struct {
 	dnsController *DnsController
 
 	routingMatcher *RoutingMatcher
+	// The explain endpoint reports the rule that decided a flow. The matcher
+	// frees the rule AST after building, so the rendered rule texts, the
+	// fallback text and a generation counter are published alongside each
+	// matcher build; a reader takes all three under muUpdateRouting, which is
+	// the same mutex updateRouting holds while swapping the matcher.
+	routingRuleTexts    atomic.Pointer[[]string]
+	routingFallbackText atomic.Pointer[string]
+	routingGeneration   atomic.Uint32
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -469,6 +477,9 @@ func NewControlPlane(
 	); err != nil {
 		return nil, common.Errf("ApplyRulesOptimizers error:\n%w", err)
 	}
+	// Render the rules and the fallback for the explain endpoint before the AST
+	// is released below: the matcher keeps only the compiled form.
+	routingRuleTexts, routingFallbackText := routingTexts(rules, routingA.Fallback)
 	routingA.Rules = nil // Release.
 	if log.IsLevelEnabled(log.DebugLevel) {
 		var debugBuilder strings.Builder
@@ -534,6 +545,7 @@ func NewControlPlane(
 		subscriptionAutoUpdateInterval: global.SubscriptionAutoUpdateInterval,
 	}
 	plane.inuseDialers = inuseDialers
+	plane.publishRoutingTexts(routingRuleTexts, routingFallbackText)
 	plane.filterLines.Store(&filterLines)
 	plane.lastSubHash = plane.subStateHash(tagToNodeList, groups)
 	if err := plane.rebuildOutboundRedirects(groups); err != nil {
@@ -2138,9 +2150,11 @@ func (c *ControlPlane) UpdateRouting() error {
 		return fmt.Errorf("BuildKernspace: %w", err)
 	}
 
-	// Phase 4: Atomic swap of userspace routing matcher.
+	// Phase 4: Atomic swap of userspace routing matcher, together with the
+	// rule texts the explain endpoint reports for it.
 	oldRoutingMatcher := c.routingMatcher
 	c.routingMatcher = newRoutingMatcher
+	c.publishRoutingSnapshot(rules, routingCfg.Fallback)
 	if oldRoutingMatcher != nil {
 		oldRoutingMatcher.Release()
 	}

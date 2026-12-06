@@ -60,6 +60,9 @@ func (s *Server) apiRoutes() []route {
 
 		// Diagnostics
 		{"GET", "/api/lookup/{ip}", s.guardPlane, s.handleLookup},
+		// Routing explanation for the connection panel: same matcher the dial
+		// path uses, evaluated in userspace with no side effects.
+		{"POST", "/api/explain", s.guardPlane, s.handleExplain},
 		{"GET", "/api/static", s.guardPlane, s.handleStaticList},
 		{"GET", "/api/static/{name}", s.guardPlane, s.handleStaticGet},
 		{"PUT", "/api/static/{name}", s.guardPlane, s.handleStaticPut},
@@ -817,6 +820,23 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- diagnostics ----
+
+// handleExplain answers "why would this flow take this path". It is read-only:
+// the request describes a flow, the plane evaluates the live matcher, and
+// nothing about the datapath, the DNS cache or a dialer's health changes.
+func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
+	var req ExplainRequest
+	if err := readJSONBody(r, &req, 64<<10); err != nil {
+		badJSON(w, err)
+		return
+	}
+	res, err := s.plane.Explain(req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "explain_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
 
 func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 	ip := r.PathValue("ip")
