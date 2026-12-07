@@ -68,6 +68,41 @@ set_ipv4_tcp(struct __sk_buff *skb,
 	return TC_ACT_OK;
 }
 
+// set_ipv4_tcp_established generates a mid-stream TCP packet (no SYN): the
+// datapath takes the established-flow branch and looks the flow up in
+// routing_tuples_map instead of routing it.
+static __always_inline int
+set_ipv4_tcp_established(struct __sk_buff *skb,
+			 __u32 saddr, __u32 daddr,
+			 __u16 sport, __u16 dport)
+{
+	int ret = set_ipv4_tcp(skb, saddr, daddr, sport, dport);
+	if (ret)
+		return ret;
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	struct tcphdr *tcp = data + ETH_HLEN + IP4_HLEN;
+	if ((void *)(tcp + 1) > data_end) {
+		bpf_printk("data + sizeof(*tcp) > data_end\n");
+		return TC_ACT_SHOT;
+	}
+	tcp->syn = 0;
+	tcp->ack = 1;
+	return TC_ACT_OK;
+}
+
+// set_crash_state marks the control plane gone (or back) and selects the
+// unexpected-exit behavior the data path should apply.
+static __always_inline void
+set_crash_state(bool exited, __u8 behavior)
+{
+	__u8 one = 1;
+	__u8 zero = 0;
+	bpf_map_update_elem(&exited_map, &zero_key, exited ? &one : &zero, BPF_ANY);
+	bpf_map_update_elem(&crash_behavior_map, &zero_key, &behavior, BPF_ANY);
+}
+
 static __always_inline int
 check_routing_ipv4_tcp(struct __sk_buff *skb,
 		    __u32 expected_status_code,

@@ -883,3 +883,89 @@ int testcheck_not_mismtach(struct __sk_buff *skb)
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 79);
 }
+
+// ---- unexpected-exit (crash) mode ------------------------------------------
+//
+// An established TCP flow with no routing verdict may have been proxied: its
+// SYN predates this daemon or was bypassed. With the control plane gone and a
+// fail-closed policy, letting it out is exactly the leak the policy exists to
+// prevent; the datapath must drop it. Direct flows carry a verdict and are not
+// affected. DNS keeps passing in every mode.
+
+SEC("tc/pktgen/crash_established_tcp")
+int testpktgen_crash_established_tcp(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp_established(skb,
+					IPV4(192,168,0,1), IPV4(1,1,1,1),
+					40000, 443);
+}
+
+SEC("tc/setup/crash_established_block")
+int testsetup_crash_established_block(struct __sk_buff *skb)
+{
+	set_crash_state(true, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/crash_established_block")
+int testcheck_crash_established_block(struct __sk_buff *skb)
+{
+	return check_routing_ipv4_tcp(skb,
+				      TC_ACT_SHOT,
+				      IPV4(192,168,0,1), IPV4(1,1,1,1),
+				      40000, 443);
+}
+
+SEC("tc/setup/crash_established_respect")
+int testsetup_crash_established_respect(struct __sk_buff *skb)
+{
+	set_crash_state(true, CRASH_BEHAVIOR_RESPECT_ROUTING);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/crash_established_respect")
+int testcheck_crash_established_respect(struct __sk_buff *skb)
+{
+	return check_routing_ipv4_tcp(skb,
+				      TC_ACT_SHOT,
+				      IPV4(192,168,0,1), IPV4(1,1,1,1),
+				      40000, 443);
+}
+
+SEC("tc/setup/crash_established_bypass")
+int testsetup_crash_established_bypass(struct __sk_buff *skb)
+{
+	set_crash_state(true, CRASH_BEHAVIOR_BYPASS);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/crash_established_bypass")
+int testcheck_crash_established_bypass(struct __sk_buff *skb)
+{
+	// Legacy fail-open: every flow keeps flowing.
+	return check_routing_ipv4_tcp(skb,
+				      TC_ACT_PIPE,
+				      IPV4(192,168,0,1), IPV4(1,1,1,1),
+				      40000, 443);
+}
+
+SEC("tc/setup/online_established_pipe")
+int testsetup_online_established_pipe(struct __sk_buff *skb)
+{
+	// Control plane alive: an unproven established flow is still piped.
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/online_established_pipe")
+int testcheck_online_established_pipe(struct __sk_buff *skb)
+{
+	return check_routing_ipv4_tcp(skb,
+				      TC_ACT_PIPE,
+				      IPV4(192,168,0,1), IPV4(1,1,1,1),
+				      40000, 443);
+}

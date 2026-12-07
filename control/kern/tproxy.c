@@ -1863,6 +1863,12 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 			bpf_printk("do_tproxy parse error: %d, dropping", parse_ret);
 			return TC_ACT_SHOT;
 		}
+		// A non-initial fragment carries no L4 header, so it can never be
+		// proven direct. Keep the historical pass-through only while the
+		// control plane is expected back (bypass); in the fail-closed modes an
+		// unproven fragment is exactly the traffic they exist to stop.
+		if (crashed && parse_ret == PARSE_FRAGMENT)
+			return TC_ACT_SHOT;
 		return TC_ACT_PIPE;
 	}
 
@@ -1918,6 +1924,13 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		}
 
 		// Non-proxy connections or previous connections.
+		//
+		// With the control plane gone there is no way to prove such a flow
+		// was direct: it may predate dae or have been bypassed at SYN time.
+		// Letting it out during a fail-closed crash is the proxied leak those
+		// modes exist to prevent; direct flows have a verdict above.
+		if (crashed)
+			goto block;
 		return TC_ACT_PIPE;
 	}
 
