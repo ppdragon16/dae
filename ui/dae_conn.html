@@ -210,8 +210,12 @@
     }
     td.num { text-align: right; }
     .lookup-cell { background: var(--lookup-cell-bg, transparent); }
-    /* 固定列宽下, 超长内容截断成省略号而不是撑开列 */
+    /* 固定列宽下, 超长内容截断成省略号而不是撑开列。
+       但流量两列 (↑/↓) 是数字: 省略号会让人以为"流量被截断了", 所以只裁不省略,
+       并且列宽留够 (见 colgroup)。目标列由 JS 做中间省略 (端口保留), 同样不靠
+       text-overflow。 */
     td { overflow: hidden; text-overflow: ellipsis; }
+    td.num, td.dst { text-overflow: clip; }
     td.out { color: var(--primary-color); font-weight: 600; }
     tr:last-child td { border-bottom: none; }
 
@@ -272,11 +276,6 @@
       return Math.floor(s / 3600) + 'h' + Math.floor((s % 3600) / 60) + 'm';
     };
     // "host:port" / "[v6]:port" -> { host, port }
-    function splitAddr(s) {
-      const m = String(s || '').match(/^\[?(.*?)\]?:(\d+)$/);
-      return m ? { host: m[1], port: m[2] } : { host: s || '', port: '' };
-    }
-
     let allConnections = [];
     let searchTerm = '';
 
@@ -351,12 +350,12 @@
         <table>
           <colgroup>
             <col style="width:6%">   <!-- 网络 -->
-            <col style="width:21%">  <!-- 来源 -->
-            <col style="width:26%">  <!-- 目标 (固定) -->
+            <col style="width:20%">  <!-- 来源 -->
+            <col style="width:25%">  <!-- 目标 (固定) -->
             <col style="width:9%">   <!-- 出口 -->
-            <col style="width:14%">  <!-- 拨号器 -->
-            <col style="width:7%">   <!-- ↑ -->
-            <col style="width:8%">   <!-- ↓ -->
+            <col style="width:12%">  <!-- 拨号器 -->
+            <col style="width:9%">   <!-- ↑ -->
+            <col style="width:10%">  <!-- ↓ -->
             <col style="width:9%">   <!-- 时长 -->
           </colgroup>
           <thead><tr>
@@ -394,10 +393,18 @@
         e.stopPropagation();
         if (srcCell._conn) clientPopup(srcCell, srcCell._conn.src, srcCell._conn.mac || '');
       });
+      // 目标列: 所有条目都可点 —— 弹 "域名:端口" 和 "IP地址:端口"; 只有 IP 时
+      // 顺便把这台 IP 见过的域名反查出来。
       dstCell.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (!dstCell._lookupIp) return;
-        lookupPopup(dstCell, dstCell._lookupText, dstCell._lookupIp);
+        dstPopup(dstCell, {
+          head: t('conn.col.dst'),
+          domain: dstCell._dstDomain || '',
+          ip: dstCell._dstIp || '',
+          port: dstCell._dstPort || '',
+          text: dstCell._dstText || '',
+          lookup: true,
+        });
       });
       // 出口单元格 = "为什么走这里", 打开的是一份路由解释快照
       const outCell = cells[3];
@@ -415,25 +422,29 @@
 
     function updateRow(row, c) {
       const [net, src, dst, out, dialer, up, down, age] = row.cells;
-      const sa = splitAddr(c.src);
-      const da = splitAddr(c.dst);
+      const sa = splitHostPort(c.src);
+      const da = splitHostPort(c.dst);
       net.textContent = c.network || '';
       // 源地址优先显示设备名 (没有就用行里的 MAC, 再没有才是地址), 全地址进 title;
       // 手机点一下弹 popup 看 IP/MAC (api.js 的 clientPopup)
       src._conn = c;
       src.textContent = clientLabel(c.src, c.mac) || (sa.host + ':' + sa.port);
-      src.title = c.src;
-      dst.textContent = (c.domain || da.host) + (da.port ? ':' + da.port : '');
-      dst.title = c.dst;
-      // dst 是 IP (没有嗅探到域名) 时, 点开可以反查它见过的域名
-      const lookupIp = c.domain ? '' : lookupIPOf(c.dst);
-      dst._lookupIp = lookupIp;
-      dst._lookupText = c.dst;
-      dst.classList.toggle('lookup-cell', !!lookupIp);
+      src._fullSrc = c.src;
+      const dstText = (c.domain || da.host) + (da.port ? ':' + da.port : '');
+      const dstShown = midEllipsis(dstText, DST_MAX);
+      dst.textContent = dstShown;
+      // 目标列始终可点: 弹 "域名:端口" + "IP地址:端口" (缺哪个不显示哪个)
+      dst.classList.add('text-toggle');
+      dst._dstText = dstText;
+      dst._dstDomain = c.domain || '';
+      dst._dstIp = da.host || '';
+      dst._dstPort = da.port || '';
+      // 目标列始终可点, 全部经由 dstPopup 展示; 只有 IP (没嗅探到域名) 时
+      // dstPopup 会顺带反查这台 IP 见过的域名。
+      dst.classList.toggle('lookup-cell', !c.domain);
       out._conn = c;
       out.textContent = c.outbound || '';
       out.classList.toggle('explain-mark', !!c.outbound);
-      out.title = t('explain.hint');
       dialer.textContent = c.dialer || '';
       up.textContent = CHART.fmtBytes(c.up);
       down.textContent = CHART.fmtBytes(c.down);
@@ -444,8 +455,8 @@
     // 面板只发它已经知道的东西 (连接表那一行的 src/mac/dst/domain/network),
     // 服务端会把每个输入连同来源一起回显, 不知道的字段留空而不是编默认值。
     function explainRequestFrom(c) {
-      const src = splitAddr(c.src);
-      const dst = splitAddr(c.dst);
+      const src = splitHostPort(c.src);
+      const dst = splitHostPort(c.dst);
       const ctx = {};
       if (src.host) ctx.source_ip = src.host;
       if (src.port) ctx.source_port = Number(src.port);
@@ -462,8 +473,8 @@
     function explainSubtitle(c) {
       return t('explain.subtitle', {
         net: c.network || 'tcp',
-        dst: (c.domain ? c.domain + ' · ' : '') + splitAddr(c.dst).host,
-        src: clientLabel(c.src, c.mac) || splitAddr(c.src).host,
+        dst: (c.domain ? c.domain + ' · ' : '') + splitHostPort(c.dst).host,
+        src: clientLabel(c.src, c.mac) || splitHostPort(c.src).host,
       });
     }
 
@@ -508,6 +519,10 @@
         alert(t('conn.closed', {n: res.closed}) + (res.failed ? t('conn.closedFailed', {n: res.failed}) : ''));
       } catch (e) { alert('❌ ' + e.message); }
     }
+
+    // 目标列: 域名/IPv6 可能很长。用 api.js 的 midEllipsis 做中间省略, 尾部保留
+    // 注册域 + **端口号** (见 api.js: reservePort)。数值按目标列宽 (25%) 估的。
+    const DST_MAX = 34;
 
     // ---- 顶部连接数趋势: 一条 all (全部连接) + 每个 outbound|subtag 一条 ----
     // 默认只显示 all; 点图例可以单独看某几个分组。

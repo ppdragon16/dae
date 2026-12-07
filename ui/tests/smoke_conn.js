@@ -42,7 +42,7 @@ const doc = {
   // 只返回真正注册过的 id: ensureLayout 的 "if (#body 已存在) return" 才能生效
   getElementById: id => byId[id] || null,
   createElement: el, createElementNS: (_, t) => el(t),
-  addEventListener(ev, fn) { (doc._ev = doc._ev || {})[ev] = fn; }, body: el('body'),
+  addEventListener(ev, fn) { (doc._ev = doc._ev || {})[ev] = fn; }, body: el('body'), head: el('head'),
   querySelector: () => null, querySelectorAll: () => [],
 };
 const store = {};
@@ -113,15 +113,15 @@ let clientStub =() => '';
 let clientStub2 = () => ({ addr: '', mac: '', name: '' });
 let clientsLoaded = 0;
 let popups = [];
-let lookups = [];
 // onPageVisible 用 api.js 的真实实现 (它只是注册一个 visibilitychange 监听)
-const apiMod = new Function('window','document','fetch','localStorage','location','console','setTimeout','clearTimeout',
-  fs.readFileSync(UI + '/api.js', 'utf8') + '\nreturn { onPageVisible };')(
-  win, doc, async () => ({ ok: true, json: async () => ({}) }), localStorage, win.location, console, () => 0, () => {});
+const apiMod = new Function('window','document','fetch','localStorage','location','console','setTimeout','clearTimeout','I18N',
+  fs.readFileSync(UI + '/api.js', 'utf8') + '\nreturn { onPageVisible, midEllipsis, textPopup, dstPopup, splitHostPort };')(
+  win, doc, async () => ({ ok: true, json: async () => ({}) }), localStorage, win.location, console, () => 0, () => {},
+  win.I18N);
 
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
-  'apiJSON','apiText','clientLabel','describeClient','loadClients','clientPopup','lookupPopup','lookupIPOf','onPageVisible',
-  'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','EXPLAIN',
+  'apiJSON','apiText','clientLabel','describeClient','loadClients','clientPopup','lookupIPOf','onPageVisible',
+  'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','EXPLAIN','midEllipsis','textPopup','dstPopup','splitHostPort',
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; },
@@ -136,10 +136,10 @@ const pageArgs = [win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.
   apiJSON, apiText, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
   () => { clientsLoaded++; return Promise.resolve({}); },
   (el, cell, mac) => { popups.push([cell, mac]); },
-  (el, cell, ip) => { lookups.push([cell, ip]); },
   (txt) => (/^\[?[0-9a-f:.]+\]?:?\d*$/.test(String(txt)) && String(txt).indexOf(':') > 0 ? String(txt).replace(/^\[/, '').split(']')[0].split(':')[0] : ''),
   apiMod.onPageVisible,
-  () => 0, () => {}, console, () => {}, () => {}, localStorage, EXPLAIN];
+  () => 0, () => {}, console, () => {}, () => {}, localStorage, EXPLAIN, apiMod.midEllipsis, apiMod.textPopup,
+  apiMod.dstPopup, apiMod.splitHostPort];
 const mod = fn(...pageArgs);
 
 // 真正触发一次页面启动 (注册 visibilitychange / 起定时器), 再继续手工驱动
@@ -254,7 +254,7 @@ mod.render();
   const rows = mod.els().tbody.children.map(tr => tr.children.map(td => td.textContent));
   const titled = mod.els().tbody.children[0].children.map(td => td.title);
   eq('src 显示设备名', rows[0][1], 'Pixel-9-Pro-XL');
-  eq('src 的 title 仍是地址', titled[1], '[2408::1]:5000');
+  eq('src 不再依赖 title', titled[1] || '', '');
 }
 clientStub = () => '';
 mod.setConns([{ id: 2, src: '[2408::2]:5000', dst: '1.1.1.1:443', network: 'tcp6', outbound: 'p', dialer: 'd', up: 0, down: 0, start_unix_ms: 0 }]);
@@ -303,21 +303,25 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
       up: 0, down: 0, start_unix_ms: 0, mac: '', domain: '' },
   ]);
   mod.render();
-  lookups = [];
-  const dstCell = mod.els().tbody.children[0].children[2];
+  const textOf = (el) => (el.textContent || '') + (el.children || []).map(textOf).join('');
+  const popup = () => (doc.body.children || []).filter(c => c.id === 'client-popup').pop();
+  const dstCell = mod.els().rows.get(21).cells[2];
   dstCell._click({ stopPropagation() {} });
-  eq('IP 的 dst 可反查', [lookups.length, dstCell.classList.contains('lookup-cell')], [1, true]);
+  eq('IP 目标弹 IP:端口', popup() ? textOf(popup()).indexOf('93.184.216.34:443') >= 0 : false, true);
+  eq('IP 目标标记可查', dstCell.classList.contains('lookup-cell'), true);
+  dstCell._click({ stopPropagation() {} });
 
-  // 已经嗅探到域名的连接: 不需要反查
+  // 已经嗅探到域名的连接: 域名和 IP 都显示
   mod.setConns([
-    { id: 22, src: '1.2.3.4:5', dst: 'example.com:443', network: 'tcp4', outbound: 'p', dialer: 'd',
+    { id: 22, src: '1.2.3.4:5', dst: '93.184.216.34:8443', network: 'tcp4', outbound: 'p', dialer: 'd',
       up: 0, down: 0, start_unix_ms: 0, mac: '', domain: 'example.com' },
   ]);
   mod.render();
-  lookups = [];
-  const dst2 = mod.els().tbody.children[0].children[2];
+  const dst2 = mod.els().rows.get(22).cells[2];
   dst2._click({ stopPropagation() {} });
-  eq('已知域名的 dst 不反查', [lookups.length, dst2.classList.contains('lookup-cell')], [0, false]);
+  eq('域名目标弹 域名:端口', popup() ? textOf(popup()).indexOf('example.com:8443') >= 0 : false, true);
+  eq('域名目标弹 IP:端口', popup() ? textOf(popup()).indexOf('93.184.216.34:8443') >= 0 : false, true);
+  dst2._click({ stopPropagation() {} });
 }
 
 // 切回页面: 立刻取一次连接列表 (后台标签页的定时器会被节流, 不能等它醒)
@@ -327,6 +331,33 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   await doc._ev.visibilitychange();
   await new Promise(r => setTimeout(r, 10));
   eq('回到页面立刻刷新', connCalls.length > before, true);
+}
+
+// 目标列: 中间省略但保留端口; 流量两列不被省略 (CSS 层)
+{
+  const longHost = 'b2607f8b048001000006895d8ac110feba61f000000f4d0ffff3300.proxy.googlers.com';
+  const longDst = longHost + ':443';
+  mod.setConns([{ id: 9, network: 'tcp', src: '192.168.16.14:51553', dst: '203.0.113.9:443',
+    domain: longHost,
+    outbound: 'mix', dialer: 'd', up: 123456789, down: 987654321, start_unix_ms: 0 }]);
+  mod.render();
+  const cells = mod.els().rows.get(9) ? mod.els().rows.get(9).cells : null;
+  if (cells) {
+    eq('目标列中间省略', cells[2].textContent.indexOf('…') > 0, true);
+    eq('目标列保留端口', /:443$/.test(cells[2].textContent), true);
+    eq('目标列全文进 title', cells[2].title || '', '');
+    eq('目标列不撑宽', cells[2].textContent.length <= 34, true);
+    eq('上行流量不省略', cells[5].textContent.indexOf('…'), -1);
+    eq('下行流量不省略', cells[6].textContent.indexOf('…'), -1);
+    // 手机没有 hover: 被省略的目标列点一下弹全文
+    eq('省略的目标列可点', cells[2].classList.contains('text-toggle'), true);
+    cells[2]._click({ stopPropagation() {} });
+    const textOf2 = (el) => (el.textContent || '') + (el.children || []).map(textOf2).join('');
+    const pop = (doc.body.children || []).filter(c => c.id === 'client-popup').pop();
+    eq('点击弹域名:端口', pop ? textOf2(pop).indexOf(longDst) >= 0 : false, true);
+    eq('点击弹 IP:端口', pop ? textOf2(pop).indexOf('203.0.113.9:443') >= 0 : false, true);
+    cells[2]._click({ stopPropagation() {} });
+  }
 }
 
 // 图例选择持久化: 关掉的项记下来, 重新打开页面仍然关着
@@ -371,7 +402,6 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   mod.render();
   const outCell = mod.els().tbody.children[0].children[3];
   eq('出口单元格标记为可解释', outCell.classList.contains('explain-mark'), true);
-  eq('出口单元格带提示', outCell.title, win.I18N.t('explain.hint'));
 
   explainOpens.length = 0;
   outCell._click({ stopPropagation() {} });

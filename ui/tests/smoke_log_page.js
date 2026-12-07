@@ -153,6 +153,7 @@ const flush = () => new Promise(r => setTimeout(r, 30));
 
   eq('首屏取数用了 per_page=500', /per_page=500/.test(urls[0] || ''), true);
   const rows = byId['table-body'].children;
+  if (rows.length !== 3) console.log('DEBUG error=', byId['error-section'].textContent, '| hidden=', byId['error-section'].classList.contains('hidden'));
   eq('渲染出 3 行连接', rows.length, 3);
   const text = rows.map(tr => tr.children.map(td => td.textContent || '').join(' ')).join('\n');
   eq('dst 是域名', /example\.com:443/.test(text), true);
@@ -163,10 +164,11 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     const tr = rows.find(r => (r.children[2].textContent || '').includes(needle));
     return tr ? tr.children[2] : null;
   };
-  const clickable = (needle) => !!(dstCellOf(needle) && dstCellOf(needle).classList.contains('lookup-cell'));
-  eq('域名不反查', clickable('example.com'), false);
-  eq('DNS 行不反查', clickable('1.1.1.1'), false);
-  eq('普通 IP 可反查', clickable('8.8.8.8'), true);
+  // dst 现在统一走 dstPopup (域名:端口 + IP:端口), 所有非 DNS 行都可点
+  const clickable = (needle) => !!(dstCellOf(needle) && dstCellOf(needle).classList.contains('text-toggle'));
+  eq('域名 dst 可点', clickable('example.com'), true);
+  eq('DNS 行 dst 不反查', !!(dstCellOf('1.1.1.1') && dstCellOf('1.1.1.1').classList.contains('text-toggle')), false);
+  eq('普通 IP 可点', clickable('8.8.8.8'), true);
 
   // popup: 点 src -> 打开; 跟随刷新 (重画表格) -> 不关; 再点同一格 -> 关
   const srcCell = rows[0].children[1];
@@ -181,24 +183,86 @@ const flush = () => new Promise(r => setTimeout(r, 30));
 
   eq('没有错误提示', byId['error-section'].classList.contains('hidden'), true);
 
-  // ---- 长域名: dst / qname 列中间省略, 尾巴保留最后两段, 全文进 title ----
+  // ---- 长域名: 两列都中间省略; 省略过的 dst 点开看全文 ----
   {
-    const longDst = 'b2607f8b048001000006895d8ac110feba61f000000f4d0ffff3300.proxy.googlers.com:443';
-    const longQn = 'e.0.0.0.7.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.b.2.2.7.8.8.0.4.2.ip6.arpa';
+    const longHost = 'b2607f8b048001000006895d8ac110feba61f000000f4d0ffff3300.proxy.googlers.com';
+    const longDst = longHost + ':443';
     const page4 = bootPage({ lines: [
       'time="Dec 02 13:02:40" level=info msg="[TCP4] 192.168.16.180:1 <-> ' + longDst +
-        '" network=tcp4 qname="' + longQn + '" mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
+        '" network=tcp4 sniffed=' + longHost + ' ip="1.2.3.4:443" mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
     ] });
     page4.fire();
     await flush();
+    const textOf = (el) => (el.textContent || '') + (el.children || []).map(textOf).join('');
+    const popup = () => (page4.doc.body.children || []).find(c => c.id === 'client-popup');
+
     const tds = page4.byId['table-body'].children[0].children;
     eq('dst 中间省略', tds[2].textContent.indexOf('…') > 0, true);
     eq('dst 保留注册域+端口', /googlers\.com:443$/.test(tds[2].textContent), true);
-    eq('dst 全文进 title', tds[2].title, longDst);
     eq('dst 不撑宽', tds[2].textContent.length <= 40, true);
-    eq('qname 中间省略', tds[3].textContent.indexOf('…') > 0, true);
-    eq('qname 保留 ip6.arpa', /ip6\.arpa$/.test(tds[3].textContent), true);
-    eq('qname 全文进 title', tds[3].title, longQn);
+    eq('省略后不短于 38', tds[2].textContent.length >= 38, true);
+    eq('dst 可点', tds[2].classList.contains('text-toggle'), true);
+    tds[2]._ev.click({ stopPropagation() {} });
+    eq('点 dst 弹出全文', popup() ? textOf(popup()).indexOf(longDst) >= 0 : false, true);
+    eq('弹窗带列名 dst', popup() ? textOf(popup()).indexOf('dst') >= 0 : false, true);
+    tds[2]._ev.click({ stopPropagation() {} });
+    eq('再点一次关掉', (page4.doc.body.children || []).filter(c => c.id === 'client-popup').length, 0);
+
+    // 非 DNS 行的 qname/network 列: 点开显示这条连接的 "域名 + IP"
+    const qn = tds[3];
+    eq('非 DNS 的协议列可点', qn.classList.contains('text-toggle'), true);
+    qn._ev.click({ stopPropagation() {} });
+    eq('弹窗显示域名:端口', popup() ? textOf(popup()).indexOf(longHost + ':443') >= 0 : false, true);
+    eq('弹窗显示 IP:端口', popup() ? textOf(popup()).indexOf('1.2.3.4:443') >= 0 : false, true);
+    qn._ev.click({ stopPropagation() {} });
+  }
+
+  // ---- DNS 行的 qname 被省略: 点开看全文 ----
+  {
+    const longQn = 'e.0.0.0.7.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.b.2.2.7.8.8.0.4.2.ip6.arpa';
+    const page6 = bootPage({ lines: [
+      'time="Dec 02 13:02:41" level=info msg="[DNS] 192.168.16.180:2 <-> 1.1.1.1:53" network=udp4 qname="' + longQn +
+        '" mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
+    ] });
+    page6.fire();
+    await flush();
+    const textOf = (el) => (el.textContent || '') + (el.children || []).map(textOf).join('');
+    const qn = page6.byId['table-body'].children[0].children[3];
+    eq('qname 中间省略', qn.textContent.indexOf('…') > 0, true);
+    eq('qname 保留 ip6.arpa', /ip6\.arpa$/.test(qn.textContent), true);
+    eq('DNS 行的 qname 可点', qn.classList.contains('text-toggle'), true);
+    qn._ev.click({ stopPropagation() {} });
+    const pop = (page6.doc.body.children || []).find(c => c.id === 'client-popup');
+    eq('点 qname 弹出全文', pop ? textOf(pop).indexOf(longQn) >= 0 : false, true);
+  }
+
+  // ---- 被省略的 dst: 域名不能反查 -> 点开看全文; IP -> 仍然是反查 ----
+  {
+    const longDomain = 'clientcredentialcleanup-prod-7f3c9a.googlevideo.example.googleapis.com:443';
+    const longIp = '[fdfe:0:0:0:0:0:10ff:fe25:7177]:53';
+    // 表格按时间倒序, 所以域名那行放后面 -> 显示在第一行
+    const page5 = bootPage({ lines: [
+      'time="Dec 02 13:02:59" level=info msg="[UDP6] 192.168.16.180:2 <-> ' + longIp + '" network=udp6 mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
+      'time="Dec 02 13:03:00" level=info msg="[TCP6] 192.168.16.180:1 <-> ' + longDomain + '" network=tcp6 sniffed=' + longDomain.replace(/:443$/, '') + ' mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
+    ] });
+    page5.fire();
+    await flush();
+    const rows = page5.byId['table-body'].children;
+    const textOf = (el) => (el.textContent || '') + (el.children || []).map(textOf).join('');
+    const domainDst = rows[0].children[2];
+    eq('域名 dst 被省略', domainDst.textContent.indexOf('…') > 0, true);
+    eq('域名 dst 可点', domainDst.classList.contains('text-toggle'), true);
+    domainDst._ev.click({ stopPropagation() {} });
+    let pop = (page5.doc.body.children || []).filter(c => c.id === 'client-popup').pop();
+    eq('域名 dst 点击弹域名:端口', pop ? textOf(pop).indexOf(longDomain) >= 0 : false, true);
+    domainDst._ev.click({ stopPropagation() {} });
+
+    const ipDst = rows[1].children[2];
+    eq('IP dst 可点', ipDst.classList.contains('text-toggle'), true);
+    ipDst._ev.click({ stopPropagation() {} });
+    pop = (page5.doc.body.children || []).filter(c => c.id === 'client-popup').pop();
+    eq('IP dst 点击弹 IP:端口', pop ? textOf(pop).indexOf(longIp) >= 0 : false, true);
+    ipDst._ev.click({ stopPropagation() {} });
   }
 
   // ---- 搜索词 + 跟随: 打字不该让 follow 停掉; 追加的行按同一谓词过滤 ----

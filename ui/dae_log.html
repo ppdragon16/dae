@@ -624,31 +624,9 @@
       const HEADERS = ['time', 'src', 'dst', 'qname/network', 'dialer'];
 
       // 这些列的内容可能是超长域名 (ip6.arpa 反查、googlers 反代前缀), 直接把列
-      // 撑宽会让整张表横向滚动。超过这个长度就中间省略。
+      // 撑宽会让整张表横向滚动。超过这个长度就中间省略 —— 实现与连接面板共用
+      // api.js 的 midEllipsis (尾段域名 + 端口保留, 省略后长度填满 TRUNC_LEN)。
       const TRUNC_LEN = 40;
-
-      // 中间省略, 省略号落在"倒数第二个点"之前, 尾巴保留最后两段 (注册域 + TLD,
-      // 端口算在最后一段里):
-      //   ...1.b.2.2.7.8.8.0.4.2.ip6.arpa   -> e.0.0.0.7…ip6.arpa
-      //   ...proxy.googlers.com:443         -> b2607f8b04…googlers.com:443
-      // 头最多 10 个字符: 够认出是哪台/哪个前缀, 又不至于把列撑宽。
-      const HEAD_MAX = 10;
-      function midEllipsis(text, maxLen) {
-        if (!text || text.length <= maxLen) return text;
-        let tail = '';
-        const dots = [];
-        for (let i = 0; i < text.length; i++) if (text[i] === '.') dots.push(i);
-        if (dots.length >= 2) tail = text.slice(dots[dots.length - 2] + 1);
-        // 没有点, 或者光"最后两段"就装不下: 退回普通中间省略
-        if (!tail || tail.length > maxLen - 5) {
-          const keep = Math.max(3, Math.floor((maxLen - 1) / 2));
-          return text.slice(0, keep) + '…' + text.slice(-keep);
-        }
-        const want = Math.min(HEAD_MAX, maxLen - tail.length - 1);
-        // 头部末尾的点去掉, 免得出现 "e.0.0.0.7.…ip6.arpa"
-        const head = text.slice(0, Math.max(3, want)).replace(/\.+$/, '');
-        return head + '…' + tail;
-      }
 
       function updateTable() {
         if (filteredData.length === 0) {
@@ -677,10 +655,6 @@
       // ---- 路由解释: 点 dialer 单元格 ----
       // 日志行里带着解释所需的一切: src/mac 是客户端, ip="..." 是真正拨号的
       // 目标地址 (域名行也有), sniffed/qname 是名字证据。
-      function splitHostPort(s) {
-        const m = String(s || '').trim().match(/^\[?(.*?)\]?:(\d+)$/);
-        return m ? { host: m[1], port: m[2] } : { host: String(s || '').trim(), port: '' };
-      }
       // msg="[TCP4] 1.2.3.4:5678 <-> host:443" 的两端带着类型前缀:
       // [TCP4] / [UDP6] / [DNS] / [DNS(TCP)] —— 括号里还可能有传输层。
       function stripTypePrefix(s) {
@@ -823,7 +797,6 @@
             if (cellIndex === 4) {
               // dialer 列: 点开解释这一行的路由 (DNS 行解释 DNS 路由)
               td.classList.add('explain-mark');
-              td.title = t('explain.hint');
               td.addEventListener('click', (e) => {
                 e.stopPropagation();
                 openRowExplain(row);
@@ -831,30 +804,66 @@
             }
 
             if (cellIndex === 0 && narrowQuery && narrowQuery.matches) {
-              // "Dec 02 13:02:25" -> "13:02:25": 手机上省下的宽度给 src/dst
+              // "Dec 02 13:02:25" -> "13:02:25": 手机上省下的宽度给 src/dst,
+              // 省略掉的日期点一下就能看到 (不再依赖 hover)
               td.textContent = cell.replace(/^\S+\s+\S+\s+/, '');
-              td.title = cell;
+              attachTextCell(td, cell, HEADERS[cellIndex]);
             } else if (cellIndex === 1) {
               // src: 显示设备名 (查不到就是 MAC, 再查不到才是地址); 地址进 title
               const label = clientLabel(cell, row[5]);
               td.textContent = label || cell;
-              td.title = cell;
               // 每一行都能点开 popup —— 地址没解析出来时更要能点, 否则用户
               // 连"这是哪个 IP/端口的 IPv6"都看不到 (手机没有 hover)。
               td.dataset.clientKey = describeClient(cell, row[5]).addr || '';
               attachSrcCell(td, cell, row[5]);
             } else if (cellIndex === 2 || cellIndex === 3) {
-              // dst / qname/network: 长域名中间省略, 完整值留在 title (手机上
-              // dst 还能点开 popup 看全文)
+              // dst / qname/network: 长域名中间省略; 全部走点击, 不再用 hover。
               const shown = midEllipsis(cell, TRUNC_LEN);
+              const truncated = shown !== cell;
               td.textContent = shown;
-              if (shown !== cell) td.title = cell;
+
+              if (cellIndex === 2) {
+                // dst: 与连接面板同一套 —— 点开看 "域名:端口" 和 "IP:端口";
+                // 只有 IP 时顺带反查该 IP 见过的域名。DNS 行的 dst 是 DNS 服务器,
+                // 反查没有意义, 只在被省略时给个全文。
+                const da = splitHostPort(cell);
+                const dstIsIp = lookupIPOf(cell);
+                if (rowIsDns(row)) {
+                  if (truncated) attachTextCell(td, cell, HEADERS[cellIndex]);
+                } else {
+                  const domain = row.extra.sniffed || (dstIsIp ? '' : da.host);
+                  const ipHost = row.extra.ip ? splitHostPort(row.extra.ip).host
+                    : (dstIsIp ? da.host : '');
+                  td.classList.add('text-toggle');
+                  td.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    dstPopup(td, {
+                      head: HEADERS[cellIndex], domain, ip: ipHost, port: da.port,
+                      text: cell, lookup: true,
+                    });
+                  });
+                }
+              } else if (rowIsDns(row)) {
+                // DNS 行: 这一列就是 qname, 省略时点开看全文
+                if (truncated) attachTextCell(td, cell, HEADERS[cellIndex]);
+              } else {
+                // 非 DNS 行: 这一列是协议/嗅探到的域名, 点开看这条连接的
+                // "域名 + IP" (缺哪个就不显示哪个, 都没有才退化成全文)
+                const da = splitHostPort(row[2]);
+                const dstIsIp = lookupIPOf(row[2]);
+                const domain = row.extra.sniffed ||
+                  ((da.host && !dstIsIp) ? da.host : '');
+                const ipHost = row.extra.ip ? splitHostPort(row.extra.ip).host
+                  : (dstIsIp ? da.host : '');
+                td.classList.add('text-toggle');
+                td.addEventListener('click', (e) => {
+                  e.stopPropagation();
+                  dstPopup(td, { head: cell, domain, ip: ipHost, port: da.port, text: cell });
+                });
+              }
             } else {
               td.textContent = cell;
             }
-            // DNS 行的 dst 是 DNS 服务器 (1.1.1.1:53 之类), 反查它没有意义:
-            // 想问的域名已经在 qname 列里了
-            if (cellIndex === 2 && !rowIsDns(row)) attachDstCell(td, cell);
             tr.appendChild(td);
           });
           tableBody.appendChild(tr);

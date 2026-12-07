@@ -97,13 +97,17 @@ const mod = fn(win, doc, fetchImpl, win.localStorage, win.location, console, () 
   const connSrc = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
   eq('log 页 src 用 clientLabel', /clientLabel\(cell, row\[5\]\)/.test(logSrc), true);
   eq('log 页 src 用共享 helper', /attachSrcCell\(td, cell, row\[5\]\)/.test(logSrc), true);
-  eq('log 页 dst 用共享 helper', /attachDstCell\(td, cell\)/.test(logSrc), true);
+  // dst 与连接面板统一走 dstPopup (域名:端口 + IP:端口), 不再各自调 attachDstCell
+  eq('log 页 dst 用共享 popup', /dstPopup\(td, \{/.test(logSrc), true);
   eq('conn 页 src 用共享 helper', /clientPopup\(srcCell, srcCell\._conn\.src/.test(connSrc), true);
-  eq('conn 页 dst 可反查', /lookupPopup\(dstCell/.test(connSrc) && /lookupIPOf\(c\.dst\)/.test(connSrc), true);
+  // 目标列统一走 dstPopup(域名:端口 + IP:端口), 只有 IP 时附带反查
+  eq('conn 页 dst 用共享 popup', /dstPopup\(dstCell/.test(connSrc), true);
+  eq('conn 页 dst 带上域名/IP/端口', /_dstDomain/.test(connSrc) && /_dstIp/.test(connSrc) && /_dstPort/.test(connSrc), true);
   const apiSrc = fs.readFileSync(UI + '/api.js', 'utf8');
   eq('弹窗实现在 api.js', /function showPopup\(/.test(apiSrc) && /function closePopup\(/.test(apiSrc), true);
-  eq('src/dst 的绑定也共享', /function attachSrcCell\(/.test(apiSrc) && /function attachDstCell\(/.test(apiSrc), true);
-  eq('dst 反查共享', /function lookupPopup\(/.test(apiSrc) && /function lookupIPOf\(/.test(apiSrc), true);
+  eq('src 的绑定共享', /function attachSrcCell\(/.test(apiSrc), true);
+  // dst 统一走 dstPopup (域名:端口 + IP:端口, 只有 IP 时附带反查)
+  eq('dst 弹窗共享', /function dstPopup\(/.test(apiSrc) && /function lookupIPOf\(/.test(apiSrc), true);
   eq('popup 点自己关闭', /el\.addEventListener\('click'[\s\S]{0,140}closePopup\(\)/.test(apiSrc), true);
   eq('popup 列出 IP 和 MAC', /log\.bubble\.ip/.test(apiSrc) && /log\.bubble\.mac/.test(apiSrc), true);
   eq('popup 固定定位', /position: fixed/.test(apiSrc), true);

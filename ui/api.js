@@ -170,6 +170,13 @@ function clientAddrKey(s) {
 // 日志页的 src 单元格是 "[TCP4] 1.2.3.4:443" / "[DNS] [fdfe::1]:64242",
 // 连接页的是裸 "1.2.3.4:443": 把协议标签拆出来, 名字以外原样保留。
 // 标签里不会有冒号, 所以不会把 "[2408::1]:443" 误当成标签。
+// "host:port" / "[v6]:port" -> { host, port }; 没有端口时 port 为空。
+// 两个面板都用它 (以前只有连接面板有一份 splitAddr)。
+function splitHostPort(s) {
+  const m = String(s || '').match(/^\[?(.*?)\]?:(\d+)$/);
+  return m ? { host: m[1], port: m[2] } : { host: s || '', port: '' };
+}
+
 function splitClientCell(cell) {
   const s = String(cell || '').trim();
   const m = /^\[([A-Za-z][A-Za-z0-9]*)\]\s+(.+)$/.exec(s);
@@ -213,6 +220,43 @@ function describeClient(cell, macHint) {
 
 // 取单元格对应的显示名 (名字 -> MAC -> '' 由调用方退回地址);
 // macHint 是该行日志自带的来源 MAC。
+// 中间省略: 尾部保留可读部分 —— 默认最后两段域名 (注册域 + TLD) 以及末尾端口,
+// 省略号落在中间, 长度填满 maxLen (省略后不会明显变短)。日志面板的目标/域名列
+// 和连接面板的目标列共用这一份, 差异用参数表达。
+//   midEllipsis('b2607f…3300.proxy.googlers.com:443', 40)
+//     -> 'b2607f8b048001000006895d…googlers.com:443'
+// opts.reservePort: 端口 (:443 / ]:443) 原样保留 (默认 true)
+// opts.tailLabels:  尾部保留几段 (默认 2)
+function midEllipsis(text, maxLen, opts) {
+  const o = opts || {};
+  if (!text || !maxLen || text.length <= maxLen) return text;
+  const tailLabels = o.tailLabels === undefined ? 2 : o.tailLabels;
+  // 先把末尾端口摘掉, 让域名部分单独算: 端口永远原样贴在最后
+  let body = text;
+  let port = '';
+  if (o.reservePort !== false) {
+    const m = /(:\d{1,5})$/.exec(text);
+    if (m && m.index > 0) {
+      port = m[1];
+      body = text.slice(0, m.index);
+    }
+  }
+  // 尾部 = 最后 tailLabels 段
+  let tail = '';
+  if (tailLabels > 0 && body.indexOf('.') >= 0) {
+    const parts = body.split('.');
+    if (parts.length > tailLabels) tail = parts.slice(-tailLabels).join('.');
+  }
+  const budget = maxLen - 1 - port.length;
+  // 尾巴不可用 (没有点/太长/预算不够) 时退回对称的中间省略, 仍填满 maxLen
+  if (!tail || tail.length >= budget - 2) {
+    const keep = Math.max(2, Math.floor((maxLen - 1) / 2));
+    return text.slice(0, keep) + '…' + text.slice(-(maxLen - 1 - keep));
+  }
+  const head = body.slice(0, budget - tail.length).replace(/\.+$/, '');
+  return head + '…' + tail + port;
+}
+
 function clientLabel(cell, macHint) {
   const info = describeClient(cell, macHint);
   const label = info.name || info.mac || '';
@@ -280,7 +324,7 @@ function injectPopupStyle() {
   cursor: pointer;
 }
 /* 可点的单元格 (两个面板共用这个观感) */
-td.alias-toggle, td.lookup-cell { cursor: pointer; }
+td.alias-toggle, td.lookup-cell, td.text-toggle { cursor: pointer; }
 `;
   document.head.appendChild(style);
 }
@@ -422,21 +466,72 @@ function lookupIPOf(cellText) {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(key) ? key : '';    // IPv4
 }
 
-// ---- dst: 反查该 IP 见过的域名 ----
-function lookupPopup(anchor, cellText, ip) {
-  const base = () => ({ head: cellText, rows: [[_t('log.bubble.ip'), ip]] });
-  if (!togglePopup(anchor, () => Object.assign(base(), { note: _t('log.lookup.pending') }))) return;
-  apiJSON('/api/lookup/' + encodeURIComponent(ip)).then((results) => {
-    if (popupAnchor !== anchor) return;   // 已经关了或换了别处
-    const list = (results || []).map(r => [r.qname, 'TTL ' + parseInt(r.ttl, 10)]);
-    if (!list.length) {
-      updatePopup(Object.assign(base(), { note: _t('log.lookup.notFound') }));
-      return;
+// ---- 目标地址详情: 域名:端口 / IP:端口 ----
+// 两个面板共用。缺域名就只显示 IP, 缺 IP 就只显示域名, 两个都没有就显示整段原文。
+// opts: { domain, ip, port, head, text, lookup }
+//   lookup: 只有 IP、没有域名时, 顺便反查这个 IP 见过的域名 (列表)
+function dstPopup(anchor, opts) {
+  const o = opts || {};
+  // IPv6 要带方括号再拼端口, 否则 fdfe:...:7177:53 看不出哪个是端口
+  const withPort = (host) => {
+    if (!host) return '';
+    if (!o.port) return host;
+    const bare = host.charAt(0) === '[' ? host : (host.indexOf(':') >= 0 ? '[' + host + ']' : host);
+    return bare + ':' + o.port;
+  };
+  const domain = withPort(o.domain);
+  const ip = withPort(o.ip);
+  const lookup = !!(o.lookup && o.ip && !o.domain);
+  const build = (list) => {
+    const spec = { head: o.head || '' };
+    if (domain || ip) {
+      spec.rows = [];
+      if (domain) spec.rows.push([_t('log.bubble.domain'), domain]);
+      if (ip) spec.rows.push([_t('log.bubble.ip'), ip]);
+    } else {
+      spec.rows = [[_t('common.fullText'), o.text || '']];
     }
-    updatePopup(Object.assign(base(), { title: _t('log.lookup.title', { n: list.length }), list }));
+    if (lookup) {
+      if (list && list.length) {
+        spec.title = _t('log.lookup.title', { n: list.length });
+        spec.list = list;
+      } else {
+        spec.note = list ? _t('log.lookup.notFound') : _t('log.lookup.pending');
+      }
+    }
+    return spec;
+  };
+  if (!togglePopup(anchor, () => build(null))) return;
+  if (!lookup) return;
+  const host = o.ip;
+  apiJSON('/api/lookup/' + encodeURIComponent(host)).then((results) => {
+    if (popupAnchor !== anchor) return;
+    const list = (results || []).map(r => [r.qname, 'TTL ' + parseInt(r.ttl, 10)]);
+    updatePopup(build(list));
   }).catch((err) => {
     if (popupAnchor !== anchor) return;
-    updatePopup(Object.assign(base(), { note: _t('log.lookup.failed', { msg: err.message }) }));
+    const spec = build([]);
+    spec.note = _t('log.lookup.failed', { msg: err.message });
+    updatePopup(spec);
+  });
+}
+
+// ---- 被省略的长文本: 点一下看全文 ----
+// 表格里 midEllipsis 截断过的单元格, 桌面靠 title 悬停, 手机没有 hover, 所以再
+// 给一个点击入口 (与其它单元格一致: 再点一次关掉, 点空白/Esc 也关)。
+function textPopup(anchor, label, text) {
+  togglePopup(anchor, () => ({
+    head: label || '',
+    rows: [[_t('common.fullText'), text]],
+  }));
+}
+
+function attachTextCell(td, text, label) {
+  if (!td) return;
+  td.classList.add('text-toggle');
+  td.addEventListener('click', (e) => {
+    e.stopPropagation();
+    textPopup(td, label, text);
   });
 }
 
@@ -449,19 +544,6 @@ function attachSrcCell(td, srcText, macHint) {
     e.stopPropagation();
     clientPopup(td, srcText, macHint || '');
   });
-}
-
-// dst: 只有 IP 才可点 (域名本身已经是答案); 返回反查用到的 IP 或 ''
-function attachDstCell(td, dstText) {
-  const ip = lookupIPOf(dstText);
-  if (!td || !ip) return '';
-  td.classList.add('lookup-cell');
-  td.title = _t('log.lookup.hint');
-  td.addEventListener('click', (e) => {
-    e.stopPropagation();
-    lookupPopup(td, dstText, ip);
-  });
-  return ip;
 }
 
 if (typeof document !== 'undefined' && document.addEventListener) {
