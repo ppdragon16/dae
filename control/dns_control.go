@@ -782,6 +782,11 @@ Dial:
 		upstream = nextUpstream
 		if dnsResp.respData != nil && dnsResp.fromPool {
 			pool.PutBuffer(dnsResp.respData)
+			// Clear both: the next round overwrites respData only on success,
+			// and an error before that would make Handle's deferred cleanup
+			// return the same array to the pool a second time.
+			dnsResp.respData = nil
+			dnsResp.fromPool = false
 		}
 	}
 

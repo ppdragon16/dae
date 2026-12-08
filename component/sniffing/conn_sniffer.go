@@ -134,6 +134,21 @@ func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 	return n, err
 }
 
+// Release frees the sniffer's pooled buffer without running the connection
+// teardown callback. handleConn uses it to cover a relay that ends before the
+// sniff verdict is final; Close alone would also report an empty domain and
+// close the underlying conn.
+func (w *WatchOnlyConnSniffer) Release() {
+	w.mu.Lock()
+	sniffer := w.sniffer
+	w.sniffer = nil
+	w.decided = true
+	w.mu.Unlock()
+	if sniffer != nil {
+		_ = sniffer.Close()
+	}
+}
+
 func (w *WatchOnlyConnSniffer) Close() error {
 	w.mu.Lock()
 	decided := w.decided

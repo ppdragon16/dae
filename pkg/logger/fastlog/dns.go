@@ -39,7 +39,8 @@ func LogDnsResponse(
 		return
 	}
 
-	buf := pool.GetBuffer(512)[:0]
+	base := pool.GetBuffer(512)
+	buf := base[:0]
 	ts := std.getTs()
 
 	// Header: time + level
@@ -95,7 +96,9 @@ func LogDnsResponse(
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	pool.PutBuffer(buf)
+	// base, not buf: a line longer than 512 bytes makes append reallocate and
+	// buf then points at an unpooled array, which PutBuffer would drop.
+	pool.PutBuffer(base)
 }
 
 // rcodeNames indexes DNS response codes 0-15; rcode is a 4-bit header field,
@@ -138,7 +141,8 @@ func LogDnsUpgrade(
 		ips = ips[:maxLoggedIps]
 	}
 
-	buf := pool.GetBuffer(512)[:0]
+	base := pool.GetBuffer(512)
+	buf := base[:0]
 	ts := std.getTs()
 
 	// Header: time + level
@@ -183,5 +187,7 @@ func LogDnsUpgrade(
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	pool.PutBuffer(buf)
+	// base, not buf: a line longer than 512 bytes makes append reallocate and
+	// buf then points at an unpooled array, which PutBuffer would drop.
+	pool.PutBuffer(base)
 }

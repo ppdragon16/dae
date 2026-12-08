@@ -38,7 +38,8 @@ func LogDial(
 		return
 	}
 
-	buf := pool.GetBuffer(512)[:0]
+	base := pool.GetBuffer(512)
+	buf := base[:0]
 	ts := std.getTs()
 
 	// Header: time + level
@@ -104,5 +105,7 @@ func LogDial(
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	pool.PutBuffer(buf)
+	// base, not buf: a line longer than 512 bytes makes append reallocate and
+	// buf then points at an unpooled array, which PutBuffer would drop.
+	pool.PutBuffer(base)
 }

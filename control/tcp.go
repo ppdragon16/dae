@@ -269,6 +269,10 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			})
 			lConnRelay = w
 			watchOnly = true
+			// The relay can end without a sniff verdict (peer closes early,
+			// unknown protocol); the wrapper's Close only runs on the
+			// decided path, so release the sniffer's pooled buffer here.
+			defer w.Release()
 		}
 	}
 	// Route
