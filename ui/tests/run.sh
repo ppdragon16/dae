@@ -21,6 +21,7 @@ node tests/check_assets.js
 node tests/check_units.js
 node tests/check_visible_refresh.js
 node tests/check_pwa.js
+node tests/check_title.js
 
 echo
 echo '== 行为测试'

@@ -66,13 +66,14 @@ for (const [path, lang, want] of cases) {
   if (!ok) fail++;
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${path} [${lang}]: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
 }
-// 静态 <title> 兜底也必须是同一形态
+// 静态 <title> 的形态: 兜底 "dae" + data-i18n 的 key (文案与导航标签同源)
 const pages = ['index.html','dae_conf.html','dae_log.html','dae_log_raw.html','dae_conn.html',
                'dae_traffic.html','dae_dns.html','dae_dialer.html','dae_buffer.html','dae_redir.html','dae_static.html'];
 for (const f of pages) {
-  const m = fs.readFileSync(UI + '/' + f, 'utf8').match(/<title>([^<]*)<\/title>/);
-  const ok = m && / · dae$/.test(m[1]) && !/data-i18n/.test(m[0]);
-  if (!ok) { fail++; console.log('FAIL static title', f, m && m[1]); }
+  const m = fs.readFileSync(UI + '/' + f, 'utf8').match(/<title([^>]*)>([^<]*)<\/title>/);
+  const ok = m && m[2].trim() === 'dae' && /data-i18n="title\.[A-Za-z]+"/.test(m[1]);
+  if (!ok) { fail++; console.log('FAIL static title', f, m && m[2], m && m[1]); }
 }
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);
