@@ -45,6 +45,7 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 			"pool_hit":  s.PoolHit,
 			"alloc":     s.Alloc,
 			"demoted":   s.Demoted,
+			"abandoned": s.Abandoned,
 			"occupancy": s.Occupancy,
 			"max":       s.Max,
 			"bytes":     s.Occupancy * class, // retained bytes of this class

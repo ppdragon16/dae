@@ -248,7 +248,8 @@
     // 在用 = 借出去还没归还的缓冲数。API 只给累计的 gets/puts, 由这里求差:
     // 调用方可能把自建的字节入池 (能提高复用率), 所以 puts 可能大于 gets,
     // 这种情况钳到 0 而不是报负数。
-    const inUseOf = (gets, puts) => Math.max(0, (gets || 0) - (puts || 0));
+    // 放弃的缓冲（abandoned）已被调用方留给 GC，pool 已为它销账, 不应再算进"在用"。
+    const inUseOf = (gets, puts, abandoned) => Math.max(0, (gets || 0) - (puts || 0) - (abandoned || 0));
     const classSize = name => parseInt(name, 10) || 0;
 
     function render(data) {
@@ -263,7 +264,7 @@
       // 汇总"在用": 中转池每档 + QUIC 三个池, 都从各自的 gets/puts 求差
       const inUse = { buffers: 0, bytes: 0, userspace_bytes: 0, quic_bytes: 0 };
       (data.pools || []).forEach(p => {
-        const n = inUseOf(p.gets, p.puts);
+        const n = inUseOf(p.gets, p.puts, p.abandoned);
         inUse.buffers += n;
         inUse.userspace_bytes += n * classSize(p.class);
       });
@@ -313,6 +314,8 @@
 
       // 用户态 TCP/UDP 中转缓冲: 按字节档位一行一档。
       const pools = data.pools || [];
+      // 放弃回池的缓冲正常情况下为 0；全为 0 时整列隐藏，有值才显示。
+      const showAbandoned = pools.some(p => (p.abandoned || 0) > 0);
       if (pools.length) {
         const card = document.createElement('div');
         card.className = 'card';
@@ -322,7 +325,7 @@
           <table>
             <thead><tr>
               <th>${t('buffer.col.class')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
-              <th>${t('buffer.col.hit')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.resident')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th>
+              <th>${t('buffer.col.hit')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.resident')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th>${showAbandoned ? `<th>${t('buffer.col.abandoned')}</th>` : ''}
             </tr></thead>
             <tbody></tbody>
           </table>
@@ -331,7 +334,7 @@
         pools.forEach(p => {
           const tr = document.createElement('tr');
           const hit = pct((p.ring_hit || 0) + (p.pool_hit || 0), p.gets);
-          const inUse = inUseOf(p.gets, p.puts);
+          const inUse = inUseOf(p.gets, p.puts, p.abandoned);
           tr.innerHTML = `
             <td>${p.class}</td>
             <td>${fmt(p.gets)}</td>
@@ -344,7 +347,7 @@
             <td>${fmt(p.occupancy)}</td>
             <td>${fmtBytesHuman(p.bytes)}</td>
             <td>${fmt(p.max)}</td>
-            <td>${p.demoted ? `<span class="warn">${fmt(p.demoted)}</span>` : '0'}</td>`;
+            <td>${p.demoted ? `<span class="warn">${fmt(p.demoted)}</span>` : '0'}</td>${showAbandoned ? `<td>${p.abandoned ? `<span class="warn">${fmt(p.abandoned)}</span>` : '0'}</td>` : ''}`;
           tbody.appendChild(tr);
         });
         main.appendChild(card);

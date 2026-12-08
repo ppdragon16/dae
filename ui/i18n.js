@@ -349,6 +349,7 @@
     'buffer.col.resident': '驻留',
     'buffer.col.max': '上限',
     'buffer.col.demoted': '降级',
+    'buffer.col.abandoned': '放弃',
 
     // ---- 优先级页 ----
     'pri.saved': '✅ 已保存',
@@ -713,6 +714,7 @@
     'buffer.col.resident': 'resident',
     'buffer.col.max': 'max',
     'buffer.col.demoted': 'demoted',
+    'buffer.col.abandoned': 'abandoned',
 
     'pri.saved': '✅ Saved',
     'pri.partialRuntime': 'Config was written back, but these dialers did not take the runtime priority: {names}',
