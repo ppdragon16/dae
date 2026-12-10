@@ -40,18 +40,17 @@ type Keys struct {
 	nonce               []byte
 }
 
-// Close scrubs the derived key material and recycles the poolable buffers.
-// Three of the four key buffers go back into the shared pool for reuse by
-// unrelated consumers, so their contents must be zeroed first. k.iv is
-// scrubbed too but deliberately not pooled: its cap (12) is not a power of
-// two, so PutBuffer would silently drop it (the pool only accepts pow2 caps).
+// Close scrubs the derived key material. The secret/key/header-protection
+// buffers are HKDFExpandLabel outputs, which hkdf.Expand deliberately
+// allocates with make (callers keep them; pooling them would leak the buffer).
+// They were never obtained from the buffer pool, so putting them back would be
+// a put without a matching get: it biases the per-class accounting (the 16B
+// and 32B class residuals go negative at two puts per one) and seeds the ring
+// with donated heap arrays. Leave them to the GC instead.
 func (k *Keys) Close() error {
 	for _, buf := range [][]byte{k.clientInitialSecret, k.key, k.iv, k.headerProtectionKey, k.nonce} {
 		clear(buf)
 	}
-	pool.PutBuffer(k.clientInitialSecret)
-	pool.PutBuffer(k.headerProtectionKey)
-	pool.PutBuffer(k.key)
 	return nil
 }
 

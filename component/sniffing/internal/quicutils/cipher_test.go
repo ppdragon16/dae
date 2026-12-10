@@ -127,11 +127,12 @@ func TestKeys_PayloadDecrypt_RecyclesBufferOnAuthFailure(t *testing.T) {
 	}
 }
 
-// TestKeys_Close_ScrubsAndPools verifies that Close zeroes the derived key
-// material (three of the four key buffers are handed to the shared pool) and
-// pools exactly the pow2-cap buffers: 32-class once (clientInitialSecret),
-// 16-class twice (key, headerProtectionKey); iv (cap 12) must not be pooled.
-func TestKeys_Close_ScrubsAndPools(t *testing.T) {
+// TestKeys_Close_ScrubsOnly verifies that Close zeroes the derived key
+// material but does not return it to the buffer pool: these buffers are
+// hkdf.Expand outputs allocated with make, never taken from GetBuffer, so
+// putting them would be a put without a get (and would bias the 16B/32B
+// class accounting).
+func TestKeys_Close_ScrubsOnly(t *testing.T) {
 	keys, err := NewKeys(destConnId, Version_V1, common.NewGcm)
 	if err != nil {
 		t.Fatal("NewKeys", err)
@@ -161,10 +162,10 @@ func TestKeys_Close_ScrubsAndPools(t *testing.T) {
 	}
 
 	pool.PoolStats(&stats)
-	if got := stats[5].Puts - puts32; got != 1 {
-		t.Fatalf("expected exactly 1 PutBuffer into class 32, got %d", got)
+	if got := stats[5].Puts - puts32; got != 0 {
+		t.Fatalf("Close must not PutBuffer the 32B key material, got %d puts", got)
 	}
-	if got := stats[4].Puts - puts16; got != 2 {
-		t.Fatalf("expected exactly 2 PutBuffers into class 16, got %d", got)
+	if got := stats[4].Puts - puts16; got != 0 {
+		t.Fatalf("Close must not PutBuffer the 16B key material, got %d puts", got)
 	}
 }
