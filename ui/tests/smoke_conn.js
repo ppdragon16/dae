@@ -391,7 +391,14 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   scrollEl._top = 130;              // 图收起来后列表顶端更高
   mod.render();
   eq('列表变高', parseInt(scrollEl.style.maxHeight, 10), withChart + 170);
+  // 收起状态下刷新: 状态还在, 但不该按 0 宽度画图; 展开后立刻按可见宽度重画
+  // (重画会重建 SVG 的子节点, 用对象身份判断)
+  const svg = doc.getElementById('trend-chart');
+  const drawnWhileOpen = svg.children[0];
+  mod.renderTrend();
+  eq('收起时不画图', svg.children[0] === drawnWhileOpen, true);
   mod.setFold(false);
+  eq('展开后立刻重画', svg.children[0] !== drawnWhileOpen, true);
   eq('再点展开', card.classList.contains('folded'), false);
   eq('展开状态被记住', store['dae.connTrendFolded'], '0');
   scrollEl._top = 300;

@@ -420,9 +420,13 @@
     }
 
     function setFold(next) {
+      const was = trendFolded;
       trendFolded = !!next;
       try { localStorage.setItem(FOLD_KEY, trendFolded ? '1' : '0'); } catch (_) {}
       applyFold();
+      // 从收起变回展开: 立刻用可见宽度重画, 不然要等下一次 60s 刷新, 期间图上
+      // 还是按 0 宽度画的那一份 (看起来"特别小")
+      if (was && !trendFolded && trendBlocks) renderTrend();
     }
 
     function initFold() {
@@ -636,6 +640,9 @@
     loadHiddenGroups();   // 在 let 声明之后调用 (函数里会写 trendDefaulted)
 
     function renderTrend() {
+      // 折线图收起时 SVG 的宽度是 0, 这时候画出来的线宽/坐标系都是错的; 展开时
+      // setFold 会再调一次, 用当时可见的宽度重画。
+      if (trendFolded) return;
       const svg = document.getElementById('trend-chart');
       const legend = document.getElementById('trend-legend');
       const now = document.getElementById('trend-now');
