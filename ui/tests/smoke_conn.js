@@ -16,6 +16,7 @@ function el(tag) {
       if (this._parent) this._parent.children = this._parent.children.filter(x => x !== this);
     },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
+    getBoundingClientRect() { return { top: this._top || 0, left: 0, right: 800, bottom: 600, width: 800, height: this._height }; },
     get parentElement() { return { clientWidth: this._width }; },
     set innerHTML(v) { if (v === '') { this.children = []; } this._html = v; },
     get innerHTML() { return this._html; },
@@ -53,7 +54,8 @@ const win = {
   navigator: { languages: ['zh-CN'] },
   matchMedia: () => ({ matches: false, addEventListener() {} }),
   history: { replaceState() {} },
-  URLSearchParams, URL, scrollY: 0, scrollTo() {},
+  URLSearchParams, URL, scrollY: 0, scrollTo() {}, innerHeight: 800, pageYOffset: 0,
+  addEventListener(ev, fn) { (win._ev = win._ev || {})[ev] = fn; },
 };
 win.window = win;
 for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
@@ -125,6 +127,7 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; },
+    setFold, trendFolded: () => trendFolded,
     explainRequestFrom, explainSubtitle };`);
 const explainOpens = [];
 const EXPLAIN = {
@@ -358,6 +361,41 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
     eq('点击弹 IP:端口', pop ? textOf2(pop).indexOf('203.0.113.9:443') >= 0 : false, true);
     cells[2]._click({ stopPropagation() {} });
   }
+}
+
+// 连接列表: 最多一屏高 —— 页面上滚时折线图被推走, 列表顶端到顶后自己滚
+{
+  const scrollEl = mod.els().scroll;
+  win.innerHeight = 800;
+  mod.render();
+  eq('列表最多一屏', scrollEl.style.maxHeight, '784px');
+  win.innerHeight = 120;            // 极矮的视口
+  mod.render();
+  eq('有下限', scrollEl.style.maxHeight, '180px');
+  win.innerHeight = 800;
+  mod.render();
+}
+
+// 折叠趋势图: 收起后列表拿到整屏高度, 状态写入 localStorage
+{
+  const scrollEl = mod.els().scroll;
+  const card = doc.getElementById('trend-card');
+  win.innerHeight = 800;
+  scrollEl._top = 300;
+  mod.render();
+  const withChart = parseInt(scrollEl.style.maxHeight, 10);
+  eq('未折叠时列表按剩余空间', withChart < 800, true);
+  mod.setFold(true);
+  eq('收起后卡片标记 folded', card.classList.contains('folded'), true);
+  eq('收起状态被记住', store['dae.connTrendFolded'], '1');
+  scrollEl._top = 130;              // 图收起来后列表顶端更高
+  mod.render();
+  eq('列表变高', parseInt(scrollEl.style.maxHeight, 10), withChart + 170);
+  mod.setFold(false);
+  eq('再点展开', card.classList.contains('folded'), false);
+  eq('展开状态被记住', store['dae.connTrendFolded'], '0');
+  scrollEl._top = 300;
+  mod.render();
 }
 
 // 图例选择持久化: 关掉的项记下来, 重新打开页面仍然关着

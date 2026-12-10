@@ -47,6 +47,17 @@ for (const page of ['dae_log.html', 'dae_log_raw.html']) {
   if (!narrow) bad(`${page}: 窄屏工具栏不是 grid 两行`);
 }
 
+// 连接列表: 长列表自己滚, 高度按视口算 (与日志面板同款), 否则页面会多一条滚动条
+{
+  const src = fs.readFileSync(path.join(UI, 'dae_conn.html'), 'utf8');
+  const ok = /\.scroll \{[^}]*max-height: calc\(100vh/.test(src) &&
+    /function fitScroll\(/.test(src) && /resize', fitScroll/.test(src);
+  if (!ok) {
+    problems++;
+    console.log('  FAIL dae_conn.html: 列表没有按视口自适应高度 (CSS calc + fitScroll + resize)');
+  }
+}
+
 if (problems) {
   console.log(`可见性刷新检查: ${problems} 个问题`);
   process.exit(1);

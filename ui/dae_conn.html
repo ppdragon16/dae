@@ -219,12 +219,30 @@
     td.out { color: var(--primary-color); font-weight: 600; }
     tr:last-child td { border-bottom: none; }
 
-    .scroll { max-height: 70vh; overflow: auto; }
+    /* 列表最多占一屏 (减去一点边距)。页面往下滚时上方的折线图被推走, 列表顶端
+       到顶之后只有列表自己滚 —— 手机上等于"手指往上拖 = 给列表腾地方"。 */
+    .scroll { max-height: calc(100vh - 16px); overflow: auto; }
 
     /* 顶部连接数趋势: 与其它页面一致的时间范围控件 + 图例 */
     .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
     .range-bar .k { font-size: 11.5px; color: var(--grey); }
-    .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+    .hd { display: flex; align-items: baseline; gap: 10px; }
+    .hd .k { flex: 1 1 auto; }
+    /* 折叠按钮: 点一下/手机上滑 = 把折线图推上去, 列表占满屏幕 */
+    .trend-fold {
+      flex: 0 0 auto;
+      border: 0;
+      background: none;
+      color: var(--grey);
+      font-size: 13px;
+      line-height: 1;
+      padding: 4px 6px;
+      cursor: pointer;
+      border-radius: 6px;
+    }
+    .trend-fold:hover { background: var(--row-hover); color: var(--text-color); }
+    #trend-card.folded #trend-body { display: none; }
+    #trend-card.folded .range-bar { display: none; }
     .hd .k { font-size: 12.5px; font-weight: 700; }
     .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .meta { font-size: 11px; color: var(--grey); }
@@ -307,10 +325,16 @@
           <span class="k" data-i18n="range.title">时间范围</span>
           <div class="range-dd" id="rangeWindow"></div>
         </div>
-        <div class="hd"><span class="k" data-i18n="conn.trendTitle">连接数趋势</span><span class="now" id="trend-now"></span></div>
-        <div class="meta" id="trend-range"></div>
-        <svg id="trend-chart" class="chart"></svg>
-        <div class="trend-legend" id="trend-legend"></div>`;
+        <div class="hd">
+          <span class="k" data-i18n="conn.trendTitle">连接数趋势</span>
+          <span class="now" id="trend-now"></span>
+          <button class="trend-fold" id="trend-fold" type="button"></button>
+        </div>
+        <div class="trend-body" id="trend-body">
+          <div class="meta" id="trend-range"></div>
+          <svg id="trend-chart" class="chart"></svg>
+          <div class="trend-legend" id="trend-legend"></div>
+        </div>`;
       main.appendChild(trend);
       I18N.apply(trend);
       const body = document.createElement('div');
@@ -369,8 +393,67 @@
       body.appendChild(bar);
       body.appendChild(card);
 
-      connEls = { meta: meta, btn: btn, search: search, tbody: tbody, rows: new Map() };
+      connEls = {
+        meta: meta, btn: btn, search: search, tbody: tbody, rows: new Map(),
+        scroll: card.querySelector('.scroll'),
+      };
       return connEls;
+    }
+
+    // ---- 趋势卡折叠: 手机上把折线图收起来, 列表就能占满整屏 ----
+    // 标题右侧的 ▾/▸ 按钮负责切换, 状态记在 localStorage, 刷新后保持。
+    const FOLD_KEY = 'dae.connTrendFolded';
+    let trendFolded = false;
+    let foldReady = false;   // 只挂一次事件 (render 每秒都会跑)
+
+    function applyFold() {
+      const card = document.getElementById('trend-card');
+      const btn = document.getElementById('trend-fold');
+      if (!card) return;
+      card.classList.toggle('folded', trendFolded);
+      if (btn) {
+        btn.textContent = trendFolded ? '▸' : '▾';
+        btn.setAttribute('aria-expanded', trendFolded ? 'false' : 'true');
+        btn.title = trendFolded ? t('conn.trendExpand') : t('conn.trendFold');
+      }
+      fitScroll();
+    }
+
+    function setFold(next) {
+      trendFolded = !!next;
+      try { localStorage.setItem(FOLD_KEY, trendFolded ? '1' : '0'); } catch (_) {}
+      applyFold();
+    }
+
+    function initFold() {
+      if (foldReady) return;
+      foldReady = true;
+      trendFolded = (() => {
+        try { return localStorage.getItem(FOLD_KEY) === '1'; } catch (_) { return false; }
+      })();
+      const btn = document.getElementById('trend-fold');
+      if (btn) btn.onclick = () => setFold(!trendFolded);
+      applyFold();
+    }
+
+    // 列表高度自适应: 填满视口里剩下的空间 (折叠趋势图后就是整屏), 页面不出滚动条。
+    // 先按列表顶端估算, 再按"页面实际溢出"收敛一次 —— 卡片和 body 的内边距在不同
+    // 主题/缩放下的具体像素不用硬编码。
+    function fitScroll() {
+      const el = connEls && connEls.scroll;
+      if (!el || !el.getBoundingClientRect) return;
+      const doc = document.documentElement;
+      const vh = window.innerHeight || doc.clientHeight || 0;
+      const rect = el.getBoundingClientRect();
+      const top = rect.top + (window.pageYOffset || window.scrollY || 0);
+      let room = Math.max(180, Math.round(vh - top - 16));
+      el.style.maxHeight = room + 'px';
+      // 收敛: 页面若还能滚一点点 (内边距), 把这块从列表高度里扣掉
+      const over = (doc.scrollHeight || 0) - (doc.clientHeight || 0);
+      if (over > 0 && room > 180) {
+        room = Math.max(180, room - over);
+        el.style.maxHeight = room + 'px';
+      }
     }
 
     // 一行 8 个单元格只建一次, 之后只改文本
@@ -664,12 +747,14 @@
       const els = ensureTable(document.getElementById('body'));
       const visible = allConnections.filter(matches);
 
+      initFold();
       els.meta.textContent = t('conn.showing', {shown: visible.length, total: allConnections.length});
       // 有过滤词时只关闭筛选出来的那些, 否则就是全部
       els.btn.textContent = searchTerm
         ? t('conn.closeFiltered', {n: visible.length})
         : t('conn.closeAll');
       syncRows(visible);
+      fitScroll();
       // 趋势图不跟列表一起刷新: 它只在 refreshTrend (60s) / 图例点击 / 换时间范围
       // 时重画。以前这里每秒调一次 renderTrend, 图例节点被反复重建, 用户按下和抬起
       // 落在不同节点上, click 就不触发了 ("图例有时候点不动")。
@@ -695,6 +780,8 @@
       I18N.apply(document);   // 静态文案先换
       load();
       startTimers();
+      // 视口变化 (转屏、地址栏收起、窗口缩放) 要重算列表高度
+      window.addEventListener('resize', fitScroll);
       onPageVisible(() => { load(); refreshTrend(); startTimers(); });
     });
   </script>
