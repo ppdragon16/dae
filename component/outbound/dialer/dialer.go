@@ -134,6 +134,7 @@ func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
 			UtlsImitate:         global.UtlsImitate,
 			BandwidthMaxTx:      global.BandwidthMaxTx,
 			BandwidthMaxRx:      global.BandwidthMaxRx,
+			BandwidthRTT:        global.BandwidthRTT,
 			TlsFragment:         global.TlsFragment,
 			TlsFragmentLength:   global.TlsFragmentLength,
 			TlsFragmentInterval: global.TlsFragmentInterval,
