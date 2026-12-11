@@ -640,9 +640,6 @@
     loadHiddenGroups();   // 在 let 声明之后调用 (函数里会写 trendDefaulted)
 
     function renderTrend() {
-      // 折线图收起时 SVG 的宽度是 0, 这时候画出来的线宽/坐标系都是错的; 展开时
-      // setFold 会再调一次, 用当时可见的宽度重画。
-      if (trendFolded) return;
       const svg = document.getElementById('trend-chart');
       const legend = document.getElementById('trend-legend');
       const now = document.getElementById('trend-now');
@@ -713,8 +710,12 @@
       // 右上角: all 可见时它就是总数; 否则统计可见分组之和 (避免重复计算)
       if (now) now.textContent = allVisible ? String(Math.round(lastOf(allPoints))) : String(Math.round(visibleGroupTotal));
 
-      const drawn = CHART.line(svg, seriesList, { fmtY: CHART.fmtCount, zeroBased: true, height: 150 });
-      if (!drawn) svg.innerHTML = '';
+      // 收起时只更新数字和图例 (窄条上还要显示总连接数), SVG 等展开再画:
+      // 那时宽度是 0, 画出来的坐标系是错的。
+      if (!trendFolded) {
+        const drawn = CHART.line(svg, seriesList, { fmtY: CHART.fmtCount, zeroBased: true, height: 150 });
+        if (!drawn) svg.innerHTML = '';
+      }
     }
 
     async function refreshTrend() {

@@ -397,6 +397,11 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   const drawnWhileOpen = svg.children[0];
   mod.renderTrend();
   eq('收起时不画图', svg.children[0] === drawnWhileOpen, true);
+  eq('收起时窄条仍显示总连接数', /^\d+$/.test(byId['trend-now'].textContent), true);
+  // 收起期间数据变了, 数字也必须跟着更新 (只是不画线)
+  mod.setBlocks(win.HIST.blocks('#schema 1\ndae_active_connections{outbound="us",subtag="q"}\n#samples\n2000 99\n'));
+  mod.renderTrend();
+  eq('收起时数字更新', byId['trend-now'].textContent, '99');
   mod.setFold(false);
   eq('展开后立刻重画', svg.children[0] !== drawnWhileOpen, true);
   eq('再点展开', card.classList.contains('folded'), false);
