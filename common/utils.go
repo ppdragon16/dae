@@ -381,6 +381,11 @@ var httpMethods = [][]byte{
 	[]byte("UNLOCK"), []byte("PROPFIND"), []byte("CONNECT"), []byte("TRACE"),
 }
 
+// HttpMethods returns the recognized HTTP request methods, for callers that
+// need to recognize a method prefix (a method whose separating space has not
+// arrived yet) rather than a complete method.
+func HttpMethods() [][]byte { return httpMethods }
+
 // IsValidHttpMethodBytes reports whether method is a recognized HTTP method,
 // comparing bytes directly to avoid a string conversion on hot paths where
 // data is already []byte (e.g. packet sniffing).

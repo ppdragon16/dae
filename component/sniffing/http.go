@@ -35,6 +35,20 @@ func needMoreOrCap(data []byte) (string, error) {
 	return "", ErrNeedMore
 }
 
+// isHttpMethodPrefix reports whether data is the start of a recognized HTTP
+// method, a complete method without its space included.
+func isHttpMethodPrefix(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	for _, m := range common.HttpMethods() {
+		if len(data) <= len(m) && bytes.HasPrefix(m, data) {
+			return true
+		}
+	}
+	return false
+}
+
 func sniffHTTPHostHeader(data []byte) (string, error) {
 	// The first line is the request line ("METHOD SP target SP version"); it is
 	// never a Host header, so jump past it to avoid a wasted scan per request.
@@ -102,12 +116,12 @@ func sniffHTTPHostHeader(data []byte) (string, error) {
 }
 
 func (s *Sniffer) SniffHttp() (d string, err error) {
-	return sniffHTTPBuffer(s.buf.Bytes())
+	return sniffHTTPBuffer(s.buf.Bytes(), s.stream)
 }
 
 // sniffHTTPBuffer is the buffer-based core of the HTTP sniffer, shared by the
 // synchronous path and the watch-only accumulation (see sniffTlsBuffer).
-func sniffHTTPBuffer(b []byte) (d string, err error) {
+func sniffHTTPBuffer(b []byte, stream bool) (d string, err error) {
 	// First byte should be printable.
 	if len(b) == 0 || !unicode.IsPrint(rune(b[0])) {
 		return "", ErrNotApplicable
@@ -120,6 +134,12 @@ func sniffHTTPBuffer(b []byte) (d string, err error) {
 	}
 	method, _, found := bytes.Cut(search, []byte(" "))
 	if !found {
+		// The space after the method can arrive in a later read. Only a stream
+		// can supply it, and only while the bytes so far spell the start of a
+		// method.
+		if stream && isHttpMethodPrefix(search) {
+			return "", ErrNeedMore
+		}
 		return "", ErrNotApplicable
 	}
 	if !common.IsValidHttpMethodBytes(method) {

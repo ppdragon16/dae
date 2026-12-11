@@ -259,7 +259,7 @@ nextPattern:
 		switch typ {
 		case consts.RoutingDomainKey_Full:
 			for _, r := range []byte(d) {
-				if !ValidDomainChars.IsValidChar(r) {
+				if isInvalidDomainPatternByte(r) {
 					log.Warnf("DomainMatcher: skip bad full domain: %v: unexpected char: %v", d, string(r))
 					continue nextPattern
 				}
@@ -267,7 +267,7 @@ nextPattern:
 			n.toBuildTrie[bitIndex] = append(n.toBuildTrie[bitIndex], "^"+d+"$")
 		case consts.RoutingDomainKey_Suffix:
 			for _, r := range []byte(d) {
-				if !ValidDomainChars.IsValidChar(r) {
+				if isInvalidDomainPatternByte(r) {
 					log.Warnf("DomainMatcher: skip bad suffix domain: %v: unexpected char: %v", d, string(r))
 					continue nextPattern
 				}
@@ -358,26 +358,32 @@ func (n *AhocorasickSlimtrie) MatchDomainBitmapInplace(domain string, bitmap []u
 	// 		return bitmap
 	// 	}
 	// }
-	// Suffix matching via backward iteration (avoids string reversal allocation).
-	checkDomain := acDomainBytes[:dLen+1] // ^domain
-	for _, i := range n.validTrieIndexes {
-		idx, bit := i>>5, uint(i)&31
-		if bitmap[idx]&(1<<bit) != 0 {
-			continue
+	// "^" and "$" are the anchors of the stored patterns and never part of a
+	// name. A query carrying one would forge them -- x^example.com matched
+	// full:example.com -- so such a name skips the anchored matchers. Every
+	// other byte of the name stays unverified on purpose (dae#528).
+	if !strings.ContainsAny(domain, "^$") {
+		// Suffix matching via backward iteration (avoids string reversal allocation).
+		checkDomain := acDomainBytes[:dLen+1] // ^domain
+		for _, i := range n.validTrieIndexes {
+			idx, bit := i>>5, uint(i)&31
+			if bitmap[idx]&(1<<bit) != 0 {
+				continue
+			}
+			if n.trie[i].HasSuffix(checkDomain) {
+				bitmap[idx] |= 1 << bit
+			}
 		}
-		if n.trie[i].HasSuffix(checkDomain) {
-			bitmap[idx] |= 1 << bit
-		}
-	}
-	// Keyword matching.
-	// Add magic chars as head and tail.
-	for _, i := range n.validAcIndexes {
-		idx, bit := i>>5, uint(i)&31
-		if bitmap[idx]&(1<<bit) != 0 {
-			continue
-		}
-		if n.ac[i].Contains(acDomainBytes) {
-			bitmap[idx] |= 1 << bit
+		// Keyword matching.
+		// Add magic chars as head and tail.
+		for _, i := range n.validAcIndexes {
+			idx, bit := i>>5, uint(i)&31
+			if bitmap[idx]&(1<<bit) != 0 {
+				continue
+			}
+			if n.ac[i].Contains(acDomainBytes) {
+				bitmap[idx] |= 1 << bit
+			}
 		}
 	}
 	// Regex matching.
@@ -517,3 +523,12 @@ func growSlice[T any](s []T, extra int) []T {
 	copy(grown, s)
 	return grown
 }
+
+// isInvalidDomainPatternByte reports whether r may not appear in a full or
+// suffix pattern. "^" is a valid trie character only because the builder adds
+// it as the anchor itself: a pattern carrying its own can never match.
+func isInvalidDomainPatternByte(r byte) bool {
+	return r == '^' || !ValidDomainChars.IsValidChar(r)
+}
+
+// noteSkippedDomain records one routing pattern rejected as invalid.

@@ -109,3 +109,61 @@ func TestAhocorasickSlimtrieRuleIndexOutOfRange(t *testing.T) {
 		}
 	}
 }
+
+// TestAnchorCharsInNameForgeNoMatch pins dae#528's forgery: a queried name that
+// carries "^" or "$" supplied the anchors of the stored patterns itself, so
+// x^example.com matched full:example.com even though it is a different name.
+// Such a name must match neither the suffix trie nor the keyword automaton.
+func TestAnchorCharsInNameForgeNoMatch(t *testing.T) {
+	const bitLength = 8
+	for _, tc := range []struct{ rule, key string }{
+		{"example.com", "full"},
+		{"example.com", "suffix"},
+		{"example.com", "keyword"},
+	} {
+		actrie := NewAhocorasickSlimtrie(bitLength)
+		keyType := consts.RoutingDomainKey_Full
+		switch tc.key {
+		case "suffix":
+			keyType = consts.RoutingDomainKey_Suffix
+		case "keyword":
+			keyType = consts.RoutingDomainKey_Keyword
+		}
+		actrie.AddSet(0, []string{tc.rule}, keyType)
+		if err := actrie.Build(); err != nil {
+			t.Fatalf("%s: Build: %v", tc.key, err)
+		}
+		if bitmap := actrie.MatchDomainBitmap(tc.rule); bitmap[0]&1 == 0 {
+			t.Fatalf("%s: the plain name %q no longer matches", tc.key, tc.rule)
+		}
+		for _, forged := range []string{"x^" + tc.rule, "x$" + tc.rule, tc.rule + "^x", tc.rule + "$x"} {
+			if bitmap := actrie.MatchDomainBitmap(forged); bitmap[0]&1 != 0 {
+				t.Errorf("%s: query %q forged a match for %q", tc.key, forged, tc.rule)
+			}
+		}
+	}
+}
+
+// TestAnchorInPatternIsRejected pins the other half: a full or suffix pattern
+// carrying "^" can never match, because the builder adds that anchor itself.
+// It is skipped like any other invalid pattern instead of being stored dead.
+func TestAnchorInPatternIsRejected(t *testing.T) {
+	const bitLength = 8
+	for _, key := range []consts.RoutingDomainKey{
+		consts.RoutingDomainKey_Full, consts.RoutingDomainKey_Suffix,
+	} {
+		for _, pattern := range []string{"^example.com", "example.com^", "ex^ample.com"} {
+			actrie := NewAhocorasickSlimtrie(bitLength)
+			actrie.AddSet(0, []string{pattern}, key)
+			if err := actrie.Build(); err != nil {
+				t.Fatalf("%v %q: Build: %v", key, pattern, err)
+			}
+			if bitmap := actrie.MatchDomainBitmap("example.com"); bitmap[0]&1 != 0 {
+				t.Errorf("%v: rejected pattern %q matched example.com", key, pattern)
+			}
+			if bitmap := actrie.MatchDomainBitmap(pattern); bitmap[0]&1 != 0 {
+				t.Errorf("%v: rejected pattern %q matched itself", key, pattern)
+			}
+		}
+	}
+}

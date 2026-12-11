@@ -22,6 +22,10 @@ type Sniffer struct {
 	r         io.Reader
 	dataError error
 	readMu    sync.Mutex
+	// stream marks a byte-stream source (bytes still arriving) as opposed to a
+	// single datagram. Only a stream can complete a prefix that arrived split
+	// across reads, so only a stream may answer ErrNeedMore for one.
+	stream bool
 
 	// Common
 	sniffed string
@@ -50,8 +54,9 @@ func NewStreamSniffer(r io.Reader, timeout time.Duration) *Sniffer {
 	buffer := pool.NewPooledBuffer()
 	buffer.Grow(AssumedTlsClientHelloMaxLength)
 	s := &Sniffer{
-		r:   r,
-		buf: buffer,
+		r:      r,
+		buf:    buffer,
+		stream: true,
 	}
 	return s
 }
@@ -127,7 +132,9 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 	}()
 	var oerr error
 	defer func() {
-		if err != nil {
+		// Only attach the previous error when there is one: wrapping a nil
+		// error formats as "%!w(<nil>)" and garbles every plain failure.
+		if err != nil && oerr != nil {
 			err = fmt.Errorf("%w: %w", oerr, err)
 		}
 	}()
@@ -276,7 +283,7 @@ func (s *Sniffer) SniffTcpData() (d string, err error) {
 
 // sniffTcpBuffer mirrors SniffTcp's parser order over an explicit buffer.
 func sniffTcpBuffer(b []byte) (d string, err error) {
-	if d, err = sniffTlsBuffer(b); err == nil {
+	if d, err = sniffTlsBuffer(b, true); err == nil {
 		if d = NormalizeDomain(d); d == "" {
 			return "", ErrNotFound
 		}
@@ -284,7 +291,7 @@ func sniffTcpBuffer(b []byte) (d string, err error) {
 	} else if !errors.Is(err, ErrNotApplicable) {
 		return "", err
 	}
-	if d, err = sniffHTTPBuffer(b); err == nil {
+	if d, err = sniffHTTPBuffer(b, true); err == nil {
 		if d = NormalizeDomain(d); d == "" {
 			return "", ErrNotFound
 		}

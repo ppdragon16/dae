@@ -32,18 +32,24 @@ var (
 
 // SniffTls only supports tls1.2, tls1.3
 func (s *Sniffer) SniffTls() (d string, err error) {
-	return sniffTlsBuffer(s.buf.Bytes())
+	return sniffTlsBuffer(s.buf.Bytes(), s.stream)
 }
 
 // sniffTlsBuffer is the buffer-based core of the TLS sniffer, shared by the
 // synchronous path (which parses the accumulated buf) and the watch-only path
 // (which parses a separate accumulation the relay does not drain), so the two
 // cannot drift.
-func sniffTlsBuffer(b []byte) (d string, err error) {
+func sniffTlsBuffer(b []byte, stream bool) (d string, err error) {
 	// The Transport Layer Security (TLS) Protocol Version 1.3
 	// https://www.rfc-editor.org/rfc/rfc8446#page-27
 	boundary := 5
 	if len(b) < boundary {
+		// A record header can arrive split across reads. While what arrived
+		// still reads like one, only a stream can complete it; a datagram
+		// cannot grow, so a short prefix stays not applicable there.
+		if stream && isTlsRecordHeaderPrefix(b) {
+			return "", ErrNeedMore
+		}
 		return "", ErrNotApplicable
 	}
 
@@ -67,6 +73,16 @@ func sniffTlsBuffer(b []byte) (d string, err error) {
 		return "", ErrEncryptedClientHello
 	}
 	return sni, nil
+}
+
+// isTlsRecordHeaderPrefix reports whether data is the start of a TLS record
+// header: the handshake content type, followed by major version 3 once that
+// byte has arrived.
+func isTlsRecordHeaderPrefix(data []byte) bool {
+	if len(data) == 0 || data[0] != ContentType_HandShake {
+		return false
+	}
+	return len(data) < 2 || data[1] == 0x03
 }
 
 func extractSniFromTls(search quicutils.Locator) (sni string, ech bool, err error) {

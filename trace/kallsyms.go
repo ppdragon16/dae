@@ -53,6 +53,13 @@ func ReadKallsyms() {
 }
 
 func NearestSymbol(addr uint64) Symbol {
+	if len(kallsyms) == 0 {
+		// Without a table there is no nearest symbol: a /proc/kallsyms whose
+		// every address is hidden (kptr_restrict) parses to no entry at all,
+		// and the lookups below would index kallsyms[-1] and panic. Callers
+		// render the zero Symbol as an unknown address.
+		return Symbol{}
+	}
 	idx, _ := slices.BinarySearchFunc(kallsyms, addr, func(x Symbol, addr uint64) int { return int(x.Addr - addr) })
 	if idx == len(kallsyms) {
 		return kallsyms[idx-1]
