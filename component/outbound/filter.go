@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/config_parser"
@@ -33,6 +34,14 @@ const (
 
 	FilterInput_SubscriptionTag_Regex = "regex"
 )
+
+// filterRegexMatchTimeout bounds one regexp2 match against a node name or a
+// subscription tag. Both come from a subscription, i.e. from outside the
+// config's control: a backtracking pattern (or a pathological name) would
+// otherwise run unbounded, and the filter runs once per node per filter line.
+// dae_next bounds it at the same value. A match that exceeds the bound is an
+// error, not a miss: failing to decide must not silently include a node.
+const filterRegexMatchTimeout = 50 * time.Millisecond
 
 // NodeInfo stores the original node information for lazy creation
 type NodeInfo struct {
@@ -160,8 +169,14 @@ func (s *DialerSet) filterHit(nodeInfo *NodeInfo, filters []*config_parser.Funct
 					if err != nil {
 						return false, fmt.Errorf("bad regexp in filter %v: %w", filter.String(false, true, true), err)
 					}
-					matched, _ := regex.MatchString(nodeInfo.Property.Name)
-					//logrus.Warnln(param.Val, matched, dialer.Name())
+					regex.MatchTimeout = filterRegexMatchTimeout
+					matched, merr := regex.MatchString(nodeInfo.Property.Name)
+					if merr != nil {
+						// regexp2 puts the matched input in its error, and
+						// that input can be a link carrying credentials:
+						// report the filter line, never the value.
+						return false, fmt.Errorf("filter %v: regexp timed out", filter.String(false, true, true))
+					}
 					if matched {
 						subFilterHit = true
 						break loop
@@ -190,7 +205,11 @@ func (s *DialerSet) filterHit(nodeInfo *NodeInfo, filters []*config_parser.Funct
 					if err != nil {
 						return false, fmt.Errorf("bad regexp in filter %v: %w", filter.String(false, true, true), err)
 					}
-					matched, _ := regex.MatchString(nodeInfo.Property.SubscriptionTag)
+					regex.MatchTimeout = filterRegexMatchTimeout
+					matched, merr := regex.MatchString(nodeInfo.Property.SubscriptionTag)
+					if merr != nil {
+						return false, fmt.Errorf("filter %v: regexp timed out", filter.String(false, true, true))
+					}
 					if matched {
 						subFilterHit = true
 						break loop2
