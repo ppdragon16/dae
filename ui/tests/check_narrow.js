@@ -15,7 +15,9 @@ const required = {
   'dae_log.html':      [/\.table-wrap table\s*\{[^}]*min-width/, /\.toolbar-row-main/, /\.toolbar\s*\{[^}]*flex-direction:\s*column/],
   'dae_log_raw.html':  [/\.toolbar\s*\{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\)/, /\.toolbar-row-actions\s*\{[^}]*grid-column:\s*1 \/ -1/, /\.toolbar-row-actions\s*\{[^}]*flex-wrap:\s*wrap/],
   'dae_dialer.html':   [/\.scroll table\s*\{[^}]*min-width/, /\.group-head\s*\{[^}]*flex-wrap/],
-  'dae_buffer.html':   [/\.table-wrap table\s*\{[^}]*min-width/],
+  // 缓冲池表的列宽按内容自适应: 窄屏不再给 table 设 min-width (否则缩到阈值时列会
+  // 突然被拉宽), 横向滚动交给 .table-wrap
+  'dae_buffer.html':   [/\.table-wrap \{[^}]*overflow-x: auto/],
   'dae_redir.html':    [/\.row\s*\{[^}]*flex-wrap/],
   'dae_static.html':   [/\.entry-head\s*\{[^}]*flex-wrap/],
   'dae_conf.html':     [/\.conf-layout\s*\{[^}]*grid-template-columns/, /\.kbd-hint\s*\{[^}]*display:\s*none/],

@@ -65,10 +65,14 @@ const DATA = {
 const apiJSON = async () => DATA;
 const src = fs.readFileSync(UI + '/dae_buffer.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
+// 页面里的 togglePopup 来自 api.js: 这里把 api.js 的真实实现注入同样的 scope
+const apiMod = new Function('window','document','fetch','localStorage','location','console','setTimeout','clearTimeout','I18N',
+  fs.readFileSync(UI + '/api.js', 'utf8') + '\nreturn { togglePopup };')(
+  win, doc, async () => ({ ok: true, json: async () => ({}) }), win.localStorage, win.location, console, () => 0, () => {}, win.I18N);
 const fn = new Function('document','window','t','I18N','CHART','apiJSON','setTimeout','clearTimeout',
-  'setInterval','clearInterval','console','localStorage', inline + 'return { render };');
+  'setInterval','clearInterval','console','localStorage','togglePopup', inline + 'return { render };');
 const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, win.CHART, apiJSON,
-  setTimeout, clearTimeout, () => 0, () => {}, console, localStorage);
+  setTimeout, clearTimeout, () => 0, () => {}, console, localStorage, apiMod.togglePopup);
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -102,25 +106,69 @@ eq('In use 数值', /4,986/.test(summaryHtml) && /19\.4 MiB/.test(summaryHtml), 
   eq('两栏都有中转/QUIC 拆分', parts.length, 4);
 }
 
-// ---- 中转表: 在用 / 缓存 两列 ----
+// ---- 中转表: 档位 | 在用 | 缓存 | 上限 | 命中% | alloc | 降级 (7 列) ----
 const poolHtml = cards[2].innerHTML;
-const headStart = poolHtml.indexOf(t('buffer.col.inUse'));
-eq('表头含在用与缓存', headStart > 0 && poolHtml.indexOf(t('buffer.col.occupancy')) > headStart, true);
+const inUseAt = poolHtml.indexOf(t('buffer.col.inUse'));
+const occAt = poolHtml.indexOf(t('buffer.col.occupancy'));
+const capAt = poolHtml.indexOf(t('buffer.col.cap'));
+const hitAt = poolHtml.indexOf(t('buffer.col.hitPct'));
+eq('列序: 在用 < 缓存 < 上限 < 命中%', inUseAt > 0 && occAt > inUseAt && capAt > occAt && hitAt > capAt, true);
+// ring/pool 原始计数不再单独成列 (点击命中%看弹窗)
+eq('不再有 ring/pool 列', poolHtml.includes(t('buffer.col.ringHit')) || poolHtml.includes(t('buffer.col.poolHit')), false);
 const poolRows = cards[2].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
-eq('表头 11 列 -> 行 12 列 (多出在用)', [poolRows[0].length, poolRows[1].length], [12, 12]);
-// 列序: 档位 gets puts ring pool 命中 alloc 在用 缓存 驻留 上限 降级
-eq('4 KiB 在用/缓存', [poolRows[0][7], poolRows[0][8]], ['4,962', '4']);
-eq('puts>gets 的在用显示 0', poolRows[1][7], '0');
-eq('16 B 缓存', poolRows[1][8], '0');
+eq('表头 7 列 -> 行 7 列', [poolRows[0].length, poolRows[1].length], [7, 7]);
+eq('4 KiB 在用 (个数+字节)', poolRows[0][1], '4,962(19.4 MiB)');
+eq('4 KiB 缓存 (个数+字节)', poolRows[0][2], '4(16.0 KiB)');
+eq('4 KiB 上限', poolRows[0][3], '128');
+eq('第 5 列是命中率', poolRows[0][4], '78.9%');
+eq('4 KiB alloc / 降级 分两列', [poolRows[0][5], poolRows[0][6]], ['4,966', '0']);
+eq('puts>gets 的在用显示 0', poolRows[1][1], '0(0 B)');
+eq('16B 命中率在第 5 列', poolRows[1][4], '99.6%');
 
-// ---- QUIC 表: 在用 + 块大小 ----
+// "在用"格子弹 gets/puts; 命中% 格子弹 ring/pool
+{
+  const tbody = cards[2].querySelector('tbody');
+  const rowHtml = tbody.children[0].innerHTML;
+  eq('在用格子可点', /<td class="pair fit iu tap"/.test(rowHtml), true);
+  eq('在用/缓存列按内容收紧', /<td class="pair fit oc"/.test(rowHtml), true);
+  eq('列宽由数据决定', cards[2].querySelector('table').getAttribute('style'), '--nw-iu:5ch;--nw-oc:1ch');
+  eq('命中% 格子可点', /<td class="hitcell tap .*data-ring="18602" data-pool="0"/.test(rowHtml), true);
+
+  const handlers = tbody._handlers.click;
+  const popupText = () => {
+    const pop = (doc.body.children || []).filter(c => c.id === 'client-popup').pop();
+    const textOf = (el) => (el.textContent || '') + (el.children || []).map(textOf).join('');
+    return pop ? textOf(pop) : '';
+  };
+  const fakeTd = (vals) => ({ getAttribute: (k) => (k in vals ? vals[k] : null) });
+
+  const pairTd = fakeTd({ 'data-name': '4096B', 'data-gets': '23568', 'data-puts': '18606' });
+  handlers({ target: { closest: (sel) => (sel === 'td.pair.tap' ? pairTd : null) }, stopPropagation() {} });
+  eq('在用弹出 gets/puts', [popupText().includes('gets'), popupText().includes('23,568'), popupText().includes('18,606')], [true, true, true]);
+
+  const hitTd = fakeTd({ 'data-name': '4096B', 'data-ring': '18602', 'data-pool': '0' });
+  handlers({ target: { closest: (sel) => (sel === 'td.hitcell.tap' ? hitTd : null) }, stopPropagation() {} });
+  eq('命中% 弹出 ring/pool', [popupText().includes('ring hit'), popupText().includes('18,602'), popupText().includes('pool hit')], [true, true, true]);
+}
+
+// ---- QUIC 表: 同样的 7 列, 首列是名称 ----
 const quicHtml = cards[3].innerHTML;
-eq('QUIC 表头含块大小', quicHtml.includes(t('buffer.col.blockSize')), true);
+eq('QUIC 表头 7 列', (quicHtml.match(/<th>/g) || []).length, 7);
 const quicRows = cards[3].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
-// 列序: 名称 gets puts ring pool alloc 在用 缓存 上限 降级 块大小
-eq('QUIC 在用', quicRows[0][6], '24');
-eq('QUIC 缓存', quicRows[0][7], '3');
-eq('QUIC 块大小 (不再是总字节)', quicRows[0][10], '1,492');
+eq('QUIC 首列是名称', quicRows[0][0], 'quic_buffer');
+eq('QUIC 在用 (个数+字节)', quicRows[0][1], '24(35.0 KiB)');
+eq('QUIC 缓存 (个数+字节)', quicRows[0][2], '3(4.37 KiB)');
+eq('QUIC 上限', quicRows[0][3], '4,096');
+eq('QUIC 第 5 列是命中率', quicRows[0][4], '99.8%');
+eq('QUIC alloc / 降级 分两列', [quicRows[0][5], quicRows[0][6]], ['1,992', '2,044']);
+
+// 窄屏不要把 table 撑到固定宽度: 列宽按内容自适应, 再窄就停在最小宽度,
+// 由 .table-wrap 横向滚动 (以前有 min-width: 720px, 窗口缩到阈值时列会突然变宽)
+{
+  const narrow = /@media \(max-width: 620px\)[\s\S]*?table \{[^}]*min-width/.test(src);
+  eq('窄屏不强制 table 最小宽度', narrow, false);
+  eq('横向滚动交给 table-wrap', /\.table-wrap \{[^}]*overflow-x: auto/.test(src), true);
+}
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

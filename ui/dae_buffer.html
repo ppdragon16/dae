@@ -159,6 +159,23 @@
     /* 表宽可能超过卡片 (11 列 + nowrap 表头), 让它在卡片里横向滚动,
        而不是溢出到卡片外面 (macOS 的字体更宽, 更容易触发)。 */
     .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    /* 「个数 (字节数)」: 个数放在定宽右对齐的盒子里, 字节数紧跟其后 —— 每行的括号
+       都从同一个位置开始, 于是上下对齐 (字节数长短不影响); 等宽数字字形保证
+       千分位不会把括号挤歪。 */
+    td.pair { white-space: nowrap; font-variant-numeric: tabular-nums; }
+    /* 这两列按内容收紧 (width:1% 在 auto 布局里等于"别给我多余宽度"),
+       剩下的宽度留给其它列, 免得"在用/缓存"被拉得很宽 */
+    td.pair.fit { width: 1%; }
+    /* 数字盒的宽度 = 这一列里最宽的那个数字 (--nw-* 由脚本按数据算, 单位 ch),
+       既保证括号对齐, 又不会为了对齐白留一截空白 */
+    td.pair .n { display: inline-block; min-width: 1ch; text-align: right; }
+    td.pair.iu .n { min-width: var(--nw-iu, 1ch); }
+    td.pair.oc .n { min-width: var(--nw-oc, 1ch); }
+    td.pair .u { display: inline-block; margin-left: .3ch; color: var(--grey); }
+    td.pair .n.hot { color: var(--orange); font-weight: 600; }
+    td.pair .u.warn { color: var(--orange); }
+    td.pair.tap, td.hitcell.tap { cursor: pointer; }
+    td.pair.tap:hover .n, td.hitcell.tap:hover { text-decoration: underline; }
 
     table {
       width: 100%;
@@ -220,12 +237,13 @@
     }
     .refresh:disabled { opacity: 0.6; }
 
-    /* 窄屏: 11 列统计表在卡片内横向滚动, 而不是把数字挤成竖排 */
+    /* 窄屏: 7 列统计表在卡片内横向滚动, 而不是把数字挤成竖排 */
     @media (max-width: 620px) {
       body { padding: 12px; }
       .card { padding: 13px; }
-      /* 11 列: 数字要能整段显示, 不给到 ~720px 就会被折行 */
-      .table-wrap table { min-width: 720px; }
+      /* 不要再给 table 设 min-width: 列宽是按内容自适应的, 撑到 720px 会把
+         各列又拉宽 (窗口再窄时反而"变宽"); 列停在最小宽度后由 .table-wrap 横向滚动。 */
+      .table-wrap { overflow-x: auto; }
       .metric-row { gap: 6px; }
       .metric { padding: 6px 0; }
     }
@@ -251,6 +269,61 @@
     // 放弃的缓冲（abandoned）已被调用方留给 GC，pool 已为它销账, 不应再算进"在用"。
     const inUseOf = (gets, puts, abandoned) => Math.max(0, (gets || 0) - (puts || 0) - (abandoned || 0));
     const classSize = name => parseInt(name, 10) || 0;
+
+    // "个数 (字节数)": 个数放定宽右对齐的盒子里, 字节数紧跟其后 —— 每行的 "("
+    // 都从同一个位置开始, 于是天然上下对齐 (不用给整列定宽, 也不怕字节数长短)。
+    // tabular-nums 让数字本身等宽, 千分位不会把括号挤歪。
+    function pairCell(count, bytes, opts) {
+      const o = opts || {};
+      const attrs = o.tap
+        ? ` data-gets="${o.gets || 0}" data-puts="${o.puts || 0}" data-name="${o.name || ''}"`
+        : '';
+      return '<td class="pair fit ' + (o.col || '') + (o.tap ? ' tap' : '') + '"' + attrs + '>' +
+        '<span class="n' + (count > 0 ? ' hot' : '') + '">' + fmt(count) + '</span>' +
+        '<span class="u">(' + fmtBytesHuman(bytes) + ')</span></td>';
+    }
+
+    // 一列里最宽的数字 (字符数): 用来给 .n 定宽, 括号才能对齐又不浪费宽度
+    function maxDigits(values) {
+      return values.reduce((n, v) => Math.max(n, fmt(v).length), 1);
+    }
+
+    // 命中率单元格: 低了标黄; 点开看 ring/pool 两个来源的原始计数
+    function hitCell(ring, pool, gets, name) {
+      const total = (ring || 0) + (pool || 0);
+      const warn = gets > 0 && total / gets < 0.9;
+      return '<td class="hitcell tap ' + (warn ? 'warn' : 'hit') + '"' +
+        ` data-ring="${ring || 0}" data-pool="${pool || 0}" data-name="${name || ''}">` +
+        pct(total, gets) + '</td>';
+    }
+
+    // 格子点击 -> 弹窗: "在用"看 gets/puts, "命中%"看 ring/pool 两个来源的计数。
+    // 表格只留需要一眼看到的列, 原始计数器按需展开。
+    // 一个 tbody 只挂一个监听 (事件委托), 按命中的单元格分派。
+    const num = (td, attr) => fmt(Number(td.getAttribute(attr)) || 0);
+    const headOf = (td) => td.getAttribute('data-name') || '';
+
+    function attachPairPopup(tbody) {
+      tbody.addEventListener('click', (e) => {
+        const pair = e.target.closest('td.pair.tap');
+        if (pair) {
+          e.stopPropagation();
+          togglePopup(pair, () => ({
+            head: headOf(pair),
+            rows: [['gets', num(pair, 'data-gets')], ['puts', num(pair, 'data-puts')]],
+          }));
+          return;
+        }
+        const hit = e.target.closest('td.hitcell.tap');
+        if (hit) {
+          e.stopPropagation();
+          togglePopup(hit, () => ({
+            head: headOf(hit),
+            rows: [['ring hit', num(hit, 'data-ring')], ['pool hit', num(hit, 'data-pool')]],
+          }));
+        }
+      });
+    }
 
     function render(data) {
       const main = document.getElementById('main');
@@ -324,32 +397,32 @@
           <div class="table-wrap">
           <table>
             <thead><tr>
-              <th>${t('buffer.col.class')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
-              <th>${t('buffer.col.hit')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.resident')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th>${showAbandoned ? `<th>${t('buffer.col.abandoned')}</th>` : ''}
+              <th>${t('buffer.col.class')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.cap')}</th>
+              <th>${t('buffer.col.hitPct')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.demoted')}</th>
             </tr></thead>
             <tbody></tbody>
           </table>
           </div>`;
+        const nwInUse = maxDigits(pools.map(p => inUseOf(p.gets, p.puts, p.abandoned)));
+        const nwCached = maxDigits(pools.map(p => p.occupancy));
+        card.querySelector('table').setAttribute('style',
+          `--nw-iu:${nwInUse}ch;--nw-oc:${nwCached}ch`);
         const tbody = card.querySelector('tbody');
         pools.forEach(p => {
           const tr = document.createElement('tr');
-          const hit = pct((p.ring_hit || 0) + (p.pool_hit || 0), p.gets);
           const inUse = inUseOf(p.gets, p.puts, p.abandoned);
+          const size = classSize(p.class);
           tr.innerHTML = `
             <td>${p.class}</td>
-            <td>${fmt(p.gets)}</td>
-            <td>${fmt(p.puts)}</td>
-            <td>${fmt(p.ring_hit)}</td>
-            <td>${fmt(p.pool_hit)}</td>
-            <td class="${p.gets > 0 && (p.ring_hit + p.pool_hit) / p.gets < 0.9 ? 'warn' : 'hit'}">${hit}</td>
-            <td>${fmt(p.alloc)}</td>
-            <td>${inUse ? `<span style="color:var(--orange)">${fmt(inUse)}</span>` : '0'}</td>
-            <td>${fmt(p.occupancy)}</td>
-            <td>${fmtBytesHuman(p.bytes)}</td>
+            ${pairCell(inUse, inUse * size, { col: 'iu', tap: true, gets: p.gets, puts: p.puts, name: p.class })}
+            ${pairCell(p.occupancy, p.bytes, { col: 'oc' })}
             <td>${fmt(p.max)}</td>
-            <td>${p.demoted ? `<span class="warn">${fmt(p.demoted)}</span>` : '0'}</td>${showAbandoned ? `<td>${p.abandoned ? `<span class="warn">${fmt(p.abandoned)}</span>` : '0'}</td>` : ''}`;
+            ${hitCell(p.ring_hit || 0, p.pool_hit || 0, p.gets, p.class)}
+            <td>${fmt(p.alloc)}</td>
+            <td class="pair demoted">${p.demoted ? `<span class="warn">${fmt(p.demoted)}</span>` : '0'}</td>`;
           tbody.appendChild(tr);
         });
+        attachPairPopup(tbody);
         main.appendChild(card);
       }
 
@@ -363,12 +436,16 @@
           <div class="table-wrap">
           <table>
             <thead><tr>
-              <th>${t('buffer.col.name')}</th><th>gets</th><th>puts</th><th>${t('buffer.col.ringHit')}</th><th>${t('buffer.col.poolHit')}</th>
-              <th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.max')}</th><th>${t('buffer.col.demoted')}</th><th>${t('buffer.col.blockSize')}</th>
+              <th>${t('buffer.col.name')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.cap')}</th>
+              <th>${t('buffer.col.hitPct')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.demoted')}</th>
             </tr></thead>
             <tbody></tbody>
           </table>
           </div>`;
+        const nwInUse = maxDigits(quic.map(q => inUseOf((q.stats || {}).Gets, (q.stats || {}).Puts)));
+        const nwCached = maxDigits(quic.map(q => (q.stats || {}).Occupancy));
+        card.querySelector('table').setAttribute('style',
+          `--nw-iu:${nwInUse}ch;--nw-oc:${nwCached}ch`);
         const tbody = card.querySelector('tbody');
         quic.forEach(q => {
           const st = q.stats || {};
@@ -376,18 +453,15 @@
           const tr = document.createElement('tr');
           tr.innerHTML = `
             <td>${q.name}</td>
-            <td>${fmt(st.Gets)}</td>
-            <td>${fmt(st.Puts)}</td>
-            <td>${fmt(st.RingHit)}</td>
-            <td>${fmt(st.PoolHit)}</td>
-            <td>${fmt(st.Alloc)}</td>
-            <td>${inUse ? `<span style="color:var(--orange)">${fmt(inUse)}</span>` : '0'}</td>
-            <td>${fmt(st.Occupancy)}</td>
+            ${pairCell(inUse, inUse * (st.ByteSize || 0), { col: 'iu', tap: true, gets: st.Gets, puts: st.Puts, name: q.name })}
+            ${pairCell(st.Occupancy, (st.Occupancy || 0) * (st.ByteSize || 0), { col: 'oc' })}
             <td>${fmt(st.Max)}</td>
-            <td>${st.Demoted ? `<span class="warn">${fmt(st.Demoted)}</span>` : '0'}</td>
-            <td>${fmt(st.ByteSize)}</td>`;
+            ${hitCell(st.RingHit || 0, st.PoolHit || 0, st.Gets, q.name)}
+            <td>${fmt(st.Alloc)}</td>
+            <td class="pair demoted">${st.Demoted ? `<span class="warn">${fmt(st.Demoted)}</span>` : '0'}</td>`;
           tbody.appendChild(tr);
         });
+        attachPairPopup(tbody);
         main.appendChild(card);
       }
 
