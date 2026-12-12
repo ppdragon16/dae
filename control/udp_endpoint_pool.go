@@ -73,8 +73,6 @@ func (ue *UdpEndpoint) run() {
 	activeConnectionCounter := common.Metrics.ActiveConnections.With4(ue.labels)
 	activeConnectionCounter.Inc()
 	defer activeConnectionCounter.Dec()
-	buf := pool.GetBuffer(2048)
-	defer pool.PutBuffer(buf)
 	var readFunc ReadPacketFunc
 	if pc, ok := ue.conn.(PacketConnAddrPort); ok {
 		readFunc = pc.ReadFromAddrPort
@@ -85,17 +83,35 @@ func (ue *UdpEndpoint) run() {
 		}
 	}
 	var readErr error
+	// QUIC (443) uses the batching writer, which takes ownership of each
+	// datagram buffer (sent asynchronously by sendmmsg), so every iteration
+	// gets a fresh pooled buffer and the batch path needs no copy. Other
+	// traffic is written synchronously and keeps reusing one long-lived
+	// buffer.
 	var writeFunc func(buf []byte, dst netip.AddrPort) (int, error)
-	if ue.Dst.Port() == 443 {
+	ownsBuf := ue.Dst.Port() == 443
+	if ownsBuf {
 		// QUIC: auto direct for sparse flows, batch for heavy.
 		writeFunc = ue.af.WriteToAddrPort
 	} else {
 		// non-QUIC (e.g. Games): always direct, no batching for latency.
 		writeFunc = ue.af.WriteToUDPAddrPort
 	}
+	var reuseBuf []byte
+	if !ownsBuf {
+		reuseBuf = pool.GetBuffer(2048)
+		defer pool.PutBuffer(reuseBuf)
+	}
 	for {
+		buf := reuseBuf
+		if ownsBuf {
+			buf = pool.GetBuffer(2048)
+		}
 		n, from, e := readFunc(buf)
 		if e != nil {
+			if ownsBuf {
+				pool.PutBuffer(buf)
+			}
 			// A datagram-dropped rejection is a per-datagram event: the
 			// outbound consumed and discarded exactly one datagram (e.g. one
 			// larger than the caller's buffer) and the session stays usable,

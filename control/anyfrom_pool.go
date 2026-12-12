@@ -204,17 +204,20 @@ func (af *Anyfrom) ensureFD() error {
 	})
 }
 
-// BatchWriteToAddrPort buffers b and sends it to dst after at most
-// sendBufTimeout.  Batching 8 requests reduces syscall count while
+// BatchWriteToAddrPort queues b for the next sendmmsg(2) batch, which goes out
+// after at most sendBufTimeout. Batching 8 requests reduces syscall count while
 // keeping worst-case latency bounded to 10 ms.
+//
+// b is owned by Anyfrom from the moment this method is called: it is sent
+// asynchronously and returned to the pool after the flush, so the caller must
+// not touch or recycle it. Ownership transfers even when an error is returned.
 func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, error) {
 	if err := af.ensureFD(); err != nil {
+		pool.PutBuffer(b)
 		return 0, err
 	}
 
-	// Copy data — the caller reuses b after we return.
-	data := pool.GetBuffer(len(b))
-	copy(data, b)
+	data := b
 
 	af.sBuf.mu.Lock()
 
@@ -257,6 +260,10 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 // needed on window expiry.
 // Callers that must bypass batching (e.g. DNS, games) can use the
 // promoted WriteToUDPAddrPort directly.
+//
+// Like BatchWriteToAddrPort, b is owned by Anyfrom: it is either sent
+// synchronously and recycled here, or queued for the next batch. The caller
+// must not touch or recycle it, including on error.
 func (af *Anyfrom) WriteToAddrPort(b []byte, dst netip.AddrPort) (int, error) {
 	now := time.Now().UnixNano()
 	if now-af.lastWriteNano.Load() > sendBufTimeout.Nanoseconds() {
@@ -269,7 +276,9 @@ func (af *Anyfrom) WriteToAddrPort(b []byte, dst netip.AddrPort) (int, error) {
 		// preserve packet ordering.  Normally the timer has already
 		// fired, but scheduling delays can leave data stranded.
 		af.flushSendBuf()
-		return af.UDPConn.WriteToUDPAddrPort(b, dst)
+		n, err := af.UDPConn.WriteToUDPAddrPort(b, dst)
+		pool.PutBuffer(b)
+		return n, err
 	}
 	return af.BatchWriteToAddrPort(b, dst)
 }
