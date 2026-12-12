@@ -89,7 +89,8 @@ const mod = (() => {
   const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','PROM','apiText','apiJSON',
     'getComputedStyle','setInterval','console', inline + `
     return { renderRateChart, renderTrafficPie, renderDialerRank, renderHistoryLabels,
-      initLogToggle, HIST, CHART };`);
+      drawChart, initLiveLogToggle, initLogToggle, HIST, CHART,
+      setHistory: (up, down) => { history.up = up; history.down = down; } };`);
   return fn(win, doc, t, win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME, win.PROM, async () => historyText,
     async () => ({ upTotal: 0, downTotal: 0 }), () => ({ getPropertyValue: () => '#000' }), () => 0, console);
 })();
@@ -166,6 +167,40 @@ eq('排行 2 行', gid['rank-body'].children.length, 2);
 const per = win.HIST.perLabelDeltas(bl, 'dae_traffic_bytes', 'dialer');
 const ordered = [...per.entries()].sort((a, b) => b[1].bytes - a[1].bytes).map(([k]) => k);
 eq('排行顺序(数据层)', ordered, ['d1', 'd2']);
+
+// ---- 实时流量图的对数开关: 独立偏好, 切换后重绘 ----
+{
+  const rec = { ys: [], labels: [] };
+  const ctxStub = {
+    scale() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fill() {},
+    fillText(t, x) { if (x === 2) rec.labels.push(t); },
+    set strokeStyle(v) {}, set fillStyle(v) {}, set lineWidth(v) {}, set font(v) {}, set textAlign(v) {},
+  };
+  const canvas = el('canvas');
+  canvas._width = 300; canvas._height = 160;
+  canvas.getContext = () => ctxStub;
+  gid['chart'] = canvas;
+
+  // 两条线: 上行 1 B/s 附近, 下行 1 KiB/s 附近 (峰值差 1000 倍)
+  const up = [], down = [];
+  for (let i = 0; i < 30; i++) { up.push(1 + (i % 3)); down.push(i % 2 ? 1024 : 2048); }
+  mod.setHistory(up, down);
+  store['dae.logTrafficLive'] = '0';
+  gid['liveLogToggle'] = el('input');
+  mod.initLiveLogToggle();
+  eq('实时图开关初始状态取自偏好', gid['liveLogToggle'].checked, false);
+  mod.drawChart(canvas);
+  const linearLabels = rec.labels.slice();
+  rec.labels.length = 0;
+  gid['liveLogToggle'].checked = true;
+  gid['liveLogToggle'].onchange();   // 内部已重绘一次
+  eq('切换后写入偏好', store['dae.logTrafficLive'], '1');
+  const logLabels = rec.labels.slice();
+  eq('两种刻度的刻度值不同', JSON.stringify(linearLabels) !== JSON.stringify(logLabels), true);
+  eq('标签条数一致 (onchange 自己会重绘, 不重复画)', logLabels.length, linearLabels.length);
+  // 对数刻度: 最低一档 = 峰值/1000 (线性是 0)
+  eq('对数刻度最低一档 = 峰值/1000', logLabels[0], '2.00 KiB/s');
+}
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

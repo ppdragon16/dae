@@ -289,6 +289,14 @@
 
       // y 轴取两侧的最大值，一个刻度共用到两个序列，图形可直接比大小。
       const peak = Math.max(1, ...history.up, ...history.down);
+      // "对数"开关 (与历史趋势图分开记: 实时图刻度短, 常常需要单独切)
+      const useLog = CHART.logPref('trafficLive');
+      // 对数刻度需要一个大于 0 的底: 取峰值的千分之一, 至少 1 B/s;
+      // 0 速率的点会被贴到底部。
+      const floor = useLog ? Math.max(peak / 1000, 1) : 0;
+      const norm = v => (useLog
+        ? (Math.log(Math.max(v, floor)) - Math.log(floor)) / Math.max(1e-9, Math.log(peak) - Math.log(floor))
+        : v / peak);
       const grid = 4;
       ctx.strokeStyle = cssVar('--grid-line');
       ctx.fillStyle = cssVar('--muted');
@@ -296,11 +304,15 @@
       ctx.textAlign = 'left';
       for (let i = 0; i <= grid; i++) {
         const y = (h - 14) * i / grid + 2;
+        const frac = (grid - i) / grid;   // 0 = 底部, 1 = 顶部
+        const val = useLog
+          ? Math.exp(Math.log(floor) + frac * (Math.log(peak) - Math.log(floor)))
+          : peak * frac;
         ctx.beginPath();
         ctx.moveTo(34, y);
         ctx.lineTo(w, y);
         ctx.stroke();
-        ctx.fillText(fmtRate(peak * (grid - i) / grid), 2, y + 8);
+        ctx.fillText(fmtRate(val), 2, y + 8);
       }
 
       const draw = (series, color) => {
@@ -312,7 +324,7 @@
         const x0 = 34;
         for (let i = 0; i < n; i++) {
           const x = x0 + (w - x0) * i / (MAX_POINTS - 1);
-          const y = (h - 14) * (1 - series[i] / peak) + 2;
+          const y = (h - 14) * (1 - norm(series[i])) + 2;
           i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
         }
         ctx.stroke();
@@ -365,6 +377,13 @@
             <div class="metric down"><div class="value" id="v-down"></div><div class="label">${t('traffic.down')}</div></div>
           </div></div>
           <div class="card">
+            <div class="hd">
+              <span class="k" data-i18n="traffic.liveTitle">实时流量</span>
+              <label class="log-switch">
+                <input type="checkbox" id="liveLogToggle">
+                <span data-i18n="chart.logScale">对数</span>
+              </label>
+            </div>
             <canvas id="chart" height="160"></canvas>
             <div class="meta" style="margin-top:8px">${t('traffic.hint', {n: MAX_POINTS})}</div>
           </div>
@@ -403,7 +422,8 @@
         // 这段模板是脚本里生成的, 插入后要再翻译一次 (load 时的 I18N.apply 早于它)
         I18N.apply(main);
         chart = document.getElementById('chart');
-        initLogToggle();   // 整块布局刚注入, 这里才拿得到 #logToggle
+        initLogToggle();       // 整块布局刚注入, 这里才拿得到 #logToggle
+        initLiveLogToggle();   // 实时流量图的对数开关 (独立偏好)
       }
       document.getElementById('v-up').textContent = fmtRate(rate.up);
       document.getElementById('v-down').textContent = fmtRate(rate.down);
@@ -426,6 +446,18 @@
     // 点图例可以隐藏/显示对应线, 纵轴只按可见线重新算 scale。
     let rateBlocks = null;
     const hiddenOut = new Set();
+
+    // 实时流量图的对数开关: 偏好独立记 (dae.logTrafficLive), 切换后立刻重绘 canvas
+    function initLiveLogToggle() {
+      const box = document.getElementById('liveLogToggle');
+      if (!box) return;
+      box.checked = CHART.logPref('trafficLive');
+      box.onchange = () => {
+        CHART.setLogPref('trafficLive', box.checked);
+        const canvas = document.getElementById('chart');
+        if (canvas) drawChart(canvas);
+      };
+    }
 
     // "对数"开关: 记住偏好 (总览的流量趋势也跟着变), 然后重画
     function initLogToggle() {

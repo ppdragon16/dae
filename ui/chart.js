@@ -819,7 +819,11 @@
   // 按"量"分开记: 流量是尖峰型的 (一次大下载就能把其余曲线压到底), 延迟常年在
   // 几十到几百毫秒, 用户可能只想对其中一个用对数。同一类的图共用一把开关
   // (总览与流量页共用 traffic, 拨号器与 DNS 页共用 latency)。
-  var LOG_PREF_KEYS = { traffic: 'dae.logTraffic', latency: 'dae.logLatency' };
+  var LOG_PREF_KEYS = {
+    traffic: 'dae.logTraffic',
+    trafficLive: 'dae.logTrafficLive',
+    latency: 'dae.logLatency',
+  };
 
   function logPref(kind) {
     const key = LOG_PREF_KEYS[kind] || LOG_PREF_KEYS.traffic;
