@@ -172,6 +172,9 @@
 
     // ---- 连接页 ----
     'conn.searchPlaceholder': '过滤: 域名 / IP / 设备名 / MAC / 出口 / 拨号器…',
+    'conn.showClosed': '显示已关闭',
+    'conn.closedAgo': '已关闭 {t}',
+    'conn.closedCount': '{n} 条已关闭',
     'conn.showing': '显示 {shown} / 共 {total} 条',
     'conn.closeAll': '关闭全部',
     'conn.closeFiltered': '关闭筛选 ({n})',
@@ -537,6 +540,9 @@
     'raw.matches': '{pos}/{total} matches · {lines} lines',
 
     'conn.searchPlaceholder': 'Filter: domain / IP / device / MAC / outbound / dialer…',
+    'conn.showClosed': 'Show closed',
+    'conn.closedAgo': 'closed {t} ago',
+    'conn.closedCount': '{n} closed',
     'conn.showing': 'Showing {shown} of {total}',
     'conn.closeAll': 'Close all',
     'conn.closeFiltered': 'Close filtered ({n})',

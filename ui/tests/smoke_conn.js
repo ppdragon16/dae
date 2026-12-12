@@ -128,6 +128,10 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; },
     setFold, trendFolded: () => trendFolded,
+    trackClosed, closedCount: () => closedConns.size,
+    closedVisibleCount: () => closedVisible().length,
+    setShowClosed: (v) => { showClosed = v; },
+    setPrev: (v) => { prevConns = v; },
     explainRequestFrom, explainSubtitle };`);
 const explainOpens = [];
 const EXPLAIN = {
@@ -361,6 +365,49 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
     eq('点击弹 IP:端口', pop ? textOf2(pop).indexOf('203.0.113.9:443') >= 0 : false, true);
     cells[2]._click({ stopPropagation() {} });
   }
+}
+
+// 最近关闭的连接: 面板自己 diff 上一秒的 id 集合 (API 不提供)
+{
+  const realNow = Date.now;
+  let fake = 1000000;
+  Date.now = () => fake;
+  const live = (id) => ({ id, src: '1.2.3.4:1', dst: '9.9.9.9:443', network: 'tcp4',
+    outbound: 'o', dialer: 'd', up: 100, down: 200, start_unix_ms: 0 });
+
+  mod.trackClosed([live(41)]);
+  mod.setConns([live(41)]);
+  mod.render();
+  eq('关闭前没有已关闭行', mod.closedCount(), 0);
+
+  // 下一秒 41 消失 -> 记为刚关闭
+  fake += 1000;
+  mod.trackClosed([]);
+  mod.setConns([]);
+  mod.render();
+  eq('消失的连接记为已关闭', mod.closedCount(), 1);
+  const row = mod.els().rows.get(41);
+  eq('已关闭行置灰', !!row && row.tr.classList.contains('closed-row'), true);
+  eq('时长列写明已关闭', !!row && /已关闭|closed/.test(row.cells[7].textContent), true);
+  eq('表头带上已关闭计数', /已关闭|closed/.test(mod.els().meta.textContent), true);
+
+  // 60s 后过期消失
+  fake += 61000;
+  mod.trackClosed([]);
+  mod.render();
+  eq('60s 后消失', mod.closedCount(), 0);
+
+  // 开关关掉 -> 不再渲染已关闭行
+  fake += 1000;
+  mod.trackClosed([live(42)]);
+  mod.trackClosed([]);
+  mod.render();
+  eq('开关打开时显示', mod.closedCount(), 1);
+  mod.setShowClosed(false);
+  eq('开关关掉后隐藏', mod.closedVisibleCount(), 0);
+  mod.setShowClosed(true);
+  mod.setPrev(new Map());
+  Date.now = realNow;
 }
 
 // 连接列表: 最多一屏高 —— 页面上滚时折线图被推走, 列表顶端到顶后自己滚

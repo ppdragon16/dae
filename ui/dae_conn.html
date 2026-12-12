@@ -217,6 +217,10 @@
     td { overflow: hidden; text-overflow: ellipsis; }
     td.num, td.dst { text-overflow: clip; }
     td.out { color: var(--primary-color); font-weight: 600; }
+    /* 最近关闭的连接: 数据是关闭时的终值, 置灰表示"不再更新" */
+    tr.closed-row td { opacity: .55; }
+    tr.closed-row td.closed-age { color: var(--grey); font-style: italic; }
+    tr.closed-row .explain-mark, tr.closed-row td.pair.tap { cursor: default; }
     tr:last-child td { border-bottom: none; }
 
     /* 列表最多占一屏 (减去一点边距)。页面往下滚时上方的折线图被推走, 列表顶端
@@ -297,6 +301,23 @@
     let allConnections = [];
     let searchTerm = '';
 
+    // ---- 最近关闭的连接 ----
+    // API 只返回活着的连接 (关闭即从注册表删除, 流里也只给 id), 但面板本来每秒
+    // 整表拉一次: 拿上一秒的 id 集合和新的一份做差, 消失的就是刚关闭的。
+    // 关闭后字节数是终值, 留住 60 秒没有一致性问题。
+    const CLOSED_TTL = 60000;
+    const CLOSED_KEY = 'dae.connShowClosed';
+    let closedConns = new Map();     // id -> { c, at }  (c 是关闭前最后一份数据)
+    let prevConns = new Map();       // 上一秒的 id -> 连接
+    let showClosed = true;
+
+    function restoreShowClosed() {
+      try {
+        const v = localStorage.getItem(CLOSED_KEY);
+        if (v === '0') showClosed = false;
+      } catch (_) {}
+    }
+
     const matches = c => {
       const t = searchTerm.toLowerCase();
       if (!t) return true;
@@ -363,6 +384,20 @@
       btn.onclick = closeVisible;
 
       bar.appendChild(search);
+
+      // "显示已关闭" 开关: 默认开, 记住选择 (关掉后表里只剩活着的连接)
+      const showBox = document.createElement('label');
+      showBox.className = 'switch closed-switch';
+      showBox.innerHTML = `<input type="checkbox" id="connShowClosed"><span class="track"></span>` +
+        `<span>${t('conn.showClosed')}</span>`;
+      const showInput = showBox.querySelector('input');
+      showInput.checked = showClosed;
+      showInput.addEventListener('change', () => {
+        showClosed = showInput.checked;
+        try { localStorage.setItem(CLOSED_KEY, showClosed ? '1' : '0'); } catch (_) {}
+        render();
+      });
+      bar.appendChild(showBox);
       bar.appendChild(btn);
 
       // 表头/列宽只建一次; 行由 syncRows 维护
@@ -507,7 +542,7 @@
       return { tr: tr, cells: cells };
     }
 
-    function updateRow(row, c) {
+    function updateRow(row, c, closedAt) {
       const [net, src, dst, out, dialer, up, down, age] = row.cells;
       const sa = splitHostPort(c.src);
       const da = splitHostPort(c.dst);
@@ -535,7 +570,16 @@
       dialer.textContent = c.dialer || '';
       up.textContent = CHART.fmtBytes(c.up);
       down.textContent = CHART.fmtBytes(c.down);
-      age.textContent = c.start_unix_ms ? fmtDur(Date.now() - c.start_unix_ms) : '-';
+      if (closedAt) {
+        // 已关闭的行: 时长列换成"关闭多久了", 整行置灰 (数据是关闭时的终值)
+        age.textContent = t('conn.closedAgo', {t: fmtDur(Date.now() - closedAt)});
+        age.classList.add('closed-age');
+        row.tr.classList.add('closed-row');
+      } else {
+        age.textContent = c.start_unix_ms ? fmtDur(Date.now() - c.start_unix_ms) : '-';
+        age.classList.remove('closed-age');
+        row.tr.classList.remove('closed-row');
+      }
     }
 
     // ---- 路由解释: 把这一行交给 /api/explain, 弹窗由 explain.js 显示 ----
@@ -565,13 +609,16 @@
       });
     }
 
-    function syncRows(visible) {
+    function syncRows(visible, closed) {
       const { tbody, rows } = connEls;
-      const order = visible.map(c => c.id).join(',');
+      // 活着的在前, 最近关闭的按关闭时间倒序排在后面
+      const entries = visible.map(c => ({ c, at: 0 }))
+        .concat((closed || []).map(v => ({ c: v.c, at: v.at })));
+      const order = entries.map(e => e.c.id).join(',');
       let reorder = order !== connOrder;
       connOrder = order;
       const seen = new Set();
-      for (const c of visible) {
+      for (const { c, at } of entries) {
         let row = rows.get(c.id);
         if (!row) {
           row = buildRow();
@@ -579,7 +626,7 @@
           reorder = true;
         }
         seen.add(c.id);
-        updateRow(row, c);
+        updateRow(row, c, at);
         // 顺序变了才移动节点; 已在该位置时 appendChild 也不会重排
         if (reorder) tbody.appendChild(row.tr);
       }
@@ -750,18 +797,49 @@
       refreshTrend();
     }
 
+    // 用上一份快照做差: 消失的算刚关闭, 重新出现的不再算 (id 复用)
+    function trackClosed(next) {
+      const now = Date.now();
+      const nextIds = new Set(next.map(c => c.id));
+      for (const [id, c] of prevConns) {
+        if (!nextIds.has(id)) {
+          const known = closedConns.get(id);
+          closedConns.set(id, { c: known ? known.c : c, at: known ? known.at : now });
+          closedConns.get(id).expireAt = closedConns.get(id).expireAt || now + CLOSED_TTL;
+        }
+      }
+      for (const c of next) {
+        if (closedConns.has(c.id)) closedConns.delete(c.id);
+      }
+      for (const [id, v] of closedConns) {
+        if (now >= v.expireAt) closedConns.delete(id);
+      }
+      prevConns = new Map(next.map(c => [c.id, c]));
+    }
+
+    function closedVisible() {
+      if (!showClosed) return [];
+      return [...closedConns.values()]
+        .filter(v => matches(v.c))
+        .sort((a, b) => b.at - a.at);
+    }
+
     function render() {
       ensureLayout();
       const els = ensureTable(document.getElementById('body'));
       const visible = allConnections.filter(matches);
+      const closed = closedVisible();
 
       initFold();
-      els.meta.textContent = t('conn.showing', {shown: visible.length, total: allConnections.length});
+      const closedNote = closedConns.size
+        ? ' · ' + t('conn.closedCount', {n: closedConns.size})
+        : '';
+      els.meta.textContent = t('conn.showing', {shown: visible.length, total: allConnections.length}) + closedNote;
       // 有过滤词时只关闭筛选出来的那些, 否则就是全部
       els.btn.textContent = searchTerm
         ? t('conn.closeFiltered', {n: visible.length})
         : t('conn.closeAll');
-      syncRows(visible);
+      syncRows(visible, closed);
       fitScroll();
       // 趋势图不跟列表一起刷新: 它只在 refreshTrend (60s) / 图例点击 / 换时间范围
       // 时重画。以前这里每秒调一次 renderTrend, 图例节点被反复重建, 用户按下和抬起
@@ -775,7 +853,9 @@
         // 不加载的话 clientLabel() 永远是空, src 就只能显示地址。
         await loadClients().catch(() => {});
         const data = await apiJSON('/api/connections');
-        allConnections = data.connections || [];
+        const next = data.connections || [];
+        trackClosed(next);
+        allConnections = next;
         render();
       } catch (err) {
         ensureLayout();
@@ -786,6 +866,7 @@
 
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
+      restoreShowClosed();
       load();
       startTimers();
       // 视口变化 (转屏、地址栏收起、窗口缩放) 要重算列表高度
