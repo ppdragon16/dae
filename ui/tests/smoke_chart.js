@@ -135,6 +135,28 @@ CHART.line(svg2, [{ points: [{ t: 1, v: 1 }, { t: 2, v: 3 }], color: 'red' }], {
 eq('一条线 = 面积 + 描边', svg2.children.filter(c => c.tagName === 'path').length, 2);
 eq('单点不画', CHART.line(el('svg'), [{ points: [{ t: 1, v: 1 }], color: 'red' }], {}), false);
 
+// 采样缺口: 掉线期间 exporter 删掉了 series, 历史里少了点 —— 缺口处要断开,
+// 不能把两侧连成一条"时延很平稳"的直线
+{
+  const gapSvg = el('svg');
+  // 10s 采样, 中间丢了一分钟 (t=1200..1800 缺)
+  const pts = [
+    { t: 1000, v: 10 }, { t: 1010, v: 12 }, { t: 1020, v: 11 },
+    { t: 1800, v: 13 }, { t: 1810, v: 12 }, { t: 1820, v: 14 },
+  ];
+  CHART.line(gapSvg, [{ points: pts, color: 'red' }], { height: 120 });
+  const stroke = gapSvg.children.filter(c => c.tagName === 'path')[1].attrs.d;
+  const moves = (stroke.match(/M/g) || []).length;
+  const lines = (stroke.match(/L/g) || []).length;
+  eq('缺口处断开成两段', moves, 2);
+  eq('两段各 3 点 -> 4 条连线 (2+2 段内)', lines, 4);
+  // 没有缺口时仍然是一条连续的线
+  const contSvg = el('svg');
+  CHART.line(contSvg, [{ points: pts.slice(0, 3).concat([{ t: 1030, v: 12 }]), color: 'red' }], { height: 120 });
+  const cont = contSvg.children.filter(c => c.tagName === 'path')[1].attrs.d;
+  eq('连续采样不断开', [/M/g.test(cont) ? (cont.match(/M/g) || []).length : 0], [1]);
+}
+
 // ---- donut ----
 const dsvg = el('svg');
 CHART.donut(dsvg, [{ name: 'a', bytes: 3, color: 'red' }, { name: 'b', bytes: 1, color: 'blue' }], 4);

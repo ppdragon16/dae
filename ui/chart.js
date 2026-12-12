@@ -489,6 +489,32 @@
 
   // 带纵横坐标的折线图. seriesList: [{points:[{t,v}], color}]
   // opts: {fmtY, zeroBased, height}
+  // 采样步长: 相同时间点去重后相邻间隔的中位数 (缺采样时也不会被拉偏)
+  function medianStep(points) {
+    const times = [...new Set(points.map(p => p.t))].sort((a, b) => a - b);
+    if (times.length < 3) return 0;
+    const dts = [];
+    for (let i = 1; i < times.length; i++) dts.push(times[i] - times[i - 1]);
+    dts.sort((a, b) => a - b);
+    return dts[Math.floor(dts.length / 2)] || 0;
+  }
+
+  // 把点列按"间隔 > limit"切成多段; limit <= 0 时不断开
+  function splitByGap(points, limit) {
+    if (!(limit > 0)) return [points];
+    const segs = [];
+    let cur = [];
+    for (const p of points) {
+      if (cur.length && p.t - cur[cur.length - 1].t > limit) {
+        segs.push(cur);
+        cur = [];
+      }
+      cur.push(p);
+    }
+    if (cur.length) segs.push(cur);
+    return segs;
+  }
+
   function line(svg, seriesList, opts) {
     const o = opts || {};
     // 高度以元素真实渲染出来的为准: viewBox 高和 CSS 高不一致时, 浏览器会按
@@ -545,6 +571,12 @@
       if (!zeroBased) vMin -= span * 0.12;
     }
 
+    // 采样缺口: dialer 掉线时 exporter 会删掉那条 series (见 latency_selector 的
+    // Delete4), 历史里就少了若干采样点。把缺口两侧的点连起来画成一条直线会让人
+    // 以为"这段时间时延平稳", 所以要在缺口处断开。步长取所有点间隔的中位数,
+    // 超过 gapFactor 倍即视为缺口。
+    const gapLimit = medianStep(pts) * (o.gapFactor || 3);
+
     const padL = 2, padR = 46, padT = 6, padB = 14;
     const plotW = width - padL - padR;
     const plotH = h - padT - padB;
@@ -596,13 +628,21 @@
     for (const s of seriesList) {
       const usable = s.points.filter(p => p.v != null);
       if (usable.length < 2) continue;
-      const d = usable.map((p, i) => (i ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1)).join(' ');
+      // 按缺口切成若干段, 每段独立成子路径 (M 开始), 缺口处不连线
+      const segs = splitByGap(usable, gapLimit);
+      const segPath = seg => seg.map((p, i) => (i ? 'L' : 'M') + x(p.t).toFixed(1) + ' ' + y(p.v).toFixed(1)).join(' ');
+      const d = segs.map(segPath).join(' ');
       if (!s.dash) {
-        svg.appendChild(svgEl('path', {
-          d: d + ' L' + x(usable[usable.length - 1].t).toFixed(1) + ' ' + (padT + plotH) +
-             ' L' + x(usable[0].t).toFixed(1) + ' ' + (padT + plotH) + ' Z',
-          fill: s.color, 'fill-opacity': 0.12,
-        }));
+        // 面积也要按段闭合, 否则缺口两侧会连成一片
+        const area = segs
+          .filter(seg => seg.length >= 2)
+          .map(seg => segPath(seg) +
+            ' L' + x(seg[seg.length - 1].t).toFixed(1) + ' ' + (padT + plotH) +
+            ' L' + x(seg[0].t).toFixed(1) + ' ' + (padT + plotH) + ' Z')
+          .join(' ');
+        if (area) {
+          svg.appendChild(svgEl('path', { d: area, fill: s.color, 'fill-opacity': 0.12 }));
+        }
       }
       svg.appendChild(svgEl('path', {
         d, fill: 'none', stroke: s.color, 'stroke-width': 1.5, 'vector-effect': 'non-scaling-stroke',
