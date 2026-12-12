@@ -85,6 +85,7 @@ const eq = (label, got, want) => {
 
 const mod = (() => {
   const src = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
+  // eslint-disable-next-line no-unused-vars
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','PROM','apiText','apiJSON',
     'getComputedStyle','setInterval','console','localStorage', inline + `
@@ -221,6 +222,9 @@ eq('排行顺序(数据层)', ordered, ['d1', 'd2']);
   gid['pieBy'].children.push(bSub, bNet);
   mod.initPieBy();
   eq('默认按钮高亮在 subtag', bSub.classList.contains('on'), true);
+  // 按钮文案是原始标签名, 不做翻译
+  const pageSrc = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
+  eq('按钮文案不翻译', [/outbound\|subtag/.test(pageSrc), /outbound\|network/.test(pageSrc)], [true, true]);
   bNet.onclick();
   eq('切换后写入偏好', store['dae.trafficPieBy'], 'network');
   eq('切换后高亮移动', [bSub.classList.contains('on'), bNet.classList.contains('on')], [false, true]);
