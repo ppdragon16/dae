@@ -171,6 +171,17 @@
     /* 页面级时间范围 (与 index 同一个控件样式) */
     .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
     /* 趋势卡片的"对数刻度"开关: 放在标题和右上角数值之间 */
+    .pie-by { display: inline-flex; gap: 2px; margin-left: 8px; }
+    .pie-by button {
+      border: 1px solid var(--divider-color);
+      background: var(--card-bg);
+      color: var(--grey);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .pie-by button.on { background: var(--primary-color); border-color: var(--primary-color); color: #fff; }
     .log-switch {
       display: inline-flex; align-items: center; gap: 4px;
       font-size: 11px; color: var(--grey); cursor: pointer; white-space: nowrap;
@@ -405,7 +416,13 @@
           </div>
           <div class="split">
             <div class="card">
-              <div class="hd"><span class="k" data-i18n="pie.title">出站流量</span></div>
+              <div class="hd">
+                <span class="k" data-i18n="pie.title">出站流量</span>
+                <span class="pie-by" id="pieBy">
+                  <button type="button" data-by="subtag" data-i18n="traffic.pieBySubtag">出口·子标签</button>
+                  <button type="button" data-by="network" data-i18n="traffic.pieByNetwork">出口·协议</button>
+                </span>
+              </div>
               <div class="meta" id="pie-label" style="margin-bottom:6px"></div>
               <div class="pie-body">
                 <svg id="pie" viewBox="0 0 140 140"></svg>
@@ -424,6 +441,7 @@
         chart = document.getElementById('chart');
         initLogToggle();       // 整块布局刚注入, 这里才拿得到 #logToggle
         initLiveLogToggle();   // 实时流量图的对数开关 (独立偏好)
+        initPieBy();           // 饼图分组: 出口·子标签 / 出口·协议
       }
       document.getElementById('v-up').textContent = fmtRate(rate.up);
       document.getElementById('v-down').textContent = fmtRate(rate.down);
@@ -444,7 +462,7 @@
     // 每个 outbound 一条线; 每个点的值 = 该采样间隔内的平均速率 (字节/秒),
     // 这样采样间隔有抖动 (29/30/31s) 时点之间依然可比。
     // 点图例可以隐藏/显示对应线, 纵轴只按可见线重新算 scale。
-    let rateBlocks = null;
+    let rateBlocks = null;   // lastBlocks (上面) 同时给饼图切换分组时重画用
     const hiddenOut = new Set();
 
     // 实时流量图的对数开关: 偏好独立记 (dae.logTrafficLive), 切换后立刻重绘 canvas
@@ -535,8 +553,42 @@
       if (!drawn) svg.innerHTML = '';
     }
 
+    // 饼图分组: outbound|subtag (默认) 或 outbound|network
+    const PIE_BY_KEY = 'dae.trafficPieBy';
+    let pieBy = 'subtag';
+
+    function pieKeyFn() {
+      return HIST.groupKeyBy(pieBy === 'network' ? 'network' : 'subtag');
+    }
+
+    function initPieBy() {
+      const box = document.getElementById('pieBy');
+      if (!box) return;
+      try {
+        const saved = localStorage.getItem(PIE_BY_KEY);
+        if (saved === 'network' || saved === 'subtag') pieBy = saved;
+      } catch (_) {}
+      const sync = () => {
+        [...box.children].forEach(btn => {
+          btn.classList.toggle('on', btn.getAttribute('data-by') === pieBy);
+        });
+      };
+      [...box.children].forEach(btn => {
+        btn.onclick = () => {
+          const next = btn.getAttribute('data-by');
+          if (next === pieBy) return;
+          pieBy = next;
+          try { localStorage.setItem(PIE_BY_KEY, pieBy); } catch (_) {}
+          sync();
+          renderTrafficPie(lastBlocks || []);
+        };
+      });
+      sync();
+    }
+
     function renderTrafficPie(blocks) {
-      const groups = HIST.groupDeltas(blocks, 'dae_traffic_bytes');
+      lastBlocks = blocks;
+      const groups = HIST.groupDeltas(blocks, 'dae_traffic_bytes', pieKeyFn());
       const rows = [...groups.entries()]
         .map(([key, bytes]) => ({ key, bytes }))
         .filter(g => g.bytes > 0)

@@ -87,12 +87,13 @@ const mod = (() => {
   const src = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','PROM','apiText','apiJSON',
-    'getComputedStyle','setInterval','console', inline + `
+    'getComputedStyle','setInterval','console','localStorage', inline + `
     return { renderRateChart, renderTrafficPie, renderDialerRank, renderHistoryLabels,
-      drawChart, initLiveLogToggle, initLogToggle, HIST, CHART,
+      drawChart, initLiveLogToggle, initLogToggle, initPieBy, HIST, CHART,
       setHistory: (up, down) => { history.up = up; history.down = down; } };`);
   return fn(win, doc, t, win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME, win.PROM, async () => historyText,
-    async () => ({ upTotal: 0, downTotal: 0 }), () => ({ getPropertyValue: () => '#000' }), () => 0, console);
+    async () => ({ upTotal: 0, downTotal: 0 }), () => ({ getPropertyValue: () => '#000' }), () => 0, console,
+    localStorage);
 })();
 const bl = win.HIST.blocks(historyText);
 mod.renderHistoryLabels();
@@ -200,6 +201,34 @@ eq('排行顺序(数据层)', ordered, ['d1', 'd2']);
   eq('标签条数一致 (onchange 自己会重绘, 不重复画)', logLabels.length, linearLabels.length);
   // 对数刻度: 最低一档 = 峰值/1000 (线性是 0)
   eq('对数刻度最低一档 = 峰值/1000', logLabels[0], '2.00 KiB/s');
+}
+
+// ---- 饼图分组: 出口·子标签 / 出口·协议 ----
+{
+  // 默认按 outbound|subtag
+  mod.renderTrafficPie(bl);
+  // 图例行 = div.row, 名字在子节点 span.name 里 (子元素是真 DOM 对象)
+  const names = () => gid['pie-legend'].children.map(c => {
+    const name = (c.children || []).find(x => x.className === 'name');
+    return name ? name.textContent : '';
+  });
+  eq('默认按 出口·子标签 分组', names().sort(), ['mix|evo', 'us|ddo']);
+
+  // 切到 outbound|network: 两个出站都是 tcp4
+  gid['pieBy'] = el('div');
+  const bSub = el('button'); bSub.attrs['data-by'] = 'subtag'; bSub.textContent = 'sub';
+  const bNet = el('button'); bNet.attrs['data-by'] = 'network'; bNet.textContent = 'net';
+  gid['pieBy'].children.push(bSub, bNet);
+  mod.initPieBy();
+  eq('默认按钮高亮在 subtag', bSub.classList.contains('on'), true);
+  bNet.onclick();
+  eq('切换后写入偏好', store['dae.trafficPieBy'], 'network');
+  eq('切换后高亮移动', [bSub.classList.contains('on'), bNet.classList.contains('on')], [false, true]);
+  eq('按 出口·协议 分组', names().sort(), ['mix|tcp4', 'us|tcp4']);
+
+  // 再切回去
+  bSub.onclick();
+  eq('切回 出口·子标签', names().sort(), ['mix|evo', 'us|ddo']);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

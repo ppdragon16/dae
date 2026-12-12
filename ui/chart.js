@@ -86,10 +86,18 @@
 
   // 分组键: outbound|subtag (没有 subtag 时只用 outbound)
   function groupKey(id) {
-    const ob = labelOf(id, 'outbound');
-    if (!ob) return id;
-    const st = labelOf(id, 'subtag');
-    return st ? ob + '|' + st : ob;
+    return groupKeyBy('subtag')(id);
+  }
+
+  // "outbound|<labelKey>" 形式的分组键; labelKey 省略时等同 groupKey (subtag)。
+  // 饼图可以在 outbound|subtag 和 outbound|network 之间切换, 共用这一份。
+  function groupKeyBy(labelKey) {
+    return (id) => {
+      const ob = labelOf(id, 'outbound');
+      const v = labelOf(id, labelKey);
+      if (!ob) return v || id;
+      return v ? ob + '|' + v : ob;
+    };
   }
 
   function matches(id, match) {
@@ -186,7 +194,7 @@
   }
 
   // 每个 series 的窗口增量, 按分组键 (outbound|subtag) 汇总
-  function groupDeltas(bl, name) {
+  function groupDeltas(bl, name, keyFn) {
     const perId = new Map();
     for (const b of bl) {
       for (const row of b.rows) {
@@ -206,7 +214,7 @@
       arr.sort((a, b) => a.t - b.t);
       const d = delta(arr);
       if (!d) continue;
-      const key = groupKey(id);
+      const key = keyFn ? keyFn(id) : groupKey(id);
       out.set(key, (out.get(key) || 0) + d);
     }
     return out;
@@ -1080,7 +1088,7 @@
   global.HIST = {
     fillTail,
     blocks, series, rate, delta, groupedSeries,
-    groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey,
+    groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey, groupKeyBy,
   };
   global.CHART = {
     line, donut, legend, pieLegend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm,
