@@ -1025,7 +1025,17 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	DefaultAnyfromPool = NewAnyfromPool()
 	go DefaultAnyfromPool.Start(c.ctx)
 
-	udpTaskChan := c.startUdpWorkers(100)
+	// DNS gets its own workers so a slow proxied lookup (dial timeout, dead
+	// upstream) cannot starve static/domestic lookups and the rest of the UDP
+	// path. The shared pool keeps handling QUIC/STUN/VoIP and ordered flows.
+	const (
+		udpWorkerCount     = 100
+		udpTaskQueueLength = 10240
+		dnsWorkerCount     = 128
+		dnsTaskQueueLength = 4096
+	)
+	udpTaskChan := c.startUdpWorkers(udpWorkerCount, udpTaskQueueLength)
+	dnsTaskChan := c.startUdpWorkers(dnsWorkerCount, dnsTaskQueueLength)
 	udpConns := make([]*net.UDPConn, 0, len(listener.extraPacketConns)+1)
 	udpConns = append(udpConns, udpConn)
 	for _, pc := range listener.extraPacketConns {
@@ -1034,7 +1044,7 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		udpConns = append(udpConns, uc)
 	}
 	for _, uc := range udpConns {
-		go c.loopUdp(uc, udpTaskChan)
+		go c.loopUdp(uc, udpTaskChan, dnsTaskChan)
 	}
 
 	c.bpfMapJanitor.Start(c.ctx)
@@ -1090,12 +1100,13 @@ type udpRoutineParam struct {
 
 // shouldBypassUdpOrdering reports whether a UDP packet destined to dstPort
 // should skip the per-flow ordered queue. Latency/drop-sensitive request-
-// response protocols (DNS, STUN, SIP/RTP) and QUIC (443/8443, which is
+// response protocols (STUN, SIP/RTP) and QUIC (443/8443, which is
 // reorder-immune at the protocol layer) bypass ordering; all other traffic —
-// game flows in particular — is preserved in per-flow FIFO order.
+// game flows in particular — is preserved in per-flow FIFO order. DNS (53) is
+// dispatched to its own worker pool before this check and never reaches it.
 func shouldBypassUdpOrdering(dstPort uint16) bool {
 	switch dstPort {
-	case 53, 123, 3478, 443, 8443: // DNS, NTP, STUN, QUIC
+	case 123, 3478, 443, 8443: // NTP, STUN, QUIC
 		return true
 	}
 	// VoIP media (RTP 5004-5060) and signaling (SIP 5060).
@@ -1137,7 +1148,7 @@ func recycleUdpRoutineParam(param *udpRoutineParam) {
 	udpRoutineParamPool.Put(param)
 }
 
-func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan chan *udpRoutineParam) {
+func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan chan *udpRoutineParam) {
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -1159,9 +1170,19 @@ func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan chan *udpRoutin
 			recycleUdpRoutineParam(param)
 			continue
 		}
-		if shouldBypassUdpOrdering(param.dst.Port()) {
-			// Latency-sensitive / reorder-immune traffic (DNS, STUN, VoIP,
-			// QUIC): hand off to the unordered worker pool.
+		if param.dst.Port() == 53 {
+			// DNS runs on its own pool: a slow/unreachable upstream must not
+			// consume the workers that static and domestic lookups need, nor
+			// those of the other latency-sensitive UDP protocols.
+			select {
+			case dnsTaskChan <- param:
+			case <-c.ctx.Done():
+				pool.PutBuffer(param.buf)
+				recycleUdpRoutineParam(param)
+			}
+		} else if shouldBypassUdpOrdering(param.dst.Port()) {
+			// Latency-sensitive / reorder-immune traffic (STUN, VoIP, QUIC):
+			// hand off to the unordered worker pool.
 			select {
 			case udpTaskChan <- param:
 			case <-c.ctx.Done():
@@ -1181,8 +1202,8 @@ func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan chan *udpRoutin
 	}
 }
 
-func (c *ControlPlane) startUdpWorkers(workerCount int) chan *udpRoutineParam {
-	udpTaskChan := make(chan *udpRoutineParam, 10240)
+func (c *ControlPlane) startUdpWorkers(workerCount, queueLength int) chan *udpRoutineParam {
+	udpTaskChan := make(chan *udpRoutineParam, queueLength)
 	for range workerCount {
 		go func(cp *ControlPlane, ch chan *udpRoutineParam) {
 			for {
