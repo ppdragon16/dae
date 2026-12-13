@@ -111,55 +111,51 @@ func (g *DialerGroup) ReplaceDialers(
 		oldByProperty[*d.Property] = d
 	}
 
-	// Build final dialer list: recycle old dialers where Property matches.
+	// Build the final list: recycle the old instance when the Property still
+	// exists (that keeps its established connections), keep the new instance
+	// otherwise. reused is a *pointer* set, not a Property set: when the old
+	// list holds two instances with the same Property, oldByProperty maps only
+	// the last one, and the shadowed duplicate must still be detected as
+	// leaving so it gets unregistered (and closed by the caller).
 	finalDialers := make([]*dialer.Dialer, 0, len(newDialers))
-	finalAnnos := make([]*dialer.Annotation, 0, len(newDialers))
-	oldKept := make(map[*dialer.Dialer]bool, len(g.Dialers))
-
+	annotations := make(map[*dialer.Dialer]*dialer.Annotation, len(newDialers))
+	reused := make(map[*dialer.Dialer]struct{}, len(g.Dialers))
 	for j, newD := range newDialers {
-		if oldD, ok := oldByProperty[*newD.Property]; ok {
+		d, ok := oldByProperty[*newD.Property]
+		if !ok {
+			d = newD
+			d.RegisterDialerGroup(g)
+		} else {
 			// If the recycled dialer is currently marked not-alive, its
 			// Latencies10 / MovingAverage are likely polluted with
 			// TimeoutPenalty samples from the previous down period. Drop
 			// them so the recovered node starts with a clean history on
 			// this side of the update-sub.
-			if !oldD.Alive() {
-				oldD.ResetLatency()
+			if !d.Alive() {
+				d.ResetLatency()
 			}
-			finalDialers = append(finalDialers, oldD)
-			finalAnnos = append(finalAnnos, newAnnotations[j])
-			oldKept[oldD] = true
+			reused[d] = struct{}{}
 			// newD is superseded by the recycled old dialer; report it so the
 			// caller can close it.
 			discarded = append(discarded, newD)
-		} else {
-			finalDialers = append(finalDialers, newD)
-			finalAnnos = append(finalAnnos, newAnnotations[j])
 		}
+		finalDialers = append(finalDialers, d)
+		annotations[d] = newAnnotations[j]
 	}
 
 	// Unregister old dialers that are leaving.
 	var leaving []*dialer.Dialer
 	for _, d := range g.Dialers {
-		if !oldKept[d] {
-			leaving = append(leaving, d)
-			d.UnregisterDialerGroup(g)
+		if _, ok := reused[d]; ok {
+			continue
 		}
-	}
-
-	// Register new dialers (not recycled).
-	for _, newD := range newDialers {
-		if _, ok := oldByProperty[*newD.Property]; !ok {
-			newD.RegisterDialerGroup(g)
-		}
+		leaving = append(leaving, d)
+		d.UnregisterDialerGroup(g)
 	}
 
 	// Update state.
 	g.Dialers = finalDialers
-	g.dialerToAnnotation = make(map[*dialer.Dialer]*dialer.Annotation, len(finalDialers))
-	for i, d := range finalDialers {
-		g.dialerToAnnotation[d] = finalAnnos[i]
-	}
+	g.dialerToAnnotation = annotations
 
 	g.mu.Unlock()
 
