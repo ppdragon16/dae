@@ -17,8 +17,13 @@ function makeEnv(width) {
       },
       setAttribute(k, v) { this.attrs[k] = v; },
       getAttribute(k) { return this.attrs[k]; },
-      appendChild(c) { this.children.push(c); return c; },
-      insertBefore(c) { this.children.unshift(c); return c; },
+      appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+      insertBefore(c, ref) {
+        c.parentNode = this;
+        const i = ref ? this.children.indexOf(ref) : -1;
+        if (i >= 0) this.children.splice(i, 0, c); else this.children.unshift(c);
+        return c;
+      },
       set textContent(v) { this._text = v; }, get textContent() { return this._text; },
       scrollIntoView(o) { this._scroll.push(o || {}); },
       classList: {
@@ -56,11 +61,14 @@ function makeEnv(width) {
   }
   const head = node('head');
   const body = node('body');
+  const mainEl = node('div');
+  mainEl.id = 'main';
+  body.appendChild(mainEl);
   const document = {
     title: '', head, body,
     documentElement: { style: {}, clientWidth: width, setAttribute() {}, classList: { add() {} } },
     createElement: node,
-    getElementById: () => null,
+    getElementById: (id) => (id === 'main' ? mainEl : null),
     querySelector: (sel) => (sel === '.topnav' ? (body.children.find(c => c.className === 'topnav') || null) : null),
     querySelectorAll: () => [],
     addEventListener: (_, fn) => { document._ready = fn; },
@@ -114,14 +122,15 @@ const eq = (label, got, want) => {
 {
   const { env, nav } = run(1200, 44);
   eq('桌面不加 nav-narrow', nav.classList.contains('nav-narrow'), false);
-  eq('桌面 body padding 按单行高度', env.document.body.style.paddingTop, '56px');
+  // 有 .page-shell: 内容滚在 shell 里, body 不再需要为顶栏留 padding
+  eq('桌面不再给 body 加 padding', env.document.body.style.paddingTop || '', '');
 }
 
 // 手机: 两行
 {
   const { env, nav } = run(390, 84);
   eq('手机加 nav-narrow', nav.classList.contains('nav-narrow'), true);
-  eq('两行时 body padding 用实测高度', env.document.body.style.paddingTop, '96px');
+  eq('两行时也不给 body 加 padding', env.document.body.style.paddingTop || '', '');
   eq('阈值边界内 619 也算窄屏', run(619, 84).nav.classList.contains('nav-narrow'), true);
   eq('阈值 620 不算窄屏', run(620, 44).nav.classList.contains('nav-narrow'), false);
 }
@@ -270,6 +279,21 @@ const eq = (label, got, want) => {
   items._handlers.pointerdown[0]({ pointerType: 'touch', button: 0, clientX: 300, pointerId: 2 });
   items._handlers.pointermove[0]({ clientX: 200, pointerId: 2 });
   eq('触屏不接管拖动', items.scrollLeft, 0);
+}
+
+
+// 页面内容独立滚动: #main 被包进 .page-shell, 滚动条从顶栏下沿开始
+{
+  const { env, nav } = run(1200, 44);
+  const shell = env.document.body.children.find(c => c.className === 'page-shell');
+  eq('建立 .page-shell', !!shell, true);
+  eq('#main 搬进 shell', !!(shell && shell.children.find(c => c.id === 'main')), true);
+  eq('暴露 PAGE_SHELL', !!shell && env.win.PAGE_SHELL === shell, true);
+  const css = (env.document.head.children || []).map(c => c.textContent || '').join('\n');
+  eq('shell 固定在顶栏下方并自己滚',
+     /\.page-shell \{[^}]*position: fixed[^}]*top: var\(--nav-h/.test(css) &&
+     /\.page-shell \{[^}]*overflow-y: auto/.test(css), true);
+  eq('body 不再滚', /body \{ overflow: hidden; \}/.test(css), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

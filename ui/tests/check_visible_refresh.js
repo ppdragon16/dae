@@ -50,7 +50,7 @@ for (const page of ['dae_log.html', 'dae_log_raw.html']) {
 // 连接列表: 长列表自己滚, 高度按视口算 (与日志面板同款), 否则页面会多一条滚动条
 {
   const src = fs.readFileSync(path.join(UI, 'dae_conn.html'), 'utf8');
-  const ok = /\.scroll \{[^}]*max-height: calc\(100vh/.test(src) &&
+  const ok = /\.scroll \{[^}]*max-height: calc\(var\(--shell-h/.test(src) &&
     /function fitScroll\(/.test(src) && /resize', fitScroll/.test(src);
   if (!ok) {
     problems++;

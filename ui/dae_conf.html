@@ -200,8 +200,8 @@
       flex-direction: column;
       gap: 6px;
       position: sticky;
-      top: calc(var(--nav-h, 44px) + 8px);   /* 顶栏下面一点, 长文件滚动时文件栏跟随 */
-      max-height: calc(100vh - var(--nav-h, 44px) - 28px);
+      top: 8px;   /* 内容滚在 .page-shell 里 (顶端已在顶栏下面), 让开 8px 即可 */
+      max-height: calc(var(--shell-h, 100vh) - 28px);
     }
     .pane-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
     .pane-title { font-size: 13px; font-weight: 700; }
@@ -274,7 +274,7 @@
       gap: 10px;
       flex-wrap: wrap;
       position: sticky;
-      top: var(--nav-h, 44px);
+      top: 0;   /* 同上: 滚动容器已经从顶栏下面开始 */
       z-index: 3;
       /* 卡片是 --card-bg, 吸住时用它盖住滚过去的内容; 左右各补回卡片内边距 */
       background: var(--card-bg);

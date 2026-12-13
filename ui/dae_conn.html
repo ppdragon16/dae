@@ -225,7 +225,7 @@
 
     /* 列表最多占一屏 (减去一点边距)。页面往下滚时上方的折线图被推走, 列表顶端
        到顶之后只有列表自己滚 —— 手机上等于"手指往上拖 = 给列表腾地方"。 */
-    .scroll { max-height: calc(100vh - 16px); overflow: auto; }
+    .scroll { max-height: calc(var(--shell-h, 100vh) - 16px); overflow: auto; }
 
     /* 顶部连接数趋势: 与其它页面一致的时间范围控件 + 图例 */
     .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
@@ -482,13 +482,15 @@
       const el = connEls && connEls.scroll;
       if (!el || !el.getBoundingClientRect) return;
       const doc = document.documentElement;
-      const vh = window.innerHeight || doc.clientHeight || 0;
+      // 内容滚在 nav.js 的 .page-shell 里: 视口高度不可直接用, 要减掉列表顶端
       const rect = el.getBoundingClientRect();
-      const top = rect.top + (window.pageYOffset || window.scrollY || 0);
-      let room = Math.max(180, Math.round(vh - top - 16));
+      let room = Math.max(180, Math.round((window.innerHeight || doc.clientHeight || 0) - rect.top - 16));
       el.style.maxHeight = room + 'px';
-      // 收敛: 页面若还能滚一点点 (内边距), 把这块从列表高度里扣掉
-      const over = (doc.scrollHeight || 0) - (doc.clientHeight || 0);
+      // 收敛: shell 若还能滚一点点 (内边距), 把这块从列表高度里扣掉
+      const shell = window.PAGE_SHELL;
+      const over = shell
+        ? (shell.scrollHeight || 0) - (shell.clientHeight || 0)
+        : (doc.scrollHeight || 0) - (doc.clientHeight || 0);
       if (over > 0 && room > 180) {
         room = Math.max(180, room - over);
         el.style.maxHeight = room + 'px';

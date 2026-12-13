@@ -34,6 +34,7 @@
   // 桌面宽度下若导航与右侧控件会撞上, 也分两行 (见 applyNarrow)。
   var NARROW_MAX = 620;
   var navEl = null;
+  var shellEl = null;   // 承载 #main 的滚动容器 (见 mountShell)
 
   function t(key, vars) {
     // 转发 vars: '启动于 {time}' 这类带占位符的文案靠它替换
@@ -132,11 +133,17 @@
     navEl.classList.toggle('nav-collide', twoRows);
     navEl.classList.toggle('nav-tight', tight);
 
-    // 固定定位的导航不参与页面流: 用内联 padding 让位。两行时高度变了,
-    // 所以按实际高度算 (取不到时退回常量)。
+    // 固定定位的导航不参与页面流。有 .page-shell 时内容滚在 shell 里, shell 顶端
+    // 已经在顶栏下方, 所以只需要 --nav-h (给 shell 的 top 用); 没有 shell 的旧结构
+    // 仍靠 body 的 padding-top 让位。
     var rows = narrow || twoRows;
     var h = navEl.offsetHeight || (rows ? HEIGHT * 2 : HEIGHT);
-    document.body.style.paddingTop = (h + 12) + 'px';
+    if (shellEl) {
+      document.body.style.paddingTop = '';
+      if (document.body.style.removeProperty) document.body.style.removeProperty('padding-top');
+    } else {
+      document.body.style.paddingTop = (h + 12) + 'px';
+    }
     publishNavHeight(h);
     return rows;
   }
@@ -152,9 +159,48 @@
     if (document.body && document.body.style) document.body.style['--nav-h'] = value;
   }
 
+  // 把 #main 包进固定定位的滚动容器: 这样页面滚动条从顶栏下沿开始, 顶栏本身
+  // 不再被滚动条压住。body 保留原来的 padding, 由 shell 继承 (padding: inherit),
+  // 所以各页面的留白不用改。
+  function mountShell() {
+    if (shellEl) return shellEl;
+    var main = document.getElementById ? document.getElementById('main') : null;
+    if (!main || !main.parentNode) return null;
+    var shell = document.createElement('div');
+    shell.className = 'page-shell';
+    shell.id = 'page-shell';
+    main.parentNode.insertBefore(shell, main);
+    shell.appendChild(main);
+    shellEl = shell;
+    global.PAGE_SHELL = shell;   // 页面里按"内容可视高度"算尺寸时用
+    return shell;
+  }
+
+  // 把 shell 的可视高度暴露成 --shell-h, 页面里按视口算高度的规则可以用它
+  function syncShellHeight() {
+    if (!shellEl) return;
+    var root = document.documentElement;
+    var h = (shellEl.clientHeight || 0);
+    if (!h) return;
+    if (typeof root.style.setProperty === 'function') root.style.setProperty('--shell-h', h + 'px');
+    else root.style['--shell-h'] = h + 'px';
+  }
+
   function injectStyle() {
     if (document.getElementById('topnav-style')) return;
     var css = ''
+      // 视口滚动条的轨道永远覆盖整个窗口高度 —— 想让滚动条"从顶栏下方开始",
+      // 只能把页面内容做成自己的滚动容器: #main 移进 .page-shell, shell 固定在
+      // 顶栏下方、自己滚, body 不再滚。
+      + 'html, body { height: 100%; }'
+      + 'body { overflow: hidden; }'
+      + '.page-shell {'
+      + '  position: fixed; top: var(--nav-h, 44px); left: 0; right: 0; bottom: 0;'
+      + '  overflow-y: auto; overflow-x: hidden;'
+      + '  display: flex; justify-content: center; align-items: flex-start;'
+      + '  padding: inherit; box-sizing: border-box;'
+      + '  -webkit-overflow-scrolling: touch;'
+      + '}'
       + '.topnav {'
       + '  position: fixed; top: 0; left: 0; right: 0; z-index: 200;'
       // 三列 grid: 导航在中间, 两侧都是 1fr, 所以导航在整条顶栏里真正居中
@@ -676,7 +722,9 @@
 
     navEl = nav;
     document.body.insertBefore(nav, document.body.firstChild);
+    mountShell();
     applyNarrow();
+    syncShellHeight();
 
     // 视觉上没有页面标题 (顶栏已经标出当前页), 但保留一个读屏可见的 h1.
     var currentItem = NAV.filter(function (it) { return it.href === current; })[0];
@@ -713,6 +761,7 @@
     var run = function () {
       resizeQueued = false;
       applyNarrow();
+      syncShellHeight();
       // 两行模式下重新把当前项滚进视野: 行高变了, 滚动位置可能偏了
       if (navEl && (navEl.classList.contains('nav-narrow') || navEl.classList.contains('nav-collide'))) {
         var cur = navEl.querySelector('[aria-current="page"]');
