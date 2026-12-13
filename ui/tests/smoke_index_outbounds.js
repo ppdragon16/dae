@@ -175,7 +175,9 @@ eq('空态', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSele
   eq('标签在前, 内容紧跟其后 (自动排进两列)',
      /live-key[^>]*>内存<\/span>\s*<div class="live-vals">/.test(card), true);
   eq('卡片是两列网格', /grid-template-columns:\s*max-content minmax\(0, 1fr\)/.test(style), true);
-  eq('分隔线画在两列上 (连贯)', /\.live-key\.sep,\s*\.live-vals\.sep\s*\{[^}]*border-top/.test(style), true);
+  // 分隔线是横跨两列的一条元素, 两行宽度必然一致
+  eq('分隔线横跨两列', /\.live-sep\s*\{[^}]*grid-column:\s*1 \/ -1[^}]*border-top/.test(style), true);
+  eq('两行各有一条分隔元素', [...card.matchAll(/class="live-sep"/g)].length, 2);
 }
 
 // 选中关系单独轮询: 取到后缓存下来, 供每秒的延迟刷新复用
