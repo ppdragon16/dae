@@ -76,8 +76,14 @@ type deadlineStream interface {
 }
 
 func ResolveStream(stream io.ReadWriter, data []byte, quic bool, respBuf []byte) ([]byte, error) {
+	return ResolveStreamWithTimeout(stream, data, quic, respBuf, resolveTcpTimeout)
+}
+
+// ResolveStreamWithTimeout is ResolveStream with a caller-chosen I/O deadline,
+// used by DNS forwarders to enforce their end-to-end budget.
+func ResolveStreamWithTimeout(stream io.ReadWriter, data []byte, quic bool, respBuf []byte, timeout time.Duration) ([]byte, error) {
 	if d, ok := stream.(deadlineStream); ok {
-		deadline := time.Now().Add(resolveTcpTimeout)
+		deadline := time.Now().Add(timeout)
 		d.SetReadDeadline(deadline)
 		d.SetWriteDeadline(deadline)
 	} else {

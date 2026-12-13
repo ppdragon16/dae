@@ -115,7 +115,7 @@ func NewDoH(upstream *dns.Upstream, dialArgument dialArgument, http3 bool) *DoH 
 	}
 	return &DoH{
 		http3:  http3,
-		client: &http.Client{Transport: roundTripper},
+		client: &http.Client{Transport: roundTripper, Timeout: dnsForwardTimeout},
 		serverURL: &url.URL{
 			Scheme: "https",
 			Host:   dialArgument.Target.String(),
@@ -140,6 +140,11 @@ func (d *DoH) Close() error {
 	}
 	return nil
 }
+
+// dnsForwardTimeout bounds one DNS upstream exchange end to end (dial +
+// write/read). Without it, a dead-but-not-yet-detected dialer could hold a
+// shared UDP worker for an 8s dial plus the manager's 2x(2s+1s) retries.
+const dnsForwardTimeout = 3 * time.Second
 
 // dnsUpstreamPhaseTimeout bounds each hang-prone phase of a DoH exchange.
 // DoH carries no per-request context to cancel with, so a server that
@@ -238,7 +243,7 @@ func (d *DoQ) createConnection(ctx context.Context) (quic.EarlyConnection, error
 	return ownEarlyConnection(qc, conn), nil
 }
 
-func (d *DoQ) getConnection() (quic.Connection, error) {
+func (d *DoQ) getConnection(ctx context.Context) (quic.Connection, error) {
 	d.mu.RLock()
 	if d.conn != nil && d.conn.Context().Err() == nil {
 		defer d.mu.RUnlock()
@@ -253,9 +258,6 @@ func (d *DoQ) getConnection() (quic.Connection, error) {
 		return d.conn, nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), consts.DefaultDialTimeout)
-	defer cancel()
-
 	conn, err := d.createConnection(ctx)
 	if err != nil {
 		return nil, err
@@ -265,9 +267,13 @@ func (d *DoQ) getConnection() (quic.Connection, error) {
 }
 
 func (d *DoQ) ForwardDNS(data []byte) (resp []byte, err error) {
+	deadline := time.Now().Add(dnsForwardTimeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
 	var conn quic.Connection
 	var stream quic.Stream
-	conn, err = d.getConnection()
+	conn, err = d.getConnection(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -278,17 +284,19 @@ func (d *DoQ) ForwardDNS(data []byte) (resp []byte, err error) {
 		}
 	}()
 
-	// OpenStreamSync can park forever on a stalled connection; bound it the
-	// same way getConnection bounds its dial.
-	streamCtx, cancel := context.WithTimeout(context.Background(), consts.DefaultDialTimeout)
-	defer cancel()
-	stream, err = conn.OpenStreamSync(streamCtx)
+	// OpenStreamSync can park forever on a stalled connection; the shared
+	// deadline bounds it together with the dial and the exchange below.
+	stream, err = conn.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer stream.Close()
 
-	resp, err = netutils.ResolveStream(stream, data, true, make([]byte, consts.EthernetMtu))
+	timeout := time.Until(deadline)
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	resp, err = netutils.ResolveStreamWithTimeout(stream, data, true, make([]byte, consts.EthernetMtu), timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -323,9 +331,7 @@ func NewDoTLS(upstream *dns.Upstream, dialArgument dialArgument) *DoTLS {
 	}
 }
 
-func (d *DoTLS) createNewConn() (*utls.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.TODO(), consts.DefaultDialTimeout)
-	defer cancel()
+func (d *DoTLS) createNewConn(ctx context.Context) (*utls.Conn, error) {
 	if !dnsDialerAlive(d.dialArgument.Dialer) {
 		return nil, outbound.ErrNoAliveDialer
 	}
@@ -344,12 +350,12 @@ func (d *DoTLS) createNewConn() (*utls.Conn, error) {
 	return tlsConn, nil
 }
 
-func (d *DoTLS) getConn() (*utls.Conn, error) {
+func (d *DoTLS) getConn(ctx context.Context) (*utls.Conn, error) {
 	select {
 	case conn := <-d.pool:
 		return conn, nil
 	default:
-		return d.createNewConn()
+		return d.createNewConn(ctx)
 	}
 }
 
@@ -362,12 +368,20 @@ func (d *DoTLS) putConn(conn *utls.Conn) {
 }
 
 func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
-	conn, err := d.getConn()
+	deadline := time.Now().Add(dnsForwardTimeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	conn, err := d.getConn(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	resp, err = netutils.ResolveStream(conn, data, false, make([]byte, consts.EthernetMtu))
+	timeout := time.Until(deadline)
+	if timeout <= 0 {
+		conn.Close()
+		return nil, context.DeadlineExceeded
+	}
+	resp, err = netutils.ResolveStreamWithTimeout(conn, data, false, make([]byte, consts.EthernetMtu), timeout)
 	if err != nil {
 		conn.Close()
 		return nil, err
@@ -416,11 +430,13 @@ func NewUdpForwarder(dialArg dialArgument) *DoTcpOrUdp {
 }
 
 func (d *DoTcpOrUdp) ForwardDNS(data []byte) (resp []byte, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dnsForwardTimeout)
+	defer cancel()
 	// Retry once on net.ErrClosed which may happen when race condition between DnsManager's Resolve() and read().
 	maxRetries := 1
 	for i := 0; i <= maxRetries; i++ {
-		resp, err = d.forwardDnsWithContext(context.Background(), data)
-		if !errors.Is(err, net.ErrClosed) {
+		resp, err = d.forwardDnsWithContext(ctx, data)
+		if !errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 			break
 		}
 	}
@@ -540,11 +556,16 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 	}
 	resCh := make(chan dnsResult, n)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Both exchanges share one end-to-end budget. TCP gets a cancelable child
+	// so a UDP win aborts it, while UDP only sees the deadline: cancelling it
+	// on a TCP win would be misread as a UDP failure.
+	deadlineCtx, deadlineCancel := context.WithTimeout(context.Background(), dnsForwardTimeout)
+	defer deadlineCancel()
+	tcpCtx, tcpCancel := context.WithCancel(deadlineCtx)
+	defer tcpCancel()
 
 	go func() {
-		r, err := d.doTcp.forwardDnsWithContext(ctx, data)
+		r, err := d.doTcp.forwardDnsWithContext(tcpCtx, data)
 		resCh <- dnsResult{true, r, err}
 	}()
 
@@ -552,13 +573,15 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 		go func() {
 			var r []byte
 			var e error
-			// Note: don't give ctx here, avoid canceling udp to count udp timeouts as fails.
 			// Copy data here becauase data could have been recycled while waiting for udp dns timeout.
 			dataCopy := pool.GetBuffer(len(data))
 			defer pool.PutBuffer(dataCopy)
 			copy(dataCopy, data)
-			if r, e = d.doUdp.ForwardDNS(dataCopy); e != nil {
-				d.maybeSuspendUdp()
+			if r, e = d.doUdp.forwardDnsWithContext(deadlineCtx, dataCopy); e != nil {
+				// The TCP-success cancel is not a UDP failure.
+				if !errors.Is(e, context.Canceled) {
+					d.maybeSuspendUdp()
+				}
 			} else {
 				d.maybeReviveUdp()
 			}
@@ -571,8 +594,8 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 	for i := 0; i < n; i++ {
 		res := <-resCh
 		if res.err == nil {
-			// cancel() only works for the tcp goroutine.
-			cancel()
+			// Cancel only the TCP goroutine (see above).
+			tcpCancel()
 			respData = res.respData
 			if log.IsLevelEnabled(log.DebugLevel) {
 				qInfo := dnsQueryInfo(data)
