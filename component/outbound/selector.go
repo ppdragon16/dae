@@ -9,6 +9,11 @@ import (
 type Selector interface {
 	Select(networkType *common.NetworkType) (dialer *dialer.Dialer)
 	NotifyStatusChange(dialer *dialer.Dialer)
+	// RemoveDialers drops per-dialer state for instances that left the group.
+	// The selector maps are keyed by *dialer.Dialer and are not rebuilt by
+	// ReplaceDialers, so without this they pin removed dialers for the
+	// lifetime of the group.
+	RemoveDialers(dialers []*dialer.Dialer)
 	PrintLatencies(networkType *common.NetworkType, logfn func(args ...any))
 }
 

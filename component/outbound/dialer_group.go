@@ -139,8 +139,10 @@ func (g *DialerGroup) ReplaceDialers(
 	}
 
 	// Unregister old dialers that are leaving.
+	var leaving []*dialer.Dialer
 	for _, d := range g.Dialers {
 		if !oldKept[d] {
+			leaving = append(leaving, d)
 			d.UnregisterDialerGroup(g)
 		}
 	}
@@ -160,6 +162,21 @@ func (g *DialerGroup) ReplaceDialers(
 	}
 
 	g.mu.Unlock()
+
+	// Purge selector state for departing dialers before seeding the survivors:
+	// the selector maps are not rebuilt with the group, so stale entries would
+	// pin removed dialer instances for the lifetime of the group.
+	//
+	// This must stay outside g.mu. Selector.NotifyStatusChange takes s.mu and
+	// then calls g.GetPriority/GetAnnotation (g.mu.RLock), so the established
+	// order is s.mu -> g.mu. Calling RemoveDialers (s.mu.Lock) while holding
+	// g.mu.Lock would invert it and can deadlock against a concurrent
+	// NotifyStatusChange. The small window before the purge is benign:
+	// DialerGroup.Select re-checks dialer.Alive(), and update-sub closes the
+	// departing dialers only in the next phase.
+	if len(leaving) > 0 && g.selector != nil {
+		g.selector.RemoveDialers(leaving)
+	}
 
 	// Seed selector with current dialer state.
 	for _, d := range finalDialers {

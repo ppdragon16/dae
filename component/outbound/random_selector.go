@@ -34,6 +34,31 @@ func NewRandomSelector(dialerGroup *DialerGroup, aliveChangeCallback func(alive 
 	}
 }
 
+// RemoveDialers drops per-dialer state and selected candidates for dialers
+// that left the group.
+func (s *RandomSelector) RemoveDialers(removed []*dialer.Dialer) {
+	if len(removed) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gone := make(map[*dialer.Dialer]struct{}, len(removed))
+	for _, d := range removed {
+		delete(s.dialerToAlive, d)
+		delete(s.dialerToLatency, d)
+		gone[d] = struct{}{}
+	}
+	for i := range s.networkIndexToDialers {
+		dst := s.networkIndexToDialers[i][:0]
+		for _, d := range s.networkIndexToDialers[i] {
+			if _, remove := gone[d]; !remove {
+				dst = append(dst, d)
+			}
+		}
+		s.networkIndexToDialers[i] = dst
+	}
+}
+
 func (s *RandomSelector) Select(networkType *common.NetworkType) (dialer *dialer.Dialer) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

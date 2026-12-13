@@ -36,6 +36,23 @@ func NewLatencyBasedSelector(dialerGroup *DialerGroup, tolerance time.Duration, 
 	}
 }
 
+// RemoveDialers drops the per-dialer maps and stale selection pointers for
+// dialers that left the group, so update-sub does not retain removed
+// instances through this selector.
+func (s *LatencyBasedSelector) RemoveDialers(removed []*dialer.Dialer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range removed {
+		delete(s.dialerToAlive, d)
+		delete(s.dialerToLatency, d)
+		for i := range s.networkIndexToDialer {
+			if s.networkIndexToDialer[i] == d {
+				s.networkIndexToDialer[i] = nil
+			}
+		}
+	}
+}
+
 func (s *LatencyBasedSelector) Select(networkType *common.NetworkType) *dialer.Dialer {
 	index := common.NetworkTypeToIndex(networkType)
 	s.mu.RLock()
