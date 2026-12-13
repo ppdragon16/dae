@@ -175,6 +175,16 @@
       + '  -webkit-overflow-scrolling: touch; scrollbar-width: none;'
       + '}'
       + '.topnav .nav-items::-webkit-scrollbar { display: none; }'
+      // 鼠标设备: 顶栏放不下时要能滚 —— 细滚动条 + 滚轮转横向 + 按住拖动,
+      // 触屏维持原样 (手指拖 + 隐藏滚动条)。
+      + '@media (hover: hover) and (pointer: fine) {'
+      + '  .topnav .nav-items { scrollbar-width: thin; scrollbar-color: var(--divider-color) transparent; }'
+      + '  .topnav .nav-items::-webkit-scrollbar { display: block; height: 6px; }'
+      + '  .topnav .nav-items::-webkit-scrollbar-thumb { background: var(--divider-color); border-radius: 3px; }'
+      + '  .topnav .nav-items::-webkit-scrollbar-track { background: transparent; }'
+      + '  .topnav .nav-items.nav-dragging { cursor: grabbing; user-select: none; }'
+      + '}'
+      + '.topnav .nav-items.nav-dragging a { pointer-events: none; }'
       + '.topnav .nav-controls {'
       + '  grid-column: 3; grid-row: 1; justify-self: end;'
       + '  display: flex; align-items: center; gap: 6px; min-width: 0;'
@@ -571,6 +581,60 @@
     return controls;
   }
 
+  // 顶栏横向滚动 (桌面): 触屏用手指拖, 桌面补两条 ——
+  //   - 滚轮/触控板在导航上滚动时, 竖向滚动量当成横向 (否则鼠标滚轮只能滚页面)
+  //   - 按住拖动 (pointer events), 拖过 4px 就吞掉随后的 click, 避免误跳转
+  function wireNavScroll(items) {
+    if (!items || !items.addEventListener) return;
+    items.addEventListener('wheel', function (e) {
+      // 没有溢出: 不拦, 让页面正常滚动
+      if (items.scrollWidth <= items.clientWidth) return;
+      var d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      // 溢出时一律不让页面跟着滚: 滚到底之后继续滚轮, 顶栏停在末尾, 下面的页面
+      // 也不该突然动起来 (那样很难把页面滚回去)。
+      e.preventDefault();
+      if (!d) return;
+      items.scrollLeft = items.scrollLeft + d;
+    }, { passive: false });
+
+    var drag = null;
+    items.addEventListener('pointerdown', function (e) {
+      if (e.pointerType === 'touch' || e.button !== 0) return;   // 手指交给原生滚动
+      if (items.scrollWidth <= items.clientWidth) return;
+      drag = { x: e.clientX, left: items.scrollLeft, moved: false, id: e.pointerId };
+    });
+    items.addEventListener('pointermove', function (e) {
+      if (!drag) return;
+      var dx = e.clientX - drag.x;
+      if (!drag.moved && Math.abs(dx) < 4) return;
+      drag.moved = true;
+      items.classList.add('nav-dragging');
+      items.scrollLeft = drag.left - dx;
+      if (items.setPointerCapture && drag.id != null) {
+        try { items.setPointerCapture(drag.id); } catch (_) {}
+      }
+    });
+    function endDrag() {
+      if (!drag) return;
+      var moved = drag.moved;
+      drag = null;
+      items.classList.remove('nav-dragging');
+      if (moved) {
+        // 拖动结束时吞掉这次 click (捕获阶段, 免得链接被点开)
+        var swallow = function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          items.removeEventListener('click', swallow, true);
+        };
+        items.addEventListener('click', swallow, true);
+        setTimeout(function () { items.removeEventListener('click', swallow, true); }, 0);
+      }
+    }
+    items.addEventListener('pointerup', endDrag);
+    items.addEventListener('pointercancel', endDrag);
+    items.addEventListener('pointerleave', endDrag);
+  }
+
   function build() {
     var nav = document.createElement('nav');
     nav.className = 'topnav';
@@ -605,6 +669,7 @@
     });
 
     nav.appendChild(items);
+    wireNavScroll(items);
     nav.appendChild(buildControls());
 
     hideEmptyRedirectEntry(items);

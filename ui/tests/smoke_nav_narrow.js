@@ -8,6 +8,13 @@ function makeEnv(width) {
     const n = {
       tagName: tag, children: [], attrs: {}, _text: '', className: '', id: '', hidden: false,
       style: {}, offsetHeight: 0, _scroll: [], scrollWidth: 0, offsetWidth: 0, clientWidth: 0,
+      // 真实浏览器会把 scrollLeft 钳在 [0, scrollWidth-clientWidth], 桩也要钳,
+      // 否则"滚到底"的用例区分不出有没有 preventDefault
+      get scrollLeft() { return this._sl || 0; },
+      set scrollLeft(v) {
+        const max = Math.max(0, (this.scrollWidth || 0) - (this.clientWidth || 0));
+        this._sl = Math.max(0, Math.min(v, max));
+      },
       setAttribute(k, v) { this.attrs[k] = v; },
       getAttribute(k) { return this.attrs[k]; },
       appendChild(c) { this.children.push(c); return c; },
@@ -21,7 +28,16 @@ function makeEnv(width) {
         contains(c) { return this._s.has(c); },
         toggle(c, on) { const v = on === undefined ? !this._s.has(c) : !!on; v ? this._s.add(c) : this._s.delete(c); return v; },
       },
-      addEventListener(_, fn) { this._click = fn; },
+      addEventListener(ev, fn, opts) {
+        const cap = !!(opts && opts.capture) || opts === true;
+        const box = cap ? (this._capture = this._capture || {}) : (this._handlers = this._handlers || {});
+        (box[ev] = box[ev] || []).push(fn);
+      },
+      removeEventListener(ev, fn, opts) {
+        const cap = !!(opts && opts.capture) || opts === true;
+        const box = cap ? this._capture : this._handlers;
+        if (box && box[ev]) box[ev] = box[ev].filter(f => f !== fn);
+      },
       querySelector(sel) {
         // 递归查找: 导航项在 .nav-items 里, 而 onResize 是从 nav 上查的
         const walk = (n) => {
@@ -198,6 +214,62 @@ const eq = (label, got, want) => {
   cur._scroll.length = 0;
   env.win._handlers['resize']();
   eq('resize 后当前项滚入视野', cur._scroll.length > 0, true);
+}
+
+
+// 顶栏横向滚动 (桌面): 细滚动条 + 滚轮转横向 + 按住拖动
+{
+  const { env, nav } = run(1000, 44);
+  const items = nav.children.find(c => c.className === 'nav-items');
+  const css = nav._styleCss || (nav._styleCss = '');
+  const sheet = (env.document.head.children || []).map(c => c.textContent || '').join('\n');
+  eq('鼠标设备显示细滚动条', /@media \(hover: hover\) and \(pointer: fine\)[\s\S]*?.nav-items::-webkit-scrollbar \{ display: block/.test(sheet), true);
+  eq('触屏仍隐藏滚动条', /\.topnav \.nav-items::-webkit-scrollbar \{ display: none/.test(sheet), true);
+  eq('滚动条用细宽度', /scrollbar-width: thin/.test(sheet), true);
+
+  // 监听是否挂上 (缺了后面就别崩, 直接算失败)
+  eq('挂上滚轮监听', !!(items._handlers && items._handlers.wheel && items._handlers.wheel.length), true);
+  eq('挂上拖动监听', !!(items._handlers && items._handlers.pointerdown && items._handlers.pointermove), true);
+
+  // 滚轮: 竖向滚动量转成横向, 且不会滚动页面
+  items.scrollWidth = 900; items.clientWidth = 600; items.scrollLeft = 0;
+  let prevented = false;
+  items._handlers.wheel[0]({ deltaX: 0, deltaY: 120, preventDefault() { prevented = true; } });
+  eq('滚轮转横向', [items.scrollLeft, prevented], [120, true]);
+  // 滚到底之后仍然不拦 (顶栏停在末尾, 页面不动)
+  items.scrollLeft = 300;   // 已到末尾 (900-600)
+  prevented = false;
+  items._handlers.wheel[0]({ deltaX: 0, deltaY: 120, preventDefault() { prevented = true; } });
+  eq('滚到底也不滚页面', prevented, true);
+
+  // 没有溢出时不拦截 (页面正常滚)
+  items.scrollWidth = 600;
+  prevented = false;
+  const before = items.scrollLeft;
+  items._handlers.wheel[0]({ deltaX: 0, deltaY: 120, preventDefault() { prevented = true; } });
+  eq('不溢出时不抢滚轮', [items.scrollLeft, prevented], [before, false]);
+
+  // 拖动: 按下 + 移动 > 4px -> 反向滚动, 并吞掉随后的 click
+  items.scrollWidth = 900;
+  items.scrollLeft = 0;
+  items._handlers.pointerdown[0]({ pointerType: 'mouse', button: 0, clientX: 300, pointerId: 1 });
+  items._handlers.pointermove[0]({ clientX: 220, pointerId: 1 });
+  eq('拖动改变 scrollLeft', items.scrollLeft, 80);
+  eq('拖动时加 nav-dragging', items.classList.contains('nav-dragging'), true);
+  let clicked = false;
+  const swallow = { preventDefault() { clicked = true; }, stopPropagation() {} };
+  items._handlers.pointerup[0]({ pointerId: 1 });
+  eq('拖动结束去掉 nav-dragging', items.classList.contains('nav-dragging'), false);
+  // 注册的捕获阶段 click 会吞掉这次点击
+  const cap = items._capture && items._capture.click && items._capture.click[0];
+  if (cap) cap(swallow);
+  eq('拖动后吞掉 click', clicked, true);
+
+  // 手指 (pointerType=touch) 不接管, 交给原生滚动
+  items.scrollLeft = 0;
+  items._handlers.pointerdown[0]({ pointerType: 'touch', button: 0, clientX: 300, pointerId: 2 });
+  items._handlers.pointermove[0]({ clientX: 200, pointerId: 2 });
+  eq('触屏不接管拖动', items.scrollLeft, 0);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
