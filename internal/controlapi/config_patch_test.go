@@ -464,3 +464,27 @@ func TestFilterLineGuard(t *testing.T) {
 		t.Fatal("expected an error for a missing filter line")
 	}
 }
+
+// TestNormalizeFilterLineQuoting pins the case that broke a second priority
+// write-back: the file keeps the user's single-quoted raw value while the daemon
+// reports the parsed value re-quoted with strconv.Quote, which escapes the
+// backslash. Both must normalize to the same text.
+func TestNormalizeFilterLineQuoting(t *testing.T) {
+	file := `subtag(lxy) && name(regex:'日本高速0[1-5]\|BGP')`
+	api := `subtag("lxy") && name(regex: "日本高速0[1-5]\\|BGP")`
+	if NormalizeFilterLine(file) != NormalizeFilterLine(api) {
+		t.Fatalf("same expression normalized differently:\n  file: %q\n  api:  %q",
+			NormalizeFilterLine(file), NormalizeFilterLine(api))
+	}
+	// 引号/空格差异仍然等价
+	if NormalizeFilterLine(`name(regex:'x') && subtag(s)`) != NormalizeFilterLine(`name(regex:x)&&subtag(s)`) {
+		t.Fatal("quote and whitespace differences should still normalize equal")
+	}
+	// 真正不同的值不能被吞掉
+	if NormalizeFilterLine(`name(regex:'a\d')`) == NormalizeFilterLine(`name(regex:'a\D')`) {
+		t.Fatal("different regexes normalized equal")
+	}
+	if NormalizeFilterLine(`subtag(lxy)`) == NormalizeFilterLine(`subtag(bgp)`) {
+		t.Fatal("different subtags normalized equal")
+	}
+}

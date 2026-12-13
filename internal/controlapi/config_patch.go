@@ -605,24 +605,53 @@ func FilterLineValue(text, group string, lineIndex int) (string, error) {
 }
 
 // NormalizeFilterLine makes two renderings of the same filter expression
-// comparable: whitespace outside quotes and the quote characters themselves are
-// dropped, so `name(regex:'x') && subtag(s)` equals `name(regex:x)&&subtag(s)`.
+// comparable: whitespace outside quotes and the quoting itself are dropped, so
+// `name(regex:'x') && subtag(s)` equals `name(regex:x)&&subtag(s)`.
+//
+// The two sides come from different places, and they quote differently: the file
+// holds whatever the user wrote (`name(regex:'a\|b')`, single quotes = raw), while
+// the daemon reports the parsed value re-quoted with strconv.Quote
+// (`name(regex: "a\\|b")`, which escapes the backslash). Comparing the raw text
+// would then call a line "changed" the moment a value needs escaping -- observed as
+// `filter line conflict` on a second priority write-back. Double-quoted values are
+// therefore unescaped before comparing; single-quoted ones stay raw.
 func NormalizeFilterLine(s string) string {
 	var b strings.Builder
-	quote := byte(0)
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-				continue
-			}
-			b.WriteByte(c)
-			continue
-		}
 		switch c {
-		case '\'', '"':
-			quote = c
+		case '\'':
+			// 单引号: 内容原样 (config 里单引号不做转义)
+			j := strings.IndexByte(s[i+1:], '\'')
+			if j < 0 {
+				b.WriteString(s[i+1:])
+				return b.String()
+			}
+			b.WriteString(s[i+1 : i+1+j])
+			i += j + 1
+		case '"':
+			// 双引号: strconv.Quote 的产物, 反转义后再比较
+			j := i + 1
+			for j < len(s) {
+				if s[j] == '\\' {
+					j += 2
+					continue
+				}
+				if s[j] == '"' {
+					break
+				}
+				j++
+			}
+			if j >= len(s) {
+				b.WriteString(s[i+1:])
+				return b.String()
+			}
+			if unquoted, err := strconv.Unquote(s[i : j+1]); err == nil {
+				b.WriteString(unquoted)
+			} else {
+				b.WriteString(s[i+1 : j])
+			}
+			i = j
 		case ' ', '\t', '\n', '\r':
 			// skip
 		default:
