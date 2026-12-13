@@ -228,7 +228,19 @@
       gap: 10px;
       margin-bottom: 6px;
     }
+    .pie-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
     .pie-head .k { font-size: 12.5px; font-weight: 700; }
+    .pie-by { display: inline-flex; gap: 2px; margin-left: auto; }
+    .pie-by button {
+      border: 1px solid var(--divider-color);
+      background: var(--card-bg);
+      color: var(--grey);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .pie-by button.on { background: var(--primary-color); border-color: var(--primary-color); color: #fff; }
     .pie-sub { font-size: 11px; color: var(--muted); margin: -1px 0 6px; }
     .pie-body {
       display: flex;
@@ -403,6 +415,10 @@
       <div class="pie-card" id="pieCard">
         <div class="pie-head">
           <span class="k" data-i18n="pie.title">出站流量</span>
+          <span class="pie-by" id="pieBy">
+            <button type="button" data-by="subtag">outbound|subtag</button>
+            <button type="button" data-by="network">outbound|network</button>
+          </span>
         </div>
         <div class="pie-sub"><span id="pieRange"></span></div>
         <div class="pie-body">
@@ -605,6 +621,41 @@
     let pieBusy = false;
     let pieSignature = '';     // 数据没变就不重建 DOM
 
+    // 饼图分组: outbound|subtag (默认) 或 outbound|network; 与流量面板共用偏好
+    const PIE_BY_KEY = 'dae.trafficPieBy';
+    let pieBy = 'subtag';
+    let lastPieBlocks = [];
+
+    function pieKeyFn() {
+      return HIST.groupKeyBy(pieBy === 'network' ? 'network' : 'subtag');
+    }
+
+    function initPieBy() {
+      const box = document.getElementById('pieBy');
+      if (!box || !box.children) return;
+      try {
+        const saved = localStorage.getItem(PIE_BY_KEY);
+        if (saved === 'network' || saved === 'subtag') pieBy = saved;
+      } catch (_) {}
+      const sync = () => {
+        [...box.children].forEach(btn => {
+          btn.classList.toggle('on', btn.getAttribute('data-by') === pieBy);
+        });
+      };
+      [...box.children].forEach(btn => {
+        btn.onclick = () => {
+          const next = btn.getAttribute('data-by');
+          if (next === pieBy) return;
+          pieBy = next;
+          try { localStorage.setItem(PIE_BY_KEY, pieBy); } catch (_) {}
+          sync();
+          pieSignature = '';   // 换分组必须重画
+          renderPie(HIST.groupDeltas(lastPieBlocks, 'dae_traffic_bytes', pieKeyFn()));
+        };
+      });
+      sync();
+    }
+
     function renderPie(groups) {
       const legend = document.getElementById('pieLegend');
       const rows = [...groups.entries()]
@@ -682,7 +733,8 @@
       try {
         const text = await apiText('/api/metrics/history?window=' + RANGE.current +
           '&names=dae_traffic_bytes');
-        renderPie(HIST.groupDeltas(HIST.blocks(text), 'dae_traffic_bytes'));
+        lastPieBlocks = HIST.blocks(text);
+        renderPie(HIST.groupDeltas(lastPieBlocks, 'dae_traffic_bytes', pieKeyFn()));
       } catch (err) {
         console.debug('pie history unavailable:', err.message);
       } finally {
@@ -973,6 +1025,7 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
       initLogToggle();   // 对数开关的初始状态来自共享偏好
+      initPieBy();       // 饼图分组: outbound|subtag / outbound|network
       // 轮询由 nav.js 的 dae-status 事件启动 (见文件上方的监听)
     });
   </script>

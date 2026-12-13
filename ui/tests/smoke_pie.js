@@ -14,7 +14,14 @@ function el(tag) {
     set innerHTML(v) { if (v === '') { this.children = []; this._html = ''; } this._html = v; },
     get innerHTML() { return this._html; },
     querySelector() { return el('span'); },
-    addEventListener() {}, classList: { add() {}, toggle() {}, remove() {} },
+    addEventListener() {},
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      toggle(c, on) { const v = on === undefined ? !this._s.has(c) : !!on; v ? this._s.add(c) : this._s.delete(c); return v; },
+      contains(c) { return this._s.has(c); },
+    },
   };
   Object.defineProperty(n, 'firstChild', { get() { return this.children[0] || null; } });
   return n;
@@ -46,7 +53,8 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 }
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
-  return { renderPie, sig: () => pieSignature };`);
+  return { renderPie, initPieBy, sig: () => pieSignature,
+    setPieBlocks: (b) => { lastPieBlocks = b; } };`);
 const mod = fn(document, win, win.t, win.I18N, async () => '', async () => ({}), () => 0, noop, console,
   noop, noop, localStorage, win.HIST, win.CHART, win.RANGE);
 
@@ -112,6 +120,31 @@ eq('空态清空环形', gid['pie'].children.length, 0);
 eq('fmtBytes TiB', win.CHART.fmtBytes(1.9e12), '1.73 TiB');
 eq('fmtBytes GiB', win.CHART.fmtBytes(879e9), '819 GiB');
 eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
+
+
+// ---- 饼图分组切换: outbound|subtag / outbound|network (与流量面板共用偏好) ----
+{
+  const bSub = el('button'); bSub.attrs['data-by'] = 'subtag'; bSub.textContent = 'sub';
+  const bNet = el('button'); bNet.attrs['data-by'] = 'network'; bNet.textContent = 'net';
+  const box = el('span');
+  box.children.push(bSub, bNet);
+  gid['pieBy'] = box;
+  store['dae.trafficPieBy'] = 'subtag';
+  mod.initPieBy();
+  eq('默认高亮 subtag', bSub.classList.contains('on'), true);
+
+  // 用 network 分组重画: 同一份数据变成 us|tcp4 / us|tcp6 / mix|udp4
+  mod.setPieBlocks(win.HIST.blocks(text));
+  bNet.onclick();
+  eq('切换后写入偏好', store['dae.trafficPieBy'], 'network');
+  eq('高亮移动', [bSub.classList.contains('on'), bNet.classList.contains('on')], [false, true]);
+  const keys = mod.sig().split(',').map(x => x.split(':')[0]);
+  keys[0] = keys[0].replace(/^\w+\|/, '');
+  eq('按 出口·协议 分组', keys.sort(), ['mix|udp4', 'us|tcp4', 'us|tcp6']);
+
+  bSub.onclick();
+  eq('切回 出口·子标签', store['dae.trafficPieBy'], 'subtag');
+}
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);
