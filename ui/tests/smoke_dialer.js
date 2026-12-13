@@ -110,6 +110,7 @@ eq('第一行高亮', allRows[0].classList.contains('picked'), true);
 eq('趋势卡片存在', !!gid['trend-card'] || true, true);   // trend card 无 id, 用下面两个元素判断
 eq('趋势图元素仍在', !!doc.getElementById('trend-chart'), true);
 
+
 // 自动刷新: 数据不变 -> 不重建表格 (行对象还是同一批)
 const rowsBefore = allRows.slice();
 mod.render(priorities, metricsText);
@@ -144,6 +145,30 @@ setTimeout(async () => {
   const linGrid = gid['trend-chart'].children.filter(c => c.tagName === 'line').length;
   // 121/130ms 这类值落在 10..100 之外: 对数取 100/200/500/1000 四档, 线性三条
   eq('勾选状态改变刻度', [logGrid > linGrid, store['dae.logLatency']], [true, '0']);
-  console.log(fail ? 'FAIL' : 'ok   全部通过');
+  // 掉线的 dialer 排到最后 (即使它的 pri 更高、时延更低)
+{
+  const aliveDown = JSON.parse(JSON.stringify(priorities));
+  aliveDown[0].dialers[0].alive = false;      // b_us_any_v6 掉线
+  aliveDown[0].dialers[0].current_priority = 3;   // 且 pri 最高 (不按 alive 排它会第一)
+  aliveDown[0].dialers[1].alive = true;       // ddo_us_any_v6 pri 2
+  allRows = [];
+  gid['main'] = el('div');
+  mod.render(aliveDown, metricsText);
+  eq('掉线的排到最后', allRows.map(r => r.dataset.dialer), ['ddo_us_any_v6', 'b_us_any_v6']);
+
+  // 两个都掉线: 仍按 pri 排序 (规则只在活着/掉线之间插一层)
+  const bothDown = JSON.parse(JSON.stringify(priorities));
+  bothDown[0].dialers.forEach(d => { d.alive = false; });
+  allRows = [];
+  gid['main'] = el('div');
+  mod.render(bothDown, metricsText);
+  bothDown[0].dialers[0].current_priority = 3;
+  allRows = [];
+  gid['main'] = el('div');
+  mod.render(bothDown, metricsText);
+  eq('都掉线时按 pri 排', allRows.map(r => r.dataset.dialer), ['b_us_any_v6', 'ddo_us_any_v6']);
+}
+
+console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 }, 20);

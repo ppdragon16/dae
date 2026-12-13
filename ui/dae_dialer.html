@@ -627,8 +627,12 @@
           if (unit) openPriEditor(unit);
         });
 
-        // 排列: pri 由大到小; pri 相同时按 (moving + off) 由小到大
+        // 排列: 活着的在前 (掉线的排到最后); 然后 pri 由大到小; pri 相同时按
+        // (moving + off) 由小到大
         const rows = [...group.dialers].sort((a, b) => {
+          const aliveA = a.alive ? 1 : 0;
+          const aliveB = b.alive ? 1 : 0;
+          if (aliveA !== aliveB) return aliveB - aliveA;   // true 在前
           if (a.current_priority !== b.current_priority) {
             return b.current_priority - a.current_priority;
           }
