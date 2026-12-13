@@ -46,10 +46,8 @@ func TestReplaceDialersPurgesSelectorState(t *testing.T) {
 	if _, ok := sel.dialerToAlive[removed]; !ok {
 		t.Fatal("precondition: removed dialer missing from selector alive map")
 	}
-	if sel.networkIndexToDialer[0] == removed || sel.networkIndexToDialer[1] == removed {
-		// Either selection is fine; only assert the pointer does not survive
-		// after the replace below.
-	}
+	// Either network index may still point at the removed dialer here; what this
+	// test guards is that the pointer does not survive the replace below.
 
 	g.ReplaceDialers([]*dialer.Dialer{keep}, []*dialer.Annotation{{}})
 
