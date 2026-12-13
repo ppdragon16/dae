@@ -111,6 +111,15 @@ type Dialer struct {
 	// disarms it first: two consecutive failed check rounds are treated as
 	// a real death, a single flapped round is not. Guarded by mu.
 	abortConnsTimer *time.Timer
+
+	// closed marks that Close started. closeListeners are one-shot callbacks
+	// run once, outside d.mu, after that mark: long-lived per-dialer caches
+	// (the DNS forwarder cache) register here so a dialer removed by
+	// `dae update sub` cannot be pinned alive by those caches. Both fields are
+	// guarded by mu.
+	closed            bool
+	closeListeners    map[uint64]func()
+	nextCloseListener uint64
 }
 type GlobalOption struct {
 	D.ExtraOption
@@ -199,7 +208,67 @@ func (d *Dialer) stopCheck() {
 	d.tickerMu.Unlock()
 }
 
+// AddCloseListener registers fn to run exactly once when the dialer is
+// closed. It reports closed=true (and does not register fn) if the dialer was
+// already closed, so callers can avoid caching a resource that is already
+// dead. The returned unregister function is idempotent and safe to call
+// concurrently; it must be called when the resource is evicted for another
+// reason, or the listener list will outlive it.
+//
+// The callback runs outside d.mu: it may not call back into this dialer (in
+// particular not Dialer.Close), but it may take other locks, e.g. it is safe
+// to evict a cache entry and close connections from it.
+// Closed reports whether Close has started. Cached per-dialer resources should
+// re-check this after registering a close listener to close the
+// register-just-before-close window.
+func (d *Dialer) Closed() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.closed
+}
+
+func (d *Dialer) AddCloseListener(fn func()) (unregister func(), closed bool) {
+	if fn == nil {
+		return func() {}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return func() {}, true
+	}
+	if d.closeListeners == nil {
+		d.closeListeners = make(map[uint64]func())
+	}
+	id := d.nextCloseListener
+	d.nextCloseListener++
+	d.closeListeners[id] = fn
+	return func() {
+		d.mu.Lock()
+		delete(d.closeListeners, id)
+		d.mu.Unlock()
+	}, false
+}
+
 func (d *Dialer) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	listeners := make([]func(), 0, len(d.closeListeners))
+	for _, fn := range d.closeListeners {
+		listeners = append(listeners, fn)
+	}
+	d.closeListeners = nil
+	d.mu.Unlock()
+	// Run listeners before the teardown so per-dialer caches (DNS forwarders)
+	// drop their references and close their pooled connections while the
+	// dialer is still marked closed; they must not hold d.mu.
+	for _, fn := range listeners {
+		fn()
+	}
+
 	d.stopCheck()
 	d.cancelAbortConns()
 	// AbortConns first: this dialer is going away (e.g. dialer removed from

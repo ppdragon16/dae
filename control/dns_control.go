@@ -58,6 +58,10 @@ var (
 	// In-flight queries that outlived the close handle-gate must fail
 	// instead of repopulating forwarders nothing will ever close again.
 	ErrDnsForwardersClosed = fmt.Errorf("dns forwarder cache is closed")
+	// ErrDnsDialerClosed is returned when the dialer a forwarder would be
+	// pinned to is already closed (removed by update-sub or shutdown), so the
+	// caller must not cache or dial through it.
+	ErrDnsDialerClosed = fmt.Errorf("dns forwarder's dialer is closed")
 )
 
 type DnsControllerOption struct {
@@ -111,7 +115,7 @@ type DnsController struct {
 	// outlived the close handle-gate cannot repopulate a forwarder that
 	// nothing will ever sweep or close again.
 	dnsForwardersClosed atomic.Bool
-	dnsForwarderCache   sync.Map // map[dnsForwarderKey]DnsForwarder
+	dnsForwarderCache   sync.Map // map[dnsForwarderKey]*dnsForwarderEntry
 	requestSelectCache  *common.TimeWheelCache[HashKey, consts.DnsRequestOutboundIndex]
 	coreIpDomainCache   *common.TimeWheelCache[HashKey, coreIpDomainCacheValue] // Key: Hash by qname + ip
 	sniffDomainCache    *common.TimeWheelCache[HashKey, struct{}]               // Key: Loose mode hashes by qname; Strict mode hashes by qname+ip. Used by VerifySniff.
@@ -186,6 +190,33 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 			}
 		})
 	return c, nil
+}
+
+// evictForwarder removes and closes a cached forwarder. Called by the dialer's
+// close listener and by DnsController.Close.
+func (c *DnsController) evictForwarder(key dnsForwarderKey) {
+	value, ok := c.dnsForwarderCache.LoadAndDelete(key)
+	if !ok {
+		return
+	}
+	entry, ok := value.(*dnsForwarderEntry)
+	if !ok {
+		return
+	}
+	if entry.unregister != nil {
+		entry.unregister()
+	}
+	if closer, ok := entry.forwarder.(io.Closer); ok {
+		_ = closer.Close()
+	}
+}
+
+// dnsForwarderEntry is a cached forwarder plus the close-listener handle that
+// evicts it when its dialer is closed. Keeping the handle here is what lets
+// the cache avoid pinning a dialer that update-sub removed.
+type dnsForwarderEntry struct {
+	forwarder  DnsForwarder
+	unregister func()
 }
 
 type dnsRequest struct {
@@ -1198,6 +1229,11 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 	}
 	go func(c *DnsController, p *dnsRefreshParam, hashKey HashKey) {
 		defer recycleDnsRefreshParam(p)
+		// The refresh captured the dialer at request time; update-sub may have
+		// removed it since. Fail fast instead of dialing a dead/closed dialer.
+		if p.dialArg.Dialer != nil && (!p.dialArg.Dialer.Alive() || p.dialArg.Dialer.Closed()) {
+			return
+		}
 		_, leader, _, err := c.singleFlightForwardDNS(p.qi, p.data, p.upstream, &p.dialArg, true)
 		if err != nil {
 			// Only the singleflight leader postpones: shared callers observed
@@ -1618,7 +1654,13 @@ func (c *DnsController) singleFlightForwardDNS(
 		var forwarder DnsForwarder
 		value, ok := c.dnsForwarderCache.Load(forwarderKey)
 		if ok {
-			forwarder = value.(DnsForwarder)
+			if dialArgument.Dialer != nil && dialArgument.Dialer.Closed() {
+				// The close listener normally evicts this entry; if this
+				// load won the race with eviction, drop it now.
+				c.evictForwarder(forwarderKey)
+				return nil, ErrDnsDialerClosed
+			}
+			forwarder = value.(*dnsForwarderEntry).forwarder
 		} else {
 			var err error
 			if upstream.Scheme == dns.UpstreamScheme_Static {
@@ -1632,22 +1674,56 @@ func (c *DnsController) singleFlightForwardDNS(
 			if err != nil {
 				return nil, err
 			}
-			if c.dnsForwardersClosed.Load() {
-				return nil, ErrDnsForwardersClosed
+			unregister := func() {}
+			if upstream.Scheme != dns.UpstreamScheme_Static && dialArgument.Dialer != nil {
+				var dialerClosed bool
+				unregister, dialerClosed = dialArgument.Dialer.AddCloseListener(func() {
+					c.evictForwarder(forwarderKey)
+				})
+				if dialerClosed {
+					// The forwarder is not in the cache yet, so evictForwarder
+					// must not be used here: it would delete a concurrently
+					// stored entry for the same key while leaving this local
+					// forwarder open. Close it directly.
+					if closer, ok := forwarder.(io.Closer); ok {
+						_ = closer.Close()
+					}
+					return nil, ErrDnsDialerClosed
+				}
 			}
-			// Try to store the new forwarder, but use LoadOrStore to handle concurrent creation
-			actualValue, _ := c.dnsForwarderCache.LoadOrStore(forwarderKey, forwarder)
-			forwarder = actualValue.(DnsForwarder)
 			if c.dnsForwardersClosed.Load() {
-				// The controller was closed between the entry check and
-				// this store. Stores that landed before the sweep's Range
-				// reached the key were closed by it; a store landing after
-				// would leak a forwarder nobody owns, so close it here and
-				// fail the in-flight query.
+				unregister()
 				if closer, ok := forwarder.(io.Closer); ok {
 					_ = closer.Close()
 				}
 				return nil, ErrDnsForwardersClosed
+			}
+			// Try to store the new forwarder, but use LoadOrStore to handle concurrent creation
+			entry := &dnsForwarderEntry{forwarder: forwarder, unregister: unregister}
+			actualValue, loaded := c.dnsForwarderCache.LoadOrStore(forwarderKey, entry)
+			if loaded {
+				// Another goroutine won; retire our listener/forwarder.
+				unregister()
+				if closer, ok := forwarder.(io.Closer); ok {
+					_ = closer.Close()
+				}
+				forwarder = actualValue.(*dnsForwarderEntry).forwarder
+			} else {
+				forwarder = entry.forwarder
+			}
+			// Both gates must be re-checked after the store. Close()/the
+			// dialer's close listener may have run between the checks above
+			// and LoadOrStore: the controller sweep may already have passed
+			// this key, and the close listener's eviction may have found no
+			// entry to remove. Either way the entry would never be swept, so
+			// evict it explicitly and report why.
+			if c.dnsForwardersClosed.Load() {
+				c.evictForwarder(forwarderKey)
+				return nil, ErrDnsForwardersClosed
+			}
+			if dialArgument.Dialer != nil && dialArgument.Dialer.Closed() {
+				c.evictForwarder(forwarderKey)
+				return nil, ErrDnsDialerClosed
 			}
 		}
 
@@ -1929,11 +2005,19 @@ func (c *DnsController) Close() error {
 		c.coreIpDomainCache.Close()
 	}
 
-	// Close all DNS forwarders
+	// Close all DNS forwarders and unregister their dialer close listeners.
 	c.dnsForwardersClosed.Store(true)
 	c.dnsForwarderCache.Range(func(key, value any) bool {
-		if forwarder, ok := value.(io.Closer); ok {
-			forwarder.Close()
+		c.dnsForwarderCache.Delete(key)
+		entry, ok := value.(*dnsForwarderEntry)
+		if !ok {
+			return true
+		}
+		if entry.unregister != nil {
+			entry.unregister()
+		}
+		if closer, ok := entry.forwarder.(io.Closer); ok {
+			closer.Close()
 		}
 		return true
 	})

@@ -21,6 +21,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/dns"
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/quic-go"
@@ -37,6 +38,14 @@ const (
 	reviveAfterTimeMax = 30 * time.Minute
 	reviveExtendRatio  = 3
 )
+
+// dnsDialerAlive reports whether a DNS forwarder may dial through d. It is
+// checked at every dial site so a dialer removed/closed by update-sub fails
+// fast instead of burning the DNS dial timeout. A nil dialer (static
+// upstreams) is treated as alive.
+func dnsDialerAlive(d *dialer.Dialer) bool {
+	return d == nil || d.Alive()
+}
 
 var (
 	UdpPoolSize = 10
@@ -147,6 +156,9 @@ func getHttpRoundTripper(hostname string, dialer *dialer.Dialer, target netip.Ad
 		TLSHandshakeTimeout:   dnsUpstreamPhaseTimeout,
 		ResponseHeaderTimeout: dnsUpstreamPhaseTimeout,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if !dnsDialerAlive(dialer) {
+				return nil, outbound.ErrNoAliveDialer
+			}
 			conn, err := dialer.DialContext(ctx, "tcp", target.String())
 			if err != nil {
 				return nil, err
@@ -170,6 +182,9 @@ func getHttp3RoundTripper(hostname string, dialer *dialer.Dialer, target netip.A
 			MaxIdleTimeout:  45 * time.Second,
 		},
 		Dial: func(ctx context.Context, addr string, tlsCfg *utls.Config, cfg *quic.Config) (quic.EarlyConnection, error) {
+			if !dnsDialerAlive(dialer) {
+				return nil, outbound.ErrNoAliveDialer
+			}
 			udpAddr := net.UDPAddrFromAddrPort(target)
 			conn, err := dialer.ListenPacket(ctx, target.String())
 			if err != nil {
@@ -201,6 +216,9 @@ func NewDoQ(upstream *dns.Upstream, dialArgument dialArgument) *DoQ {
 }
 
 func (d *DoQ) createConnection(ctx context.Context) (quic.EarlyConnection, error) {
+	if !dnsDialerAlive(d.dialArgument.Dialer) {
+		return nil, outbound.ErrNoAliveDialer
+	}
 	conn, err := d.dialArgument.Dialer.ListenPacket(ctx, d.dialArgument.Target.String())
 	if err != nil {
 		return nil, err
@@ -308,6 +326,9 @@ func NewDoTLS(upstream *dns.Upstream, dialArgument dialArgument) *DoTLS {
 func (d *DoTLS) createNewConn() (*utls.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.TODO(), consts.DefaultDialTimeout)
 	defer cancel()
+	if !dnsDialerAlive(d.dialArgument.Dialer) {
+		return nil, outbound.ErrNoAliveDialer
+	}
 	conn, err := d.dialArgument.Dialer.DialContext(ctx, "tcp", d.dialArgument.Target.String())
 	if err != nil {
 		return nil, err
@@ -407,6 +428,9 @@ func (d *DoTcpOrUdp) ForwardDNS(data []byte) (resp []byte, err error) {
 }
 
 func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]byte, error) {
+	if !dnsDialerAlive(d.dialArgument.Dialer) {
+		return nil, outbound.ErrNoAliveDialer
+	}
 	if atomic.SwapInt32(&d.active, 1) == 0 {
 		d.timerMu.Lock()
 		if d.timer == nil {
