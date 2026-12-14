@@ -101,12 +101,13 @@ func (c *ControlPlane) RouteDialOption(
 		}
 	default:
 	}
-	if int(outboundIndex) >= len(c.outbounds) {
-		if len(c.outbounds) == int(consts.OutboundUserDefinedMin) {
+	groups := c.outboundGroups()
+	if int(outboundIndex) >= len(groups) {
+		if len(groups) == int(consts.OutboundUserDefinedMin) {
 			err = common.Errf("traffic was dropped due to no-load configuration")
 			return
 		}
-		err = common.Errf("outbound id from bpf is out of range: %v not in [0, %v]", outboundIndex, len(c.outbounds)-1)
+		err = common.Errf("outbound id from bpf is out of range: %v not in [0, %v]", outboundIndex, len(groups)-1)
 		return
 	}
 	// Handles outbound redirects
@@ -116,7 +117,11 @@ func (c *ControlPlane) RouteDialOption(
 	if exists {
 		outboundIndex = redirected
 	}
-	outbound := c.outbounds[outboundIndex]
+	if groups[outboundIndex] == nil {
+		err = common.Errf("outbound id from bpf has no live outbound: %v", outboundIndex)
+		return
+	}
+	outbound := groups[outboundIndex]
 	shouldOverride := verified && c.dialTargetOverride
 	// Notes: no need to override target for direct.
 	shouldOverride = shouldOverride && outboundIndex != consts.OutboundDirect
@@ -127,9 +132,10 @@ func (c *ControlPlane) RouteDialOption(
 	dialer, fallback, err := outbound.SelectFallbackIpVersion(networkType, dialIp)
 	fallbackDialer := false
 	if err != nil {
-		dialer, err = c.outbounds[c.noConnectivityOutbound].Select(networkType)
+		fallbackGroup := groups[c.noConnectivityOutbound]
+		dialer, err = fallbackGroup.Select(networkType)
 		if err != nil {
-			panic(fmt.Sprintf("fail to get fallback dialer %v(%v): %v", c.outbounds[c.noConnectivityOutbound], c.noConnectivityOutbound, err))
+			panic(fmt.Sprintf("fail to get fallback dialer %v(%v): %v", fallbackGroup, c.noConnectivityOutbound, err))
 		}
 		fallbackDialer = true
 	}
@@ -524,7 +530,7 @@ func Mac2String(mac []uint8) string {
 
 func OutboundIndexByName(outbounds []*outbound.DialerGroup, name string) (consts.OutboundIndex, error) {
 	for i, o := range outbounds {
-		if o.Name == name {
+		if o != nil && o.Name == name {
 			return consts.OutboundIndex(i), nil
 		}
 	}

@@ -274,8 +274,9 @@ func (c *ControlPlane) explainDestination(req controlapi.ExplainRequest) (netip.
 
 // outboundName renders a reserved or user-defined outbound index.
 func (c *ControlPlane) outboundName(idx consts.OutboundIndex) string {
-	if int(idx) < len(c.outbounds) && idx >= consts.OutboundUserDefinedMin {
-		return c.outbounds[idx].Name
+	groups := c.outboundGroups()
+	if int(idx) < len(groups) && idx >= consts.OutboundUserDefinedMin && groups[idx] != nil {
+		return groups[idx].Name
 	}
 	return idx.String()
 }

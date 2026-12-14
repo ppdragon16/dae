@@ -60,15 +60,47 @@ type dnsRouteCacheKey struct {
 	src      netip.Addr
 }
 
+// outboundTable is an immutable snapshot of the live outbound layout. Topology
+// updates publish a new table; readers load it once and never observe a
+// half-applied slice.
+type outboundTable struct {
+	groups  []*outbound.DialerGroup // indexed by stable OutboundIndex; nil = free slot
+	order   []consts.OutboundIndex  // live outbounds in config declaration order
+	name2ID map[string]uint8
+}
+
+func (c *ControlPlane) outboundTable() *outboundTable {
+	if t := c.outbounds.Load(); t != nil {
+		return t
+	}
+	return &outboundTable{}
+}
+
+func (c *ControlPlane) outboundGroups() []*outbound.DialerGroup {
+	return c.outboundTable().groups
+}
+
 type ControlPlane struct {
 	core       *controlPlaneCore
 	deferFuncs []func() error
 	listenIp   string
 
-	// no need mutex for outbounds.
-	outbounds              []*outbound.DialerGroup
+	// outbounds is published atomically so topology changes (update-sub adding,
+	// removing or reordering groups) can swap in a fresh table while the hot
+	// path keeps reading it without a lock. groups is indexed by stable
+	// OutboundIndex; a removed user group leaves a nil hole until its id is
+	// reused, direct/block always occupy 0 and 1. order lists the live
+	// outbounds in config declaration order (direct, block, then configured
+	// groups) for display/API iteration, since ids no longer follow config order.
+	outbounds              atomic.Pointer[outboundTable]
+	groupConfigHash        map[string]uint64
 	noConnectivityOutbound consts.OutboundIndex
+	noConnectivityTrySniff bool
 	inConnections          sync.Map
+	// retiredDialers are wrappers no group references any more but whose
+	// existing connections are still draining (see Dialer.Retire). They close
+	// themselves when idle; plane shutdown closes whatever is left.
+	retiredDialers sync.Map
 
 	dnsController *DnsController
 
@@ -520,8 +552,8 @@ func NewControlPlane(
 		core:                   core,
 		deferFuncs:             deferFuncs,
 		listenIp:               "::",
-		outbounds:              outbounds,
 		noConnectivityOutbound: noConnectivityOutbound,
+		noConnectivityTrySniff: global.NoConnectivityTrySniff,
 		dnsController:          nil,
 		routingMatcher:         routingMatcher,
 		ctx:                    ctx,
@@ -543,6 +575,15 @@ func NewControlPlane(
 		bpfMapJanitor: newBpfMapJanitor(func() *bpfObjects { return core.bpf.bpfObjects }),
 
 		subscriptionAutoUpdateInterval: global.SubscriptionAutoUpdateInterval,
+	}
+	order := make([]consts.OutboundIndex, 0, len(outbounds))
+	for i := range outbounds {
+		order = append(order, consts.OutboundIndex(i))
+	}
+	plane.outbounds.Store(&outboundTable{groups: outbounds, order: order, name2ID: outboundName2Id})
+	plane.groupConfigHash = make(map[string]uint64, len(groups))
+	for _, g := range groups {
+		plane.groupConfigHash[g.Name] = groupConfigHash(g)
 	}
 	plane.inuseDialers = inuseDialers
 	plane.publishRoutingTexts(routingRuleTexts, routingFallbackText)
@@ -1419,8 +1460,9 @@ func (c *ControlPlane) chooseBestDnsDialer(
 	if dnsUpstream.Scheme == dns.UpstreamScheme_Static {
 		// Makes dummy dial argument to avoid panic (e.g. when priting logs).
 		outArg.networkType = common.IndexToNetworkType(0)
-		outArg.Outbound = c.outbounds[0]
-		outArg.Dialer = c.outbounds[0].Dialers[0]
+		groups := c.outboundGroups()
+		outArg.Outbound = groups[0]
+		outArg.Dialer = groups[0].Dialers[0]
 		// Nothing is dialed, so there is no target: the log names the entry
 		// instead (see logDnsResponse).
 		outArg.Target = netip.AddrPort{}
@@ -1444,6 +1486,7 @@ func (c *ControlPlane) chooseBestDnsDialer(
 		routeKey.src = req.Src.Addr()
 	}
 	// Get the min latency path.
+	groups := c.outboundGroups()
 	var networkType *common.NetworkType
 	for i := 3; i >= 0; i-- {
 		networkType = common.IndexToNetworkType(i)
@@ -1474,7 +1517,7 @@ func (c *ControlPlane) chooseBestDnsDialer(
 				if err != nil {
 					return err
 				}
-				if int(outboundIndex) >= len(c.outbounds) {
+				if int(outboundIndex) >= len(groups) {
 					return common.Errf("bad outbound index: %v", outboundIndex)
 				}
 				if routeKey.upstream != nil {
@@ -1489,7 +1532,10 @@ func (c *ControlPlane) chooseBestDnsDialer(
 		if exists {
 			outboundIndex = redirected
 		}
-		dialerGroup := c.outbounds[outboundIndex]
+		if int(outboundIndex) >= len(groups) || groups[outboundIndex] == nil {
+			return common.Errf("DNS upstream outbound index %v is no longer live", outboundIndex)
+		}
+		dialerGroup := groups[outboundIndex]
 		// DNS always dial IP.
 		d, err := dialerGroup.Select(networkType)
 		if err != nil {
@@ -1570,31 +1616,47 @@ func (c *ControlPlane) subStateHash(tagToNodeList map[string][]string, groups []
 // function list first.
 func hashGroupConfigs(h *maphash.Hash, groups []config.Group) {
 	for _, g := range groups {
-		fmt.Fprintf(h, "%s\x00%s\x00%s\x00", g.Name, g.Redirect, g.NextHop)
-		fmt.Fprintf(h, "%d\x00%d\x00", g.CheckInterval, g.CheckTolerance)
-		for _, d := range g.UdpCheckDns {
-			h.WriteString(d)
-			h.WriteByte(0)
-		}
-		if g.Policy != nil {
-			for _, f := range config.FunctionListOrStringToFunctionList(g.Policy) {
-				h.WriteString(f.MarshalString(true, true, true))
-				h.WriteByte(0)
-			}
-		}
-		for _, subrules := range g.Filter {
-			for _, f := range subrules {
-				h.WriteString(f.MarshalString(true, true, true))
-				h.WriteByte(0)
-			}
-		}
-		for _, subrules := range g.FilterAnnotation {
-			for _, p := range subrules {
-				hashParam(h, p)
-			}
-		}
+		hashGroup(h, g)
+	}
+}
+
+// hashGroup writes one group's config into h. Split out so an update can
+// hash each group individually and decide whether a group object can be reused
+// or must be rebuilt.
+func hashGroup(h *maphash.Hash, g config.Group) {
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00", g.Name, g.Redirect, g.NextHop)
+	fmt.Fprintf(h, "%d\x00%d\x00", g.CheckInterval, g.CheckTolerance)
+	for _, d := range g.UdpCheckDns {
+		h.WriteString(d)
 		h.WriteByte(0)
 	}
+	if g.Policy != nil {
+		for _, f := range config.FunctionListOrStringToFunctionList(g.Policy) {
+			h.WriteString(f.MarshalString(true, true, true))
+			h.WriteByte(0)
+		}
+	}
+	for _, subrules := range g.Filter {
+		for _, f := range subrules {
+			h.WriteString(f.MarshalString(true, true, true))
+			h.WriteByte(0)
+		}
+	}
+	for _, subrules := range g.FilterAnnotation {
+		for _, p := range subrules {
+			hashParam(h, p)
+		}
+	}
+	h.WriteByte(0)
+}
+
+var outboundGroupHashSeed = maphash.MakeSeed()
+
+func groupConfigHash(g config.Group) uint64 {
+	var h maphash.Hash
+	h.SetSeed(outboundGroupHashSeed)
+	hashGroup(&h, g)
+	return h.Sum64()
 }
 
 func hashParam(h *maphash.Hash, p *config_parser.Param) {
@@ -1643,10 +1705,6 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		return err
 	}
 
-	if err := c.rebuildOutboundRedirects(c.config.Group); err != nil {
-		return fmt.Errorf("redirect update failed: %w", err)
-	}
-
 	// Phase 1: Re-resolve subscriptions.
 	log.Infoln("[update-sub] Phase 1: re-resolving subscriptions...")
 	client := http.Client{
@@ -1686,104 +1744,95 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		return nil
 	}
 
-	// Phase 2: Build new DialerSet from fresh data.
-	log.Infoln("[update-sub] Phase 2: building new dialer set...")
+	// Phase 2: plan the new outbound topology against the live table.
+	log.Infoln("[update-sub] Phase 2: planning outbound layout and building new dialer set...")
+	oldTable := c.outboundTable()
+	oldInuse := append([]*dialer.Dialer(nil), c.inuseDialers...)
+	layout, err := planOutboundLayout(oldTable.groups, c.config.Group)
+	if err != nil {
+		return fmt.Errorf("plan outbound layout: %w", err)
+	}
+	var routingCfg *config.Routing
+	var dnsCfg *config.Dns
+	if layout.groupSetChanged {
+		log.Infoln("[update-sub] group set changed; validating routing/DNS references...")
+		routingCfg, dnsCfg, err = c.validateTopologyReferences(layout)
+		if err != nil {
+			return fmt.Errorf("group topology change rejected: %w", err)
+		}
+	}
 	option := dialer.NewGlobalOption(c.config.Global)
 	newDialerSet := outbound.NewDialerSetFromLinks(option, newTagToNodeList)
 
-	// Phase 3: For each user-defined outbound group, re-filter and swap dialers.
-	log.Infoln("[update-sub] Phase 3: hot-swapping dialers in groups...")
-	// discardedDialers accumulates dialers the swap recycled away so they can be
-	// closed in Phase 4 (otherwise their underlying connections leak).
-	var discardedDialers []*dialer.Dialer
-
-	groupCfgIdx := 0
-	for i := int(consts.OutboundUserDefinedMin); i < len(c.outbounds); i++ {
-		group := c.outbounds[i]
-
-		if groupCfgIdx >= len(c.config.Group) {
-			log.Warnf("[update-sub] Group index %d exceeds config groups; skipping %s", groupCfgIdx, group.Name)
-			groupCfgIdx++
-			continue
-		}
-		groupCfg := c.config.Group[groupCfgIdx]
-		groupCfgIdx++
-
-		// Skip redirect groups — they don't have subscription nodes.
-		if len(groupCfg.Redirect) > 0 && groupCfg.Name != groupCfg.Redirect {
-			continue
-		}
-
-		// Re-filter nodes using the stored group config against fresh nodes.
-		newDialers, newAnnos, newAnnoLines, err := newDialerSet.FilterAndAnnotateOwners(
-			groupCfg.Filter, groupCfg.FilterAnnotation, groupCfg.NextHop)
-		if err != nil {
-			return fmt.Errorf("group %q: %w", group.Name, err)
-		}
-
-		// Apply group-level option override if any.
-		var groupOpt *dialer.GlobalOption
-		if groupCfg.UdpCheckDns != nil || groupCfg.CheckInterval != 0 || groupCfg.CheckTolerance != 0 {
-			groupOpt, err = ParseGroupOverrideOption(groupCfg, *c.config.Global)
-			if err != nil {
-				return fmt.Errorf("group %q: %w", group.Name, err)
-			}
-		}
-		if groupOpt != nil {
-			for j, d := range newDialers {
-				cloned := d.Clone()
-				cloned.GlobalOption = groupOpt
-				newDialers[j] = cloned
-			}
-		}
-		// Log updated node list.
-		log.Infof("[update-sub] Group %q updated node list:", group.Name)
-		for _, d := range newDialers {
-			log.Infoln("\t" + d.Name)
-		}
-		if len(newDialers) == 0 {
-			log.Infoln("\t<Empty>")
-		}
-
-		// Hot-swap dialers in the group. ReplaceDialers returns the new dialers
-		// it recycled away (superseded by the old instance, which is kept to
-		// preserve established connections); collect them for cleanup.
-		discardedDialers = append(discardedDialers, group.ReplaceDialers(newDialers, newAnnos)...)
-		// ReplaceDialers recycles the existing dialer instances (so established
-		// connections survive) and drops the new ones. The line map must therefore
-		// be keyed by the dialers that actually ended up in the group: keying it by
-		// the new ones left every recycled dialer without an owner, and the panel
-		// then showed one editor row per dialer instead of one per config line.
-		group.SetAnnotationLines(annotationLinesFor(newDialers, newAnnoLines, group.Dialers))
-		c.setFilterLines(group.Name, filterLineTexts(groupCfg))
+	// Phase 3: build and commit groups/dialers.
+	log.Infoln("[update-sub] Phase 3: applying outbound groups and dialers...")
+	plans, created, err := c.prepareOutboundGroups(layout, c.config.Group, newDialerSet, option)
+	if err != nil {
+		return err
 	}
+	retired, newInuse := c.applyPreparedOutbounds(layout, plans)
 
-	// Phase 4: Cleanup.
-	log.Infoln("[update-sub] Phase 4: closing discarded dialers...")
-	// Build current in-use set from all group dialers.
-	newInuse := make(map[*dialer.Dialer]bool)
-	for _, g := range c.outbounds {
-		for _, d := range g.Dialers {
-			newInuse[d] = true
+	// Phase 4: redirects, sweep removed kernel state, retirement and cleanup.
+	if err := c.rebuildOutboundRedirects(c.config.Group); err != nil {
+		return fmt.Errorf("redirect update failed: %w", err)
+	}
+	// Sweep before rebuilding routing/DNS: if either rebuild fails, an id that
+	// is freed here must already have no stale kernel state before it can be
+	// reused by a later update-sub.
+	c.clearRemovedOutboundState(layout.removed)
+	for _, g := range retired {
+		if err := g.Close(); err != nil {
+			log.WithError(err).Warnf("[update-sub] failed to close retired outbound group %q", g.Name)
 		}
 	}
-	// Close dialers no longer referenced by any group. This covers both old
-	// dialers carried over from the previous generation and fresh dialers this
-	// update built but which ReplaceDialers recycled away. A shared dialer may
-	// be reported once per group, so dedupe to avoid double Close/Disconnect.
+	newInuseSet := make(map[*dialer.Dialer]struct{}, len(newInuse))
+	for _, d := range newInuse {
+		newInuseSet[d] = struct{}{}
+	}
 	closedDialers := make(map[*dialer.Dialer]bool)
-	for _, d := range c.inuseDialers {
-		if !newInuse[d] && !closedDialers[d] {
-			closedDialers[d] = true
-			d.Close()
+	closeDialer := func(d *dialer.Dialer) {
+		if d == nil {
+			return
+		}
+		if _, live := newInuseSet[d]; live || closedDialers[d] {
+			return
+		}
+		closedDialers[d] = true
+		if err := d.Close(); err != nil {
+			log.WithError(err).Warnln("[update-sub] failed to close retired dialer")
 		}
 	}
-	for _, d := range discardedDialers {
-		if !newInuse[d] && !closedDialers[d] {
-			closedDialers[d] = true
-			d.Close()
+	for _, d := range oldInuse {
+		if _, live := newInuseSet[d]; live {
+			continue
+		}
+		if d.ActiveConnCount() > 0 {
+			c.retireDialer(d)
+			continue
+		}
+		closeDialer(d)
+	}
+	for _, d := range created {
+		closeDialer(d)
+	}
+
+	if layout.groupSetChanged {
+		// Outbound ids changed (new/removed groups): recompile the routing
+		// matcher and DNS upstreams against the new name→id table. Reuse the
+		// sections parsed during validation so the installed config is exactly
+		// the one that was validated.
+		log.Infoln("[update-sub] group set changed; rebuilding routing and DNS for the new outbound ids...")
+		if err := c.updateRoutingWithConfig(routingCfg); err != nil {
+			return fmt.Errorf("update routing after group topology change: %w", err)
+		}
+		if err := c.updateDnsWithConfig(dnsCfg); err != nil {
+			return fmt.Errorf("update dns after group topology change: %w", err)
 		}
 	}
+	if c.dnsRoutingResultCache != nil {
+		c.dnsRoutingResultCache.Close()
+	}
+	c.dnsRoutingResultCache = common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)
 
 	// Clear connectivity check metrics — orphaned stale entries from removed dialers.
 	// Fresh metrics will be set by the ReactivateCheck goroutines.
@@ -1792,10 +1841,9 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	common.Metrics.CheckSelectLatency.Reset()
 	common.Metrics.DialerSelectIndex.Reset()
 
-	// Update the in-use dialer list and activate checks.
-	c.inuseDialers = make([]*dialer.Dialer, 0, len(newInuse))
-	for d := range newInuse {
-		c.inuseDialers = append(c.inuseDialers, d)
+	// Reactivate checks for every live dialer; new dialers get their first
+	// ActivateCheck through this path (checkActivated is false).
+	for _, d := range newInuse {
 		d.ReactivateCheck()
 	}
 
@@ -1820,9 +1868,6 @@ func (c *ControlPlane) applyDynamicSections() error {
 	newGroups, newNodes, newSubs, entries, err := c.reparseDynamicSections()
 	if err != nil {
 		return fmt.Errorf("re-reading config failed (use SIGUSR1 for full reload): %w", err)
-	}
-	if err := validateGroupStructure(c.config.Group, newGroups); err != nil {
-		return fmt.Errorf("group structure changed, use SIGUSR1 for full reload: %w", err)
 	}
 	c.config.Group = newGroups
 	c.config.Node = newNodes
@@ -1871,27 +1916,6 @@ func (c *ControlPlane) reparseDynamicSections() (groups []config.Group, nodes, s
 	return groups, nodes, subs, entries, nil
 }
 
-// validateGroupStructure ensures the new group layout is compatible with
-// the existing outbounds. Name and count must match.
-func validateGroupStructure(oldGroups, newGroups []config.Group) error {
-	if len(newGroups) != len(oldGroups) {
-		return fmt.Errorf("group count changed (%d -> %d)", len(oldGroups), len(newGroups))
-	}
-	for i := range newGroups {
-		old := &oldGroups[i]
-		new_ := &newGroups[i]
-		if old.Name != new_.Name {
-			return fmt.Errorf("group name changed at index %d (%q -> %q)", i, old.Name, new_.Name)
-		}
-		oldIsRedirect := old.Redirect != ""
-		newIsRedirect := new_.Redirect != ""
-		if oldIsRedirect != newIsRedirect {
-			return fmt.Errorf("group %q redirect nature changed; use SIGUSR1 for full reload", old.Name)
-		}
-	}
-	return nil
-}
-
 // rebuildOutboundRedirects rebuilds the redirect lookup map from config groups.
 func (c *ControlPlane) rebuildOutboundRedirects(groups []config.Group) error {
 	redirects := make(map[consts.OutboundIndex]consts.OutboundIndex)
@@ -1899,20 +1923,35 @@ func (c *ControlPlane) rebuildOutboundRedirects(groups []config.Group) error {
 		if g.Redirect == "" || g.Name == g.Redirect {
 			continue
 		}
-		fromIdx, err := OutboundIndexByName(c.outbounds, g.Name)
+		groups := c.outboundGroups()
+		fromIdx, err := OutboundIndexByName(groups, g.Name)
 		if err != nil {
 			return fmt.Errorf("redirect source %q: %w", g.Name, err)
 		}
-		toIdx, err := OutboundIndexByName(c.outbounds, g.Redirect)
+		toIdx, err := OutboundIndexByName(groups, g.Redirect)
 		if err != nil {
 			return fmt.Errorf("redirect target %q: %w", g.Redirect, err)
 		}
 		redirects[fromIdx] = toIdx
 	}
 	c.muOutboundRedirects.Lock()
+	oldRedirects := c.outboundRedirects
 	c.outboundRedirects = redirects
 	c.muOutboundRedirects.Unlock()
 
+	// Clear kernel shortcuts for redirects that were removed or retargeted.
+	// Without this a removed redirect (or one whose target changed away from
+	// direct/block) kept its old shortcut in outbound_connectivity_map, which
+	// later also becomes dangerous if the removed id is reused.
+	for fromIdx, oldTo := range oldRedirects {
+		newTo, ok := redirects[fromIdx]
+		if ok && newTo == oldTo {
+			continue
+		}
+		if err := c.writeOutboundConnectivity(fromIdx, 0); err != nil {
+			return err
+		}
+	}
 	// Sync eBPF outbound_connectivity_map for kernel-space short-circuit.
 	for fromIdx, toIdx := range redirects {
 		if err := c.syncRedirectToEbpf(fromIdx, toIdx); err != nil {
@@ -1928,15 +1967,21 @@ func (c *ControlPlane) rebuildOutboundRedirects(groups []config.Group) error {
 // direct/block in kernel space. Otherwise value 0 is written, restoring normal
 // userspace handling.
 func (c *ControlPlane) syncRedirectToEbpf(fromIdx, toIdx consts.OutboundIndex) error {
-	if fromIdx == consts.OutboundDirect || fromIdx == consts.OutboundBlock {
-		return fmt.Errorf("cannot redirect from reserved outbound index %d", fromIdx)
-	}
 	// 0: go control plane
 	// 1: direct
 	// 2: block
 	value := uint32(0)
 	if toIdx == consts.OutboundDirect || toIdx == consts.OutboundBlock {
 		value = uint32(toIdx) + 1
+	}
+	return c.writeOutboundConnectivity(fromIdx, value)
+}
+
+// writeOutboundConnectivity writes one value for every (l4proto × ipversion)
+// key of fromIdx. Zero restores userspace routing.
+func (c *ControlPlane) writeOutboundConnectivity(fromIdx consts.OutboundIndex, value uint32) error {
+	if fromIdx == consts.OutboundDirect || fromIdx == consts.OutboundBlock {
+		return fmt.Errorf("cannot redirect from reserved outbound index %d", fromIdx)
 	}
 	for i := range 4 {
 		networkType := common.IndexToNetworkType(i)
@@ -1988,13 +2033,26 @@ func (c *ControlPlane) UpdateDns() error {
 	defer c.muUpdateDns.Unlock()
 
 	log.Warnln("[update-dns] Starting DNS update...")
-
 	// Phase 0: Re-read dns section from config file.
 	dnsCfg, err := c.reparseDnsSection()
 	if err != nil {
 		return fmt.Errorf("re-reading dns config failed: %w", err)
 	}
+	return c.applyDnsUpdate(dnsCfg)
+}
 
+// updateDnsWithConfig applies an already-parsed dns section. Used by the
+// update-sub topology path so the config validated earlier is the same config
+// installed now (no second file read that could race with an edit).
+func (c *ControlPlane) updateDnsWithConfig(dnsCfg *config.Dns) error {
+	c.muUpdateDns.Lock()
+	defer c.muUpdateDns.Unlock()
+
+	log.Warnln("[update-dns] Starting DNS update...")
+	return c.applyDnsUpdate(dnsCfg)
+}
+
+func (c *ControlPlane) applyDnsUpdate(dnsCfg *config.Dns) error {
 	// Phase 1: Build new DNS upstream routing.
 	outboundName2Id := c.buildOutboundName2Id()
 	dnsUpstream, err := dns.New(dnsCfg, &dns.NewOption{
@@ -2103,11 +2161,11 @@ func annotationLinesFor(newDialers []*dialer.Dialer, annoLines []int, final []*d
 // buildOutboundName2Id reconstructs the outbound name→index mapping from
 // the ControlPlane's outbound groups. Used during hot routing updates.
 func (c *ControlPlane) buildOutboundName2Id() map[string]uint8 {
-	m := make(map[string]uint8, len(c.outbounds))
-	for i, g := range c.outbounds {
-		m[g.Name] = uint8(i)
+	t := c.outboundTable()
+	if t.name2ID == nil {
+		return map[string]uint8{}
 	}
-	return m
+	return t.name2ID
 }
 
 // reparseRoutingSection re-reads and merges the config file, then extracts
@@ -2142,13 +2200,26 @@ func (c *ControlPlane) UpdateRouting() error {
 	defer c.muUpdateRouting.Unlock()
 
 	log.Warnln("[update-routing] Starting routing update...")
-
 	// Phase 0: Re-read routing section from config file.
 	routingCfg, err := c.reparseRoutingSection()
 	if err != nil {
 		return fmt.Errorf("re-reading routing config failed: %w", err)
 	}
+	return c.applyRoutingUpdate(routingCfg)
+}
 
+// updateRoutingWithConfig applies an already-parsed routing section. Used by
+// the update-sub topology path so the config validated earlier is the same
+// config installed now.
+func (c *ControlPlane) updateRoutingWithConfig(routingCfg *config.Routing) error {
+	c.muUpdateRouting.Lock()
+	defer c.muUpdateRouting.Unlock()
+
+	log.Warnln("[update-routing] Starting routing update...")
+	return c.applyRoutingUpdate(routingCfg)
+}
+
+func (c *ControlPlane) applyRoutingUpdate(routingCfg *config.Routing) error {
 	// Phase 1: Apply rules optimizers (same pipeline as full reload).
 	rules, err := routing.ApplyRulesOptimizers(routingCfg.Rules,
 		&routing.AliasOptimizer{},
@@ -2259,6 +2330,18 @@ func (c *ControlPlane) close() (err error) {
 			}
 		}
 	}
+	c.retiredDialers.Range(func(key, _ any) bool {
+		if d, ok := key.(*dialer.Dialer); ok {
+			if e := d.Close(); e != nil {
+				if err != nil {
+					err = common.Errf("%w; %v", err, e)
+				} else {
+					err = e
+				}
+			}
+		}
+		return true
+	})
 	c.cancel()
 	if e := c.core.Close(); e != nil {
 		if err != nil {
@@ -2331,17 +2414,4 @@ func (c *ControlPlane) FilterLineText(outboundName string, line int) (string, bo
 		return "", false
 	}
 	return lines[line], true
-}
-
-// setFilterLines replaces one group's snapshot. Callers hold no lock: the map is
-// swapped through an atomic pointer, so readers always see a complete copy.
-func (c *ControlPlane) setFilterLines(outboundName string, lines []string) {
-	next := make(map[string][]string)
-	if cur := c.filterLines.Load(); cur != nil {
-		for k, v := range *cur {
-			next[k] = v
-		}
-	}
-	next[outboundName] = lines
-	c.filterLines.Store(&next)
 }

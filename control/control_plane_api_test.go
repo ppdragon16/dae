@@ -39,7 +39,8 @@ func TestPrioritiesSnapshotReportsPrioritySet(t *testing.T) {
 		},
 		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_MinLastLatency},
 		func(alive bool, networkType *common.NetworkType) {})
-	c := &ControlPlane{outbounds: []*outbound.DialerGroup{g}}
+	c := &ControlPlane{}
+	c.outbounds.Store(testOutboundTable([]*outbound.DialerGroup{g}))
 
 	snap := c.PrioritiesSnapshot()
 	if len(snap) != 1 || len(snap[0].Dialers) != 2 {
@@ -113,7 +114,8 @@ func TestSetPriorityMarksTheLineSet(t *testing.T) {
 		[]*dialer.Annotation{{}}, // no priority annotation in the config
 		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_MinLastLatency},
 		func(alive bool, networkType *common.NetworkType) {})
-	c := &ControlPlane{outbounds: []*outbound.DialerGroup{g}}
+	c := &ControlPlane{}
+	c.outbounds.Store(testOutboundTable([]*outbound.DialerGroup{g}))
 
 	before := c.PrioritiesSnapshot()
 	if len(before) != 1 || before[0].Dialers[0].PrioritySet {
@@ -147,7 +149,8 @@ func TestSetPriorityClear(t *testing.T) {
 		[]*dialer.Annotation{{Priority: 2, HasPriority: true}},
 		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_MinLastLatency},
 		func(alive bool, networkType *common.NetworkType) {})
-	c := &ControlPlane{outbounds: []*outbound.DialerGroup{g}}
+	c := &ControlPlane{}
+	c.outbounds.Store(testOutboundTable([]*outbound.DialerGroup{g}))
 
 	if snap := c.PrioritiesSnapshot(); !snap[0].Dialers[0].PrioritySet {
 		t.Fatalf("expected a set line: %+v", snap[0].Dialers[0])

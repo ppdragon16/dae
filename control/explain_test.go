@@ -33,8 +33,8 @@ func explainPlane(t *testing.T, routingText string, ruleTexts []string, fallback
 	}
 	c := &ControlPlane{
 		routingMatcher: buildExplainMatcher(t, routingText),
-		outbounds:      groups,
 	}
+	c.outbounds.Store(testOutboundTable(groups))
 	c.publishRoutingTexts(ruleTexts, fallback)
 	return c
 }
@@ -895,10 +895,11 @@ dns {
 // is what the log line reports instead of an address. The previous values must
 // not survive, or a forwarded query would be labelled with them.
 func TestChooseBestDnsDialerStaticEntry(t *testing.T) {
-	c := &ControlPlane{outbounds: []*outbound.DialerGroup{{
+	c := &ControlPlane{}
+	c.outbounds.Store(testOutboundTable([]*outbound.DialerGroup{{
 		Name:    "direct",
 		Dialers: []*dialer.Dialer{{}},
-	}}}
+	}}))
 	out := &dialArgument{
 		Target:      netip.MustParseAddrPort("1.1.1.1:53"),
 		staticEntry: "stale",

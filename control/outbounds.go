@@ -1,0 +1,593 @@
+package control
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/assets"
+	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/dns"
+	"github.com/daeuniverse/dae/component/outbound"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/routing"
+	"github.com/daeuniverse/dae/config"
+	log "github.com/sirupsen/logrus"
+)
+
+// maxOutboundID is the largest user-defined outbound id. The constructor's
+// historical check rejects len(outbounds) > OutboundUserDefinedMax, so the
+// highest usable index is one below that.
+const maxOutboundID = consts.OutboundUserDefinedMax - 1
+
+// checkOptionKey identifies the parts of a GlobalOption that alter a dialer's
+// connectivity checks. Group overrides only change these fields; comparing the
+// key lets a rebuilt group keep its own wrapper without accidentally reusing a
+// sibling group's override.
+func checkOptionKey(o *dialer.GlobalOption) string {
+	if o == nil {
+		return ""
+	}
+	return strings.Join(o.CheckDnsOptionRaw.Raw, "\x00") + "|" +
+		o.CheckInterval.String() + "|" + o.CheckTolerance.String()
+}
+
+// outboundLayout is the result of planning a new group list against the live
+// outbound table: which name keeps which stable id, which ids are freed, and
+// the config-order list.
+type outboundLayout struct {
+	ids             map[string]consts.OutboundIndex // name -> id (direct/block + user groups)
+	order           []consts.OutboundIndex
+	removed         []consts.OutboundIndex
+	name2ID         map[string]uint8
+	oldNames        map[string]struct{}
+	newNames        map[string]struct{}
+	groupSetChanged bool
+}
+
+// planOutboundLayout keeps every surviving group on its old stable id, gives
+// new groups the lowest free id, and never reuses an id that was live before
+// this update (its kernel entries are only swept after the commit). A pure
+// reorder therefore does not touch any outbound id.
+func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Group) (*outboundLayout, error) {
+	oldNameID := make(map[string]consts.OutboundIndex, len(oldOutbounds))
+	oldLiveIDs := make(map[consts.OutboundIndex]struct{}, len(oldOutbounds))
+	for i, g := range oldOutbounds {
+		if g == nil {
+			continue
+		}
+		id := consts.OutboundIndex(i)
+		oldNameID[g.Name] = id
+		oldLiveIDs[id] = struct{}{}
+	}
+
+	layout := &outboundLayout{
+		ids: map[string]consts.OutboundIndex{
+			consts.OutboundDirect.String(): consts.OutboundDirect,
+			consts.OutboundBlock.String():  consts.OutboundBlock,
+		},
+		oldNames: make(map[string]struct{}),
+		newNames: make(map[string]struct{}),
+	}
+	for name := range oldNameID {
+		if name == consts.OutboundDirect.String() || name == consts.OutboundBlock.String() {
+			continue
+		}
+		layout.oldNames[name] = struct{}{}
+	}
+
+	// Validate names before allocating ids.
+	seen := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		if g.Name == "" {
+			return nil, fmt.Errorf("group name must not be empty")
+		}
+		if _, dup := seen[g.Name]; dup {
+			return nil, fmt.Errorf("duplicated outbound name: %v", g.Name)
+		}
+		if _, reserved := layout.ids[g.Name]; reserved {
+			return nil, fmt.Errorf("group name %q conflicts with a reserved outbound", g.Name)
+		}
+		seen[g.Name] = struct{}{}
+		layout.newNames[g.Name] = struct{}{}
+	}
+
+	// All old live ids stay occupied for the duration of this update: an id
+	// freed here may still be referenced by routing tuples / connectivity
+	// entries, so it becomes allocatable only on the next update, after
+	// clearRemovedOutboundState has swept it.
+	used := make(map[consts.OutboundIndex]struct{}, len(oldLiveIDs)+len(groups))
+	for id := range oldLiveIDs {
+		used[id] = struct{}{}
+	}
+	used[consts.OutboundDirect] = struct{}{}
+	used[consts.OutboundBlock] = struct{}{}
+
+	nextFree := consts.OutboundUserDefinedMin
+	allocID := func() (consts.OutboundIndex, error) {
+		for ; nextFree <= maxOutboundID; nextFree++ {
+			if _, ok := used[nextFree]; ok {
+				continue
+			}
+			id := nextFree
+			nextFree++
+			return id, nil
+		}
+		return 0, fmt.Errorf("too many outbounds")
+	}
+
+	layout.order = make([]consts.OutboundIndex, 0, len(groups)+2)
+	layout.order = append(layout.order, consts.OutboundDirect, consts.OutboundBlock)
+	for _, g := range groups {
+		if id, ok := oldNameID[g.Name]; ok && id >= consts.OutboundUserDefinedMin {
+			layout.ids[g.Name] = id
+		} else {
+			id, err := allocID()
+			if err != nil {
+				return nil, err
+			}
+			used[id] = struct{}{}
+			layout.ids[g.Name] = id
+		}
+		layout.order = append(layout.order, layout.ids[g.Name])
+	}
+
+	for name, id := range oldNameID {
+		if name == consts.OutboundDirect.String() || name == consts.OutboundBlock.String() {
+			continue
+		}
+		if _, ok := layout.newNames[name]; !ok {
+			layout.removed = append(layout.removed, id)
+		}
+	}
+
+	layout.groupSetChanged = len(layout.oldNames) != len(layout.newNames)
+	if !layout.groupSetChanged {
+		for name := range layout.oldNames {
+			if _, ok := layout.newNames[name]; !ok {
+				layout.groupSetChanged = true
+				break
+			}
+		}
+	}
+
+	layout.name2ID = make(map[string]uint8, len(layout.ids))
+	for name, id := range layout.ids {
+		layout.name2ID[name] = uint8(id)
+	}
+
+	// Validate redirect targets against the prospective table before anything
+	// is built or mutated.
+	for _, g := range groups {
+		if g.Redirect == "" || g.Name == g.Redirect {
+			continue
+		}
+		if _, ok := layout.ids[g.Redirect]; !ok {
+			return nil, fmt.Errorf("group %q redirects to unknown outbound %q", g.Name, g.Redirect)
+		}
+	}
+	return layout, nil
+}
+
+// validateTopologyReferences checks that the routing and DNS sections still
+// resolve against the planned outbound name→id map. It only builds userspace
+// objects and touches no kernel maps, so a failure leaves the old topology
+// completely untouched.
+func (c *ControlPlane) validateTopologyReferences(layout *outboundLayout) (*config.Routing, *config.Dns, error) {
+	routingCfg, err := c.reparseRoutingSection()
+	if err != nil {
+		return nil, nil, err
+	}
+	locationFinder := assets.NewLocationFinder([]string{filepath.Dir(c.cfgFile)})
+	rules, err := routing.ApplyRulesOptimizers(routingCfg.Rules,
+		&routing.AliasOptimizer{},
+		&routing.DatReaderOptimizer{LocationFinder: locationFinder},
+		&routing.MergeAndSortRulesOptimizer{},
+		&routing.DeduplicateParamsOptimizer{},
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ApplyRulesOptimizers: %w", err)
+	}
+	builder, err := NewRoutingMatcherBuilder(rules, layout.name2ID, c.core.bpf, routingCfg.Fallback, c.core.ifmgr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("NewRoutingMatcherBuilder: %w", err)
+	}
+	if _, err := builder.BuildUserspace(); err != nil {
+		return nil, nil, fmt.Errorf("BuildUserspace: %w", err)
+	}
+
+	dnsCfg, err := c.reparseDnsSection()
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := ParseFixedDomainTtl(dnsCfg.FixedDomainTtl); err != nil {
+		return nil, nil, fmt.Errorf("parsing fixed domain TTLs: %w", err)
+	}
+	if _, err := ParseEcsDefault(dnsCfg.Ecs); err != nil {
+		return nil, nil, err
+	}
+	if _, err := parseIpVersionPreference(dnsCfg.IpVersionPrefer); err != nil {
+		return nil, nil, err
+	}
+	dnsUpstream, err := dns.New(dnsCfg, &dns.NewOption{
+		LocationFinder:          assets.NewLocationFinder([]string{filepath.Dir(c.cfgFile)}),
+		UpstreamReadyCallback:   func(*dns.Upstream) {},
+		UpstreamResolverNetwork: "udp",
+	}, layout.name2ID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("building DNS upstream routing failed: %w", err)
+	}
+	if err := dnsUpstream.CheckUpstreamsFormat(); err != nil {
+		return nil, nil, fmt.Errorf("DNS upstream format check failed: %w", err)
+	}
+	return routingCfg, dnsCfg, nil
+}
+
+type preparedOutboundGroup struct {
+	id          consts.OutboundIndex
+	name        string
+	hash        uint64
+	reuse       bool
+	redirect    bool
+	policy      dialer.DialerSelectionPolicy
+	option      *dialer.GlobalOption
+	dialers     []*dialer.Dialer
+	annotations []*dialer.Annotation
+	// ownerLineByProperty maps a dialer's Property to the config filter line it
+	// came from. It is resolved against the group's final dialers after
+	// recycling, so it survives ReplaceDialers swapping in old instances.
+	ownerLineByProperty map[dialer.Property]int
+	filterLines         []string
+}
+
+// prepareOutboundGroups builds all group definitions for the new layout without
+// mutating the live control plane. Existing groups keep their dialer instances
+// when their definition hash is unchanged; changed/new groups get a fresh
+// DialerGroup but still reuse surviving dialer instances by Property.
+func (c *ControlPlane) prepareOutboundGroups(
+	layout *outboundLayout,
+	groups []config.Group,
+	dialerSet *outbound.DialerSet,
+	option *dialer.GlobalOption,
+) (plans []*preparedOutboundGroup, created []*dialer.Dialer, err error) {
+	oldTable := c.outboundTable()
+	directDialer := oldTable.groups[consts.OutboundDirect].Dialers[0]
+	blockDialer := oldTable.groups[consts.OutboundBlock].Dialers[0]
+
+	// A node can have several live wrappers with the same Property when groups
+	// override check options (each override group clones its own). Keep them all
+	// keyed by Property so a rebuilt/new group only picks one whose check options
+	// match; a single Property→wrapper map would silently apply another group's
+	// override.
+	oldByProperty := make(map[dialer.Property][]*dialer.Dialer, len(c.inuseDialers))
+	for _, d := range c.inuseDialers {
+		if d == directDialer || d == blockDialer {
+			continue
+		}
+		oldByProperty[*d.Property] = append(oldByProperty[*d.Property], d)
+	}
+
+	seenCreated := make(map[*dialer.Dialer]struct{})
+	track := func(d *dialer.Dialer) {
+		if _, ok := seenCreated[d]; ok {
+			return
+		}
+		seenCreated[d] = struct{}{}
+		created = append(created, d)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			for _, d := range created {
+				_ = d.Close()
+			}
+		}
+	}()
+
+	plans = make([]*preparedOutboundGroup, 0, len(groups))
+	for _, group := range groups {
+		id := layout.ids[group.Name]
+		var old *outbound.DialerGroup
+		if int(id) < len(oldTable.groups) {
+			old = oldTable.groups[id]
+		}
+		hash := groupConfigHash(group)
+		reuse := old != nil && old.Name == group.Name && c.groupConfigHash[group.Name] == hash
+		redirect := group.Redirect != "" && group.Name != group.Redirect
+
+		plan := &preparedOutboundGroup{
+			id:       id,
+			name:     group.Name,
+			hash:     hash,
+			reuse:    reuse,
+			redirect: redirect,
+		}
+
+		if redirect {
+			// Redirect groups use the shared direct dialer and a fixed policy.
+			plan.policy = dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed}
+			plan.option = option
+			plan.dialers = []*dialer.Dialer{directDialer}
+			plan.annotations = []*dialer.Annotation{{}}
+			plans = append(plans, plan)
+			continue
+		}
+
+		policy, err := dialer.NewDialerSelectionPolicyFromGroupParam(&group)
+		if err != nil {
+			return nil, nil, common.Errf("failed to create group %v: %w", group.Name, err)
+		}
+		newDialers, annos, annoLines, err := dialerSet.FilterAndAnnotateOwners(group.Filter, group.FilterAnnotation, group.NextHop)
+		if err != nil {
+			return nil, nil, common.Errf(`failed to create group "%v": %w`, group.Name, err)
+		}
+		for _, d := range newDialers {
+			track(d)
+		}
+		log.Infof(`Group "%v" node list:`, group.Name)
+		for _, d := range newDialers {
+			log.Infoln("\t" + d.Name)
+		}
+		if len(newDialers) == 0 {
+			log.Infoln("\t<empty>")
+		}
+
+		finalOption := option
+		groupOption, optErr := ParseGroupOverrideOption(group, *c.config.Global)
+		if optErr == nil && groupOption != nil {
+			clones := make([]*dialer.Dialer, 0, len(newDialers))
+			for _, d := range newDialers {
+				cl := d.Clone()
+				cl.GlobalOption = groupOption
+				track(cl)
+				clones = append(clones, cl)
+			}
+			log.Infof(`Group "%v"'s check option has been override.`, group.Name)
+			newDialers = clones
+			finalOption = groupOption
+		}
+
+		ownerLineByProperty := make(map[dialer.Property]int, len(newDialers))
+		for i, d := range newDialers {
+			if i < len(annoLines) {
+				ownerLineByProperty[*d.Property] = annoLines[i]
+			}
+		}
+
+		// Rebuilt/new groups pick an existing instance by Property so established
+		// connections survive across group changes. Reused groups let
+		// ReplaceDialers recycle their own instances.
+		if !reuse {
+			// A rebuilt group prefers its own old wrapper. If the check options
+			// changed (or a new group wants different options than any existing
+			// wrapper), clone the old wrapper instead of reusing it as-is: the
+			// clone shares the underlying transport but gets the new GlobalOption,
+			// while the old wrapper keeps serving its existing connections until
+			// they finish (see Dialer.Retire).
+			ownByProperty := make(map[dialer.Property]*dialer.Dialer)
+			if old != nil {
+				for _, d := range old.Dialers {
+					ownByProperty[*d.Property] = d
+				}
+			}
+			mapped := make([]*dialer.Dialer, len(newDialers))
+			for i, nd := range newDialers {
+				desired := checkOptionKey(nd.GlobalOption)
+				if od, exists := ownByProperty[*nd.Property]; exists {
+					if checkOptionKey(od.GlobalOption) == desired {
+						mapped[i] = od
+						continue
+					}
+					cl := od.CloneWithOption(nd.GlobalOption)
+					track(cl)
+					mapped[i] = cl
+					continue
+				}
+				var picked *dialer.Dialer
+				for _, cand := range oldByProperty[*nd.Property] {
+					if checkOptionKey(cand.GlobalOption) == desired {
+						picked = cand
+						break
+					}
+				}
+				if picked != nil {
+					mapped[i] = picked
+					continue
+				}
+				if cands := oldByProperty[*nd.Property]; len(cands) > 0 {
+					cl := cands[0].CloneWithOption(nd.GlobalOption)
+					track(cl)
+					mapped[i] = cl
+					continue
+				}
+				mapped[i] = nd
+			}
+			newDialers = mapped
+		}
+
+		plan.policy = *policy
+		plan.option = finalOption
+		plan.dialers = newDialers
+		plan.annotations = annos
+		plan.ownerLineByProperty = ownerLineByProperty
+		plan.filterLines = filterLineTexts(group)
+		plans = append(plans, plan)
+	}
+	ok = true
+	return plans, created, nil
+}
+
+func ownerLineMap(dialers []*dialer.Dialer, byProperty map[dialer.Property]int) map[*dialer.Dialer]int {
+	if len(byProperty) == 0 {
+		return nil
+	}
+	m := make(map[*dialer.Dialer]int, len(dialers))
+	for _, d := range dialers {
+		if line, ok := byProperty[*d.Property]; ok {
+			m[d] = line
+		}
+	}
+	return m
+}
+
+// applyPreparedOutbounds commits a prepared group set: reused groups are
+// updated in place, new/changed groups are constructed, and a new atomic
+// outbound table is published. It returns the old groups that must be closed
+// after registration has moved to the new groups.
+func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*preparedOutboundGroup) (retired []*outbound.DialerGroup, newInuse []*dialer.Dialer) {
+	oldTable := c.outboundTable()
+	maxID := consts.OutboundBlock
+	for _, id := range layout.order {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	newGroups := make([]*outbound.DialerGroup, int(maxID)+1)
+	newGroups[consts.OutboundDirect] = oldTable.groups[consts.OutboundDirect]
+	newGroups[consts.OutboundBlock] = oldTable.groups[consts.OutboundBlock]
+
+	retiredSet := make(map[*outbound.DialerGroup]struct{})
+	addRetired := func(g *outbound.DialerGroup) {
+		if g == nil {
+			return
+		}
+		if _, ok := retiredSet[g]; ok {
+			return
+		}
+		retiredSet[g] = struct{}{}
+		retired = append(retired, g)
+	}
+
+	newHashes := make(map[string]uint64, len(plans))
+	newFilterLines := make(map[string][]string, len(plans))
+	for _, plan := range plans {
+		var old *outbound.DialerGroup
+		if int(plan.id) < len(oldTable.groups) {
+			old = oldTable.groups[plan.id]
+		}
+		var g *outbound.DialerGroup
+		if plan.reuse && old != nil {
+			old.ReplaceDialers(plan.dialers, plan.annotations)
+			old.SetAnnotationLines(ownerLineMap(old.Dialers, plan.ownerLineByProperty))
+			g = old
+		} else {
+			g = outbound.NewDialerGroup(plan.option, plan.name, plan.dialers, plan.annotations, plan.policy,
+				c.core.outboundAliveChangeCallback(uint8(plan.id), plan.name, c.noConnectivityTrySniff, c.noConnectivityOutbound))
+			if !plan.redirect {
+				g.SetAnnotationLines(ownerLineMap(g.Dialers, plan.ownerLineByProperty))
+			}
+			if old != nil {
+				addRetired(old)
+			}
+		}
+		newGroups[plan.id] = g
+		newHashes[plan.name] = plan.hash
+		if !plan.redirect {
+			newFilterLines[plan.name] = plan.filterLines
+		}
+	}
+	for id, old := range oldTable.groups {
+		if old == nil {
+			continue
+		}
+		if int(id) < len(newGroups) && newGroups[id] == old {
+			continue
+		}
+		addRetired(old)
+	}
+
+	newInuse = make([]*dialer.Dialer, 0)
+	seen := make(map[*dialer.Dialer]struct{})
+	for _, g := range newGroups {
+		if g == nil {
+			continue
+		}
+		for _, d := range g.Dialers {
+			if _, ok := seen[d]; ok {
+				continue
+			}
+			seen[d] = struct{}{}
+			newInuse = append(newInuse, d)
+		}
+	}
+
+	c.outbounds.Store(&outboundTable{groups: newGroups, order: layout.order, name2ID: layout.name2ID})
+	c.groupConfigHash = newHashes
+	c.inuseDialers = newInuse
+	fl := newFilterLines
+	c.filterLines.Store(&fl)
+	return retired, newInuse
+}
+
+// retireDialer hands a wrapper with live connections over to idle retirement.
+// A group no longer selects it, but its existing relay connections keep running
+// until they finish; Dialer.Retire closes it then. The close listener removes
+// it from the map so retired wrappers do not accumulate.
+func (c *ControlPlane) retireDialer(d *dialer.Dialer) {
+	if d == nil || d.Closed() {
+		return
+	}
+	c.retiredDialers.Store(d, struct{}{})
+	_, closed := d.AddCloseListener(func() {
+		c.retiredDialers.Delete(d)
+	})
+	if closed {
+		c.retiredDialers.Delete(d)
+		return
+	}
+	d.Retire()
+}
+
+// clearRemovedOutboundState sweeps kernel entries that still reference an
+// outbound id no longer in the live table. Stable ids mean surviving groups
+// need no remapping; only removed groups' cached routing decisions and
+// connectivity shortcuts must go, so a future reuse of the slot starts clean.
+func (c *ControlPlane) clearRemovedOutboundState(removed []consts.OutboundIndex) {
+	if len(removed) == 0 || c.core == nil || c.core.bpf == nil {
+		return
+	}
+	gone := make(map[uint8]struct{}, len(removed))
+	for _, id := range removed {
+		gone[uint8(id)] = struct{}{}
+	}
+
+	if m := c.core.bpf.RoutingTuplesMap; m != nil {
+		var key bpfTuplesKey
+		var val bpfRoutingResult
+		var toDelete []bpfTuplesKey
+		iter := m.Iterate()
+		for iter.Next(&key, &val) {
+			if _, ok := gone[val.Outbound]; ok {
+				toDelete = append(toDelete, key)
+			}
+		}
+		if err := iter.Err(); err != nil {
+			log.Warnf("clear removed outbound routing tuples: %v", err)
+		}
+		for _, k := range toDelete {
+			if err := m.Delete(k); err != nil {
+				log.Debugf("delete removed outbound routing tuple: %v", err)
+			}
+		}
+	}
+	if m := c.core.bpf.OutboundConnectivityMap; m != nil {
+		var key bpfOutboundConnectivityQuery
+		var val uint32
+		var toDelete []bpfOutboundConnectivityQuery
+		iter := m.Iterate()
+		for iter.Next(&key, &val) {
+			if _, ok := gone[key.Outbound]; ok {
+				toDelete = append(toDelete, key)
+			}
+		}
+		if err := iter.Err(); err != nil {
+			log.Warnf("clear removed outbound connectivity entries: %v", err)
+		}
+		for _, k := range toDelete {
+			if err := m.Delete(k); err != nil {
+				log.Debugf("delete removed outbound connectivity entry: %v", err)
+			}
+		}
+	}
+}

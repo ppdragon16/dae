@@ -29,11 +29,16 @@ import (
 func (c *ControlPlane) Redirects() []controlapi.RedirectEntry {
 	c.muOutboundRedirects.RLock()
 	defer c.muOutboundRedirects.RUnlock()
-	out := make([]controlapi.RedirectEntry, 0, len(c.outbounds))
-	for i, dg := range c.outbounds {
+	t := c.outboundTable()
+	out := make([]controlapi.RedirectEntry, 0, len(t.order))
+	for _, i := range t.order {
+		dg := t.groups[i]
+		if dg == nil {
+			continue
+		}
 		entry := controlapi.RedirectEntry{Outbound: dg.Name}
-		if to, exists := c.outboundRedirects[consts.OutboundIndex(i)]; exists {
-			entry.Redirect = c.outbounds[to].Name
+		if to, exists := c.outboundRedirects[i]; exists && t.groups[to] != nil {
+			entry.Redirect = t.groups[to].Name
 		}
 		out = append(out, entry)
 	}
@@ -43,13 +48,13 @@ func (c *ControlPlane) Redirects() []controlapi.RedirectEntry {
 // SetRedirect points outbound -> target ("" clears), mirroring the text
 // PUT /redirect semantics including the eBPF sync.
 func (c *ControlPlane) SetRedirect(from, to string) error {
-	fromIdx, err := OutboundIndexByName(c.outbounds, from)
+	fromIdx, err := OutboundIndexByName(c.outboundGroups(), from)
 	if err != nil {
 		return err
 	}
 	var toIdx consts.OutboundIndex
 	if to != "" {
-		toIdx, err = OutboundIndexByName(c.outbounds, to)
+		toIdx, err = OutboundIndexByName(c.outboundGroups(), to)
 		if err != nil {
 			return err
 		}
@@ -61,13 +66,21 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 		c.outboundRedirects[fromIdx] = toIdx
 	}
 	c.muOutboundRedirects.Unlock()
+	if to == "" {
+		return c.writeOutboundConnectivity(fromIdx, 0)
+	}
 	return c.syncRedirectToEbpf(fromIdx, toIdx)
 }
 
 // PrioritiesSnapshot returns every group's dialer priorities.
 func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
-	out := make([]controlapi.OutboundPriorities, 0, len(c.outbounds))
-	for _, dg := range c.outbounds {
+	t := c.outboundTable()
+	out := make([]controlapi.OutboundPriorities, 0, len(t.order))
+	for _, idx := range t.order {
+		dg := t.groups[idx]
+		if dg == nil {
+			continue
+		}
 		g := controlapi.OutboundPriorities{Outbound: dg.Name, Dialers: nil}
 		for _, d := range dg.Dialers {
 			anno := dg.GetAnnotation(d)
@@ -112,8 +125,8 @@ func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
 // substring match, subtag exact; it returns how many dialers matched.
 func (c *ControlPlane) SetPriority(outboundName, dialerName, subtag, priority string) (int, error) {
 	var group *outbound.DialerGroup
-	for _, dg := range c.outbounds {
-		if dg.Name == outboundName {
+	for _, dg := range c.outboundGroups() {
+		if dg != nil && dg.Name == outboundName {
 			group = dg
 			break
 		}
@@ -177,8 +190,8 @@ func FormatPrioritySpec(pri int, conds []*dialer.Priority) string {
 // spec of that line.
 func (c *ControlPlane) ResolvePriorityOwner(outboundName, dialerName, subtag string) (lineIndex, dialersOnLine int, spec string, err error) {
 	var group *outbound.DialerGroup
-	for _, dg := range c.outbounds {
-		if dg.Name == outboundName {
+	for _, dg := range c.outboundGroups() {
+		if dg != nil && dg.Name == outboundName {
 			group = dg
 			break
 		}

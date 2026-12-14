@@ -100,3 +100,53 @@ func TestUnregisterCloseListener(t *testing.T) {
 }
 
 var _ netproxy.Dialer = (*closeTestDialer)(nil)
+
+func TestRetireClosesAfterLastConnection(t *testing.T) {
+	d := newCloseTestDialer(t)
+	l1, r1 := net.Pipe()
+	l2, r2 := net.Pipe()
+	defer l1.Close()
+	defer r1.Close()
+	defer l2.Close()
+	defer r2.Close()
+
+	d.RegisterConn(l1, r1)
+	d.RegisterConn(l2, r2)
+	d.Retire()
+	if d.Closed() {
+		t.Fatal("retired dialer closed while connections were active")
+	}
+	d.UnregisterConn(r1)
+	if d.Closed() {
+		t.Fatal("retired dialer closed with one connection still active")
+	}
+	d.UnregisterConn(r2)
+	deadline := time.Now().Add(2 * time.Second)
+	for !d.Closed() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !d.Closed() {
+		t.Fatal("retired dialer did not close after its last connection left")
+	}
+}
+
+type testUdpEndpoint struct{}
+
+func (*testUdpEndpoint) Close() error { return nil }
+
+func TestRetireWaitsForUdpEndpoints(t *testing.T) {
+	d := newCloseTestDialer(t)
+	unregister := d.RegisterUdpEndpoint(&testUdpEndpoint{})
+	d.Retire()
+	if d.Closed() {
+		t.Fatal("retired dialer closed while a UDP endpoint was active")
+	}
+	unregister()
+	deadline := time.Now().Add(2 * time.Second)
+	for !d.Closed() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !d.Closed() {
+		t.Fatal("retired dialer did not close after its UDP endpoint left")
+	}
+}

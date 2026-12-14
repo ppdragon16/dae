@@ -120,6 +120,13 @@ type Dialer struct {
 	closed            bool
 	closeListeners    map[uint64]func()
 	nextCloseListener uint64
+
+	// retired marks a wrapper that a group no longer uses but whose existing
+	// connections are still being served (the group moved to a clone with
+	// different check options). It closes itself once its last connection or
+	// UDP endpoint is gone. retireCloseScheduled dedupes that close.
+	retired              atomic.Bool
+	retireCloseScheduled atomic.Bool
 }
 type GlobalOption struct {
 	D.ExtraOption
@@ -196,6 +203,19 @@ func (d *Dialer) NoIpv6() bool {
 
 func (d *Dialer) Clone() *Dialer {
 	return NewDialer(d.Dialer, d.GlobalOption, d.Property, d.needAliveState)
+}
+
+// CloneWithOption clones the wrapper with a different GlobalOption while
+// carrying over the current alive/supported snapshot. Used when a group's
+// check options change: the clone starts usable immediately instead of
+// appearing unsupported until its first new check completes.
+func (d *Dialer) CloneWithOption(option *GlobalOption) *Dialer {
+	cl := d.Clone()
+	cl.GlobalOption = option
+	cl.alive.Store(d.alive.Load())
+	cl.supported.Store(d.supported.Load())
+	cl.noIpv6.Store(d.noIpv6.Load())
+	return cl
 }
 
 func (d *Dialer) stopCheck() {
@@ -302,8 +322,50 @@ func (d *Dialer) RegisterConn(lConn, rConn net.Conn) {
 // UnregisterConn unregisters a connection from this dialer.
 func (d *Dialer) UnregisterConn(rConn net.Conn) {
 	d.activeConnsMu.Lock()
-	defer d.activeConnsMu.Unlock()
 	delete(d.activeConns, rConn)
+	d.activeConnsMu.Unlock()
+	d.closeRetiredIfIdle()
+}
+
+// ActiveConnCount reports how many relay pairs and UDP endpoints are still
+// registered on this wrapper.
+func (d *Dialer) ActiveConnCount() int {
+	d.activeConnsMu.Lock()
+	n := len(d.activeConns)
+	d.activeConnsMu.Unlock()
+	d.udpEndpointsMu.Lock()
+	n += len(d.udpEndpoints)
+	d.udpEndpointsMu.Unlock()
+	return n
+}
+
+// Retire marks a wrapper as replaced by a clone (for example when a group
+// changes its check options). Existing connections keep running on it; it
+// closes itself when the last one exits. Callers must stop selecting it for
+// new relays (its group now references the clone).
+func (d *Dialer) Retire() {
+	if d.Closed() {
+		return
+	}
+	d.retired.Store(true)
+	// No group references this wrapper any more: stop probing it and cancel a
+	// pending abort so the connections we are draining are not cut by checks.
+	d.stopCheck()
+	d.cancelAbortConns()
+	d.closeRetiredIfIdle()
+}
+
+func (d *Dialer) closeRetiredIfIdle() {
+	if !d.retired.Load() || d.ActiveConnCount() != 0 {
+		return
+	}
+	if d.retireCloseScheduled.CompareAndSwap(false, true) {
+		// Close takes activeConnsMu/UDP locks; never call it from a path that
+		// may still hold them.
+		go func() {
+			_ = d.Close()
+		}()
+	}
 }
 
 // AbortConns closes every registered connection pair (lConn + rConn) and
@@ -344,8 +406,9 @@ func (d *Dialer) RegisterUdpEndpoint(ue io.Closer) (unregister func()) {
 	d.udpEndpoints[ue] = struct{}{}
 	return func() {
 		d.udpEndpointsMu.Lock()
-		defer d.udpEndpointsMu.Unlock()
 		delete(d.udpEndpoints, ue)
+		d.udpEndpointsMu.Unlock()
+		d.closeRetiredIfIdle()
 	}
 }
 

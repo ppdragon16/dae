@@ -29,7 +29,7 @@ func TestApplyDynamicSectionsReusesParsedConfig(t *testing.T) {
 	}
 	c := &ControlPlane{cfgFile: path, config: &config.ConfigTrimmed{}}
 
-	// Prime the live config so validateGroupStructure accepts the parse.
+	// Prime the live config with the parsed sections.
 	groups, nodes, subs, _, err := c.reparseDynamicSections()
 	if err != nil {
 		t.Fatal(err)
