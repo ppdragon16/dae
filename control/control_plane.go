@@ -1694,11 +1694,12 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	if err != nil {
 		return fmt.Errorf("plan outbound layout: %w", err)
 	}
-	var routingCfg *config.Routing
-	var dnsCfg *config.Dns
+	var routingCand *routingUpdateCandidate
+	var dnsCand *dnsUpdateCandidate
+	defer func() { routingCand.release() }()
 	if layout.groupSetChanged {
 		log.Infoln("[update-sub] group set changed; validating routing/DNS references...")
-		routingCfg, dnsCfg, err = c.validateTopologyReferences(layout)
+		routingCand, dnsCand, err = c.validateTopologyReferences(layout)
 		if err != nil {
 			return fmt.Errorf("group topology change rejected: %w", err)
 		}
@@ -1764,10 +1765,10 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		// sections parsed during validation so the installed config is exactly
 		// the one that was validated.
 		log.Infoln("[update-sub] group set changed; rebuilding routing and DNS for the new outbound ids...")
-		if err := c.updateRoutingWithConfig(routingCfg); err != nil {
+		if err := c.applyPreparedRoutingUpdate(routingCand); err != nil {
 			return fmt.Errorf("update routing after group topology change: %w", err)
 		}
-		if err := c.updateDnsWithConfig(dnsCfg); err != nil {
+		if err := c.applyPreparedDnsUpdate(dnsCand); err != nil {
 			return fmt.Errorf("update dns after group topology change: %w", err)
 		}
 	}
@@ -1975,54 +1976,111 @@ func (c *ControlPlane) UpdateDns() error {
 	defer c.muUpdateDns.Unlock()
 
 	log.Warnln("[update-dns] Starting DNS update...")
-	// Phase 0: Re-read dns section from config file.
 	dnsCfg, err := c.reparseDnsSection()
 	if err != nil {
 		return fmt.Errorf("re-reading dns config failed: %w", err)
 	}
-	return c.applyDnsUpdate(dnsCfg)
+	cand, err := c.buildDnsCandidate(dnsCfg, c.buildOutboundName2Id())
+	if err != nil {
+		return err
+	}
+	return c.applyDnsCandidate(cand)
 }
 
-// updateDnsWithConfig applies an already-parsed dns section. Used by the
-// update-sub topology path so the config validated earlier is the same config
-// installed now (no second file read that could race with an edit).
-func (c *ControlPlane) updateDnsWithConfig(dnsCfg *config.Dns) error {
+// applyPreparedDnsUpdate applies a DNS candidate whose userspace parts were
+// already built and validated by the update-sub topology path.
+func (c *ControlPlane) applyPreparedDnsUpdate(cand *dnsUpdateCandidate) error {
 	c.muUpdateDns.Lock()
 	defer c.muUpdateDns.Unlock()
 
 	log.Warnln("[update-dns] Starting DNS update...")
-	return c.applyDnsUpdate(dnsCfg)
+	return c.applyDnsCandidate(cand)
 }
 
-func (c *ControlPlane) applyDnsUpdate(dnsCfg *config.Dns) error {
-	// Phase 1: Build new DNS upstream routing.
-	outboundName2Id := c.buildOutboundName2Id()
+// upstreamReadyCollector buffers UpstreamReady callbacks until the candidate is
+// committed, then forwards them to the live controller. A validation candidate
+// must not mutate the old controller before the topology commit.
+type upstreamReadyCollector struct {
+	mu      sync.Mutex
+	ready   []*dns.Upstream
+	onReady func(*dns.Upstream)
+}
+
+func (r *upstreamReadyCollector) collect(u *dns.Upstream) {
+	r.mu.Lock()
+	onReady := r.onReady
+	if onReady == nil {
+		r.ready = append(r.ready, u)
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+	onReady(u)
+}
+
+func (r *upstreamReadyCollector) flush(onReady func(*dns.Upstream)) {
+	r.mu.Lock()
+	r.onReady = onReady
+	ready := r.ready
+	r.ready = nil
+	r.mu.Unlock()
+	for _, u := range ready {
+		onReady(u)
+	}
+}
+
+// dnsUpdateCandidate is a fully built DNS upstream/controller input. Parsing
+// the config and building the upstream are the userspace validation; applying
+// it only constructs the controller and swaps state.
+type dnsUpdateCandidate struct {
+	cfg            *config.Dns
+	upstream       *dns.Dns
+	fixedDomainTtl map[string]int
+	ready          *upstreamReadyCollector
+}
+
+func (c *ControlPlane) buildDnsCandidate(dnsCfg *config.Dns, outboundName2Id map[string]uint8) (*dnsUpdateCandidate, error) {
+	fixedDomainTtl, err := ParseFixedDomainTtl(dnsCfg.FixedDomainTtl)
+	if err != nil {
+		return nil, fmt.Errorf("parsing fixed domain TTLs: %w", err)
+	}
+	if _, err := ParseEcsDefault(dnsCfg.Ecs); err != nil {
+		return nil, fmt.Errorf("building new DnsController: %w", err)
+	}
+	if _, err := parseIpVersionPreference(dnsCfg.IpVersionPrefer); err != nil {
+		return nil, fmt.Errorf("building new DnsController: %w", err)
+	}
+	ready := &upstreamReadyCollector{}
 	dnsUpstream, err := dns.New(dnsCfg, &dns.NewOption{
 		LocationFinder:          assets.NewLocationFinder([]string{filepath.Dir(c.cfgFile)}),
-		UpstreamReadyCallback:   c.cacheDnsUpstream,
+		UpstreamReadyCallback:   ready.collect,
 		UpstreamResolverNetwork: "udp",
 	}, outboundName2Id)
 	if err != nil {
-		return fmt.Errorf("building DNS upstream routing failed: %w", err)
+		return nil, fmt.Errorf("building DNS upstream routing failed: %w", err)
 	}
-	if err = dnsUpstream.CheckUpstreamsFormat(); err != nil {
-		return fmt.Errorf("DNS upstream format check failed: %w", err)
+	if err := dnsUpstream.CheckUpstreamsFormat(); err != nil {
+		return nil, fmt.Errorf("DNS upstream format check failed: %w", err)
 	}
+	return &dnsUpdateCandidate{
+		cfg:            dnsCfg,
+		upstream:       dnsUpstream,
+		fixedDomainTtl: fixedDomainTtl,
+		ready:          ready,
+	}, nil
+}
 
-	// Phase 2: Update package-level pool globals.
-	fixedDomainTtl, err := ParseFixedDomainTtl(dnsCfg.FixedDomainTtl)
-	if err != nil {
-		return fmt.Errorf("parsing fixed domain TTLs: %w", err)
-	}
+func (c *ControlPlane) applyDnsCandidate(cand *dnsUpdateCandidate) error {
+	dnsCfg := cand.cfg
+	// Update package-level pool globals.
 	UdpPoolSize = dnsCfg.UdpPoolSize
 	UdpPoolTtl = dnsCfg.UdpPoolTtl
 	TcpPoolSize = dnsCfg.TcpPoolSize
 	TcpPoolTtl = dnsCfg.TcpPoolTtl
 
-	// Phase 3: Build new DnsController with callbacks wired to the
-	// ControlPlane's routing matcher and core — these do not change
-	// during a DNS-only update.
-	newController, err := NewDnsController(dnsUpstream, &DnsControllerOption{
+	// Build new DnsController with callbacks wired to the ControlPlane's
+	// routing matcher and core — these do not change during a DNS-only update.
+	newController, err := NewDnsController(cand.upstream, &DnsControllerOption{
 		MatchBitmap: func(fqdn string, bitmap []uint32) {
 			c.routingMatcher.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
 		},
@@ -2043,7 +2101,7 @@ func (c *ControlPlane) applyDnsUpdate(dnsCfg *config.Dns) error {
 		},
 		BestDialerChooser: c.chooseBestDnsDialer,
 		IpVersionPrefer:   dnsCfg.IpVersionPrefer,
-		FixedDomainTtl:    fixedDomainTtl,
+		FixedDomainTtl:    cand.fixedDomainTtl,
 		MinSniffingTtl:    dnsCfg.MinSniffingTtl,
 		EnableCache:       dnsCfg.EnableCache,
 		OptimisticCache:   dnsCfg.OptimisticCache,
@@ -2056,13 +2114,13 @@ func (c *ControlPlane) applyDnsUpdate(dnsCfg *config.Dns) error {
 		return fmt.Errorf("building new DnsController: %w", err)
 	}
 
-	// Phase 4: Hot-swap the DNS controller. Transfer domain cache
-	// state from the old controller to keep BPF domain maps in sync.
+	// Hot-swap the DNS controller. Transfer domain cache state from the old
+	// controller to keep BPF domain maps in sync.
 	oldController := c.dnsController
 	c.dnsController = newController
 
-	// Phase 5: Transfer state, then close the old controller (forwarders,
-	// request cache). Both transfers matter:
+	// Transfer state, then close the old controller (forwarders, request cache).
+	// Both transfers matter:
 	//   - TransferDomainState keeps the ip->domain bitmap entries the BPF maps
 	//     still reference (they are keyed by ip, not by qname).
 	//   - TransferResponseCache keeps the answered queries: an update-dns changes
@@ -2075,6 +2133,7 @@ func (c *ControlPlane) applyDnsUpdate(dnsCfg *config.Dns) error {
 		oldController.Close()
 		oldController = nil
 	}
+	cand.ready.flush(c.cacheDnsUpstream)
 
 	log.Warnln("[update-dns] DNS update completed successfully")
 	runtime.GC()
@@ -2113,37 +2172,55 @@ func (c *ControlPlane) reparseRoutingSection() (*config.Routing, error) {
 	return nil, fmt.Errorf("routing section not found in config")
 }
 
-// UpdateRouting re-reads the routing section from the config file and
-// applies new rules in-place without closing dialers or disrupting
-// established connections. It mirrors UpdateSubscriptions in spirit:
-// only the routing layer is swapped; BPF objects, dialers, and DNS
+// UpdateRouting re-reads the routing section from the config file and applies
+// new rules in-place without closing dialers or disrupting established
+// connections. Only the routing layer is swapped; BPF objects, dialers and DNS
 // state are preserved.
 func (c *ControlPlane) UpdateRouting() error {
 	c.muUpdateRouting.Lock()
 	defer c.muUpdateRouting.Unlock()
 
 	log.Warnln("[update-routing] Starting routing update...")
-	// Phase 0: Re-read routing section from config file.
 	routingCfg, err := c.reparseRoutingSection()
 	if err != nil {
 		return fmt.Errorf("re-reading routing config failed: %w", err)
 	}
-	return c.applyRoutingUpdate(routingCfg)
+	cand, err := c.buildRoutingCandidate(routingCfg, c.buildOutboundName2Id())
+	if err != nil {
+		return err
+	}
+	return c.applyRoutingCandidate(cand)
 }
 
-// updateRoutingWithConfig applies an already-parsed routing section. Used by
-// the update-sub topology path so the config validated earlier is the same
-// config installed now.
-func (c *ControlPlane) updateRoutingWithConfig(routingCfg *config.Routing) error {
+// applyPreparedRoutingUpdate applies a routing candidate whose userspace
+// matcher was already built and validated by the update-sub topology path.
+func (c *ControlPlane) applyPreparedRoutingUpdate(cand *routingUpdateCandidate) error {
 	c.muUpdateRouting.Lock()
 	defer c.muUpdateRouting.Unlock()
 
 	log.Warnln("[update-routing] Starting routing update...")
-	return c.applyRoutingUpdate(routingCfg)
+	return c.applyRoutingCandidate(cand)
 }
 
-func (c *ControlPlane) applyRoutingUpdate(routingCfg *config.Routing) error {
-	// Phase 1: Apply rules optimizers (same pipeline as full reload).
+// routingUpdateCandidate is a fully built userspace routing matcher. The
+// validation pass constructs it without touching kernel maps; applying it only
+// writes the kernel maps and swaps the matcher.
+type routingUpdateCandidate struct {
+	cfg     *config.Routing
+	rules   []*config_parser.RoutingRule
+	builder *RoutingMatcherBuilder
+	matcher *RoutingMatcher
+}
+
+func (cand *routingUpdateCandidate) release() {
+	if cand != nil && cand.matcher != nil {
+		cand.matcher.Release()
+		cand.matcher = nil
+	}
+}
+
+func (c *ControlPlane) buildRoutingCandidate(routingCfg *config.Routing, outboundName2Id map[string]uint8) (*routingUpdateCandidate, error) {
+	// Apply rules optimizers (same pipeline as full reload).
 	rules, err := routing.ApplyRulesOptimizers(routingCfg.Rules,
 		&routing.AliasOptimizer{},
 		&routing.DatReaderOptimizer{LocationFinder: assets.NewLocationFinder([]string{filepath.Dir(c.cfgFile)})},
@@ -2151,48 +2228,57 @@ func (c *ControlPlane) applyRoutingUpdate(routingCfg *config.Routing) error {
 		&routing.DeduplicateParamsOptimizer{},
 	)
 	if err != nil {
-		return fmt.Errorf("ApplyRulesOptimizers: %w", err)
+		return nil, fmt.Errorf("ApplyRulesOptimizers: %w", err)
 	}
 
-	// Phase 2: Build userspace matcher (no kernel side effects).
-	outboundName2Id := c.buildOutboundName2Id()
+	// Build userspace matcher (no kernel side effects).
 	builder, err := NewRoutingMatcherBuilder(rules, outboundName2Id, c.core.bpf, routingCfg.Fallback, c.core.ifmgr)
 	if err != nil {
-		return fmt.Errorf("NewRoutingMatcherBuilder: %w", err)
+		return nil, fmt.Errorf("NewRoutingMatcherBuilder: %w", err)
 	}
-	newRoutingMatcher, err := builder.BuildUserspace()
+	matcher, err := builder.BuildUserspace()
 	if err != nil {
-		return fmt.Errorf("BuildUserspace: %w", err)
+		return nil, fmt.Errorf("BuildUserspace: %w", err)
 	}
-	c.core.domainBitLength = builder.DomainBitLength()
+	return &routingUpdateCandidate{
+		cfg:     routingCfg,
+		rules:   rules,
+		builder: builder,
+		matcher: matcher,
+	}, nil
+}
 
-	// Phase 3: Build kernel space — overwrites RoutingMap + LpmArrayMap
-	// + RoutingMetaMap in-place inside the shared BPF object. Existing
-	// routing_tuples_map entries are untouched so established flows
-	// continue with their cached decisions.
-	if err = builder.BuildKernspace(); err != nil {
+func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error {
+	c.core.domainBitLength = cand.builder.DomainBitLength()
+
+	// Build kernel space — overwrites RoutingMap + LpmArrayMap + RoutingMetaMap
+	// in-place inside the shared BPF object. Existing routing_tuples_map entries
+	// are untouched so established flows continue with their cached decisions.
+	if err := cand.builder.BuildKernspace(); err != nil {
+		cand.release()
 		return fmt.Errorf("BuildKernspace: %w", err)
 	}
 
-	// Phase 4: Atomic swap of userspace routing matcher, together with the
-	// rule texts the explain endpoint reports for it.
+	// Atomic swap of userspace routing matcher, together with the rule texts
+	// the explain endpoint reports for it.
 	oldRoutingMatcher := c.routingMatcher
-	c.routingMatcher = newRoutingMatcher
-	c.publishRoutingSnapshot(rules, routingCfg.Fallback)
+	c.routingMatcher = cand.matcher
+	cand.matcher = nil
+	c.publishRoutingSnapshot(cand.rules, cand.cfg.Fallback)
 	if oldRoutingMatcher != nil {
 		oldRoutingMatcher.Release()
 	}
 
-	// Phase 5: Replay DNS domain bitmaps through the new matcher.
-	// The MatchBitmap callback reads c.routingMatcher dynamically, so
-	// after the swap above it already uses the new domain matcher.
+	// Replay DNS domain bitmaps through the new matcher. The MatchBitmap
+	// callback reads c.routingMatcher dynamically, so after the swap above it
+	// already uses the new domain matcher.
 	if c.dnsController != nil {
 		c.dnsController.ReplayDomainBitmaps(func(fqdn string, bitmap []uint32) {
 			c.routingMatcher.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
 		})
 	}
 
-	// Phase 6: Clear routing-dependent ephemeral caches.
+	// Clear routing-dependent ephemeral caches.
 	c.dnsRouteCache.Close()
 	c.dnsRouteCache = common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)
 

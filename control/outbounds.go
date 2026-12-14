@@ -2,16 +2,12 @@ package control
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/daeuniverse/dae/common"
-	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/common/consts"
-	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
-	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
 	log "github.com/sirupsen/logrus"
 )
@@ -195,55 +191,29 @@ func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Gr
 // validateTopologyReferences checks that the routing and DNS sections still
 // resolve against the planned outbound name→id map. It only builds userspace
 // objects and touches no kernel maps, so a failure leaves the old topology
-// completely untouched.
-func (c *ControlPlane) validateTopologyReferences(layout *outboundLayout) (*config.Routing, *config.Dns, error) {
+// completely untouched. The candidates are applied after the outbound table
+// swap, which avoids building the same matcher/upstream twice.
+func (c *ControlPlane) validateTopologyReferences(layout *outboundLayout) (*routingUpdateCandidate, *dnsUpdateCandidate, error) {
 	routingCfg, err := c.reparseRoutingSection()
 	if err != nil {
 		return nil, nil, err
 	}
-	locationFinder := assets.NewLocationFinder([]string{filepath.Dir(c.cfgFile)})
-	rules, err := routing.ApplyRulesOptimizers(routingCfg.Rules,
-		&routing.AliasOptimizer{},
-		&routing.DatReaderOptimizer{LocationFinder: locationFinder},
-		&routing.MergeAndSortRulesOptimizer{},
-		&routing.DeduplicateParamsOptimizer{},
-	)
+	routingCand, err := c.buildRoutingCandidate(routingCfg, layout.name2ID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("ApplyRulesOptimizers: %w", err)
-	}
-	builder, err := NewRoutingMatcherBuilder(rules, layout.name2ID, c.core.bpf, routingCfg.Fallback, c.core.ifmgr)
-	if err != nil {
-		return nil, nil, fmt.Errorf("NewRoutingMatcherBuilder: %w", err)
-	}
-	if _, err := builder.BuildUserspace(); err != nil {
-		return nil, nil, fmt.Errorf("BuildUserspace: %w", err)
+		return nil, nil, err
 	}
 
 	dnsCfg, err := c.reparseDnsSection()
 	if err != nil {
+		routingCand.release()
 		return nil, nil, err
 	}
-	if _, err := ParseFixedDomainTtl(dnsCfg.FixedDomainTtl); err != nil {
-		return nil, nil, fmt.Errorf("parsing fixed domain TTLs: %w", err)
-	}
-	if _, err := ParseEcsDefault(dnsCfg.Ecs); err != nil {
-		return nil, nil, err
-	}
-	if _, err := parseIpVersionPreference(dnsCfg.IpVersionPrefer); err != nil {
-		return nil, nil, err
-	}
-	dnsUpstream, err := dns.New(dnsCfg, &dns.NewOption{
-		LocationFinder:          assets.NewLocationFinder([]string{filepath.Dir(c.cfgFile)}),
-		UpstreamReadyCallback:   func(*dns.Upstream) {},
-		UpstreamResolverNetwork: "udp",
-	}, layout.name2ID)
+	dnsCand, err := c.buildDnsCandidate(dnsCfg, layout.name2ID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("building DNS upstream routing failed: %w", err)
+		routingCand.release()
+		return nil, nil, err
 	}
-	if err := dnsUpstream.CheckUpstreamsFormat(); err != nil {
-		return nil, nil, fmt.Errorf("DNS upstream format check failed: %w", err)
-	}
-	return routingCfg, dnsCfg, nil
+	return routingCand, dnsCand, nil
 }
 
 // outboundGroupMembers is the config-derived part of one group: its policy,
