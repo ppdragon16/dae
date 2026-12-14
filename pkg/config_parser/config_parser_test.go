@@ -130,3 +130,50 @@ func TestParseRejectsJSONListSyntax(t *testing.T) {
 		t.Fatalf("valid config rejected: %v", err)
 	}
 }
+
+// TestParseRejectsUnsupportedBooleanSyntax guards the pre-parse check: the
+// grammar has no '|' token, and ANTLR used to recurse until a fatal goroutine
+// stack overflow instead of reporting a syntax error.
+func TestParseRejectsUnsupportedBooleanSyntax(t *testing.T) {
+	for _, in := range []string{
+		`group {
+    filter: subtag(a) || subtag(b)
+}`,
+		`group {
+    filter: (subtag(a) || subtag(b)) && !name(keyword: 'x')
+}`,
+	} {
+		if _, err := Parse(in); err == nil {
+			t.Fatalf("expected an error for %q", in)
+		}
+	}
+}
+
+// TestParseRejectsExpressionGrouping covers parentheses used for grouping
+// rather than a function argument list; those are syntactically valid tokens
+// but drive the parser into the same pathological recursion.
+func TestParseRejectsExpressionGrouping(t *testing.T) {
+	for _, in := range []string{
+		`group {
+    filter: (subtag(a) && !name(keyword: 'x'))
+}`,
+		`group {
+    filter: (subtag(a)) 
+}`,
+	} {
+		if _, err := Parse(in); err == nil {
+			t.Fatalf("expected an error for %q", in)
+		}
+	}
+}
+
+func TestParseAcceptsMultiArgSubtag(t *testing.T) {
+	in := `group {
+    filter: subtag(ddo, btf) && !name(keyword: 'x(y)|z')
+    filter: name(a) && !name(keyword: 'q')
+    # comments may contain ( and || without tripping the pre-check
+}`
+	if _, err := Parse(in); err != nil {
+		t.Fatalf("valid filter rejected: %v", err)
+	}
+}

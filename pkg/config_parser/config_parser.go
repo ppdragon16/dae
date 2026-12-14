@@ -8,6 +8,7 @@ package config_parser
 import (
 	"errors"
 	"fmt"
+	"unicode"
 
 	"github.com/antlr4-go/antlr/v4"
 	"github.com/daeuniverse/dae/config_dist"
@@ -20,22 +21,43 @@ import (
 // []string field expects.
 var ErrUnsupportedListSyntax = errors.New("list value in brackets is not supported; write the values comma-separated in one quoted string, e.g. a: 'x,y'")
 
-// checkListSyntax scans the tokens for a value that starts with '[' (a JSON-style
-// list) so the process reports an error instead of recursing until the goroutine
-// stack overflows. An annotation bracket follows an expression, never a ':'.
+// isIdentifierText reports whether s could be an ID token (a function name).
+// The grammar has no exported token constant for ID, and comparing token
+// numbers is fragile because they are generated artifacts.
+func isIdentifierText(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if r != '_' && !unicode.IsLetter(r) {
+				return false
+			}
+			continue
+		}
+		if r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkSyntax scans the token stream once before the parser is built. The
+// generated grammar has a few constructs that do not fail cleanly: a JSON-style
+// list after ':' and grouping parentheses send the adaptive predictor into
+// unbounded recursion (a fatal goroutine stack overflow, which the recover in
+// Parse cannot catch), and '|' is not a token at all. This also surfaces plain
+// lexer errors before the parser runs, so a typo fails the config load instead
+// of crashing the daemon.
 //
 // Token text is compared rather than token types: the generated constants are
 // unexported and their numbering is an artifact of the grammar.
-func checkListSyntax(lexer antlr.Lexer) error {
+func checkSyntax(lexer antlr.Lexer, errorListener *ConsoleErrorListener) error {
 	prev := ""
 	for {
 		t := lexer.NextToken()
 		if t.GetTokenType() == antlr.TokenEOF {
-			return nil
-		}
-		switch t.GetText() {
-		case " ", "\t", "\n", "\r":
-			continue
+			break
 		}
 		if t.GetChannel() != antlr.TokenDefaultChannel {
 			continue
@@ -44,8 +66,15 @@ func checkListSyntax(lexer antlr.Lexer) error {
 		if prev == ":" && text == "[" {
 			return ErrUnsupportedListSyntax
 		}
+		if text == "(" && !isIdentifierText(prev) {
+			return fmt.Errorf("invalid config: '(' may only follow a function name; parentheses cannot group expressions, write e.g. subtag(a, b) or one filter line per alternative")
+		}
 		prev = text
 	}
+	if errorListener.ErrorBuilder.Len() != 0 {
+		return fmt.Errorf("invalid config syntax: %v (hint: '|' is not supported; write subtag(a, b) for alternatives or one filter line per alternative)", errorListener.ErrorBuilder.String())
+	}
+	return nil
 }
 
 func Parse(in string) (sections []*Section, err error) {
@@ -58,10 +87,14 @@ func Parse(in string) (sections []*Section, err error) {
 			err = fmt.Errorf("failed to parse config: unexpected parser state: %v", r)
 		}
 	}()
-	errorListener := NewConsoleErrorListener()
-	if err := checkListSyntax(dae_config.Newdae_configLexer(antlr.NewInputStream(in))); err != nil {
+	scanLexer := dae_config.Newdae_configLexer(antlr.NewInputStream(in))
+	scanLexer.RemoveErrorListeners()
+	syntaxListener := NewConsoleErrorListener()
+	scanLexer.AddErrorListener(syntaxListener)
+	if err := checkSyntax(scanLexer, syntaxListener); err != nil {
 		return nil, err
 	}
+	errorListener := NewConsoleErrorListener()
 	lexer := dae_config.Newdae_configLexer(antlr.NewInputStream(in))
 	lexer.RemoveErrorListeners()
 	lexer.AddErrorListener(errorListener)
