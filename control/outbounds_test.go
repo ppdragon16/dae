@@ -36,7 +36,7 @@ func cfgGroups(names ...string) []config.Group {
 
 func TestPlanOutboundLayoutKeepsIDsAcrossReorder(t *testing.T) {
 	old := layoutGroups("a", "b", "c")
-	layout, err := planOutboundLayout(old, cfgGroups("c", "a", "b"))
+	layout, err := planOutboundLayout(old, nil, cfgGroups("c", "a", "b"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestPlanOutboundLayoutKeepsIDsAcrossReorder(t *testing.T) {
 func TestPlanOutboundLayoutAddRemoveAndSlotReuse(t *testing.T) {
 	// Start with a=2, b=3. Remove b and add c: c must get a fresh id (4), not b's
 	// stale id 3, because b's kernel entries are only swept after this update.
-	layout, err := planOutboundLayout(layoutGroups("a", "b"), cfgGroups("a", "c"))
+	layout, err := planOutboundLayout(layoutGroups("a", "b"), nil, cfgGroups("a", "c"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestPlanOutboundLayoutAddRemoveAndSlotReuse(t *testing.T) {
 		nil,
 		{Name: "c"},
 	}
-	layout2, err := planOutboundLayout(next, cfgGroups("a", "c", "d"))
+	layout2, err := planOutboundLayout(next, nil, cfgGroups("a", "c", "d"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,15 +95,20 @@ func TestPlanOutboundLayoutAddRemoveAndSlotReuse(t *testing.T) {
 	}
 }
 
-func TestPlanOutboundLayoutRenameAllocatesNewID(t *testing.T) {
-	layout, err := planOutboundLayout(layoutGroups("a"), cfgGroups("b"))
+func TestPlanOutboundLayoutRenameWithChangedDefinitionAllocatesNewID(t *testing.T) {
+	oldCfg := cfgGroups("a")
+	oldCfg[0].Redirect = "direct"
+	newCfg := cfgGroups("b")
+	newCfg[0].Redirect = "block"
+	oldDefs := map[string]uint64{"a": groupDefinitionHash(oldCfg[0])}
+	layout, err := planOutboundLayout(layoutGroups("a"), oldDefs, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !layout.groupSetChanged {
 		t.Fatal("rename must flag a group-set change")
 	}
-	// Old live ids stay occupied for this update, so b gets a fresh id.
+	// Renaming while changing the definition is delete+add, so b gets a fresh id.
 	if layout.ids["b"] != 3 {
 		t.Fatalf("b id = %v, want 3", layout.ids["b"])
 	}
@@ -112,16 +117,65 @@ func TestPlanOutboundLayoutRenameAllocatesNewID(t *testing.T) {
 	}
 }
 
+func TestPlanOutboundLayoutPureRenameKeepsID(t *testing.T) {
+	oldCfg := cfgGroups("a", "b")
+	newCfg := cfgGroups("c", "b")
+	oldDefs := map[string]uint64{
+		"a": groupDefinitionHash(oldCfg[0]),
+		"b": groupDefinitionHash(oldCfg[1]),
+	}
+	layout, err := planOutboundLayout(layoutGroups("a", "b"), oldDefs, newCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !layout.groupSetChanged {
+		t.Fatal("rename must still flag a group-set change (routing/DNS names changed)")
+	}
+	if layout.ids["c"] != 2 || layout.ids["b"] != 3 {
+		t.Fatalf("ids = %+v, want c=2 (renamed a) b=3", layout.ids)
+	}
+	if len(layout.removed) != 0 {
+		t.Fatalf("removed = %v, want none for a pure rename", layout.removed)
+	}
+}
+
+func TestPlanOutboundLayoutPureRedirectRenameKeepsID(t *testing.T) {
+	oldCfg := cfgGroups("r1")
+	oldCfg[0].Redirect = "direct"
+	newCfg := cfgGroups("r2")
+	newCfg[0].Redirect = "direct"
+	oldDefs := map[string]uint64{"r1": groupDefinitionHash(oldCfg[0])}
+	layout, err := planOutboundLayout(layoutGroups("r1"), oldDefs, newCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layout.ids["r2"] != 2 || len(layout.removed) != 0 {
+		t.Fatalf("redirect rename: ids=%+v removed=%v, want r2=2 and no removal", layout.ids, layout.removed)
+	}
+}
+
+func TestGroupDefinitionHashIgnoresName(t *testing.T) {
+	g1 := config.Group{Name: "a", Redirect: "direct"}
+	g2 := config.Group{Name: "b", Redirect: "direct"}
+	if groupDefinitionHash(g1) != groupDefinitionHash(g2) {
+		t.Fatal("definition hash should ignore the group name")
+	}
+	g2.Redirect = "block"
+	if groupDefinitionHash(g1) == groupDefinitionHash(g2) {
+		t.Fatal("definition hash should distinguish different definitions")
+	}
+}
+
 func TestPlanOutboundLayoutRejectsBadNamesAndRedirect(t *testing.T) {
-	if _, err := planOutboundLayout(layoutGroups("a"), cfgGroups("a", "a")); err == nil {
+	if _, err := planOutboundLayout(layoutGroups("a"), nil, cfgGroups("a", "a")); err == nil {
 		t.Fatal("duplicate group name accepted")
 	}
-	if _, err := planOutboundLayout(layoutGroups("a"), cfgGroups(consts.OutboundDirect.String())); err == nil {
+	if _, err := planOutboundLayout(layoutGroups("a"), nil, cfgGroups(consts.OutboundDirect.String())); err == nil {
 		t.Fatal("reserved group name accepted")
 	}
 	bad := cfgGroups("a")
 	bad[0].Redirect = "missing"
-	if _, err := planOutboundLayout(layoutGroups("a"), bad); err == nil {
+	if _, err := planOutboundLayout(layoutGroups("a"), nil, bad); err == nil {
 		t.Fatal("unknown redirect target accepted")
 	}
 }
@@ -178,7 +232,7 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 			g.SetAnnotationLines(ownerLineMap(members.dialers, members.ownerLineByProperty))
 		}
 		oldGrps = append(oldGrps, g)
-		hashes[cfg.Name] = groupConfigHash(cfg)
+		hashes[cfg.Name] = groupDefinitionHash(cfg)
 	}
 	// A canceled context makes the alive-change callback return immediately, so
 	// new-group construction in the test never touches a real BPF map.
@@ -187,7 +241,7 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 	c := &ControlPlane{
 		core:                   &controlPlaneCore{closed: ctx},
 		noConnectivityTrySniff: true,
-		groupConfigHash:        hashes,
+		groupDefHashes:         hashes,
 		config:                 &config.ConfigTrimmed{Global: &config.GlobalTrimmed{}},
 	}
 	c.outbounds.Store(testOutboundTable(oldGrps))
@@ -207,7 +261,7 @@ func TestPrepareAndApplyReuseGroupAndDialers(t *testing.T) {
 	oldDialer := oldGroup.Dialers[0]
 
 	newCfg := mustParseGroups(t, text)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +325,7 @@ func TestApplyTopologyAddsAndRemovesGroups(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +359,7 @@ func TestApplyTopologyAddsAndRemovesGroups(t *testing.T) {
   }
 }`
 	removeCfg := mustParseGroups(t, removeText)
-	layout2, err := planOutboundLayout(f.c.outboundGroups(), removeCfg)
+	layout2, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, removeCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +419,7 @@ func TestPrepareKeepsPerGroupOverrideWrappers(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +477,7 @@ func TestPrepareNewGroupPicksMatchingCheckOptionWrapper(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +531,7 @@ func TestPrepareClonesSharedWrapperForCheckOptionChange(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +586,7 @@ func TestPrepareToleranceOnlyChangeReusesWrapper(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,5 +599,49 @@ func TestPrepareToleranceOnlyChangeReusesWrapper(t *testing.T) {
 	}
 	if plans[0].option == nil || plans[0].option.CheckTolerance != 3*time.Second {
 		t.Fatal("group selector option did not receive the new tolerance")
+	}
+}
+
+func TestPreparePureRenameKeepsIDAndDialer(t *testing.T) {
+	links := map[string][]string{"sub": {"socks5://127.0.0.1:1081"}}
+	oldText := `group {
+  a {
+    filter: subtag(sub)
+    policy: min_moving_avg
+  }
+}`
+	f := newTopoFixture(t, oldText, links)
+	oldDialer := f.oldGrps[2].Dialers[0]
+
+	newText := `group {
+  b {
+    filter: subtag(sub)
+    policy: min_moving_avg
+  }
+}`
+	newCfg := mustParseGroups(t, newText)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layout.ids["b"] != 2 || len(layout.removed) != 0 || !layout.groupSetChanged {
+		t.Fatalf("rename layout: ids=%+v removed=%v changed=%v", layout.ids, layout.removed, layout.groupSetChanged)
+	}
+	plans, created, err := f.c.prepareOutboundGroups(layout, newCfg, outbound.NewDialerSetFromLinks(f.option, links), f.option)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plans[0].id != 2 {
+		t.Fatalf("plan id = %v, want 2", plans[0].id)
+	}
+	f.c.applyPreparedOutbounds(layout, plans)
+	if got := f.c.outboundGroups()[2]; got == nil || got.Name != "b" {
+		t.Fatalf("group at old id = %v, want renamed b", got)
+	}
+	if got := f.c.outboundGroups()[2].Dialers[0]; got != oldDialer {
+		t.Fatal("pure rename did not reuse the group's dialer instance")
+	}
+	for _, d := range created {
+		_ = d.Close()
 	}
 }

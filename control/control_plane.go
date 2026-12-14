@@ -93,7 +93,7 @@ type ControlPlane struct {
 	// outbounds in config declaration order (direct, block, then configured
 	// groups) for display/API iteration, since ids no longer follow config order.
 	outbounds              atomic.Pointer[outboundTable]
-	groupConfigHash        map[string]uint64
+	groupDefHashes         map[string]uint64
 	noConnectivityOutbound consts.OutboundIndex
 	noConnectivityTrySniff bool
 	inConnections          sync.Map
@@ -524,9 +524,9 @@ func NewControlPlane(
 		order = append(order, consts.OutboundIndex(i))
 	}
 	plane.outbounds.Store(&outboundTable{groups: outbounds, order: order, name2ID: outboundName2Id})
-	plane.groupConfigHash = make(map[string]uint64, len(groups))
+	plane.groupDefHashes = make(map[string]uint64, len(groups))
 	for _, g := range groups {
-		plane.groupConfigHash[g.Name] = groupConfigHash(g)
+		plane.groupDefHashes[g.Name] = groupDefinitionHash(g)
 	}
 	plane.publishRoutingTexts(routingRuleTexts, routingFallbackText)
 	plane.filterLines.Store(&filterLines)
@@ -1566,7 +1566,12 @@ func hashGroupConfigs(h *maphash.Hash, groups []config.Group) {
 // hash each group individually and decide whether a group object can be reused
 // or must be rebuilt.
 func hashGroup(h *maphash.Hash, g config.Group) {
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00", g.Name, g.Redirect, g.NextHop)
+	fmt.Fprintf(h, "%s\x00", g.Name)
+	hashGroupDefinition(h, g)
+}
+
+func hashGroupDefinition(h *maphash.Hash, g config.Group) {
+	fmt.Fprintf(h, "%s\x00%s\x00", g.Redirect, g.NextHop)
 	fmt.Fprintf(h, "%d\x00%d\x00", g.CheckInterval, g.CheckTolerance)
 	for _, d := range g.UdpCheckDns {
 		h.WriteString(d)
@@ -1594,10 +1599,13 @@ func hashGroup(h *maphash.Hash, g config.Group) {
 
 var outboundGroupHashSeed = maphash.MakeSeed()
 
-func groupConfigHash(g config.Group) uint64 {
+// groupDefinitionHash hashes a group's definition without its name. Two
+// groups with the same definition are interchangeable; update-sub uses this to
+// recognize a pure rename and keep the old outbound id.
+func groupDefinitionHash(g config.Group) uint64 {
 	var h maphash.Hash
 	h.SetSeed(outboundGroupHashSeed)
-	hashGroup(&h, g)
+	hashGroupDefinition(&h, g)
 	return h.Sum64()
 }
 
@@ -1690,7 +1698,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	log.Infoln("[update-sub] Phase 2: planning outbound layout and building new dialer set...")
 	oldTable := c.outboundTable()
 	oldInuse := oldTable.liveDialers()
-	layout, err := planOutboundLayout(oldTable.groups, c.config.Group)
+	layout, err := planOutboundLayout(oldTable.groups, c.groupDefHashes, c.config.Group)
 	if err != nil {
 		return fmt.Errorf("plan outbound layout: %w", err)
 	}

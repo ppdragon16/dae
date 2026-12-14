@@ -71,7 +71,7 @@ func isReservedOutboundName(name string) bool {
 // new groups the lowest free id, and never reuses an id that was live before
 // this update (its kernel entries are only swept after the commit). A pure
 // reorder therefore does not touch any outbound id.
-func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Group) (*outboundLayout, error) {
+func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, oldDefHashes map[string]uint64, groups []config.Group) (*outboundLayout, error) {
 	oldNameID := make(map[string]consts.OutboundIndex, len(oldOutbounds))
 	oldLiveIDs := make(map[consts.OutboundIndex]struct{}, len(oldOutbounds))
 	for i, g := range oldOutbounds {
@@ -105,6 +105,45 @@ func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Gr
 		seen[g.Name] = struct{}{}
 	}
 
+	// Recognize pure renames before allocating ids: an old group that vanished
+	// and a new group with the exact same definition (name excluded) keep the
+	// old outbound id, so its routing tuples and established connections stay
+	// valid. This only covers name-only changes; a rename combined with any
+	// other group property change falls through to delete+add.
+	newAdded := make([]config.Group, 0)
+	for _, g := range groups {
+		if _, exists := oldNameID[g.Name]; !exists {
+			newAdded = append(newAdded, g)
+		}
+	}
+	renamedOld := make(map[string]struct{})
+	renamedIDs := make(map[string]consts.OutboundIndex)
+	usedNew := make(map[string]struct{})
+	for id, old := range oldOutbounds {
+		if old == nil || isReservedOutboundName(old.Name) {
+			continue
+		}
+		if _, exists := seen[old.Name]; exists {
+			continue
+		}
+		oldHash, ok := oldDefHashes[old.Name]
+		if !ok {
+			continue
+		}
+		for _, ng := range newAdded {
+			if _, used := usedNew[ng.Name]; used {
+				continue
+			}
+			if groupDefinitionHash(ng) != oldHash {
+				continue
+			}
+			renamedOld[old.Name] = struct{}{}
+			renamedIDs[ng.Name] = consts.OutboundIndex(id)
+			usedNew[ng.Name] = struct{}{}
+			break
+		}
+	}
+
 	// All old live ids stay occupied for the duration of this update: an id
 	// freed here may still be referenced by routing tuples / connectivity
 	// entries, so it becomes allocatable only on the next update, after
@@ -134,6 +173,8 @@ func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Gr
 	for _, g := range groups {
 		if id, ok := oldNameID[g.Name]; ok && id >= consts.OutboundUserDefinedMin {
 			layout.ids[g.Name] = id
+		} else if id, ok := renamedIDs[g.Name]; ok {
+			layout.ids[g.Name] = id
 		} else {
 			id, err := allocID()
 			if err != nil {
@@ -152,7 +193,9 @@ func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Gr
 		}
 		oldUserCount++
 		if _, ok := seen[name]; !ok {
-			layout.removed = append(layout.removed, id)
+			if _, renamed := renamedOld[name]; !renamed {
+				layout.removed = append(layout.removed, id)
+			}
 		}
 	}
 	// Same number of user groups and no old name missing means the set is
@@ -369,8 +412,8 @@ func (c *ControlPlane) prepareOutboundGroups(
 		if int(id) < len(oldTable.groups) {
 			old = oldTable.groups[id]
 		}
-		hash := groupConfigHash(group)
-		reuse := old != nil && old.Name == group.Name && c.groupConfigHash[group.Name] == hash
+		hash := groupDefinitionHash(group)
+		reuse := old != nil && old.Name == group.Name && c.groupDefHashes[group.Name] == hash
 		plan := &preparedOutboundGroup{
 			id:    id,
 			name:  group.Name,
@@ -550,7 +593,7 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 	}
 
 	c.outbounds.Store(&outboundTable{groups: newGroups, order: layout.order, name2ID: layout.name2ID})
-	c.groupConfigHash = newHashes
+	c.groupDefHashes = newHashes
 	fl := newFilterLines
 	c.filterLines.Store(&fl)
 	return retired, newInuse
