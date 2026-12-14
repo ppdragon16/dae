@@ -471,72 +471,46 @@ type OpsImpl struct {
 	RestartFunc func(ctx context.Context) error
 }
 
-// Reload waits until the reload finishes, mirroring `dae reload`'s loop.
-func (o *OpsImpl) Reload(ctx context.Context) error {
+// runSignalOp serializes one signal-based operation and waits for its own
+// terminal progress code. name is used only in the "not wired" error.
+func (o *OpsImpl) runSignalOp(ctx context.Context, name string, send func(context.Context) error, want opResult) error {
 	o.opMu.Lock()
 	defer o.opMu.Unlock()
-	if o.SignalReload == nil {
-		return errors.New("reload is not wired")
+	if send == nil {
+		return fmt.Errorf("%s is not wired", name)
 	}
-	if err := o.SignalReload(ctx); err != nil {
+	if err := send(ctx); err != nil {
 		return err
 	}
-	return waitForDone(o.ProgressPath, ctx, reloadResult)
+	return waitForDone(o.ProgressPath, ctx, want)
+}
+
+// Reload waits until the reload finishes, mirroring `dae reload`'s loop.
+func (o *OpsImpl) Reload(ctx context.Context) error {
+	return o.runSignalOp(ctx, "reload", o.SignalReload, reloadResult)
 }
 
 // UpdateDns sends the update-dns signal: it rebuilds the DNS controller,
 // clearing its caches, and re-applies the dns config section.
 func (o *OpsImpl) UpdateDns(ctx context.Context) error {
-	o.opMu.Lock()
-	defer o.opMu.Unlock()
-	if o.SignalUpdateDns == nil {
-		return errors.New("update-dns is not wired")
-	}
-	if err := o.SignalUpdateDns(ctx); err != nil {
-		return err
-	}
-	return waitForDone(o.ProgressPath, ctx, updateDnsResult)
+	return o.runSignalOp(ctx, "update-dns", o.SignalUpdateDns, updateDnsResult)
 }
 
 // UpdateRouting sends the update-routing signal: it re-resolves the routing
 // ruleset (geoip/geosite providers) without a full reload.
 func (o *OpsImpl) UpdateRouting(ctx context.Context) error {
-	o.opMu.Lock()
-	defer o.opMu.Unlock()
-	if o.SignalUpdateRouting == nil {
-		return errors.New("update-routing is not wired")
-	}
-	if err := o.SignalUpdateRouting(ctx); err != nil {
-		return err
-	}
-	return waitForDone(o.ProgressPath, ctx, updateRoutingResult)
+	return o.runSignalOp(ctx, "update-routing", o.SignalUpdateRouting, updateRoutingResult)
 }
 
 // UpdateGlobal sends the update-global signal: it re-applies the hot-updatable
 // subset of the global config section.
 func (o *OpsImpl) UpdateGlobal(ctx context.Context) error {
-	o.opMu.Lock()
-	defer o.opMu.Unlock()
-	if o.SignalUpdateGlobal == nil {
-		return errors.New("update-global is not wired")
-	}
-	if err := o.SignalUpdateGlobal(ctx); err != nil {
-		return err
-	}
-	return waitForDone(o.ProgressPath, ctx, updateGlobalResult)
+	return o.runSignalOp(ctx, "update-global", o.SignalUpdateGlobal, updateGlobalResult)
 }
 
 // UpdateSubs waits until the subscription update finishes.
 func (o *OpsImpl) UpdateSubs(ctx context.Context) error {
-	o.opMu.Lock()
-	defer o.opMu.Unlock()
-	if o.SignalUpdateSubs == nil {
-		return errors.New("update-sub is not wired")
-	}
-	if err := o.SignalUpdateSubs(ctx); err != nil {
-		return err
-	}
-	return waitForDone(o.ProgressPath, ctx, updateSubResult)
+	return o.runSignalOp(ctx, "update-sub", o.SignalUpdateSubs, updateSubResult)
 }
 
 // Restart fires the detached restart.

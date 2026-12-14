@@ -9,10 +9,8 @@ import (
 	stderrors "errors"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/daeuniverse/dae/cmd/internal"
 	"github.com/daeuniverse/dae/common/consts"
@@ -88,27 +86,8 @@ var (
 		Short: "To reload config file without interrupt connections.",
 		Run: func(cmd *cobra.Command, args []string) {
 			internal.AutoSu()
-			if len(args) == 0 {
-				_pid, err := os.ReadFile(PidFilePath)
-				if err != nil {
-					fmt.Println("Failed to read pid file:", err)
-					os.Exit(1)
-				}
-				args = []string{strings.TrimSpace(string(_pid))}
-			}
-			pid, err := strconv.Atoi(args[0])
-			if err != nil {
-				cmd.Help()
-				os.Exit(1)
-			}
-			// Read the first line of SignalProgressFilePath.
-			code, _, err := readSignalProgressFile()
-			if err == nil && code != consts.ReloadDone && code != consts.ReloadError &&
-				code != consts.UpdateSubDone && code != consts.UpdateSubError &&
-				code != consts.UpdateDnsDone && code != consts.UpdateDnsError &&
-				code != consts.UpdateRoutingDone && code != consts.UpdateRoutingError &&
-				code != consts.UpdateGlobalDone && code != consts.UpdateGlobalError {
-				// In progress.
+			pid := resolveDaemonPID(cmd, args)
+			if signalProgressInProgress() {
 				fmt.Printf("%v shows another reload operation is in progress.\n", SignalProgressFilePath)
 				return
 			}
@@ -126,33 +105,12 @@ var (
 			// Set the progress as ReloadSend.
 			os.WriteFile(SignalProgressFilePath, []byte{consts.ReloadSend}, 0644)
 			// Send signal.
-			if err = syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+			if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
 				err = cleanupReloadAbortMarker(AbortFile, abortMarkerCreated, err)
 				fmt.Println(err)
 				os.Exit(1)
 			}
-			time.Sleep(500 * time.Millisecond)
-			code, _, _ = readSignalProgressFile()
-			if code == consts.ReloadSend {
-				// Old version dae is running.
-				goto fallback
-			}
-
-			for {
-				time.Sleep(200 * time.Millisecond)
-				code, content, err := readSignalProgressFile()
-				if err != nil {
-					// Unexpecetd case.
-					goto fallback
-				}
-				if code == consts.ReloadDone || code == consts.ReloadError {
-					fmt.Println(content)
-					return
-				}
-			}
-		fallback:
-			resetSignalProgressFile()
-			fmt.Println("OK")
+			waitForSignalResult(consts.ReloadSend, consts.ReloadDone, consts.ReloadError)
 		},
 	}
 )
