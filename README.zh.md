@@ -132,26 +132,29 @@ Redirect group 零开销：不携带节点、跳过连通性检查；当 redirec
 
 ## Hot Config Update
 
-`dae update` 支持**不中断现有连接**地热更新配置的特定部分——重新读取配置文件并仅应用变更的部分。
+`dae update` 支持无需完整重载地热更新配置的特定部分——重新读取配置文件并仅应用变更的部分。只要 outbound ID 仍在使用，现有连接就会被保留；移除 outbound ID（例如删除 group）会中断使用该 ID 的连接。
 
 ```bash
-dae update sub     # 重新拉取订阅，刷新节点列表
+dae update sub     # 重新拉取订阅，刷新节点与 group 拓扑
 dae update dns     # 应用 DNS 配置变更（上游、路由规则）
 dae update routing # 应用路由规则变更
 ```
 
 ### `dae update sub`
 
-订阅更新会重新解析所有订阅并热替换节点，但 group 的**结构**必须保持不变——结构变更需要通过完整重载（`SIGUSR1`）：
+订阅更新会重新解析所有订阅并热替换节点，同时支持无需完整重载的 group 拓扑变更。当 group 名字集合发生变化时，会按新的 name→id 映射校验并重建 routing/DNS 引用；如果规则仍引用已删除或已改名的 group，更新会被拒绝，运行中的配置保持不变。
 
-| 允许 | 不允许（需 SIGUSR1 完整重载） |
+| 支持 | 说明 |
 |---|---|
-| 通过订阅增删节点 | 新增或删除 `group` 块 |
-| 修改 `filter` 规则和标注 | 重命名 group |
-| 修改 `policy` 参数 | 改变 group 数量 |
-| 修改节点 priority / latency 参数 | 将 group 在 redirect 和普通模式间切换 |
-| 修改 redirect 目标（`redirect: x` → `redirect: y`） | |
-| 增删 subscription 块 | |
+| 通过订阅增删节点；增删 subscription 块 | 从订阅刷新节点和 dialer |
+| 新增或删除 `group` 块 | 新增 group 获得空闲 outbound ID；删除 group 释放 ID 并清理内核缓存，使用该 ID 的连接会被中断 |
+| 调整 `group` 块顺序 | outbound ID 不变，仅配置/展示顺序变化 |
+| 修改 `filter` 规则/标注、`policy`、check 选项、redirect target、`next_hop` | 在相同 outbound ID 上重建 group；尽可能按节点 Property 复用 dialer 实例 |
+| 重命名 group | 仅改名字时保留 outbound ID 和现有连接；需在同一次配置中更新所有对该名字的引用（routing、DNS、redirect target、next-hop） |
+
+> **改名且不断连接：** 请在**一次** `dae update sub` 中只修改 group 的**名字**（以及所有引用该名字的配置，如 routing、DNS、redirect target、next-hop）。如果还想修改该 group 的其他属性，请分两次执行 `dae update sub`：先只改名，再修改属性。改名同时修改其他属性无法被识别为改名，会被当作删除+新增处理：group 会获得新的 outbound ID，使用旧 ID 的连接会被中断。
+
+> **注意：** `dae update sub` 只覆盖订阅和 group/outbound 配置；`global`、`api` 等 section 的变更仍需完整重载（`SIGUSR1`）。
 
 > **注意：** 同一时间只能执行一个 `dae update` 命令——并发更新会被静默跳过。
 

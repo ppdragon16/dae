@@ -132,26 +132,29 @@ Redirect groups are zero-cost: they carry no nodes, skip connectivity checks, an
 
 ## Hot Config Update
 
-`dae update` allows hot-updating specific parts of the running configuration **without a full reload** — existing connections are not interrupted. It works by re-reading the config file and applying only the changed sections.
+`dae update` allows hot-updating specific parts of the running configuration **without a full reload**. It works by re-reading the config file and applying only the changed sections. Existing connections are preserved while their outbound ID remains in use; removing an outbound ID (for example, deleting a group) interrupts connections that use it.
 
 ```bash
-dae update sub     # Re-fetch subscriptions, refresh node list
+dae update sub     # Re-fetch subscriptions, refresh nodes and group topology
 dae update dns     # Apply DNS config changes (upstreams, routing rules)
 dae update routing # Apply routing rule changes
 ```
 
 ### `dae update sub`
 
-Subscription update re-resolves all subscriptions and hot-swaps dialers, but the overall group **structure** must be preserved — structural changes require a full reload (`SIGUSR1`):
+Subscription update re-resolves all subscriptions and hot-swaps dialers. Group topology changes are also applied without a full reload; when the set of group names changes, routing and DNS references are validated against the new name→id mapping and rebuilt. If a rule still references a removed or renamed group, the update is rejected and the running configuration is left unchanged.
 
-| Allowed | Rejected (use SIGUSR1 for full reload) |
+| Supported | Notes |
 |---|---|
-| Add/remove nodes via subscription | Add or delete a `group` block |
-| Modify `filter` rules and annotations | Rename a group |
-| Change `policy` parameters | Change group count |
-| Change node priority / latency params | Switch a group between redirect and normal |
-| Modify redirect target (`redirect: x` → `redirect: y`) | |
-| Add/remove subscription blocks | |
+| Add/remove nodes via subscription; add/remove subscription blocks | Nodes and dialers are refreshed from the subscriptions |
+| Add or delete a `group` block | A new group gets a free outbound ID; a deleted group releases its ID and cached kernel state, and connections using that ID are interrupted |
+| Reorder `group` blocks | Outbound IDs stay the same; only the config/display order changes |
+| Modify `filter` rules/annotations, `policy`, check options, redirect target, `next_hop` | The group is rebuilt at the same outbound ID; dialer instances are reused by node property where possible |
+| Rename a group | A name-only rename keeps the outbound ID and existing connections; update all references to that name (routing, DNS, redirect target, next-hop) in the same config |
+
+> **Renaming a group without dropping connections:** change only the group's **name** (and every reference to that name) in one `dae update sub`. If you also want to change any other group property, do it in two separate `dae update sub` runs: rename first, then change the properties. Combining a rename with any other group property change cannot be recognized as a rename, so it is handled as delete+add: the group gets a new outbound ID and connections using the old ID are interrupted.
+
+> **Note:** `dae update sub` only covers subscriptions and group/outbound configuration; changes to sections such as `global` or `api` still require a full reload (`SIGUSR1`).
 
 > **Note:** Only one `dae update` command can run at a time — concurrent updates are silently skipped.
 
