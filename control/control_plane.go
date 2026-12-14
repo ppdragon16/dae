@@ -2139,25 +2139,6 @@ func (c *ControlPlane) applyDnsUpdate(dnsCfg *config.Dns) error {
 	return nil
 }
 
-// annotationLinesFor maps each dialer that ended up in a group to the config
-// filter line it took its annotation from. Matching is by Property because that
-// is the identity ReplaceDialers recycles on.
-func annotationLinesFor(newDialers []*dialer.Dialer, annoLines []int, final []*dialer.Dialer) map[*dialer.Dialer]int {
-	lineByProperty := make(map[dialer.Property]int, len(newDialers))
-	for i, d := range newDialers {
-		if i < len(annoLines) {
-			lineByProperty[*d.Property] = annoLines[i]
-		}
-	}
-	out := make(map[*dialer.Dialer]int, len(final))
-	for _, d := range final {
-		if line, ok := lineByProperty[*d.Property]; ok {
-			out[d] = line
-		}
-	}
-	return out
-}
-
 // buildOutboundName2Id reconstructs the outbound name→index mapping from
 // the ControlPlane's outbound groups. Used during hot routing updates.
 func (c *ControlPlane) buildOutboundName2Id() map[string]uint8 {

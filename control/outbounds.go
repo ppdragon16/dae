@@ -22,15 +22,14 @@ import (
 const maxOutboundID = consts.OutboundUserDefinedMax - 1
 
 // checkOptionKey identifies the parts of a GlobalOption that alter a dialer's
-// connectivity checks. Group overrides only change these fields; comparing the
-// key lets a rebuilt group keep its own wrapper without accidentally reusing a
-// sibling group's override.
+// connectivity checks (the DNS probe and interval). check_tolerance belongs to
+// the group's selector, which is rebuilt whenever its config hash changes, so
+// it must not force a wrapper clone.
 func checkOptionKey(o *dialer.GlobalOption) string {
 	if o == nil {
 		return ""
 	}
-	return strings.Join(o.CheckDnsOptionRaw.Raw, "\x00") + "|" +
-		o.CheckInterval.String() + "|" + o.CheckTolerance.String()
+	return strings.Join(o.CheckDnsOptionRaw.Raw, "\x00") + "|" + o.CheckInterval.String()
 }
 
 // outboundLayout is the result of planning a new group list against the live
@@ -41,9 +40,11 @@ type outboundLayout struct {
 	order           []consts.OutboundIndex
 	removed         []consts.OutboundIndex
 	name2ID         map[string]uint8
-	oldNames        map[string]struct{}
-	newNames        map[string]struct{}
 	groupSetChanged bool
+}
+
+func isReservedOutboundName(name string) bool {
+	return name == consts.OutboundDirect.String() || name == consts.OutboundBlock.String()
 }
 
 // planOutboundLayout keeps every surviving group on its old stable id, gives
@@ -67,14 +68,6 @@ func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Gr
 			consts.OutboundDirect.String(): consts.OutboundDirect,
 			consts.OutboundBlock.String():  consts.OutboundBlock,
 		},
-		oldNames: make(map[string]struct{}),
-		newNames: make(map[string]struct{}),
-	}
-	for name := range oldNameID {
-		if name == consts.OutboundDirect.String() || name == consts.OutboundBlock.String() {
-			continue
-		}
-		layout.oldNames[name] = struct{}{}
 	}
 
 	// Validate names before allocating ids.
@@ -90,7 +83,6 @@ func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Gr
 			return nil, fmt.Errorf("group name %q conflicts with a reserved outbound", g.Name)
 		}
 		seen[g.Name] = struct{}{}
-		layout.newNames[g.Name] = struct{}{}
 	}
 
 	// All old live ids stay occupied for the duration of this update: an id
@@ -133,19 +125,25 @@ func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, groups []config.Gr
 		layout.order = append(layout.order, layout.ids[g.Name])
 	}
 
+	oldUserCount := 0
 	for name, id := range oldNameID {
-		if name == consts.OutboundDirect.String() || name == consts.OutboundBlock.String() {
+		if isReservedOutboundName(name) {
 			continue
 		}
-		if _, ok := layout.newNames[name]; !ok {
+		oldUserCount++
+		if _, ok := seen[name]; !ok {
 			layout.removed = append(layout.removed, id)
 		}
 	}
-
-	layout.groupSetChanged = len(layout.oldNames) != len(layout.newNames)
+	// Same number of user groups and no old name missing means the set is
+	// unchanged (a missing name would have been replaced by a new one).
+	layout.groupSetChanged = oldUserCount != len(groups)
 	if !layout.groupSetChanged {
-		for name := range layout.oldNames {
-			if _, ok := layout.newNames[name]; !ok {
+		for name := range oldNameID {
+			if isReservedOutboundName(name) {
+				continue
+			}
+			if _, ok := seen[name]; !ok {
 				layout.groupSetChanged = true
 				break
 			}

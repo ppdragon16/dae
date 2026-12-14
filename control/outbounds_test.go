@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -204,18 +205,8 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 		inuseDialers:           inuse,
 		config:                 &config.ConfigTrimmed{Global: &config.GlobalTrimmed{}},
 	}
-	c.outbounds.Store(&outboundTable{groups: oldGrps, order: nil, name2ID: outboundName2IDForTest(oldGrps)})
+	c.outbounds.Store(testOutboundTable(oldGrps))
 	return &topoTestFixture{c: c, option: option, oldGrps: oldGrps, oldCfg: oldCfg, links: links}
-}
-
-func outboundName2IDForTest(groups []*outbound.DialerGroup) map[string]uint8 {
-	m := make(map[string]uint8, len(groups))
-	for i, g := range groups {
-		if g != nil {
-			m[g.Name] = uint8(i)
-		}
-	}
-	return m
 }
 
 func TestPrepareAndApplyReuseGroupAndDialers(t *testing.T) {
@@ -534,4 +525,40 @@ func TestPrepareClonesSharedWrapperForCheckOptionChange(t *testing.T) {
 		t.Fatal("group b lost its shared base wrapper")
 	}
 	_ = created
+}
+
+func TestPrepareToleranceOnlyChangeReusesWrapper(t *testing.T) {
+	links := map[string][]string{"sub": {"socks5://127.0.0.1:1081"}}
+	oldText := `group {
+  a {
+    filter: subtag(sub)
+    policy: min_moving_avg
+    check_interval: 45s
+  }
+}`
+	f := newTopoFixture(t, oldText, links)
+	oldDialer := f.oldGrps[2].Dialers[0]
+	newText := `group {
+  a {
+    filter: subtag(sub)
+    policy: min_moving_avg
+    check_interval: 45s
+    check_tolerance: 3s
+  }
+}`
+	newCfg := mustParseGroups(t, newText)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), newCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plans, _, err := f.c.prepareOutboundGroups(layout, newCfg, outbound.NewDialerSetFromLinks(f.option, links), f.option)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plans[0].dialers[0] != oldDialer {
+		t.Fatal("tolerance-only change cloned the dialer wrapper")
+	}
+	if plans[0].option == nil || plans[0].option.CheckTolerance != 3*time.Second {
+		t.Fatal("group selector option did not receive the new tolerance")
+	}
 }

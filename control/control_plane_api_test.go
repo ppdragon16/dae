@@ -85,7 +85,10 @@ func TestAnnotationLinesSurviveDialerRecycling(t *testing.T) {
 	new1, new2 := mk("hk04"), mk("hk05")
 	g.ReplaceDialers([]*dialer.Dialer{new1, new2},
 		[]*dialer.Annotation{{Priority: 2, HasPriority: true}, {Priority: 2, HasPriority: true}})
-	g.SetAnnotationLines(annotationLinesFor([]*dialer.Dialer{new1, new2}, []int{0, 0}, g.Dialers))
+	// One filter line owns both dialers; map them by Property like the
+	// production replacement path does.
+	byProperty := map[dialer.Property]int{*new1.Property: 0, *new2.Property: 0}
+	g.SetAnnotationLines(ownerLineMap(g.Dialers, byProperty))
 
 	for _, d := range g.Dialers {
 		line, ok := g.AnnotationLine(d)
