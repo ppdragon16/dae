@@ -67,12 +67,10 @@ func newDirectDialer(option *dialer.GlobalOption, needAliveState bool) *dialer.D
 }
 
 func TestDialerGroup_Select_Fixed(t *testing.T) {
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{testUdpCheckDns}},
-		CheckInterval:     15 * time.Second,
-		CheckTolerance:    0,
-		CheckDnsTcp:       false,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+		UdpCheckDns:   []string{testUdpCheckDns},
+		CheckInterval: 15 * time.Second,
+	})}
 	dialers := []*dialer.Dialer{
 		newDirectDialer(option, true),
 		newDirectDialer(option, false),
@@ -108,10 +106,10 @@ func TestDialerGroup_Select_Fixed(t *testing.T) {
 }
 
 func TestDialerGroup_Select_MinLastLatency(t *testing.T) {
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{testUdpCheckDns}},
-		CheckInterval:     15 * time.Second,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+		UdpCheckDns:   []string{testUdpCheckDns},
+		CheckInterval: 15 * time.Second,
+	})}
 	dialers := make([]*dialer.Dialer, 10)
 	for i := range dialers {
 		dialers[i] = newDirectDialer(option, false)
@@ -173,10 +171,10 @@ func TestDialerGroup_Select_MinLastLatency(t *testing.T) {
 }
 
 func TestDialerGroup_Select_Random(t *testing.T) {
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{testUdpCheckDns}},
-		CheckInterval:     15 * time.Second,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+		UdpCheckDns:   []string{testUdpCheckDns},
+		CheckInterval: 15 * time.Second,
+	})}
 	dialers := make([]*dialer.Dialer, 5)
 	for i := range dialers {
 		dialers[i] = newDirectDialer(option, false)
@@ -246,10 +244,10 @@ func latenciesCountOf(d *dialer.Dialer, g dialer.DialerGroup) int {
 func TestLogCheckLatencyDeletesGaugeForUnsupportedType(t *testing.T) {
 	common.InitMetrics()
 
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{testUdpCheckDns}},
-		CheckInterval:     15 * time.Second,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+		UdpCheckDns:   []string{testUdpCheckDns},
+		CheckInterval: 15 * time.Second,
+	})}
 	d := newDirectDialer(option, true)
 	g := NewDialerGroup(option, "stale-gauge", []*dialer.Dialer{d},
 		[]*dialer.Annotation{{}},
@@ -295,10 +293,10 @@ func TestDialerGroup_ReplaceDialers_ResetsLatencyForRecoveredDialer(t *testing.T
 	// elsewhere.
 	common.InitMetrics()
 
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{testUdpCheckDns}},
-		CheckInterval:     15 * time.Second,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+		UdpCheckDns:   []string{testUdpCheckDns},
+		CheckInterval: 15 * time.Second,
+	})}
 	d := newDirectDialer(option, true)
 	anno := &dialer.Annotation{}
 	// Use a latency-based policy so the test exercises the same selector
@@ -362,10 +360,10 @@ func TestDialerGroup_ReplaceDialers_ResetsLatencyForRecoveredDialer(t *testing.T
 }
 
 func TestDialerGroup_SetAlive(t *testing.T) {
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{testUdpCheckDns}},
-		CheckInterval:     15 * time.Second,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+		UdpCheckDns:   []string{testUdpCheckDns},
+		CheckInterval: 15 * time.Second,
+	})}
 	dialers := make([]*dialer.Dialer, 5)
 	for i := range dialers {
 		dialers[i] = newDirectDialer(option, true)

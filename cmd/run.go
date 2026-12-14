@@ -365,6 +365,33 @@ loop:
 						}
 						go runtime.GC()
 					}()
+				case consts.UpdateGlobalSend:
+					std.Warnln("[update-global] Received update-global signal")
+					if !c.UpdatingGlobal.CompareAndSwap(false, true) {
+						std.Warnln("[update-global] Global update already in progress; skipping duplicate signal")
+						continue
+					}
+					_ = os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateGlobalProcessing}, 0644)
+					newGlobal, err := c.UpdateGlobal()
+					if err != nil {
+						std.WithFields(log.Fields{
+							"err": err,
+						}).Errorln("[update-global] Failed to update global")
+						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateGlobalError}, []byte("\n"+err.Error())...), 0644)
+					} else {
+						// Runtime-only settings are owned by the cmd layer.
+						logger.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
+						if controlAPIServer != nil {
+							controlAPIServer.SetLogLevel(newGlobal.LogLevel)
+						}
+						if conf.Global.PprofPort != newGlobal.PprofPort {
+							startPprofServer(newGlobal.PprofPort)
+						}
+						conf.Global = *newGlobal
+						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateGlobalDone}, []byte("\nOK")...), 0644)
+					}
+					c.UpdatingGlobal.Store(false)
+					go runtime.GC()
 				case consts.UpdateRoutingSend:
 					std.Warnln("[update-routing] Received update-routing signal")
 					if !c.UpdatingRouting.CompareAndSwap(false, true) {

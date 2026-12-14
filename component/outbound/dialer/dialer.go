@@ -81,11 +81,16 @@ type Dialer struct {
 	mu                     sync.Mutex
 	registeredDialerGroups map[DialerGroup]int
 
-	tickerMu    sync.Mutex
-	ticker      *time.Ticker
 	checkCh     chan time.Time
 	checkCtx    context.Context
 	checkCancel context.CancelFunc
+
+	// Cached parsed udp_check_dns servers. Invalidated when the provider's raw
+	// list changes; the raw list is read from the provider for every check.
+	checkDNSCacheMu  sync.Mutex
+	checkDNSCacheKey string
+	checkDNSServer4  string
+	checkDNSServer6  string
 
 	checkActivated bool
 	// activeConns maps rConn -> lConn for every connection pair created
@@ -128,13 +133,47 @@ type Dialer struct {
 	retired              atomic.Bool
 	retireCloseScheduled atomic.Bool
 }
+
+// CheckOptions are the dialer's live connectivity-check settings. They are
+// read from a provider whenever needed instead of being stored on the dialer,
+// so a runtime configuration update applies without recreating wrappers.
+type CheckOptions struct {
+	UdpCheckDns    []string
+	CheckInterval  time.Duration
+	CheckTolerance time.Duration
+}
+
+// CheckOptionsProvider supplies live check settings. Implementations must be
+// safe for concurrent use. CheckOptionsKey identifies the provider's
+// check-loop semantics (DNS and interval) for wrapper reuse; check_tolerance
+// is consumed by the group selector and does not force a wrapper split.
+type CheckOptionsProvider interface {
+	CheckOptions() CheckOptions
+	CheckOptionsKey() string
+}
+
+// staticCheckOptionsProvider is a fixed-value provider, useful for tests and
+// standalone dialers. Production uses the ControlPlane's runtime store provider.
+type staticCheckOptionsProvider struct {
+	opts CheckOptions
+	key  string
+}
+
+func (p *staticCheckOptionsProvider) CheckOptions() CheckOptions { return p.opts }
+func (p *staticCheckOptionsProvider) CheckOptionsKey() string    { return p.key }
+
+// NewStaticCheckOptionsProvider returns a provider that always reports opts.
+func NewStaticCheckOptionsProvider(opts CheckOptions) CheckOptionsProvider {
+	return &staticCheckOptionsProvider{
+		opts: opts,
+		key:  fmt.Sprintf("static:%#v|%d|%d", opts.UdpCheckDns, opts.CheckInterval, opts.CheckTolerance),
+	}
+}
+
 type GlobalOption struct {
 	D.ExtraOption
-	// TcpCheckOptionRaw TcpCheckOptionRaw // Lazy parse
-	CheckDnsOptionRaw CheckDnsOptionRaw // Lazy parse
-	CheckInterval     time.Duration
-	CheckTolerance    time.Duration
-	CheckDnsTcp       bool
+	CheckOptionsProvider CheckOptionsProvider
+	CheckDnsTcp          bool
 }
 
 type Property struct {
@@ -157,10 +196,7 @@ func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
 			UDPHopInterval:      global.UDPHopInterval,
 		},
 		// TcpCheckOptionRaw: TcpCheckOptionRaw{Raw: global.TcpCheckUrl, Method: global.TcpCheckHttpMethod},
-		CheckDnsOptionRaw: CheckDnsOptionRaw{Raw: global.UdpCheckDns},
-		CheckInterval:     global.CheckInterval,
-		CheckTolerance:    global.CheckTolerance,
-		CheckDnsTcp:       true,
+		CheckDnsTcp: true,
 	}
 }
 
@@ -177,8 +213,6 @@ func NewDialer(dialer netproxy.Dialer, option *GlobalOption, property *Property,
 		registeredDialerGroups: make(map[DialerGroup]int),
 		activeConns:            make(map[net.Conn]net.Conn),
 		udpEndpoints:           make(map[io.Closer]struct{}),
-		tickerMu:               sync.Mutex{},
-		ticker:                 nil,
 		checkCh:                make(chan time.Time, 1),
 		checkCtx:               checkCtx,
 		checkCancel:            checkCancel,
@@ -218,14 +252,30 @@ func (d *Dialer) CloneWithOption(option *GlobalOption) *Dialer {
 	return cl
 }
 
+// CheckOptions returns the current check settings from the provider. A dialer
+// without a provider gets the zero value (checks without a DNS server).
+func (d *Dialer) CheckOptions() CheckOptions {
+	if d == nil || d.GlobalOption == nil || d.GlobalOption.CheckOptionsProvider == nil {
+		return CheckOptions{}
+	}
+	return d.GlobalOption.CheckOptionsProvider.CheckOptions()
+}
+
+func (d *Dialer) checkInterval() time.Duration {
+	return d.CheckOptions().CheckInterval
+}
+
+// CheckOptionsKey returns the provider semantics key, or "" when no provider
+// is installed.
+func (o *GlobalOption) CheckOptionsKey() string {
+	if o == nil || o.CheckOptionsProvider == nil {
+		return ""
+	}
+	return o.CheckOptionsProvider.CheckOptionsKey()
+}
+
 func (d *Dialer) stopCheck() {
 	d.checkCancel()
-	d.tickerMu.Lock()
-	if d.ticker != nil {
-		d.ticker.Stop()
-		d.ticker = nil
-	}
-	d.tickerMu.Unlock()
 }
 
 // AddCloseListener registers fn to run exactly once when the dialer is

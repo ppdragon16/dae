@@ -15,14 +15,15 @@ type TrafficKey struct {
 }
 
 type TrafficLogger struct {
-	mu       sync.Mutex
-	file     *os.File
-	writer   *csv.Writer
-	interval time.Duration
-	records  map[TrafficKey]int64
-	ticker   *time.Ticker
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	mu        sync.Mutex
+	file      *os.File
+	writer    *csv.Writer
+	interval  time.Duration
+	records   map[TrafficKey]int64
+	ticker    *time.Ticker
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
+	closeOnce sync.Once
 }
 
 func NewTrafficLogger(path string, interval time.Duration) (*TrafficLogger, error) {
@@ -101,8 +102,10 @@ func (t *TrafficLogger) flush() {
 }
 
 func (t *TrafficLogger) Close() {
-	close(t.stopCh)
-	t.ticker.Stop()
-	t.wg.Wait()
-	t.file.Close()
+	t.closeOnce.Do(func() {
+		close(t.stopCh)
+		t.ticker.Stop()
+		t.wg.Wait()
+		t.file.Close()
+	})
 }

@@ -73,10 +73,7 @@ func raceTestUpstream(ip string) *dns.Upstream {
 // test fails within the 30 iterations.
 func TestRaceCacheSweepServesFirstMemberInConfigOrder(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 
 	dialerA := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "a"}}, false)
 	dialerB := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "b"}}, false)
@@ -188,10 +185,7 @@ func (s *countingStubProxy) ListenPacket(ctx context.Context, address string) (n
 // the cache.
 func TestRaceExpiredEntriesFallThroughToRacingRefresh(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxyA := &countingStubProxy{}
 	proxyB := &countingStubProxy{}
 	dialerA := dialer.NewDialer(proxyA, option, &dialer.Property{Property: D.Property{Name: "a"}}, false)
@@ -289,10 +283,7 @@ func TestRaceExpiredEntriesFallThroughToRacingRefresh(t *testing.T) {
 // rather than silently answering nothing.
 func TestRaceMissForwardsOnEveryMember(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxyA := &countingStubProxy{}
 	proxyB := &countingStubProxy{}
 	dialerA := dialer.NewDialer(proxyA, option, &dialer.Property{Property: D.Property{Name: "a"}}, false)
@@ -353,10 +344,7 @@ func TestRaceMissForwardsOnEveryMember(t *testing.T) {
 // normalizes it into that upstream), so this guards the hand-built case.
 func TestSingleMemberRaceGroupBehavesLikeSingleUpstream(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxy := &raceStubProxy{}
 	d := dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: "a"}}, false)
 	group := outbound.NewDialerGroup(option, "grp-a", []*dialer.Dialer{d}, []*dialer.Annotation{{}},
@@ -413,10 +401,7 @@ func TestSingleMemberRaceGroupBehavesLikeSingleUpstream(t *testing.T) {
 // every such query leaks one class-sized buffer per extra member.
 func TestRaceCacheProbeRecyclesUnusedCopies(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	dialerA := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "a"}}, false)
 	dialerB := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "b"}}, false)
 	newGroup := func(name string, d *dialer.Dialer) *outbound.DialerGroup {

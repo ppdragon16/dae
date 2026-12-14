@@ -221,9 +221,8 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 	oldSet := outbound.NewDialerSetFromLinks(option, links)
 	oldGrps := []*outbound.DialerGroup{directG, blockG}
 	hashes := make(map[string]uint64, len(oldCfg))
-	baseGlobal := config.GlobalTrimmed{}
 	for _, cfg := range oldCfg {
-		members, err := buildOutboundGroupMembers(cfg, oldSet, baseGlobal, option, directD, nil)
+		members, err := buildOutboundGroupMembers(cfg, oldSet, option, directD, nil)
 		if err != nil {
 			t.Fatalf("old group %q: %v", cfg.Name, err)
 		}
@@ -239,10 +238,9 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	c := &ControlPlane{
-		core:                   &controlPlaneCore{closed: ctx},
-		noConnectivityTrySniff: true,
-		groupDefHashes:         hashes,
-		config:                 &config.ConfigTrimmed{Global: &config.GlobalTrimmed{}},
+		core:           &controlPlaneCore{closed: ctx},
+		groupDefHashes: hashes,
+		config:         &config.ConfigTrimmed{Global: &config.GlobalTrimmed{}},
 	}
 	c.outbounds.Store(testOutboundTable(oldGrps))
 	return &topoTestFixture{c: c, option: option, oldGrps: oldGrps, oldCfg: oldCfg, links: links}
@@ -566,6 +564,26 @@ func TestPrepareClonesSharedWrapperForCheckOptionChange(t *testing.T) {
 	_ = created
 }
 
+func TestGroupToleranceOnlyOverrideSharesBaseWrapper(t *testing.T) {
+	links := map[string][]string{"sub": {"socks5://127.0.0.1:1081"}}
+	text := `group {
+  base {
+    filter: subtag(sub)
+    policy: min_moving_avg
+  }
+  tol {
+    filter: subtag(sub)
+    policy: min_moving_avg
+    check_tolerance: 3s
+  }
+}`
+	f := newTopoFixture(t, text, links)
+	base, tol := f.oldGrps[2], f.oldGrps[3]
+	if base.Dialers[0] != tol.Dialers[0] {
+		t.Fatal("tolerance-only override cloned the dialer wrapper at group creation")
+	}
+}
+
 func TestPrepareToleranceOnlyChangeReusesWrapper(t *testing.T) {
 	links := map[string][]string{"sub": {"socks5://127.0.0.1:1081"}}
 	oldText := `group {
@@ -597,7 +615,8 @@ func TestPrepareToleranceOnlyChangeReusesWrapper(t *testing.T) {
 	if plans[0].dialers[0] != oldDialer {
 		t.Fatal("tolerance-only change cloned the dialer wrapper")
 	}
-	if plans[0].option == nil || plans[0].option.CheckTolerance != 3*time.Second {
+	if plans[0].option == nil || plans[0].option.CheckOptionsKey() == "" ||
+		plans[0].option.CheckOptionsProvider.CheckOptions().CheckTolerance != 3*time.Second {
 		t.Fatal("group selector option did not receive the new tolerance")
 	}
 }

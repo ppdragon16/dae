@@ -18,7 +18,7 @@ import (
 // moving average restarts from the fresh sample instead of the poisoned one.
 func TestRecoveryEdgeResetsLatencyHistory(t *testing.T) {
 	g := &mockDialerGroup{id: 1}
-	d := NewDialer(&mockNetDialer{}, &GlobalOption{CheckInterval: time.Hour}, &Property{}, false)
+	d := NewDialer(&mockNetDialer{}, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: time.Hour})}, &Property{}, false)
 	d.RegisterDialerGroup(g)
 
 	// Warm history, then a failure: Update(false) files the group's timeout

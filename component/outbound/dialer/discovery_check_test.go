@@ -69,10 +69,10 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, msg
 func TestDialer_InitialCheckGiveUpKeepsRetrying(t *testing.T) {
 	probe := &flakyProbeDialer{}
 	probe.failing.Store(true)
-	option := &GlobalOption{
-		CheckDnsOptionRaw: CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     5 * time.Millisecond,
-	}
+	option := &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{
+		UdpCheckDns:   []string{"1.1.1.1:53"},
+		CheckInterval: 5 * time.Millisecond,
+	})}
 	d := NewDialer(probe, option, &Property{Property: D.Property{Name: "flaky"}}, true)
 	t.Cleanup(d.stopCheck)
 	d.RegisterDialerGroup(&mockDialerGroup{id: 1})
@@ -98,7 +98,7 @@ func TestDialer_InitialCheckGiveUpKeepsRetrying(t *testing.T) {
 // probe results: a failing round must mark the dialer not-alive, and a later
 // successful round must revive it and enter steady state.
 func TestDialer_DiscoveryRecovers(t *testing.T) {
-	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckInterval: 5 * time.Millisecond},
+	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: 5 * time.Millisecond})},
 		&Property{Property: D.Property{Name: "recover"}}, true)
 	t.Cleanup(d.stopCheck)
 	d.RegisterDialerGroup(&mockDialerGroup{id: 1})
@@ -143,7 +143,7 @@ func TestDialer_DiscoveryRetriesArePaced(t *testing.T) {
 		},
 	}
 
-	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckInterval: time.Hour},
+	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: time.Hour})},
 		&Property{Property: D.Property{Name: "paced"}}, true)
 	t.Cleanup(d.stopCheck)
 	d.RegisterDialerGroup(&mockDialerGroup{id: 1})
@@ -167,7 +167,7 @@ func TestDialer_DiscoveryRetriesArePaced(t *testing.T) {
 // handler relies on: runInitialCheck must return a nil opt *and* the probe
 // error instead of a bare nil, so the liveness correction carries a reason.
 func TestDialer_InitialCheckReportsProbeError(t *testing.T) {
-	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckInterval: 5 * time.Millisecond},
+	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: 5 * time.Millisecond})},
 		&Property{Property: D.Property{Name: "unreachable"}}, true)
 	t.Cleanup(d.stopCheck)
 	d.RegisterDialerGroup(&mockDialerGroup{id: 1})
@@ -194,7 +194,7 @@ func TestDialer_InitialCheckReportsProbeError(t *testing.T) {
 // works. Without it the dialer kept re-probing the dead type forever and the
 // node stayed excluded until a reload, even though another type was fine.
 func TestDialer_SteadyStateFailureReDiscovers(t *testing.T) {
-	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckInterval: 5 * time.Millisecond},
+	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: 5 * time.Millisecond})},
 		&Property{Property: D.Property{Name: "rediscover"}}, true)
 	t.Cleanup(d.stopCheck)
 	d.RegisterDialerGroup(&mockDialerGroup{id: 1})
@@ -241,7 +241,7 @@ func TestDialer_SteadyStateFailureReDiscovers(t *testing.T) {
 // contract: a single failed probe inside one cycle must NOT be treated as the
 // type being dead, so no rediscovery happens and the dialer stays alive.
 func TestDialer_TransientProbeFailureIsAbsorbed(t *testing.T) {
-	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckInterval: 5 * time.Millisecond},
+	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: 5 * time.Millisecond})},
 		&Property{Property: D.Property{Name: "blip"}}, true)
 	t.Cleanup(d.stopCheck)
 	d.RegisterDialerGroup(&mockDialerGroup{id: 1})
@@ -297,7 +297,7 @@ func (d *deadConnectDialer) Disconnect() error { return nil }
 // unsupported for every type during re-discovery, so flows of all types lost
 // the node for the whole probing window.
 func TestDialer_InitialCheckFailureKeepsSupportMatrix(t *testing.T) {
-	d := NewDialer(&deadConnectDialer{}, &GlobalOption{CheckInterval: 5 * time.Millisecond},
+	d := NewDialer(&deadConnectDialer{}, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: 5 * time.Millisecond})},
 		&Property{Property: D.Property{Name: "keep-matrix"}}, true)
 	t.Cleanup(d.stopCheck)
 	d.RegisterDialerGroup(&mockDialerGroup{id: 1})

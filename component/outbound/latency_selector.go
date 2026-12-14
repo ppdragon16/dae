@@ -15,7 +15,7 @@ import (
 
 type LatencyBasedSelector struct {
 	BaseSelector
-	tolerance time.Duration
+	checkOptionsProvider dialer.CheckOptionsProvider
 
 	dialerToAlive   map[*dialer.Dialer]bool
 	dialerToLatency map[*dialer.Dialer]time.Duration
@@ -24,15 +24,15 @@ type LatencyBasedSelector struct {
 	mu                   sync.RWMutex
 }
 
-func NewLatencyBasedSelector(dialerGroup *DialerGroup, tolerance time.Duration, aliveChangeCallback func(alive bool, networkType *common.NetworkType)) Selector {
+func NewLatencyBasedSelector(dialerGroup *DialerGroup, checkOptionsProvider dialer.CheckOptionsProvider, aliveChangeCallback func(alive bool, networkType *common.NetworkType)) Selector {
 	return &LatencyBasedSelector{
 		BaseSelector: BaseSelector{
 			dialerGroup:         dialerGroup,
 			aliveChangeCallback: aliveChangeCallback,
 		},
-		tolerance:       tolerance,
-		dialerToAlive:   make(map[*dialer.Dialer]bool),
-		dialerToLatency: make(map[*dialer.Dialer]time.Duration),
+		checkOptionsProvider: checkOptionsProvider,
+		dialerToAlive:        make(map[*dialer.Dialer]bool),
+		dialerToLatency:      make(map[*dialer.Dialer]time.Duration),
 	}
 }
 
@@ -51,6 +51,13 @@ func (s *LatencyBasedSelector) RemoveDialers(removed []*dialer.Dialer) {
 			}
 		}
 	}
+}
+
+func (s *LatencyBasedSelector) checkTolerance() time.Duration {
+	if s.checkOptionsProvider == nil {
+		return 0
+	}
+	return s.checkOptionsProvider.CheckOptions().CheckTolerance
 }
 
 func (s *LatencyBasedSelector) Select(networkType *common.NetworkType) *dialer.Dialer {
@@ -316,7 +323,7 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 				newPriority := s.dialerGroup.GetPriority(newDialer, newLatency)
 				switch {
 				case newPriority > oldPriority,
-					newPriority == oldPriority && hasLatency && newLatency < oldLatency-s.tolerance:
+					newPriority == oldPriority && hasLatency && newLatency < oldLatency-s.checkTolerance():
 					s.networkIndexToDialer[i] = newDialer
 					s.logDialerSelection(oldDialer, newDialer, networkType)
 					if log.IsLevelEnabled(log.WarnLevel) {

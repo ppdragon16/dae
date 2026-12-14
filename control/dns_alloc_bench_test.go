@@ -28,10 +28,7 @@ import (
 // cache-read copy.
 func BenchmarkDNSRequestSingleCacheHit(b *testing.B) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxy := &raceStubProxy{}
 	d := dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: "a"}}, false)
 	group := outbound.NewDialerGroup(option, "grp-a", []*dialer.Dialer{d}, []*dialer.Annotation{{}},
@@ -89,10 +86,7 @@ func BenchmarkDNSRequestSingleCacheHit(b *testing.B) {
 // just the candidate setup and the probe.
 func BenchmarkDNSRequestRaceGroupCacheHit(b *testing.B) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxy := &raceStubProxy{}
 	dA := dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: "a"}}, false)
 	dB := dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: "b"}}, false)

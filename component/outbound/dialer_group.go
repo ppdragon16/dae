@@ -58,11 +58,15 @@ func NewDialerGroup(
 		g.dialerToAnnotation[d] = dialersAnnotations[i]
 	}
 
+	var checkOptionsProvider dialer.CheckOptionsProvider
+	if option != nil {
+		checkOptionsProvider = option.CheckOptionsProvider
+	}
 	switch selectionPolicy.Policy {
 	case consts.DialerSelectionPolicy_MinAverage10Latencies,
 		consts.DialerSelectionPolicy_MinMovingAverageLatencies,
 		consts.DialerSelectionPolicy_MinLastLatency:
-		g.selector = NewLatencyBasedSelector(g, option.CheckTolerance, aliveChangeCallback)
+		g.selector = NewLatencyBasedSelector(g, checkOptionsProvider, aliveChangeCallback)
 	case consts.DialerSelectionPolicy_Fixed:
 		g.selector = NewFixedSelector(g, aliveChangeCallback)
 	case consts.DialerSelectionPolicy_Random:

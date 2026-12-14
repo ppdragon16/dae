@@ -46,7 +46,8 @@ var (
 			if err == nil && code != consts.ReloadDone && code != consts.ReloadError &&
 				code != consts.UpdateSubDone && code != consts.UpdateSubError &&
 				code != consts.UpdateDnsDone && code != consts.UpdateDnsError &&
-				code != consts.UpdateRoutingDone && code != consts.UpdateRoutingError {
+				code != consts.UpdateRoutingDone && code != consts.UpdateRoutingError &&
+				code != consts.UpdateGlobalDone && code != consts.UpdateGlobalError {
 				// In progress.
 				fmt.Printf("%v shows another operation is in progress.\n", SignalProgressFilePath)
 				return

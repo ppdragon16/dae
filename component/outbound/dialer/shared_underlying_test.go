@@ -22,7 +22,7 @@ func (u *countingUnderlying) Disconnect() error {
 }
 
 func newRefTestDialer(u netproxy.Dialer) *Dialer {
-	return NewDialer(u, &GlobalOption{CheckInterval: time.Second}, &Property{Property: D.Property{Name: "n"}}, false)
+	return NewDialer(u, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: time.Second})}, &Property{Property: D.Property{Name: "n"}}, false)
 }
 
 // Closing one of several wrappers sharing an underlying dialer must NOT

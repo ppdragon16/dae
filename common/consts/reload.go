@@ -32,3 +32,10 @@ const (
 	UpdateRoutingDone
 	UpdateRoutingError
 )
+
+const (
+	UpdateGlobalSend = 'D' + iota
+	UpdateGlobalProcessing
+	UpdateGlobalDone
+	UpdateGlobalError
+)

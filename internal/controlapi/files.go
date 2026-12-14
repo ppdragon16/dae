@@ -466,6 +466,7 @@ type OpsImpl struct {
 	SignalUpdateSubs    func(ctx context.Context) error
 	SignalUpdateDns     func(ctx context.Context) error
 	SignalUpdateRouting func(ctx context.Context) error
+	SignalUpdateGlobal  func(ctx context.Context) error
 	// RestartFunc runs the service restart, detached.
 	RestartFunc func(ctx context.Context) error
 }
@@ -511,6 +512,20 @@ func (o *OpsImpl) UpdateRouting(ctx context.Context) error {
 	return waitForDone(o.ProgressPath, ctx, updateRoutingResult)
 }
 
+// UpdateGlobal sends the update-global signal: it re-applies the hot-updatable
+// subset of the global config section.
+func (o *OpsImpl) UpdateGlobal(ctx context.Context) error {
+	o.opMu.Lock()
+	defer o.opMu.Unlock()
+	if o.SignalUpdateGlobal == nil {
+		return errors.New("update-global is not wired")
+	}
+	if err := o.SignalUpdateGlobal(ctx); err != nil {
+		return err
+	}
+	return waitForDone(o.ProgressPath, ctx, updateGlobalResult)
+}
+
 // UpdateSubs waits until the subscription update finishes.
 func (o *OpsImpl) UpdateSubs(ctx context.Context) error {
 	o.opMu.Lock()
@@ -542,6 +557,7 @@ var (
 	updateSubResult     = opResult{consts.UpdateSubDone, consts.UpdateSubError}
 	updateDnsResult     = opResult{consts.UpdateDnsDone, consts.UpdateDnsError}
 	updateRoutingResult = opResult{consts.UpdateRoutingDone, consts.UpdateRoutingError}
+	updateGlobalResult  = opResult{consts.UpdateGlobalDone, consts.UpdateGlobalError}
 )
 
 // progressCodeNames maps every terminal code to the operation that writes it.
@@ -554,6 +570,8 @@ var progressCodeNames = map[byte]string{
 	consts.UpdateDnsError:     "update-dns",
 	consts.UpdateRoutingDone:  "update-routing",
 	consts.UpdateRoutingError: "update-routing",
+	consts.UpdateGlobalDone:   "update-global",
+	consts.UpdateGlobalError:  "update-global",
 }
 
 // waitForDone polls the progress file until the signalled operation reports

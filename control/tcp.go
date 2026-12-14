@@ -198,8 +198,9 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	sniffedDomain := ""
 	watchOnly := false
 	lConnRelay := lConn
-	if c.sniffingTimeout > 0 {
-		sniffingTimeout := c.sniffingTimeout
+	globalCfg := c.runtimeConfig()
+	if globalCfg.sniffingTimeout > 0 {
+		sniffingTimeout := globalCfg.sniffingTimeout
 		if dstTcpAddr.Port == 80 || dstTcpAddr.Port == 443 {
 			sniffingTimeout = 2 * sniffingTimeout
 		}
@@ -211,7 +212,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		// the sniffed domain overrides the dial target. Everything else starts
 		// relaying immediately: the sniff rides the relay's read path and only
 		// feeds the log.
-		if needsBlockingSniff(consts.OutboundIndex(routingResult.Outbound), c.rerouteMode, c.dialTargetOverride) {
+		if needsBlockingSniff(consts.OutboundIndex(routingResult.Outbound), globalCfg.rerouteMode, globalCfg.dialTargetOverride) {
 			// ConnSniffer should be used later, so we cannot close it now.
 			sniffer := sniffing.NewConnSniffer(lConn, sniffingTimeout)
 			defer sniffer.Close()
@@ -386,11 +387,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 
 	// 记录基础回调（trafficLogger 可能没有），最后统一叠加 registry 计数。
 	var onTraffic func(dir string, n int64)
-	if c.trafficLogger != nil {
+	if tl := c.trafficLogger.Load(); tl != nil {
 		srcStr := src.Addr().String()
 		dstStr := dialOption.DialTarget
 		onTraffic = func(dir string, n int64) {
-			c.trafficLogger.Log(srcStr, dstStr, dir, n)
+			tl.Log(srcStr, dstStr, dir, n)
 		}
 	}
 	if connEntry != nil {

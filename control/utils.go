@@ -75,10 +75,11 @@ func (c *ControlPlane) RouteDialOption(
 	outboundIndex := consts.OutboundIndex(routingResult.Outbound)
 	// mark := p.routingResult.Mark
 
+	globalCfg := c.runtimeConfig()
 	verified, shouldReroute := c.VerifySniff(outboundIndex, dst, domain, src, routingResult)
 	switch {
-	case c.rerouteMode == consts.RerouteMode_WhileNeed && shouldReroute != nil && shouldReroute(),
-		c.rerouteMode == consts.RerouteMode_Force:
+	case globalCfg.rerouteMode == consts.RerouteMode_WhileNeed && shouldReroute != nil && shouldReroute(),
+		globalCfg.rerouteMode == consts.RerouteMode_Force:
 		outboundIndex = consts.OutboundControlPlaneRouting
 	}
 
@@ -122,7 +123,7 @@ func (c *ControlPlane) RouteDialOption(
 		return
 	}
 	outbound := groups[outboundIndex]
-	shouldOverride := verified && c.dialTargetOverride
+	shouldOverride := verified && globalCfg.dialTargetOverride
 	// Notes: no need to override target for direct.
 	shouldOverride = shouldOverride && outboundIndex != consts.OutboundDirect
 	// Don't override for udp, this fixes a problem that quic connection to google servers.
@@ -132,10 +133,10 @@ func (c *ControlPlane) RouteDialOption(
 	dialer, fallback, err := outbound.SelectFallbackIpVersion(networkType, dialIp)
 	fallbackDialer := false
 	if err != nil {
-		fallbackGroup := groups[c.noConnectivityOutbound]
+		fallbackGroup := groups[globalCfg.noConnectivityOutbound]
 		dialer, err = fallbackGroup.Select(networkType)
 		if err != nil {
-			panic(fmt.Sprintf("fail to get fallback dialer %v(%v): %v", fallbackGroup, c.noConnectivityOutbound, err))
+			panic(fmt.Sprintf("fail to get fallback dialer %v(%v): %v", fallbackGroup, globalCfg.noConnectivityOutbound, err))
 		}
 		fallbackDialer = true
 	}

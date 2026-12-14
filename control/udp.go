@@ -38,7 +38,7 @@ type sniffingResult struct {
 func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *sniffingResult, err error) {
 	// Check if the destination port is in the configured udp_sniff_ports list.
 	port := key.Dst.Port()
-	shouldSniff := slices.Contains(c.udpSniffPorts, port)
+	shouldSniff := slices.Contains(c.runtimeConfig().udpSniffPorts, port)
 	if !shouldSniff {
 		return &sniffingResult{ignored: true}, nil
 	}

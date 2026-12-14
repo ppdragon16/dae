@@ -2,7 +2,6 @@ package control
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -17,15 +16,15 @@ import (
 // highest usable index is one below that.
 const maxOutboundID = consts.OutboundUserDefinedMax - 1
 
-// checkOptionKey identifies the parts of a GlobalOption that alter a dialer's
-// connectivity checks (the DNS probe and interval). check_tolerance belongs to
-// the group's selector, which is rebuilt whenever its config hash changes, so
-// it must not force a wrapper clone.
+// checkOptionKey identifies the check-options provider semantics of a
+// GlobalOption. Two wrappers may be reused for each other only when their
+// provider key matches; the effective values themselves are live and must not
+// participate in wrapper identity.
 func checkOptionKey(o *dialer.GlobalOption) string {
 	if o == nil {
 		return ""
 	}
-	return strings.Join(o.CheckDnsOptionRaw.Raw, "\x00") + "|" + o.CheckInterval.String()
+	return o.CheckOptionsKey()
 }
 
 // outboundLayout is the result of planning a new group list against the live
@@ -276,7 +275,6 @@ type outboundGroupMembers struct {
 func buildOutboundGroupMembers(
 	group config.Group,
 	dialerSet *outbound.DialerSet,
-	global config.GlobalTrimmed,
 	option *dialer.GlobalOption,
 	directDialer *dialer.Dialer,
 	track func(*dialer.Dialer),
@@ -312,20 +310,23 @@ func buildOutboundGroupMembers(
 	}
 
 	finalOption := option
-	groupOption, optErr := ParseGroupOverrideOption(group, global)
-	if optErr == nil && groupOption != nil {
-		clones := make([]*dialer.Dialer, 0, len(dialers))
-		for _, d := range dialers {
-			cl := d.Clone()
-			cl.GlobalOption = groupOption
-			if track != nil {
-				track(cl)
+	if groupProvider, changed := newGroupCheckOptionsProvider(group, option.CheckOptionsProvider); changed {
+		groupOption := *option
+		groupOption.CheckOptionsProvider = groupProvider
+		finalOption = &groupOption
+		if groupOverridesDialerCheck(group) {
+			clones := make([]*dialer.Dialer, 0, len(dialers))
+			for _, d := range dialers {
+				cl := d.Clone()
+				cl.GlobalOption = &groupOption
+				if track != nil {
+					track(cl)
+				}
+				clones = append(clones, cl)
 			}
-			clones = append(clones, cl)
+			log.Infof(`Group "%v"'s check option has been override.`, group.Name)
+			dialers = clones
 		}
-		log.Infof(`Group "%v"'s check option has been override.`, group.Name)
-		dialers = clones
-		finalOption = groupOption
 	}
 	ownerLineByProperty := make(map[dialer.Property]int, len(dialers))
 	for i, d := range dialers {
@@ -420,7 +421,7 @@ func (c *ControlPlane) prepareOutboundGroups(
 			hash:  hash,
 			reuse: reuse,
 		}
-		members, err := buildOutboundGroupMembers(group, dialerSet, *c.config.Global, option, directDialer, track)
+		members, err := buildOutboundGroupMembers(group, dialerSet, option, directDialer, track)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -553,7 +554,7 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 			g = old
 		} else {
 			g = outbound.NewDialerGroup(plan.option, plan.name, plan.dialers, plan.annotations, plan.policy,
-				c.core.outboundAliveChangeCallback(uint8(plan.id), plan.name, c.noConnectivityTrySniff, c.noConnectivityOutbound))
+				c.core.outboundAliveChangeCallback(uint8(plan.id), plan.name, c.runtimeStore))
 			if !plan.redirect {
 				g.SetAnnotationLines(ownerLineMap(g.Dialers, plan.ownerLineByProperty))
 			}

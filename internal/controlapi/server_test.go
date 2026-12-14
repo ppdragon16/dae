@@ -196,6 +196,7 @@ func (o *stubOps) UpdateSubs(ctx context.Context) error {
 }
 func (o *stubOps) UpdateDns(ctx context.Context) error     { return o.record("dns") }
 func (o *stubOps) UpdateRouting(ctx context.Context) error { return o.record("routing") }
+func (o *stubOps) UpdateGlobal(ctx context.Context) error  { return o.record("global") }
 func (o *stubOps) Restart(ctx context.Context) error       { o.restarted = true; return nil }
 
 func (o *stubOps) record(target string) error {
@@ -404,10 +405,10 @@ func TestLifecycle(t *testing.T) {
 	}
 }
 
-// TestConfigUpdateTargets covers the `dae update sub|dns|routing` endpoints.
+// TestConfigUpdateTargets covers the `dae update sub|dns|routing|global` endpoints.
 func TestConfigUpdateTargets(t *testing.T) {
 	s, _, ops := newTestServer(t, "k")
-	for _, target := range []string{"sub", "dns", "routing"} {
+	for _, target := range []string{"sub", "dns", "routing", "global"} {
 		rec := do(t, s, "POST", "/api/config/update/"+target, "k", "")
 		if rec.Code != 200 {
 			t.Fatalf("%s: %d %s", target, rec.Code, rec.Body.String())
@@ -418,7 +419,7 @@ func TestConfigUpdateTargets(t *testing.T) {
 			t.Fatalf("%s body: %v", target, res)
 		}
 	}
-	if !ops.updated["sub"] || !ops.updated["dns"] || !ops.updated["routing"] {
+	if !ops.updated["sub"] || !ops.updated["dns"] || !ops.updated["routing"] || !ops.updated["global"] {
 		t.Fatalf("ops not called: %v", ops.updated)
 	}
 	// An unknown target is a 404 with a code, not a silent no-op.

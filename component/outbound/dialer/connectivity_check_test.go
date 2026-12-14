@@ -49,10 +49,10 @@ func (m *mockNetDialer) ListenPacket(ctx context.Context, address string) (net.P
 
 func newTestDialer(t *testing.T) *Dialer {
 	t.Helper()
-	option := &GlobalOption{
-		CheckDnsOptionRaw: CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     15 * time.Second,
-	}
+	option := &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{
+		UdpCheckDns:   []string{"1.1.1.1:53"},
+		CheckInterval: 15 * time.Second,
+	})}
 	d := NewDialer(&mockNetDialer{}, option, &Property{Property: D.Property{Name: "mock"}}, true)
 	// Mark all 4 network types supported so Update() takes the regular path.
 	supportedField := reflect.ValueOf(d).Elem().FieldByName("supported")

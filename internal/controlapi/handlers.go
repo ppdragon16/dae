@@ -169,7 +169,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		body.StartedAt = s.cfg.StartedAt.Unix()
 		body.UptimeS = int64(time.Since(s.cfg.StartedAt).Seconds())
 	}
-	body.LogLevel = s.cfg.LogLevel
+	body.LogLevel = s.currentLogLevel()
 	body.LogEventsBlocked, _ = s.logEventsBlocked()
 	writeJSON(w, http.StatusOK, body)
 }
@@ -348,6 +348,7 @@ var updateTargets = map[string]func(Ops) func(context.Context) error{
 	"sub":     func(o Ops) func(context.Context) error { return o.UpdateSubs },
 	"dns":     func(o Ops) func(context.Context) error { return o.UpdateDns },
 	"routing": func(o Ops) func(context.Context) error { return o.UpdateRouting },
+	"global":  func(o Ops) func(context.Context) error { return o.UpdateGlobal },
 }
 
 func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
@@ -355,7 +356,7 @@ func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
 	pick, ok := updateTargets[target]
 	if !ok {
 		writeErr(w, http.StatusNotFound, "unknown_target",
-			fmt.Sprintf("unknown update target %q; want sub, dns or routing", target))
+			fmt.Sprintf("unknown update target %q; want sub, dns, routing or global", target))
 		return
 	}
 	if err := pick(s.ops)(r.Context()); err != nil {
@@ -746,17 +747,18 @@ func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
 // pointless: the page parses the info-level connection records, and at warn or
 // above the daemon no longer writes them.
 func (s *Server) logEventsBlocked() (bool, string) {
-	if s.cfg.LogLevel == "" {
+	level := s.currentLogLevel()
+	if level == "" {
 		return false, ""
 	}
-	lvl, err := logrus.ParseLevel(s.cfg.LogLevel)
+	lvl, err := logrus.ParseLevel(level)
 	if err != nil {
 		return false, ""
 	}
 	// logrus counts severity down: Panic=0 ... Trace=6, so "above info" is a
 	// smaller number.
 	if lvl < logrus.InfoLevel {
-		return true, fmt.Sprintf("global.log_level is %q: /api/log/events needs info, debug or trace -- the connection records it shows are written at info", s.cfg.LogLevel)
+		return true, fmt.Sprintf("global.log_level is %q: /api/log/events needs info, debug or trace -- the connection records it shows are written at info", level)
 	}
 	return false, ""
 }

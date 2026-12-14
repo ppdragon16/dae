@@ -239,7 +239,7 @@ func TestCheckDnsOptionRawErrorNamesConfigKey(t *testing.T) {
 // instead of leaving the node to look unreachable.
 func TestCreateCheckOptionsReportsParseFailure(t *testing.T) {
 	d := NewDialer(&mockNetDialer{},
-		&GlobalOption{CheckDnsOptionRaw: CheckDnsOptionRaw{Raw: []string{"not-a-host-port"}}},
+		&GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{UdpCheckDns: []string{"not-a-host-port"}})},
 		&Property{Property: D.Property{Name: "mock"}}, false)
 
 	var buf bytes.Buffer

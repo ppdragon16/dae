@@ -9,7 +9,7 @@ import (
 )
 
 func newDeferredAbortDialer(interval time.Duration) *Dialer {
-	d := NewDialer(&mockNetDialer{}, &GlobalOption{CheckInterval: interval}, &Property{}, false)
+	d := NewDialer(&mockNetDialer{}, &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: interval})}, &Property{}, false)
 	d.alive.Store(true)
 	return d
 }

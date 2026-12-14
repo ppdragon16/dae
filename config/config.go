@@ -301,8 +301,30 @@ func New(sections []*config_parser.Section) (conf *Config, err error) {
 	return conf, nil
 }
 
+// ParseGlobal parses a single global section with the same defaults and
+// global-only patches as a full config load. Used by hot global updates that
+// must not parse the (large) routing and DNS sections.
+func ParseGlobal(section *config_parser.Section) (*Global, error) {
+	if section == nil {
+		return nil, fmt.Errorf("global section not found")
+	}
+	var g Global
+	if err := SectionParser(reflect.ValueOf(&g), section); err != nil {
+		return nil, err
+	}
+	cfg := &Config{Global: g}
+	if err := patchCheckInterval(cfg); err != nil {
+		return nil, err
+	}
+	if err := patchUnexpectedExitBehavior(cfg); err != nil {
+		return nil, err
+	}
+	return &cfg.Global, nil
+}
+
 // GlobalTrimmed is a subset of Global containing only the fields needed
-// for subscription updates (dialer options, connectivity checks).
+// for subscription updates (static dialer options). Live check settings are
+// read from the control plane's runtime provider instead.
 // It avoids retaining the full ~40-field Global struct in memory.
 type GlobalTrimmed struct {
 	AllowInsecure       bool
@@ -315,9 +337,6 @@ type GlobalTrimmed struct {
 	BandwidthMaxRx      string
 	BandwidthRTT        time.Duration
 	UDPHopInterval      time.Duration
-	UdpCheckDns         []string
-	CheckInterval       time.Duration
-	CheckTolerance      time.Duration
 }
 
 // Trim extracts a GlobalTrimmed from the full Global.
@@ -333,9 +352,6 @@ func (g *Global) Trim() *GlobalTrimmed {
 		BandwidthMaxRx:      g.BandwidthMaxRx,
 		BandwidthRTT:        g.BandwidthRTT,
 		UDPHopInterval:      g.UDPHopInterval,
-		UdpCheckDns:         g.UdpCheckDns,
-		CheckInterval:       g.CheckInterval,
-		CheckTolerance:      g.CheckTolerance,
 	}
 }
 

@@ -24,7 +24,7 @@ func newNamedDialer(option *dialer.GlobalOption, name string) *dialer.Dialer {
 // TestReplaceDialersPurgesSelectorState guards against update-sub retaining
 // removed dialer instances through the selector's per-dialer maps.
 func TestReplaceDialersPurgesSelectorState(t *testing.T) {
-	option := &dialer.GlobalOption{CheckInterval: time.Hour}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{CheckInterval: time.Hour})}
 	keep := newNamedDialer(option, "keep")
 	removed := newNamedDialer(option, "removed")
 
@@ -74,7 +74,7 @@ func TestReplaceDialersPurgesSelectorState(t *testing.T) {
 
 // TestRandomSelectorRemoveDialers covers the random selector's slices.
 func TestRandomSelectorRemoveDialers(t *testing.T) {
-	option := &dialer.GlobalOption{CheckInterval: time.Hour}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{CheckInterval: time.Hour})}
 	keep := newNamedDialer(option, "keep")
 	removed := newNamedDialer(option, "removed")
 

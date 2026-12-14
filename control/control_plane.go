@@ -92,11 +92,9 @@ type ControlPlane struct {
 	// reused, direct/block always occupy 0 and 1. order lists the live
 	// outbounds in config declaration order (direct, block, then configured
 	// groups) for display/API iteration, since ids no longer follow config order.
-	outbounds              atomic.Pointer[outboundTable]
-	groupDefHashes         map[string]uint64
-	noConnectivityOutbound consts.OutboundIndex
-	noConnectivityTrySniff bool
-	inConnections          sync.Map
+	outbounds      atomic.Pointer[outboundTable]
+	groupDefHashes map[string]uint64
+	inConnections  sync.Map
 	// retiredDialers are wrappers no group references any more but whose
 	// existing connections are still draining (see Dialer.Retire). They close
 	// themselves when idle; plane shutdown closes whatever is left.
@@ -120,14 +118,14 @@ type ControlPlane struct {
 	wanInterface []string
 	lanInterface []string
 
-	dialTargetOverride bool
-	rerouteMode        consts.RerouteMode
-	sniffingTimeout    time.Duration
-	sniffVerifyMode    consts.SniffVerifyMode
-	udpSniffPorts      []uint16
-	tproxyPortProtect  bool
-
-	trafficLogger *TrafficLogger
+	runtimeStore *runtimeConfigStore
+	// trafficLogger is swapped atomically so enable_traffic_log can change
+	// without restarting the plane.
+	trafficLogger atomic.Pointer[TrafficLogger]
+	// globalConfig is the last applied full global section, used to reject
+	// changes to fields that are not hot-updatable (and keep reload rollback
+	// consistent).
+	globalConfig config.Global
 
 	outboundRedirects     map[consts.OutboundIndex]consts.OutboundIndex
 	muOutboundRedirects   sync.RWMutex
@@ -149,11 +147,11 @@ type ControlPlane struct {
 	// priority annotation, which is keyed by line index. Stored as a snapshot on
 	// the plane (not on DialerGroup): reload replaces the map wholesale, so nothing
 	// outlives the group it describes.
-	filterLines                    atomic.Pointer[map[string][]string]
-	subscriptionDir                string
-	subscriptionAutoUpdateInterval time.Duration
-	lastSubHash                    uint64
-	subHash                        maphash.Hash
+	filterLines                 atomic.Pointer[map[string][]string]
+	subscriptionDir             string
+	subscriptionIntervalChanged chan struct{}
+	lastSubHash                 uint64
+	subHash                     maphash.Hash
 
 	// dynEntries/dynFP cache the inputs of the last successful dynamic-sections
 	// parse: the files the merge read and a fingerprint of their contents. When
@@ -175,6 +173,52 @@ type ControlPlane struct {
 	// Routing update support.
 	UpdatingRouting atomic.Bool
 	muUpdateRouting sync.Mutex
+
+	// Global update support.
+	UpdatingGlobal atomic.Bool
+	muUpdateGlobal sync.Mutex
+}
+
+// globalRuntime is the hot-updatable portion of global read on the data path.
+// It is published as one immutable snapshot so a connection sees a consistent
+// set of values across a global update.
+type globalRuntime struct {
+	dialTargetOverride bool
+	rerouteMode        consts.RerouteMode
+	sniffingTimeout    time.Duration
+	sniffVerifyMode    consts.SniffVerifyMode
+	udpSniffPorts      []uint16
+	// noConnectivityOutbound/noConnectivityTrySniff are consumed by the
+	// alive-change callbacks of existing groups; callbacks keep a pointer to the
+	// shared store so a hot update reaches groups created long ago.
+	noConnectivityOutbound         consts.OutboundIndex
+	noConnectivityTrySniff         bool
+	subscriptionAutoUpdateInterval time.Duration
+	// Check defaults read by dialer check loops and group selectors.
+	checkOptions dialer.CheckOptions
+}
+
+type runtimeConfigStore struct {
+	v atomic.Pointer[globalRuntime]
+}
+
+func (s *runtimeConfigStore) load() *globalRuntime {
+	if s != nil {
+		if g := s.v.Load(); g != nil {
+			return g
+		}
+	}
+	return &globalRuntime{}
+}
+
+func (s *runtimeConfigStore) store(g *globalRuntime) {
+	if s != nil {
+		s.v.Store(g)
+	}
+}
+
+func (c *ControlPlane) runtimeConfig() *globalRuntime {
+	return c.runtimeStore.load()
 }
 
 // TODO: 统一 Outbound 中的DNS解析器
@@ -189,6 +233,7 @@ func NewControlPlane(
 	dnsConfig *config.Dns,
 	externGeoDataDirs []string,
 ) (*ControlPlane, error) {
+	globalSnapshot := *global
 	// TODO: Some users reported that enabling GSO on the client wgrpcould affect the performance of watching YouTube, so we disabled it by default.
 	if _, ok := os.LookupEnv("QUIC_GO_DISABLE_GSO"); !ok {
 		os.Setenv("QUIC_GO_DISABLE_GSO", "1")
@@ -342,21 +387,18 @@ func NewControlPlane(
 	if global.AllowInsecure {
 		log.Warnln("AllowInsecure is enabled, but it is not recommended. Please make sure you have to turn it on.")
 	}
-	option := dialer.NewGlobalOption(global.Trim())
-
 	consts.VerifyRerouteMode(string(global.RerouteMode))
 	consts.VerifySniffVerifyMode(string(global.SniffVerifyMode))
 
 	/// Init DialerGroups.
-	var noConnectivityOutbound consts.OutboundIndex
-	switch global.NoConnectivityBehavior {
-	case "direct":
-		noConnectivityOutbound = consts.OutboundDirect
-	case "block":
-		noConnectivityOutbound = consts.OutboundBlock
-	default:
-		return nil, common.Errf("invalid no_connectivity_behavior: %v", global.NoConnectivityBehavior)
+	runtimeSnapshot, err := newGlobalRuntime(global)
+	if err != nil {
+		return nil, err
 	}
+	runtimeStore := &runtimeConfigStore{}
+	runtimeStore.store(runtimeSnapshot)
+	option := dialer.NewGlobalOption(global.Trim())
+	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: runtimeStore}
 
 	_direct, directProperty := D.NewDirectDialer(&option.ExtraOption)
 	direct := dialer.NewDialer(_direct, option, &dialer.Property{Property: *directProperty}, false)
@@ -388,7 +430,7 @@ func NewControlPlane(
 	dialerSet := outbound.NewDialerSetFromLinks(option, tagToNodeList)
 	groupNameRedirects := make(map[string]string)
 	for _, group := range groups {
-		members, err := buildOutboundGroupMembers(group, dialerSet, *global.Trim(), option, direct, nil)
+		members, err := buildOutboundGroupMembers(group, dialerSet, option, direct, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -399,7 +441,7 @@ func NewControlPlane(
 			members.dialers,
 			members.annotations,
 			members.policy,
-			core.outboundAliveChangeCallback(id, group.Name, global.NoConnectivityTrySniff, noConnectivityOutbound),
+			core.outboundAliveChangeCallback(id, group.Name, runtimeStore),
 		)
 		if members.redirect {
 			groupNameRedirects[group.Name] = group.Redirect
@@ -492,32 +534,27 @@ func NewControlPlane(
 	// New control plane.
 	ctx, cancel := context.WithCancel(context.Background())
 	plane := &ControlPlane{
-		core:                   core,
-		deferFuncs:             deferFuncs,
-		listenIp:               "::",
-		noConnectivityOutbound: noConnectivityOutbound,
-		noConnectivityTrySniff: global.NoConnectivityTrySniff,
-		dnsController:          nil,
-		routingMatcher:         routingMatcher,
-		ctx:                    ctx,
-		cancel:                 cancel,
-		lanInterface:           global.LanInterface,
-		wanInterface:           global.WanInterface,
-		dialTargetOverride:     global.DialTargetOverride,
-		rerouteMode:            global.RerouteMode,
-		sniffVerifyMode:        global.SniffVerifyMode,
-		sniffingTimeout:        global.SniffingTimeout,
-		udpSniffPorts:          convertUdpSniffPorts(global.UdpSniffPorts),
-		tproxyPortProtect:      global.TproxyPortProtect,
-		trafficLogger:          trafficLogger,
+		core:                        core,
+		deferFuncs:                  deferFuncs,
+		listenIp:                    "::",
+		runtimeStore:                runtimeStore,
+		subscriptionIntervalChanged: make(chan struct{}, 1),
+		dnsController:               nil,
+		routingMatcher:              routingMatcher,
+		ctx:                         ctx,
+		cancel:                      cancel,
+		lanInterface:                global.LanInterface,
+		wanInterface:                global.WanInterface,
+		globalConfig:                globalSnapshot,
 
 		dnsRouteCache:         common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil),
 		dnsRoutingResultCache: common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil),
 		udpTaskPool:           NewUdpTaskPool[AddrPortPair, emitParam](AddrPortPairHash),
 
 		bpfMapJanitor: newBpfMapJanitor(func() *bpfObjects { return core.bpf.bpfObjects }),
-
-		subscriptionAutoUpdateInterval: global.SubscriptionAutoUpdateInterval,
+	}
+	if trafficLogger != nil {
+		plane.trafficLogger.Store(trafficLogger)
 	}
 	order := make([]consts.OutboundIndex, 0, len(outbounds))
 	for i := range outbounds {
@@ -593,7 +630,7 @@ func NewControlPlane(
 		CacheStaleWindow:  dnsConfig.CacheStaleWindow,
 		MinSaveTtl:        dnsConfig.MinSaveTtl,
 		EcsDefault:        dnsConfig.Ecs,
-		SniffVerifyMode:   plane.sniffVerifyMode,
+		SniffVerifyMode:   runtimeSnapshot.sniffVerifyMode,
 	}); err != nil {
 		return nil, err
 	}
@@ -693,11 +730,10 @@ func NewControlPlane(
 		return nil, common.Errf("bindDaens: %w", err)
 	}
 
-	// Automatic subscription updates: an interval of 0 (the default) keeps the
-	// manual `dae update sub` flow as the only trigger.
-	if plane.subscriptionAutoUpdateInterval > 0 {
-		go plane.autoUpdateSubscriptions(plane.ctx)
-	}
+	// Automatic subscription updates: the loop stays alive with a disabled timer
+	// when the interval is 0, so a later update-global can enable it without a
+	// restart.
+	go plane.autoUpdateSubscriptions(plane.ctx)
 
 	return plane, nil
 }
@@ -749,6 +785,35 @@ func ParseFixedDomainTtl(ks []config.KeyableString) (map[string]int, error) {
 	return m, nil
 }
 
+// newGlobalRuntime validates the fields needed by the data path and builds the
+// immutable runtime snapshot used by both startup and hot updates.
+func newGlobalRuntime(global *config.Global) (*globalRuntime, error) {
+	var noConnectivityOutbound consts.OutboundIndex
+	switch global.NoConnectivityBehavior {
+	case "direct":
+		noConnectivityOutbound = consts.OutboundDirect
+	case "block":
+		noConnectivityOutbound = consts.OutboundBlock
+	default:
+		return nil, common.Errf("invalid no_connectivity_behavior: %v", global.NoConnectivityBehavior)
+	}
+	return &globalRuntime{
+		dialTargetOverride:             global.DialTargetOverride,
+		rerouteMode:                    global.RerouteMode,
+		sniffingTimeout:                global.SniffingTimeout,
+		sniffVerifyMode:                global.SniffVerifyMode,
+		udpSniffPorts:                  convertUdpSniffPorts(global.UdpSniffPorts),
+		noConnectivityOutbound:         noConnectivityOutbound,
+		noConnectivityTrySniff:         global.NoConnectivityTrySniff,
+		subscriptionAutoUpdateInterval: global.SubscriptionAutoUpdateInterval,
+		checkOptions: dialer.CheckOptions{
+			UdpCheckDns:    copyStrings(global.UdpCheckDns),
+			CheckInterval:  global.CheckInterval,
+			CheckTolerance: global.CheckTolerance,
+		},
+	}, nil
+}
+
 func convertUdpSniffPorts(ports []string) []uint16 {
 	result := make([]uint16, 0, len(ports))
 	for _, p := range ports {
@@ -763,36 +828,6 @@ func convertUdpSniffPorts(ports []string) []uint16 {
 		result = append(result, uint16(n))
 	}
 	return result
-}
-
-func ParseGroupOverrideOption(group config.Group, global config.GlobalTrimmed) (*dialer.GlobalOption, error) {
-	result := global
-	changed := false
-	// if group.TcpCheckUrl != nil {
-	// 	result.TcpCheckUrl = group.TcpCheckUrl
-	// 	changed = true
-	// }
-	// if group.TcpCheckHttpMethod != "" {
-	// 	result.TcpCheckHttpMethod = group.TcpCheckHttpMethod
-	// 	changed = true
-	// }
-	if group.UdpCheckDns != nil {
-		result.UdpCheckDns = group.UdpCheckDns
-		changed = true
-	}
-	if group.CheckInterval != 0 {
-		result.CheckInterval = group.CheckInterval
-		changed = true
-	}
-	if group.CheckTolerance != 0 {
-		result.CheckTolerance = group.CheckTolerance
-		changed = true
-	}
-	if changed {
-		option := dialer.NewGlobalOption(&result)
-		return option, nil
-	}
-	return nil, nil
 }
 
 // EjectBpf will resect bpf from destroying life-cycle of control plane.
@@ -863,7 +898,7 @@ func (c *ControlPlane) VerifySniff(outbound consts.OutboundIndex, dst netip.Addr
 		}
 	}
 
-	switch c.sniffVerifyMode {
+	switch c.runtimeConfig().sniffVerifyMode {
 	case consts.SniffVerifyMode_None:
 		verified = true
 	case consts.SniffVerifyMode_Strict:
@@ -1626,14 +1661,46 @@ func hashParam(h *maphash.Hash, p *config_parser.Param) {
 // inside UpdateSubscriptions, so an unchanged subscription costs one fetch and
 // one parse — no dialer swap, no connectivity-check churn.
 func (c *ControlPlane) autoUpdateSubscriptions(ctx context.Context) {
-	var t *time.Timer
-	var ok bool
-	for {
-		if t, ok = common.SleepOrDone(ctx.Done(), c.subscriptionAutoUpdateInterval, t); !ok {
-			return
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	reset := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
-		if err := c.UpdateSubscriptions(); err != nil {
-			log.WithError(err).Errorln("[update-sub] automatic subscription update failed")
+		interval := c.runtimeConfig().subscriptionAutoUpdateInterval
+		if interval > 0 {
+			if timer == nil {
+				timer = time.NewTimer(interval)
+			} else {
+				timer.Reset(interval)
+			}
+			timerC = timer.C
+		} else {
+			timerC = nil
+		}
+	}
+	reset()
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.subscriptionIntervalChanged:
+			reset()
+		case <-timerC:
+			if err := c.UpdateSubscriptions(); err != nil {
+				log.WithError(err).Errorln("[update-sub] automatic subscription update failed")
+			}
+			reset()
 		}
 	}
 }
@@ -1713,6 +1780,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 		}
 	}
 	option := dialer.NewGlobalOption(c.config.Global)
+	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
 	newDialerSet := outbound.NewDialerSetFromLinks(option, newTagToNodeList)
 
 	// Phase 3: build and commit groups/dialers.
@@ -2116,7 +2184,7 @@ func (c *ControlPlane) applyDnsCandidate(cand *dnsUpdateCandidate) error {
 		CacheStaleWindow:  dnsCfg.CacheStaleWindow,
 		MinSaveTtl:        dnsCfg.MinSaveTtl,
 		EcsDefault:        dnsCfg.Ecs,
-		SniffVerifyMode:   c.sniffVerifyMode,
+		SniffVerifyMode:   c.runtimeConfig().sniffVerifyMode,
 	})
 	if err != nil {
 		return fmt.Errorf("building new DnsController: %w", err)
@@ -2178,6 +2246,156 @@ func (c *ControlPlane) reparseRoutingSection() (*config.Routing, error) {
 		}
 	}
 	return nil, fmt.Errorf("routing section not found in config")
+}
+
+// globalHotField reports whether a global field can be changed by UpdateGlobal.
+// Anything else requires a full reload so a hot update cannot silently install
+// only part of the operator's global configuration.
+func globalHotField(name string) bool {
+	switch name {
+	case "LogLevel", "EnableTrafficLog", "UnexpectedExitBehavior",
+		"DialTargetOverride", "RerouteMode", "SniffingTimeout",
+		"SniffVerifyMode", "UdpSniffPorts", "PprofPort",
+		"NoConnectivityBehavior", "NoConnectivityTrySniff",
+		"SubscriptionAutoUpdateInterval",
+		"CheckInterval", "CheckTolerance", "UdpCheckDns":
+		return true
+	}
+	return false
+}
+
+func unsupportedGlobalChanges(old, new *config.Global) []string {
+	ov := reflect.ValueOf(*old)
+	nv := reflect.ValueOf(*new)
+	t := ov.Type()
+	var changed []string
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if globalHotField(f.Name) {
+			continue
+		}
+		if !reflect.DeepEqual(ov.Field(i).Interface(), nv.Field(i).Interface()) {
+			name := strings.Split(f.Tag.Get("mapstructure"), ",")[0]
+			if name == "" {
+				name = f.Name
+			}
+			changed = append(changed, name)
+		}
+	}
+	return changed
+}
+
+func (c *ControlPlane) reparseGlobalSection() (*config.Global, error) {
+	merger := config.NewMerger(c.cfgFile)
+	sections, _, err := merger.Merge()
+	if err != nil {
+		return nil, fmt.Errorf("failed to merge config: %w", err)
+	}
+	for _, sec := range sections {
+		if sec.Name == "global" {
+			g, err := config.ParseGlobal(sec)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse global section: %w", err)
+			}
+			return g, nil
+		}
+	}
+	return nil, fmt.Errorf("global section not found in config")
+}
+
+// UpdateGlobal re-reads the global section and applies the hot-updatable
+// subset. It returns the parsed global for the cmd layer to apply runtime-only
+// settings (logger level, pprof port, control API log level). Changes to any
+// other global field are rejected.
+func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
+	c.muUpdateGlobal.Lock()
+	defer c.muUpdateGlobal.Unlock()
+
+	log.Warnln("[update-global] Starting global update...")
+	newGlobal, err := c.reparseGlobalSection()
+	if err != nil {
+		return nil, fmt.Errorf("re-reading global config failed: %w", err)
+	}
+	if changed := unsupportedGlobalChanges(&c.globalConfig, newGlobal); len(changed) > 0 {
+		return nil, fmt.Errorf("global field(s) require a full reload: %s", strings.Join(changed, ", "))
+	}
+	if _, err := log.ParseLevel(newGlobal.LogLevel); err != nil {
+		return nil, fmt.Errorf("invalid log_level: %w", err)
+	}
+	switch newGlobal.RerouteMode {
+	case consts.RerouteMode_None, consts.RerouteMode_WhileNeed, consts.RerouteMode_Force:
+	default:
+		return nil, fmt.Errorf("unsupported reroute_mode: %v", newGlobal.RerouteMode)
+	}
+	switch newGlobal.SniffVerifyMode {
+	case consts.SniffVerifyMode_None, consts.SniffVerifyMode_Loose, consts.SniffVerifyMode_Strict:
+	default:
+		return nil, fmt.Errorf("unsupported sniff_verify_mode: %v", newGlobal.SniffVerifyMode)
+	}
+	crashBehavior, err := consts.ParseCrashBehavior(newGlobal.UnexpectedExitBehavior)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range newGlobal.UdpSniffPorts {
+		if p == "" {
+			continue
+		}
+		if _, err := strconv.ParseUint(p, 10, 16); err != nil {
+			return nil, fmt.Errorf("invalid udp_sniff_ports value %q: %w", p, err)
+		}
+	}
+	runtimeSnapshot, err := newGlobalRuntime(newGlobal)
+	if err != nil {
+		return nil, err
+	}
+	var newTraffic *TrafficLogger
+	var oldTraffic *TrafficLogger
+	if c.globalConfig.EnableTrafficLog != newGlobal.EnableTrafficLog {
+		if newGlobal.EnableTrafficLog {
+			newTraffic, err = NewTrafficLogger(filepath.Join(LogFileDir, "traffic.log"), 5*time.Minute)
+			if err != nil {
+				return nil, fmt.Errorf("NewTrafficLogger: %w", err)
+			}
+		} else {
+			oldTraffic = c.trafficLogger.Load()
+		}
+	}
+	cleanupNewTraffic := func() {
+		if newTraffic != nil {
+			newTraffic.Close()
+		}
+	}
+	if c.globalConfig.UnexpectedExitBehavior != newGlobal.UnexpectedExitBehavior {
+		if c.core == nil || c.core.bpf == nil {
+			cleanupNewTraffic()
+			return nil, fmt.Errorf("eBPF objects are not available")
+		}
+		if err := c.core.bpf.CrashBehaviorMap.Update(uint32(0), uint8(crashBehavior), ebpf.UpdateAny); err != nil {
+			cleanupNewTraffic()
+			return nil, fmt.Errorf("updating crash_behavior_map: %w", err)
+		}
+	}
+	c.runtimeStore.store(runtimeSnapshot)
+	if c.globalConfig.SubscriptionAutoUpdateInterval != newGlobal.SubscriptionAutoUpdateInterval {
+		select {
+		case c.subscriptionIntervalChanged <- struct{}{}:
+		default:
+		}
+	}
+	if c.dnsController != nil && c.globalConfig.SniffVerifyMode != newGlobal.SniffVerifyMode {
+		c.dnsController.SetSniffVerifyMode(newGlobal.SniffVerifyMode)
+	}
+	if newTraffic != nil {
+		c.trafficLogger.Store(newTraffic)
+	}
+	if oldTraffic != nil {
+		c.trafficLogger.Store(nil)
+		oldTraffic.Close()
+	}
+	c.globalConfig = *newGlobal
+
+	log.Warnln("[update-global] Global update completed successfully")
+	return newGlobal, nil
 }
 
 // UpdateRouting re-reads the routing section from the config file and applies
@@ -2320,6 +2538,9 @@ func (c *ControlPlane) Close() (err error) {
 func (c *ControlPlane) close() (err error) {
 	c.dnsRouteCache.Close()
 	c.dnsRoutingResultCache.Close()
+	if tl := c.trafficLogger.Swap(nil); tl != nil {
+		tl.Close()
+	}
 
 	// Stop janitor before cancel (so BPF maps are still valid during cleanup).
 	c.bpfMapJanitor.Stop()

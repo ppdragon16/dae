@@ -131,7 +131,9 @@ type DnsController struct {
 	requestSelectCache  *common.TimeWheelCache[HashKey, consts.DnsRequestOutboundIndex]
 	coreIpDomainCache   *common.TimeWheelCache[HashKey, coreIpDomainCacheValue] // Key: Hash by qname + ip
 	sniffDomainCache    *common.TimeWheelCache[HashKey, struct{}]               // Key: Loose mode hashes by qname; Strict mode hashes by qname+ip. Used by VerifySniff.
-	sniffVerifyMode     consts.SniffVerifyMode
+	// sniffVerifyMode is hot-updatable (global.sniff_verify_mode); stored as an
+	// atomic.Value so DNS request/response paths read one consistent mode.
+	sniffVerifyMode atomic.Value // consts.SniffVerifyMode
 
 	// ecsDefaultSpec is the effective dns.ecs default (validated at
 	// construction). Per-dialer [ecs: ...] annotations override it;
@@ -183,7 +185,6 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 		optimisticCache:    option.OptimisticCache,
 		cacheStaleWindow:   option.CacheStaleWindow,
 		minSaveTtl:         option.MinSaveTtl,
-		sniffVerifyMode:    option.SniffVerifyMode,
 		ecsDefaultSpec:     nil,
 		dnsForwarderCache:  sync.Map{},
 		dnsCache:           NewCommonDnsCache(),
@@ -192,6 +193,7 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 		sniffDomainCache:   common.NewTimeWheelCache[HashKey, struct{}](1*time.Hour, 5*time.Second, nil),
 		bitmapIntern:       make(map[[32]uint32]*[32]uint32),
 	}
+	c.sniffVerifyMode.Store(option.SniffVerifyMode)
 	if c.ecsDefaultSpec, err = ParseEcsDefault(option.EcsDefault); err != nil {
 		return nil, err
 	}
@@ -202,6 +204,18 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 			}
 		})
 	return c, nil
+}
+
+func (c *DnsController) getSniffVerifyMode() consts.SniffVerifyMode {
+	if v := c.sniffVerifyMode.Load(); v != nil {
+		return v.(consts.SniffVerifyMode)
+	}
+	return ""
+}
+
+// SetSniffVerifyMode updates the mode without rebuilding the controller.
+func (c *DnsController) SetSniffVerifyMode(mode consts.SniffVerifyMode) {
+	c.sniffVerifyMode.Store(mode)
 }
 
 // evictForwarder removes and closes a cached forwarder. Called by the dialer's
@@ -869,10 +883,11 @@ Dial:
 		// eager parse of the no-response-rules path would have produced.
 		ips, ttl := finalIps, finalTtl
 		// SniffVerifyMode_None never uses sniffDomainCache — skip entirely.
-		if len(ips) > 0 && c.sniffVerifyMode != consts.SniffVerifyMode_None {
+		sniffVerifyMode := c.getSniffVerifyMode()
+		if len(ips) > 0 && sniffVerifyMode != consts.SniffVerifyMode_None {
 			qHash := c.QnameHash(queryInfo.qname)
 			lookupTTL := max(time.Duration(ttl)*time.Second, c.minSniffingTtl)
-			switch c.sniffVerifyMode {
+			switch sniffVerifyMode {
 			case consts.SniffVerifyMode_Loose:
 				// Loose mode: key by qname only; existence signals "was resolved".
 				c.sniffDomainCache.SaveWithTTL(qHash, struct{}{}, lookupTTL)

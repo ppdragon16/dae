@@ -269,10 +269,54 @@ type CheckOption struct {
 // 	}
 // }
 
-func checkFunc(d *Dialer, server string, network string, data []byte) func() (ok bool, err error) {
+func checkFunc(d *Dialer, networkType *common.NetworkType, network string, data []byte) func() (ok bool, err error) {
 	return func() (ok bool, err error) {
+		server4, server6 := d.checkServers()
+		server := server4
+		if networkType.IpVersion == consts.IpVersionStr_6 {
+			server = server6
+		}
 		return netutils.DnsCheck(d, server, network, data)
 	}
+}
+
+// checkServers parses the provider's current udp_check_dns list into IPv4/IPv6
+// servers, caching the result until the raw list changes. Hostname resolution
+// therefore happens once per config value, while check functions still see a
+// changed value on the next probe without recreating the dialer.
+func (d *Dialer) checkServers() (server4, server6 string) {
+	raw := d.CheckOptions().UdpCheckDns
+	key := fmt.Sprintf("%q", raw)
+	d.checkDNSCacheMu.Lock()
+	defer d.checkDNSCacheMu.Unlock()
+	if d.checkDNSCacheKey == key {
+		return d.checkDNSServer4, d.checkDNSServer6
+	}
+	d.checkDNSCacheKey = key
+	d.checkDNSServer4 = ""
+	d.checkDNSServer6 = ""
+	if len(raw) == 0 {
+		return "", ""
+	}
+	opt, err := (&CheckDnsOptionRaw{Raw: raw}).Option()
+	if err != nil {
+		// Do not degrade silently: without an address every check func dials an
+		// empty server, so all four network types report down and the node looks
+		// unreachable instead of misconfigured.
+		log.WithFields(log.Fields{
+			"link":  raw,
+			"node":  d.Name,
+			"error": err,
+		}).Warnln("Failed to parse udp_check_dns; connectivity checks cannot run")
+		return "", ""
+	}
+	if opt.Ip4.IsValid() {
+		d.checkDNSServer4 = netip.AddrPortFrom(opt.Ip4, opt.DnsPort).String()
+	}
+	if opt.Ip6.IsValid() {
+		d.checkDNSServer6 = netip.AddrPortFrom(opt.Ip6, opt.DnsPort).String()
+	}
+	return d.checkDNSServer4, d.checkDNSServer6
 }
 
 func (d *Dialer) createCheckOptions() []*CheckOption {
@@ -283,44 +327,27 @@ func (d *Dialer) createCheckOptions() []*CheckOption {
 		d, _ := msg.Pack()
 		return d
 	}
-	server4 := ""
-	server6 := ""
-	opt, err := d.CheckDnsOptionRaw.Option()
-	if err != nil {
-		// Do not degrade silently: without an address every check func dials an
-		// empty server, so all four network types report down and the node looks
-		// unreachable instead of misconfigured.
-		log.WithFields(log.Fields{
-			"link":  d.CheckDnsOptionRaw.Raw,
-			"node":  d.Name,
-			"error": err,
-		}).Warnln("Failed to parse udp_check_dns; connectivity checks cannot run")
-	} else {
-		if opt.Ip4.IsValid() {
-			server4 = netip.AddrPortFrom(opt.Ip4, opt.DnsPort).String()
-		}
-		if opt.Ip6.IsValid() {
-			server6 = netip.AddrPortFrom(opt.Ip6, opt.DnsPort).String()
-		}
-	}
+	// Prime the DNS parse/cache so an invalid value is reported at activation
+	// rather than only when the first probe runs.
+	d.checkServers()
 
 	return []*CheckOption{
 		// 优先 TCP, 因为 TCP 可以避免长时间占用 NAT 端口
 		{
 			networkType: common.NETWORK_TCP6,
-			CheckFunc:   checkFunc(d, server6, "tcp", newMsgData()),
+			CheckFunc:   checkFunc(d, common.NETWORK_TCP6, "tcp", newMsgData()),
 		},
 		{
 			networkType: common.NETWORK_TCP4,
-			CheckFunc:   checkFunc(d, server4, "tcp", newMsgData()),
+			CheckFunc:   checkFunc(d, common.NETWORK_TCP4, "tcp", newMsgData()),
 		},
 		{
 			networkType: common.NETWORK_UDP6,
-			CheckFunc:   checkFunc(d, server6, "udp", newMsgData()),
+			CheckFunc:   checkFunc(d, common.NETWORK_UDP6, "udp", newMsgData()),
 		},
 		{
 			networkType: common.NETWORK_UDP4,
-			CheckFunc:   checkFunc(d, server4, "udp", newMsgData()),
+			CheckFunc:   checkFunc(d, common.NETWORK_UDP4, "udp", newMsgData()),
 		},
 	}
 }
@@ -335,11 +362,11 @@ func (d *Dialer) ActivateCheck() {
 	}
 	d.checkActivated = true
 	// Hand the context to the goroutines instead of letting them re-read the
-	// field: ReactivateCheck swaps it, so a superseded ticker waking from its
+	// field: ReactivateCheck swaps it, so a superseded timer waking from its
 	// jitter sleep would otherwise adopt the new context and install a second
-	// ticker alongside the new chain's.
+	// timer alongside the new chain's.
 	ctx := d.checkCtx
-	go d.startCheckTicker(ctx)
+	go d.startCheckTimer(ctx)
 	go d.runCheckLoop(ctx, d.createCheckOptions())
 }
 
@@ -379,10 +406,11 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 		// (netproxy.Dialer's contract). If discovery has not finished after three
 		// check intervals, say so instead of going silent — a hung probe is
 		// otherwise indistinguishable from "no check ever ran".
-		slowWarn := time.AfterFunc(3*d.CheckInterval, func() {
+		interval := d.checkInterval()
+		slowWarn := time.AfterFunc(3*interval, func() {
 			log.WithFields(log.Fields{
 				"node":   d.Name,
-				"waited": (3 * d.CheckInterval).String(),
+				"waited": (3 * interval).String(),
 			}).Warnln("Connectivity check is still running: a probe may be stuck ignoring its context")
 		})
 		// Phase 1: discovery. Probe every network type until one of them passes,
@@ -417,7 +445,7 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 			// timers), and it sidesteps the stale-channel-value dance that a
 			// reused Timer needs on older Go.
 			var ok bool
-			if initialCheckTimer, ok = common.SleepOrDone(done, d.CheckInterval, initialCheckTimer); !ok {
+			if initialCheckTimer, ok = common.SleepOrDone(done, d.checkInterval(), initialCheckTimer); !ok {
 				slowWarn.Stop()
 				log.WithFields(log.Fields{"node": d.Name}).Infoln("Connectivity check stopped before it found a network type")
 				return
@@ -619,38 +647,43 @@ func (d *Dialer) ReactivateCheck() {
 	d.ActivateCheck()
 }
 
-func (d *Dialer) startCheckTicker(ctx context.Context) {
+func (d *Dialer) startCheckTimer(ctx context.Context) {
 	done := ctx.Done()
-	// Sleep to avoid avalanche, but stay cancellable: a superseded ticker must
+	// Sleep to avoid avalanche, but stay cancellable: a superseded timer must
 	// not wake up and install itself (and it must not adopt a newer context).
-	if _, ok := common.SleepOrDone(done, time.Duration(fastrand.Int63n(int64(d.CheckInterval))), nil); !ok {
+	initialInterval := d.checkInterval()
+	if initialInterval <= 0 {
+		<-done
 		return
 	}
-	d.tickerMu.Lock()
-	ticker := time.NewTicker(d.CheckInterval)
-	d.ticker = ticker
-	d.tickerMu.Unlock()
-	defer func() {
-		// We own this ticker: on every exit path it must be stopped and, if we
-		// still own the slot, cleared under the mutex so a later stopCheck does
-		// not try to stop a ticker that has already been stopped.
-		ticker.Stop()
-		d.tickerMu.Lock()
-		if d.ticker == ticker {
-			d.ticker = nil
-		}
-		d.tickerMu.Unlock()
-	}()
+	if _, ok := common.SleepOrDone(done, time.Duration(fastrand.Int63n(int64(initialInterval))), nil); !ok {
+		return
+	}
+	interval := d.checkInterval()
+	if interval <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-done:
 			return
-		case t := <-ticker.C:
+		case t := <-timer.C:
 			select {
 			case <-done:
 				return
 			case d.checkCh <- t:
 			}
+			// Re-read the interval after each expiry. A timer (unlike a
+			// ticker) lets a changed interval affect the very next schedule.
+			interval = d.checkInterval()
+			if interval <= 0 {
+				<-done
+				return
+			}
+			timer.Reset(interval)
 		}
 	}
 }
@@ -709,7 +742,7 @@ func (d *Dialer) UnregisterDialerGroup(g DialerGroup) {
 // path: when a dialer is reused across an update-sub and was previously
 // failing, accumulated TimeoutPenalty samples would otherwise keep dragging
 // the moving average up after the node recovers. Resets in place; the dialer's
-// ticker, alive state, and underlying connection are untouched.
+// timer, alive state, and underlying connection are untouched.
 func (d *Dialer) ResetLatency() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -856,11 +889,12 @@ func (d *Dialer) scheduleAbortConns() {
 	if d.abortConnsTimer != nil {
 		return // already armed
 	}
-	if d.CheckInterval <= 0 {
+	interval := d.checkInterval()
+	if interval <= 0 {
 		d.AbortConns()
 		return
 	}
-	d.abortConnsTimer = time.AfterFunc(d.CheckInterval, d.abortConnsTimerFired)
+	d.abortConnsTimer = time.AfterFunc(interval, d.abortConnsTimerFired)
 }
 
 // abortConnsTimerFired runs one CheckInterval after the first failed check.
@@ -875,7 +909,7 @@ func (d *Dialer) abortConnsTimerFired() {
 	}
 	log.WithFields(log.Fields{
 		"node":  d.Name,
-		"after": d.CheckInterval,
+		"after": d.checkInterval(),
 	}).Warnln("Dialer still not alive after two consecutive check failures; aborting its connections")
 	d.AbortConns()
 }

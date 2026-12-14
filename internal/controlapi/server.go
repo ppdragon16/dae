@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/internal/dnstop"
@@ -168,6 +169,7 @@ type Ops interface {
 	UpdateSubs(ctx context.Context) error
 	UpdateDns(ctx context.Context) error
 	UpdateRouting(ctx context.Context) error
+	UpdateGlobal(ctx context.Context) error
 	// Restart asks the system to restart the dae service. It must return
 	// immediately (the process is about to die); the HTTP layer answers 202.
 	Restart(ctx context.Context) error
@@ -338,10 +340,26 @@ type Server struct {
 	// instead of once per poll.
 	endpoints []string
 
+	// logLevel overrides cfg.LogLevel after a hot global update. Nil keeps the
+	// startup value (which tests may also set directly on cfg).
+	logLevel atomic.Pointer[string]
+
 	mu     sync.Mutex
 	srv    *http.Server
 	ln     net.Listener
 	closed bool
+}
+
+// SetLogLevel updates the reported log level after a hot global update.
+func (s *Server) SetLogLevel(level string) {
+	s.logLevel.Store(&level)
+}
+
+func (s *Server) currentLogLevel() string {
+	if p := s.logLevel.Load(); p != nil {
+		return *p
+	}
+	return s.cfg.LogLevel
 }
 
 // New creates a server. Nil plane/ops/files disable the corresponding routes

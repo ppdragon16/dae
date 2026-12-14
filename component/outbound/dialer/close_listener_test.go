@@ -28,10 +28,10 @@ func (d *closeTestDialer) ListenPacket(context.Context, string) (net.PacketConn,
 
 func newCloseTestDialer(t *testing.T) *Dialer {
 	t.Helper()
-	option := &GlobalOption{
-		CheckDnsOptionRaw: CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     15 * time.Second,
-	}
+	option := &GlobalOption{CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{
+		UdpCheckDns:   []string{"1.1.1.1:53"},
+		CheckInterval: 15 * time.Second,
+	})}
 	return NewDialer(&closeTestDialer{}, option, &Property{Property: D.Property{Name: "close-test"}}, false)
 }
 

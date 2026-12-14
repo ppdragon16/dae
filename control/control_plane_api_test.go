@@ -23,10 +23,7 @@ import (
 // priority 0, but only the first one may be rewritten by the dashboard's editor.
 func TestPrioritiesSnapshotReportsPrioritySet(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxy := &raceStubProxy{}
 	mkDialer := func(name string) *dialer.Dialer {
 		return dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: name}}, false)
@@ -66,10 +63,7 @@ func TestPrioritiesSnapshotReportsPrioritySet(t *testing.T) {
 // panel falls back to one row per dialer.
 func TestAnnotationLinesSurviveDialerRecycling(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxy := &raceStubProxy{}
 	mk := func(name string) *dialer.Dialer {
 		return dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: name}}, false)
@@ -107,10 +101,7 @@ func TestAnnotationLinesSurviveDialerRecycling(t *testing.T) {
 // until the daemon re-reads the config.
 func TestSetPriorityMarksTheLineSet(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxy := &raceStubProxy{}
 	d := dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: "btf"}}, false)
 	g := outbound.NewDialerGroup(option, "us", []*dialer.Dialer{d},
@@ -142,10 +133,7 @@ func TestSetPriorityMarksTheLineSet(t *testing.T) {
 // removes the annotation so the panel shows the empty state again.
 func TestSetPriorityClear(t *testing.T) {
 	common.InitMetrics()
-	option := &dialer.GlobalOption{
-		CheckDnsOptionRaw: dialer.CheckDnsOptionRaw{Raw: []string{"1.1.1.1:53"}},
-		CheckInterval:     time.Hour,
-	}
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
 	proxy := &raceStubProxy{}
 	d := dialer.NewDialer(proxy, option, &dialer.Property{Property: D.Property{Name: "btf"}}, false)
 	g := outbound.NewDialerGroup(option, "us", []*dialer.Dialer{d},

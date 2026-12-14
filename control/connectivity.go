@@ -8,11 +8,10 @@ package control
 import (
 	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common"
-	"github.com/daeuniverse/dae/common/consts"
 	log "github.com/sirupsen/logrus"
 )
 
-func (c *controlPlaneCore) outboundAliveChangeCallback(outbound uint8, outboundName string, noConnectivityTrySniff bool, noConnectivityOutbound consts.OutboundIndex) func(alive bool, networkType *common.NetworkType) {
+func (c *controlPlaneCore) outboundAliveChangeCallback(outbound uint8, outboundName string, runtime *runtimeConfigStore) func(alive bool, networkType *common.NetworkType) {
 	return func(alive bool, networkType *common.NetworkType) {
 		if c.closed.Err() != nil {
 			return
@@ -31,8 +30,9 @@ func (c *controlPlaneCore) outboundAliveChangeCallback(outbound uint8, outboundN
 		// 1: direct
 		// 2: block
 		value := uint32(0)
-		if !alive && !noConnectivityTrySniff {
-			value = uint32(noConnectivityOutbound) + 1
+		rt := runtime.load()
+		if !alive && !rt.noConnectivityTrySniff {
+			value = uint32(rt.noConnectivityOutbound) + 1
 		}
 
 		if err := c.bpf.OutboundConnectivityMap.Update(bpfOutboundConnectivityQuery{
