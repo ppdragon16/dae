@@ -43,6 +43,30 @@ type outboundLayout struct {
 	groupSetChanged bool
 }
 
+// liveDialers returns the deduplicated dialers referenced by a table snapshot.
+// It is derived from the groups instead of stored separately, so a topology
+// swap and shutdown/update readers always see the same in-use set.
+func (t *outboundTable) liveDialers() []*dialer.Dialer {
+	if t == nil {
+		return nil
+	}
+	out := make([]*dialer.Dialer, 0)
+	seen := make(map[*dialer.Dialer]struct{})
+	for _, g := range t.groups {
+		if g == nil {
+			continue
+		}
+		for _, d := range g.Dialers {
+			if _, ok := seen[d]; ok {
+				continue
+			}
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 func isReservedOutboundName(name string) bool {
 	return name == consts.OutboundDirect.String() || name == consts.OutboundBlock.String()
 }
@@ -258,8 +282,9 @@ func (c *ControlPlane) prepareOutboundGroups(
 	// keyed by Property so a rebuilt/new group only picks one whose check options
 	// match; a single Property→wrapper map would silently apply another group's
 	// override.
-	oldByProperty := make(map[dialer.Property][]*dialer.Dialer, len(c.inuseDialers))
-	for _, d := range c.inuseDialers {
+	oldInuse := oldTable.liveDialers()
+	oldByProperty := make(map[dialer.Property][]*dialer.Dialer, len(oldInuse))
+	for _, d := range oldInuse {
 		if d == directDialer || d == blockDialer {
 			continue
 		}
@@ -512,7 +537,6 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 
 	c.outbounds.Store(&outboundTable{groups: newGroups, order: layout.order, name2ID: layout.name2ID})
 	c.groupConfigHash = newHashes
-	c.inuseDialers = newInuse
 	fl := newFilterLines
 	c.filterLines.Store(&fl)
 	return retired, newInuse

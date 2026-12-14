@@ -161,13 +161,12 @@ type ControlPlane struct {
 	// already held by config instead of re-running the grammar parse, which
 	// allocates on the order of 20 MB for a small config and runs every
 	// subscription update. Guarded by muUpdateSub.
-	dynEntries   []string
-	dynFP        uint64
-	dynFPValid   bool
-	config       *config.ConfigTrimmed
-	inuseDialers []*dialer.Dialer
-	muUpdateSub  sync.Mutex
-	UpdatingSub  atomic.Bool
+	dynEntries  []string
+	dynFP       uint64
+	dynFPValid  bool
+	config      *config.ConfigTrimmed
+	muUpdateSub sync.Mutex
+	UpdatingSub atomic.Bool
 
 	// DNS update support.
 	UpdatingDns atomic.Bool
@@ -483,20 +482,6 @@ func NewControlPlane(
 		}
 	}
 
-	// Collect all in-use dialers from groups for shutdown cleanup. A dialer may
-	// belong to multiple groups (shared via DialerSet memoization), so dedupe to
-	// avoid closing the same dialer more than once at shutdown or update-sub.
-	inuseDialers := make([]*dialer.Dialer, 0)
-	seenDialers := make(map[*dialer.Dialer]bool)
-	for _, g := range outbounds {
-		for _, d := range g.Dialers {
-			if !seenDialers[d] {
-				seenDialers[d] = true
-				inuseDialers = append(inuseDialers, d)
-			}
-		}
-	}
-
 	/// Routing.
 	// Apply rules optimizers.
 	locationFinder := assets.NewLocationFinder(externGeoDataDirs)
@@ -585,7 +570,6 @@ func NewControlPlane(
 	for _, g := range groups {
 		plane.groupConfigHash[g.Name] = groupConfigHash(g)
 	}
-	plane.inuseDialers = inuseDialers
 	plane.publishRoutingTexts(routingRuleTexts, routingFallbackText)
 	plane.filterLines.Store(&filterLines)
 	plane.lastSubHash = plane.subStateHash(tagToNodeList, groups)
@@ -1747,7 +1731,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	// Phase 2: plan the new outbound topology against the live table.
 	log.Infoln("[update-sub] Phase 2: planning outbound layout and building new dialer set...")
 	oldTable := c.outboundTable()
-	oldInuse := append([]*dialer.Dialer(nil), c.inuseDialers...)
+	oldInuse := oldTable.liveDialers()
 	layout, err := planOutboundLayout(oldTable.groups, c.config.Group)
 	if err != nil {
 		return fmt.Errorf("plan outbound layout: %w", err)
@@ -2302,7 +2286,7 @@ func (c *ControlPlane) close() (err error) {
 			}
 		}
 	}
-	for _, d := range c.inuseDialers {
+	for _, d := range c.outboundTable().liveDialers() {
 		if e := d.Close(); e != nil {
 			if err != nil {
 				err = common.Errf("%w; %v", err, e)

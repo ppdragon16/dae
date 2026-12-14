@@ -167,7 +167,6 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 	oldSet := outbound.NewDialerSetFromLinks(option, links)
 	oldGrps := []*outbound.DialerGroup{directG, blockG}
 	hashes := make(map[string]uint64, len(oldCfg))
-	inuse := []*dialer.Dialer{directD, blockD}
 	baseGlobal := config.GlobalTrimmed{}
 	for _, cfg := range oldCfg {
 		dialers, annos, _, err := oldSet.FilterAndAnnotateOwners(cfg.Filter, cfg.FilterAnnotation, cfg.NextHop)
@@ -192,7 +191,6 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 		g := outbound.NewDialerGroup(finalOption, cfg.Name, dialers, annos, *policy, nil)
 		oldGrps = append(oldGrps, g)
 		hashes[cfg.Name] = groupConfigHash(cfg)
-		inuse = append(inuse, dialers...)
 	}
 	// A canceled context makes the alive-change callback return immediately, so
 	// new-group construction in the test never touches a real BPF map.
@@ -202,7 +200,6 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 		core:                   &controlPlaneCore{closed: ctx},
 		noConnectivityTrySniff: true,
 		groupConfigHash:        hashes,
-		inuseDialers:           inuse,
 		config:                 &config.ConfigTrimmed{Global: &config.GlobalTrimmed{}},
 	}
 	c.outbounds.Store(testOutboundTable(oldGrps))
