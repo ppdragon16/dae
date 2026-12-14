@@ -574,7 +574,8 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 		err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
 	}
 	dataToWrite := dnsResp.respData
-	if err != nil || !dnsResponse(dataToWrite) {
+	fromResp := dataToWrite != nil && dnsResponse(dataToWrite)
+	if err != nil || !fromResp {
 		// The client-facing record of the failure, with the requester and the
 		// DNS server it asked: the pooled forwarder can only log its own
 		// timeout at debug level (DnsManager is shared across clients), so this
@@ -597,6 +598,7 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 			log.WithFields(fields).Warnln("dns lookup produced no usable answer; answered SERVFAIL")
 		}
 		dataToWrite = data
+		fromResp = false
 		dnsRcodeSet(dataToWrite, dnsmessage.RcodeServerFailure)
 	}
 	// Keep the id the same with request.
@@ -618,7 +620,18 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	}
 	af, err := DefaultAnyfromPool.Obtain(req.Dst, ttl)
 	if err == nil {
-		_, err = af.WriteToUDPAddrPort(dataToWrite, req.Src)
+		if fromResp && dnsResp.fromPool {
+			// Hand our answer buffer to the batch writer: it sends
+			// asynchronously (immediately when idle) and recycles the buffer, so
+			// the deferred cleanup must not touch it again.
+			dnsResp.respData = nil
+			dnsResp.fromPool = false
+			_, err = af.WriteToAddrPortBatched(dataToWrite, req.Src)
+		} else {
+			// The SERVFAIL fallback writes the caller's request buffer, and a
+			// non-pooled answer belongs to someone else: both must stay sync.
+			_, err = af.WriteToUDPAddrPort(dataToWrite, req.Src)
+		}
 		DefaultAnyfromPool.Recycle(req.Dst, af)
 	}
 	if err != nil {

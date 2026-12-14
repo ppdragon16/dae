@@ -49,6 +49,17 @@ type sendReq struct {
 	dst  netip.AddrPort
 }
 
+// fastBuf is a timer-free batch used by latency-sensitive senders (DNS
+// replies). The goroutine that finds no flush in progress drains the whole
+// queue with sendmmsg, so a lone reply goes out immediately while a busy
+// socket amortizes several replies over one syscall.
+type fastBuf struct {
+	mu       sync.Mutex
+	n        int
+	flushing bool
+	reqs     [sendBufSlots]sendReq
+}
+
 type sendBuf struct {
 	mu    sync.Mutex
 	reqs  [sendBufSlots]sendReq
@@ -65,9 +76,10 @@ type Anyfrom struct {
 	// fd is the cached raw file descriptor, obtained once from
 	// SyscallConn().  Used by BatchWriteToAddrPort to bypass the
 	// Go net layer.
-	fd int // 0 = not resolved; real UDP fds are always > 0
+	fd atomic.Int32 // 0 = not resolved; real UDP fds are always > 0
 
-	sBuf sendBuf
+	sBuf    sendBuf
+	fastBuf fastBuf
 
 	// Burst detection: writes are counted in a sliding sendBufTimeout
 	// window.  Below batchThreshold they go direct; above it they switch
@@ -192,7 +204,7 @@ func (p *AnyfromPool) Obtain(lAddr netip.AddrPort, ttl time.Duration) (conn *Any
 
 // ensureFD lazily resolves the raw file descriptor from SyscallConn.
 func (af *Anyfrom) ensureFD() error {
-	if af.fd != 0 {
+	if af.fd.Load() != 0 {
 		return nil
 	}
 	rawConn, err := af.SyscallConn()
@@ -200,7 +212,7 @@ func (af *Anyfrom) ensureFD() error {
 		return err
 	}
 	return rawConn.Control(func(fd uintptr) {
-		af.fd = int(fd)
+		af.fd.Store(int32(fd))
 	})
 }
 
@@ -296,6 +308,17 @@ func (af *Anyfrom) flushLocked() {
 	if n == 0 {
 		return
 	}
+	af.sendBatch(af.sBuf.reqs[:n])
+	af.sBuf.count = 0
+}
+
+// sendBatch sends reqs in a single sendmmsg(2) call and recycles their
+// buffers. It never blocks on any lock: callers pass a batch they own.
+func (af *Anyfrom) sendBatch(reqs []sendReq) {
+	n := len(reqs)
+	if n == 0 {
+		return
+	}
 
 	var msgs [sendBufSlots]mmsghdr
 	var iovs [sendBufSlots]unix.Iovec
@@ -304,7 +327,7 @@ func (af *Anyfrom) flushLocked() {
 
 	lastValid := 0
 	for i := range n {
-		req := &af.sBuf.reqs[i]
+		req := &reqs[i]
 
 		// A zero-length datagram is legal, and the pool hands out an empty
 		// (non-nil) slice for it: &req.data[0] would panic on that, in this
@@ -362,7 +385,7 @@ func (af *Anyfrom) flushLocked() {
 
 	sent, _, e := unix.Syscall6(
 		unix.SYS_SENDMMSG,
-		uintptr(af.fd),
+		uintptr(af.fd.Load()),
 		uintptr(unsafe.Pointer(&msgs[0])),
 		uintptr(n),
 		0, 0, 0,
@@ -383,7 +406,63 @@ func (af *Anyfrom) flushLocked() {
 	}
 
 	// Free data buffers.
-	af.releaseSendBuf()
+	for i := range reqs {
+		pool.PutBuffer(reqs[i].data)
+		reqs[i].data = nil
+	}
+}
+
+// WriteToAddrPortBatched queues b for an immediate batched send. Ownership of b
+// transfers to Anyfrom: it is recycled after the flush, so the caller must not
+// touch it (including on error). If no flush is in progress the caller becomes
+// the flusher and sends every queued reply, including ones enqueued by other
+// goroutines; otherwise it returns immediately and a flusher picks the packet
+// up. Unlike the timer-based path there is no added latency for a lone reply.
+func (af *Anyfrom) WriteToAddrPortBatched(b []byte, dst netip.AddrPort) (int, error) {
+	if err := af.ensureFD(); err != nil {
+		pool.PutBuffer(b)
+		return 0, err
+	}
+	q := &af.fastBuf
+	q.mu.Lock()
+	if q.n == sendBufSlots {
+		// Full: drain before enqueueing so the packet is not lost.
+		q.mu.Unlock()
+		af.drainFast()
+		q.mu.Lock()
+	}
+	q.reqs[q.n] = sendReq{data: b, dst: dst}
+	q.n++
+	leader := !q.flushing
+	if leader {
+		q.flushing = true
+	}
+	q.mu.Unlock()
+	if leader {
+		af.drainFast()
+	}
+	return len(b), nil
+}
+
+// drainFast sends every queued datagram, looping until the queue is empty. It
+// stays the flusher until it observes an empty queue while holding the lock, so
+// a packet enqueued during a send is always picked up.
+func (af *Anyfrom) drainFast() {
+	q := &af.fastBuf
+	for {
+		q.mu.Lock()
+		n := q.n
+		if n == 0 {
+			q.flushing = false
+			q.mu.Unlock()
+			return
+		}
+		var batch [sendBufSlots]sendReq
+		copy(batch[:n], q.reqs[:n])
+		q.n = 0
+		q.mu.Unlock()
+		af.sendBatch(batch[:n])
+	}
 }
 
 // releaseSendBuf returns any pending batched data buffers to the pool without
@@ -409,6 +488,15 @@ func (af *Anyfrom) Close() error {
 	af.sBuf.mu.Lock()
 	af.releaseSendBuf()
 	af.sBuf.mu.Unlock()
+	// Pending opportunistic batches are owned by Anyfrom; a close racing with
+	// a flush must not leak them.
+	af.fastBuf.mu.Lock()
+	for i := range af.fastBuf.n {
+		pool.PutBuffer(af.fastBuf.reqs[i].data)
+		af.fastBuf.reqs[i].data = nil
+	}
+	af.fastBuf.n = 0
+	af.fastBuf.mu.Unlock()
 	return af.UDPConn.Close()
 }
 
