@@ -388,67 +388,25 @@ func NewControlPlane(
 	dialerSet := outbound.NewDialerSetFromLinks(option, tagToNodeList)
 	groupNameRedirects := make(map[string]string)
 	for _, group := range groups {
-		// Handle redirect: if group has redirect config, ignore filter/policy and use direct dialer with fixed(0).
-		if len(group.Redirect) > 0 && group.Name != group.Redirect {
-			groupNameRedirects[group.Name] = group.Redirect
-			id := uint8(len(outbounds))
-			dialerGroup := outbound.NewDialerGroup(
-				option,
-				group.Name,
-				[]*dialer.Dialer{direct},
-				[]*dialer.Annotation{{}},
-				dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed},
-				core.outboundAliveChangeCallback(id, group.Name, global.NoConnectivityTrySniff, noConnectivityOutbound),
-			)
-			outbounds = append(outbounds, dialerGroup)
-			continue
-		}
-		// Parse policy.
-		policy, err := dialer.NewDialerSelectionPolicyFromGroupParam(&group)
+		members, err := buildOutboundGroupMembers(group, dialerSet, *global.Trim(), option, direct, nil)
 		if err != nil {
-			return nil, common.Errf("failed to create group %v: %w", group.Name, err)
-		}
-		// Filter nodes with user given filters.
-		dialers, annos, annoLines, err := dialerSet.FilterAndAnnotateOwners(group.Filter, group.FilterAnnotation, group.NextHop)
-		if err != nil {
-			return nil, common.Errf(`failed to create group "%v": %w`, group.Name, err)
-		}
-		// Convert node links to dialers.
-		log.Infof(`Group "%v" node list:`, group.Name)
-		for _, d := range dialers {
-			log.Infoln("\t" + d.Name)
-		}
-		if len(dialers) == 0 {
-			log.Infoln("\t<Empty>")
-		}
-		groupOption, err := ParseGroupOverrideOption(group, *global.Trim())
-		finalOption := option
-		if err == nil && groupOption != nil {
-			newDialers := make([]*dialer.Dialer, 0)
-			for _, d := range dialers {
-				newDialer := d.Clone()
-				newDialer.GlobalOption = groupOption
-				newDialers = append(newDialers, newDialer)
-			}
-			log.Infof(`Group "%v"'s check option has been override.`, group.Name)
-			dialers = newDialers
-			finalOption = groupOption
-		}
-		// Map the (possibly cloned) dialers onto the filter line each one took
-		// its annotation from; the panel groups rows by it and persistence
-		// rewrites that line.
-		ownerLine := make(map[*dialer.Dialer]int, len(dialers))
-		for i, d := range dialers {
-			if i < len(annoLines) {
-				ownerLine[d] = annoLines[i]
-			}
+			return nil, err
 		}
 		id := uint8(len(outbounds))
-		// Create dialer group and append it to outbounds.
-		dialerGroup := outbound.NewDialerGroup(finalOption, group.Name, dialers, annos, *policy,
-			core.outboundAliveChangeCallback(id, group.Name, global.NoConnectivityTrySniff, noConnectivityOutbound))
-		dialerGroup.SetAnnotationLines(ownerLine)
-		filterLines[group.Name] = filterLineTexts(group)
+		dialerGroup := outbound.NewDialerGroup(
+			members.option,
+			group.Name,
+			members.dialers,
+			members.annotations,
+			members.policy,
+			core.outboundAliveChangeCallback(id, group.Name, global.NoConnectivityTrySniff, noConnectivityOutbound),
+		)
+		if members.redirect {
+			groupNameRedirects[group.Name] = group.Redirect
+		} else {
+			dialerGroup.SetAnnotationLines(ownerLineMap(members.dialers, members.ownerLineByProperty))
+			filterLines[group.Name] = members.filterLines
+		}
 		outbounds = append(outbounds, dialerGroup)
 	}
 	for fromName, toName := range groupNameRedirects {

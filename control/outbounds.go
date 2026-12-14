@@ -246,6 +246,90 @@ func (c *ControlPlane) validateTopologyReferences(layout *outboundLayout) (*conf
 	return routingCfg, dnsCfg, nil
 }
 
+// outboundGroupMembers is the config-derived part of one group: its policy,
+// final dialer option and the (possibly check-option-cloned) wrappers. Startup
+// and update-sub both build groups through this helper so their semantics
+// cannot drift.
+type outboundGroupMembers struct {
+	redirect            bool
+	policy              dialer.DialerSelectionPolicy
+	option              *dialer.GlobalOption
+	dialers             []*dialer.Dialer
+	annotations         []*dialer.Annotation
+	ownerLineByProperty map[dialer.Property]int
+	filterLines         []string
+}
+
+func buildOutboundGroupMembers(
+	group config.Group,
+	dialerSet *outbound.DialerSet,
+	global config.GlobalTrimmed,
+	option *dialer.GlobalOption,
+	directDialer *dialer.Dialer,
+	track func(*dialer.Dialer),
+) (*outboundGroupMembers, error) {
+	if group.Redirect != "" && group.Name != group.Redirect {
+		return &outboundGroupMembers{
+			redirect:    true,
+			policy:      dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed},
+			option:      option,
+			dialers:     []*dialer.Dialer{directDialer},
+			annotations: []*dialer.Annotation{{}},
+		}, nil
+	}
+	policy, err := dialer.NewDialerSelectionPolicyFromGroupParam(&group)
+	if err != nil {
+		return nil, common.Errf("failed to create group %v: %w", group.Name, err)
+	}
+	dialers, annos, annoLines, err := dialerSet.FilterAndAnnotateOwners(group.Filter, group.FilterAnnotation, group.NextHop)
+	if err != nil {
+		return nil, common.Errf(`failed to create group "%v": %w`, group.Name, err)
+	}
+	if track != nil {
+		for _, d := range dialers {
+			track(d)
+		}
+	}
+	log.Infof(`Group "%v" node list:`, group.Name)
+	for _, d := range dialers {
+		log.Infoln("	" + d.Name)
+	}
+	if len(dialers) == 0 {
+		log.Infoln("	<empty>")
+	}
+
+	finalOption := option
+	groupOption, optErr := ParseGroupOverrideOption(group, global)
+	if optErr == nil && groupOption != nil {
+		clones := make([]*dialer.Dialer, 0, len(dialers))
+		for _, d := range dialers {
+			cl := d.Clone()
+			cl.GlobalOption = groupOption
+			if track != nil {
+				track(cl)
+			}
+			clones = append(clones, cl)
+		}
+		log.Infof(`Group "%v"'s check option has been override.`, group.Name)
+		dialers = clones
+		finalOption = groupOption
+	}
+	ownerLineByProperty := make(map[dialer.Property]int, len(dialers))
+	for i, d := range dialers {
+		if i < len(annoLines) {
+			ownerLineByProperty[*d.Property] = annoLines[i]
+		}
+	}
+	return &outboundGroupMembers{
+		policy:              *policy,
+		option:              finalOption,
+		dialers:             dialers,
+		annotations:         annos,
+		ownerLineByProperty: ownerLineByProperty,
+		filterLines:         filterLineTexts(group),
+	}, nil
+}
+
 type preparedOutboundGroup struct {
 	id          consts.OutboundIndex
 	name        string
@@ -317,66 +401,26 @@ func (c *ControlPlane) prepareOutboundGroups(
 		}
 		hash := groupConfigHash(group)
 		reuse := old != nil && old.Name == group.Name && c.groupConfigHash[group.Name] == hash
-		redirect := group.Redirect != "" && group.Name != group.Redirect
-
 		plan := &preparedOutboundGroup{
-			id:       id,
-			name:     group.Name,
-			hash:     hash,
-			reuse:    reuse,
-			redirect: redirect,
+			id:    id,
+			name:  group.Name,
+			hash:  hash,
+			reuse: reuse,
 		}
-
-		if redirect {
-			// Redirect groups use the shared direct dialer and a fixed policy.
-			plan.policy = dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed}
-			plan.option = option
-			plan.dialers = []*dialer.Dialer{directDialer}
-			plan.annotations = []*dialer.Annotation{{}}
+		members, err := buildOutboundGroupMembers(group, dialerSet, *c.config.Global, option, directDialer, track)
+		if err != nil {
+			return nil, nil, err
+		}
+		plan.redirect = members.redirect
+		if members.redirect {
+			plan.policy = members.policy
+			plan.option = members.option
+			plan.dialers = members.dialers
+			plan.annotations = members.annotations
 			plans = append(plans, plan)
 			continue
 		}
-
-		policy, err := dialer.NewDialerSelectionPolicyFromGroupParam(&group)
-		if err != nil {
-			return nil, nil, common.Errf("failed to create group %v: %w", group.Name, err)
-		}
-		newDialers, annos, annoLines, err := dialerSet.FilterAndAnnotateOwners(group.Filter, group.FilterAnnotation, group.NextHop)
-		if err != nil {
-			return nil, nil, common.Errf(`failed to create group "%v": %w`, group.Name, err)
-		}
-		for _, d := range newDialers {
-			track(d)
-		}
-		log.Infof(`Group "%v" node list:`, group.Name)
-		for _, d := range newDialers {
-			log.Infoln("\t" + d.Name)
-		}
-		if len(newDialers) == 0 {
-			log.Infoln("\t<empty>")
-		}
-
-		finalOption := option
-		groupOption, optErr := ParseGroupOverrideOption(group, *c.config.Global)
-		if optErr == nil && groupOption != nil {
-			clones := make([]*dialer.Dialer, 0, len(newDialers))
-			for _, d := range newDialers {
-				cl := d.Clone()
-				cl.GlobalOption = groupOption
-				track(cl)
-				clones = append(clones, cl)
-			}
-			log.Infof(`Group "%v"'s check option has been override.`, group.Name)
-			newDialers = clones
-			finalOption = groupOption
-		}
-
-		ownerLineByProperty := make(map[dialer.Property]int, len(newDialers))
-		for i, d := range newDialers {
-			if i < len(annoLines) {
-				ownerLineByProperty[*d.Property] = annoLines[i]
-			}
-		}
+		newDialers := members.dialers
 
 		// Rebuilt/new groups pick an existing instance by Property so established
 		// connections survive across group changes. Reused groups let
@@ -429,12 +473,12 @@ func (c *ControlPlane) prepareOutboundGroups(
 			newDialers = mapped
 		}
 
-		plan.policy = *policy
-		plan.option = finalOption
+		plan.policy = members.policy
+		plan.option = members.option
 		plan.dialers = newDialers
-		plan.annotations = annos
-		plan.ownerLineByProperty = ownerLineByProperty
-		plan.filterLines = filterLineTexts(group)
+		plan.annotations = members.annotations
+		plan.ownerLineByProperty = members.ownerLineByProperty
+		plan.filterLines = members.filterLines
 		plans = append(plans, plan)
 	}
 	ok = true

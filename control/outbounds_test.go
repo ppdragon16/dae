@@ -169,26 +169,14 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 	hashes := make(map[string]uint64, len(oldCfg))
 	baseGlobal := config.GlobalTrimmed{}
 	for _, cfg := range oldCfg {
-		dialers, annos, _, err := oldSet.FilterAndAnnotateOwners(cfg.Filter, cfg.FilterAnnotation, cfg.NextHop)
+		members, err := buildOutboundGroupMembers(cfg, oldSet, baseGlobal, option, directD, nil)
 		if err != nil {
-			t.Fatalf("old filter %q: %v", cfg.Name, err)
+			t.Fatalf("old group %q: %v", cfg.Name, err)
 		}
-		policy, err := dialer.NewDialerSelectionPolicyFromGroupParam(&cfg)
-		if err != nil {
-			t.Fatal(err)
+		g := outbound.NewDialerGroup(members.option, cfg.Name, members.dialers, members.annotations, members.policy, nil)
+		if !members.redirect {
+			g.SetAnnotationLines(ownerLineMap(members.dialers, members.ownerLineByProperty))
 		}
-		finalOption := option
-		if groupOption, err := ParseGroupOverrideOption(cfg, baseGlobal); err == nil && groupOption != nil {
-			clones := make([]*dialer.Dialer, 0, len(dialers))
-			for _, d := range dialers {
-				cl := d.Clone()
-				cl.GlobalOption = groupOption
-				clones = append(clones, cl)
-			}
-			dialers = clones
-			finalOption = groupOption
-		}
-		g := outbound.NewDialerGroup(finalOption, cfg.Name, dialers, annos, *policy, nil)
 		oldGrps = append(oldGrps, g)
 		hashes[cfg.Name] = groupConfigHash(cfg)
 	}
