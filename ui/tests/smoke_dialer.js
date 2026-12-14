@@ -86,7 +86,7 @@ const src = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
   'apiJSON','apiText','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-  inline + `return { render, ensureLayout, picked, RANGE, renderTrend, refreshTrend, load, initLogToggle,
+  inline + `return { render, ensureLayout, picked, pickedNames: () => [...picked].map(k => splitKey(k).name), RANGE, renderTrend, refreshTrend, load, initLogToggle,
     blocks: () => trendBlocks, started: () => trendStarted };`);
 const apiText = async url => (String(url).includes('/api/metrics/history') ? historyText : metricsText);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
@@ -105,7 +105,7 @@ gid['main'] = el('div');
 mod.render(priorities, metricsText);
 const names = allRows.map(r => r.dataset.dialer);
 eq('表格行顺序', names, ['ddo_us_any_v6', 'b_us_any_v6']);
-eq('默认选中第一条', [...mod.picked], ['ddo_us_any_v6']);
+eq('默认选中第一条', mod.pickedNames(), ['ddo_us_any_v6']);
 eq('第一行高亮', allRows[0].classList.contains('picked'), true);
 eq('趋势卡片存在', !!gid['trend-card'] || true, true);   // trend card 无 id, 用下面两个元素判断
 eq('趋势图元素仍在', !!doc.getElementById('trend-chart'), true);
@@ -122,7 +122,7 @@ changed[0].dialers[0].add_latency_ms = 50;
 allRows = [];
 mod.render(changed, metricsText);
 eq('数据变化后重建', allRows.length, 2);
-eq('选中状态保留', [...mod.picked], ['ddo_us_any_v6']);
+eq('选中状态保留', mod.pickedNames(), ['ddo_us_any_v6']);
 eq('高亮恢复', allRows.find(r => r.dataset.dialer === 'ddo_us_any_v6').classList.contains('picked'), true);
 eq('RANGE 仍在', win.RANGE.current, '1h');
 eq('趋势图仍有内容', gid['trend-chart'] !== undefined, true);

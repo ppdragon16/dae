@@ -83,8 +83,10 @@ function loadPage(store, rows) {
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
     'apiJSON','apiText','alert','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-    inline + `return { render, picked, togglePicked, loadPicked, savePicked, RANGE,
+    inline + `return { render, picked, togglePicked, loadPicked, savePicked, RANGE, pickKey, splitKey,
+      pickedNames: () => [...picked].map(k => splitKey(k).name),
       renderTrend, groupPicked, minSeries,
+      trendBlocksForTest: () => trendBlocks || [],
       pickedLineCount: () => pickedUnitKeys().size,
       setHistory: (text) => { trendBlocks = HIST.blocks(text); },
       mergedSeries: () => {
@@ -109,8 +111,9 @@ const eq = (label, got, want) => {
 const store = {};
 {
   const { mod } = loadPage(store);
-  eq('首次默认选中第一条', [...mod.picked], ['d1']);
-  eq('默认选择已写入 localStorage', store['dae.dialerPicked'], '["d1"]');
+  eq('首次默认选中第一条', mod.pickedNames(), ['d1']);
+  // 存的是 (outbound\0dialer) 复合键
+  eq('默认选择已写入 localStorage', JSON.parse(store['dae.dialerPicked']).map(k => mod.splitKey(k).name), ['d1']);
 }
 
 // 2) 用户点了 d2/d3: 立即持久化
@@ -119,14 +122,14 @@ const store = {};
   mod.togglePicked('d2');
   mod.togglePicked('d3');
   mod.togglePicked('d1');   // 取消 d1
-  eq('切换后集合', [...mod.picked].sort(), ['d2', 'd3']);
-  eq('切换后写入 localStorage', JSON.parse(store['dae.dialerPicked']), ['d2', 'd3']);
+  eq('切换后集合', mod.pickedNames().sort(), ['d2', 'd3']);
+  eq('切换后写入 localStorage', JSON.parse(store['dae.dialerPicked']).map(k => mod.splitKey(k).name).sort(), ['d2', 'd3']);
 }
 
 // 3) 重新打开页面: 恢复上次的选择 (不会退回默认的 d1)
 {
   const { mod, doc } = loadPage(store);
-  eq('刷新后恢复选择', [...mod.picked].sort(), ['d2', 'd3']);
+  eq('刷新后恢复选择', mod.pickedNames().sort(), ['d2', 'd3']);
   eq('行高亮跟随', allRows.filter(r => r.classList.contains('picked')).map(r => r.dataset.dialer), ['d2', 'd3']);
 }
 
@@ -135,10 +138,10 @@ const store = {};
   const { mod } = loadPage(store);
   mod.togglePicked('d2');
   mod.togglePicked('d3');
-  eq('全取消后为空', [...mod.picked], []);
+  eq('全取消后为空', mod.pickedNames(), []);
   eq('空选择写入 localStorage', store['dae.dialerPicked'], '[]');
   const again = loadPage(store);
-  eq('全取消后重开仍为空 (不退回默认)', [...again.mod.picked], []);
+  eq('全取消后重开仍为空 (不退回默认)', again.mod.pickedNames(), []);
 }
 
 // 4b) 掉线 (alive=false) 但还在列表里: 保留 (临时抖动不能丢选择)
@@ -168,27 +171,28 @@ const store = {};
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
     'apiJSON','apiText','alert','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-    inline + 'return { render, picked };');
+    inline + 'return { render, picked, pickedNames: () => [...picked].map(k => splitKey(k).name) };');
   const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
     async () => p2, async () => '', () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
   mod.render(p2, '');
-  eq('掉线的 dialer 仍保留在记忆里', [...mod.picked], ['d2']);
-  eq('掉线不写回 (记忆没变)', storeDead['dae.dialerPicked'], '["d2"]');
+  eq('掉线的 dialer 仍保留在记忆里', mod.pickedNames(), ['d2']);
+  // 旧存档只有名字, 面板会把它映射成 (outbound\0dialer) 并写回
+  eq('掉线仍记得 (键已规范化)', JSON.parse(storeDead['dae.dialerPicked']).map(k => k.split('\u0000').pop()), ['d2']);
 }
 
 // 5) 记住的 dialer 被删掉了: 首次渲染时清掉
 {
   const store2 = { 'dae.dialerPicked': '["gone","d2"]' };
   const { mod } = loadPage(store2);
-  eq('不存在的 dialer 被剔除', [...mod.picked], ['d2']);
-  eq('剔除结果写回', JSON.parse(store2['dae.dialerPicked']), ['d2']);
+  eq('不存在的 dialer 被剔除', mod.pickedNames(), ['d2']);
+  eq('剔除结果写回', JSON.parse(store2['dae.dialerPicked']).map(k => mod.splitKey(k).name), ['d2']);
 }
 
 // 6) 坏数据 / 超过上限: 忽略/截断, 不抛异常
 {
   const store3 = { 'dae.dialerPicked': 'not json' };
   const a = loadPage(store3);
-  eq('坏 JSON 不抛异常, 走默认', [...a.mod.picked], ['d1']);
+  eq('坏 JSON 不抛异常, 走默认', a.mod.pickedNames(), ['d1']);
 
   const store4 = { 'dae.dialerPicked': '["d1","d2","d3","d1","d1","d1"]' };
   const b = loadPage(store4);
@@ -206,7 +210,7 @@ const store = {};
   const { mod } = loadPage(storeMany, [many]);
   for (let i = 0; i < 10; i++) mod.togglePicked('n' + i);
   eq('最多 8 条', mod.picked.size, 8);
-  eq('前 8 个被选中', [...mod.picked], ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
+  eq('前 8 个被选中', mod.pickedNames(), ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
 }
 
 
@@ -239,7 +243,7 @@ const store = {};
   const pts = page.mod.mergedSeries();
   eq('每点取组内最小值', pts.map(p => p.v), [40, 60]);
   // 只选组内一个时不合并
-  page.mod.picked.delete('x-us-a2');
+  page.mod.picked.delete(page.mod.pickKey('us', 'x-us-a2'));
   page.mod.renderTrend();
   eq('单个选中不合并', page.gid['trend-legend'].children.length, 1);
 }
@@ -271,13 +275,56 @@ const store = {};
   // 第 9 条线: 拒绝
   page.mod.togglePicked('solo5');
   eq('第 9 条线被拒', page.mod.pickedLineCount(), 8);
-  eq('被拒的 dialer 未加入', page.mod.picked.has('solo5'), false);
+  eq('被拒的 dialer 未加入', page.mod.pickedNames().includes('solo5'), false);
   // 但同组里还能再加 (不新增线)
   page.mod.togglePicked('g0_d0');   // 先取消
   page.mod.togglePicked('g0_d0');   // 再加回: 组已在, 允许
   eq('同组加回不受限', page.mod.pickedLineCount(), 8);
 }
 
+
+
+// 同一个 dialer X 复用在不同组: 选中键是 (outbound, dialer), 各组按自己的 unit 合并,
+// 延迟也各取本组的 series (metrics 的 outbound 标签不同)
+{
+  const twoGroups = [
+    { outbound: 'A', selected: {}, dialers: [
+      { name: 'X', subtag: 'sa', current_priority: 2, cond_priority: '', add_latency_ms: 0,
+        alive: true, networks: 't64', owner: 'A#1', priority_spec: '2', priority_set: true },
+      { name: 'A1', subtag: 'sa', current_priority: 2, cond_priority: '', add_latency_ms: 0,
+        alive: true, networks: 't64', owner: 'A#1', priority_spec: '2', priority_set: true },
+    ] },
+    { outbound: 'B', selected: {}, dialers: [
+      { name: 'X', subtag: 'sb', current_priority: 1, cond_priority: '', add_latency_ms: 0,
+        alive: true, networks: 't64', owner: 'B#1', priority_spec: '1', priority_set: true },
+      { name: 'B1', subtag: 'sb', current_priority: 1, cond_priority: '', add_latency_ms: 0,
+        alive: true, networks: 't64', owner: 'B#1', priority_spec: '1', priority_set: true },
+    ] },
+  ];
+  const storeTwo = { 'dae.dialerPicked': '[]' };
+  const page = loadPage(storeTwo, twoGroups);
+  // 两组里的 X 各自独立选中
+  page.mod.togglePicked(page.mod.pickKey('A', 'X'));
+  page.mod.togglePicked(page.mod.pickKey('B', 'X'));
+  eq('同名不同组各自可选中', page.mod.pickedNames().sort(), ['X', 'X']);
+  // A 组: X + A1; B 组: X + B1 -> 两条线
+  const labels = page.mod.groupPicked().map(g => g.label);
+  eq('两条线 (每组一条)', labels.length, 2);
+  // 同一组内取最小, 且取的是本组 outbound 的 series
+  page.mod.setHistory('#schema 2\n' +
+    'dae_check_latency{outbound="A",subtag="sa",dialer="X",network="tcp4"}\n' +
+    'dae_check_latency{outbound="A",subtag="sa",dialer="A1",network="tcp4"}\n' +
+    '#samples\n1000 100 40\n' +
+    '#schema 2\n' +
+    'dae_check_latency{outbound="B",subtag="sb",dialer="X",network="tcp4"}\n' +
+    'dae_check_latency{outbound="B",subtag="sb",dialer="B1",network="tcp4"}\n' +
+    // B 组的 X 故意比 A 组最小还低: 若按名字匹配就会串到 A 组
+    '#samples\n1000 10 90\n');
+  const aSeries = page.mod.minSeries(page.mod.trendBlocksForTest(), [page.mod.pickKey('A', 'X'), page.mod.pickKey('A', 'A1')]);
+  const bSeries = page.mod.minSeries(page.mod.trendBlocksForTest(), [page.mod.pickKey('B', 'X'), page.mod.pickKey('B', 'B1')]);
+  eq('A 组取本组最小 (40)', aSeries.map(p => p.v), [40]);
+  eq('B 组取本组最小 (10)', bSeries.map(p => p.v), [10]);
+}
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

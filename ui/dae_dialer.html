@@ -371,11 +371,21 @@
     // dialer 合并成一条线, 所以 8 个 dialer 可能只画 3 条 —— 那时还能继续选同组的。
     const MAX_PICKED = 8;
     const MAX_LINES = MAX_PICKED;
+    // 选中的身份是 (outbound, dialer): 同一个 dialer 可以出现在多个组里, 各组
+    // 有各自的 priority 和各自的时延测量 (metrics 里 outbound 是独立标签), 所以
+    // 不能只用名字当键 —— 否则 A/B 两组里那两行会一起高亮, 延迟也会取错组。
+    const pickKey = (outbound, name) => (outbound || '') + '\u0000' + (name || '');
+    const splitKey = (key) => {
+      const i = String(key).indexOf('\u0000');
+      return i < 0 ? { outbound: '', name: String(key) } : { outbound: key.slice(0, i), name: key.slice(i + 1) };
+    };
+
     // 选中的 dialer 记在 localStorage 里, 刷新/换页回来还画同样的几条线。
     // 存的是名字 (与趋势图按 dialer 名过滤同一套标识); 空数组也记, 表示"用户全取消了"。
     const PICK_KEY = 'dae.dialerPicked';
     const picked = new Set();
     let pickedRestored = false;   // 是否从 localStorage 恢复过 (含空数组)
+    const legacyPicks = [];       // 旧存档里的裸名字, 等 unit 建好后映射
 
     function loadPicked() {
       if (typeof localStorage === 'undefined' || !localStorage) return;
@@ -387,13 +397,17 @@
       try { list = JSON.parse(raw); } catch (_) { return; }
       if (!Array.isArray(list)) return;
       pickedRestored = true;
-      list.filter(n => typeof n === 'string' && n).forEach(n => picked.add(n));
+      list.filter(n => typeof n === 'string' && n).forEach((n) => {
+        // 旧存档只有名字: 先记下来, 等 unit 建好后再映射到"第一次出现的那个组"
+        if (n.indexOf('\u0000') >= 0) picked.add(n);
+        else legacyPicks.push(n);
+      });
     }
 
-    // 某个 dialer 所属的组 (unit); 单独成组的用名字当 key
-    function unitKeyOf(name) {
-      const u = trendUnits.get(name);
-      return u ? u.key : 'single:' + name;
+    // 某个选中项 (outbound\0dialer) 所属的组 (unit); 没有 unit 的单独成组
+    function unitKeyOf(key) {
+      const u = trendUnits.get(key);
+      return u ? u.key : 'single:' + key;
     }
 
     function pickedUnitKeys() {
@@ -451,18 +465,20 @@
       const seriesList = [];
       const legendItems = [];
       mergedGroups.clear();
+      singleByLabel.clear();
       let i = 0;
       for (const g of groupPicked()) {
         const color = CHART.pieColor(i++);
         // 只画 current (最近一次探测的时延); moving 是选择依据, 曲线意义不大
         const points = g.members.length > 1
           ? minSeries(blocks, g.members)          // 同组: 每个时间点取最小值
-          : HIST.series(blocks, 'dae_check_latency', { match: { dialer: g.members[0] } });
+          : seriesOfPick(blocks, g.members[0]);
         const label = g.label;
         seriesList.push({ points, color, label });
         const last = points.length ? points[points.length - 1].v : undefined;
         legendItems.push({ name: label, color, value: last });
         if (g.members.length > 1) mergedGroups.set(label, g);
+        else singleByLabel.set(label, g.members[0]);
       }
       CHART.legend(legend, legendItems, {
         title: t('dialer.trendRemove'),
@@ -477,7 +493,7 @@
             renderTrend();
             return;
           }
-          togglePicked(label);
+          togglePicked(singleByLabel.get(label) || label);
         },
       });
       const drawn = CHART.line(svg, seriesList, {
@@ -493,6 +509,7 @@
     // 共享同一条 filter 行的 dialer 是同一个出口的备选 (priority 编辑时也是同组),
     // 全部选中时画成一条"组内最优"曲线 (每个时间点取组内最小), 图例用共同前缀 + 数量。
     const mergedGroups = new Map();   // legend 标签 -> { members, label }
+    const singleByLabel = new Map();  // legend 标签 -> 选中键 (单条线时用)
 
     function commonPrefix(names) {
       let pre = names[0] || '';
@@ -516,11 +533,19 @@
       return base + ' · ' + members.length;
     }
 
+    // 一条选中项的时延序列: 必须带上 outbound —— 同一个 dialer 在多个组里有
+    // 各自独立的 series (metrics 的 outbound 标签), 只按名字匹配会取到别的组。
+    function seriesOfPick(blocks, key) {
+      const { outbound, name } = splitKey(key);
+      const match = outbound ? { outbound, dialer: name } : { dialer: name };
+      return HIST.series(blocks, 'dae_check_latency', { match });
+    }
+
     // 每个时间点取组内最小值 (不是"先各取末值再取最小", 否则曲线形状会失真)
     function minSeries(blocks, members) {
       const byT = new Map();
-      for (const name of members) {
-        for (const p of HIST.series(blocks, 'dae_check_latency', { match: { dialer: name } })) {
+      for (const key of members) {
+        for (const p of seriesOfPick(blocks, key)) {
           if (p.v == null) continue;
           const cur = byT.get(p.t);
           if (cur === undefined || p.v < cur) byT.set(p.t, p.v);
@@ -533,19 +558,33 @@
     function groupPicked() {
       const byUnit = new Map();
       const out = [];
-      for (const name of picked) {
-        const u = trendUnits.get(name);
-        const key = u ? u.key : 'single:' + name;
-        let g = byUnit.get(key);
+      for (const key of picked) {
+        const u = trendUnits.get(key);
+        const unitKey = u ? u.key : 'single:' + key;
+        let g = byUnit.get(unitKey);
         if (!g) {
           g = { members: [], unit: u };
-          byUnit.set(key, g);
+          byUnit.set(unitKey, g);
           out.push(g);
         }
-        g.members.push(name);
+        g.members.push(key);
+      }
+      // 同一个名字在多个组都被选中时, 单条线的图例要带上 outbound 才能区分
+      const nameCount = new Map();
+      for (const k of picked) {
+        const n = splitKey(k).name;
+        nameCount.set(n, (nameCount.get(n) || 0) + 1);
       }
       for (const g of out) {
-        g.label = g.members.length > 1 ? groupLabel(g.members, g.unit) : g.members[0];
+        const names = g.members.map(k => splitKey(k).name);
+        if (g.members.length > 1) {
+          g.label = groupLabel(names, g.unit);
+        } else {
+          const only = splitKey(g.members[0]);
+          g.label = (nameCount.get(only.name) || 0) > 1 && only.outbound
+            ? only.outbound + '|' + only.name
+            : only.name;
+        }
       }
       return out;
     }
@@ -565,10 +604,10 @@
         timer = setTimeout(() => {
           timer = null;
           swallow = true;
-          const rows = g.members.map((n) => {
-            const pts = HIST.series(trendBlocks || [], 'dae_check_latency', { match: { dialer: n } });
+          const rows = g.members.map((k) => {
+            const pts = seriesOfPick(trendBlocks || [], k);
             const last = pts.length ? pts[pts.length - 1].v : null;
-            return [n, last == null ? '—' : Math.round(last) + 'ms'];
+            return [splitKey(k).name, last == null ? '—' : Math.round(last) + 'ms'];
           });
           togglePopup(item, () => ({ head: label, rows }));
         }, 550);
@@ -633,13 +672,19 @@
       refreshTrend();
     }
 
-    function togglePicked(name) {
-      if (picked.has(name)) {
-        picked.delete(name);
+    function togglePicked(arg) {
+      // 正常传 (outbound\0dialer); 兼容测试/旧调用传裸名字
+      let key = String(arg);
+      if (key.indexOf('\u0000') < 0) {
+        const hit = [...trendUnits.keys()].find(k => splitKey(k).name === key);
+        key = hit || pickKey('', key);
+      }
+      if (picked.has(key)) {
+        picked.delete(key);
       } else {
         // 同一 unit 里再加一个 dialer 不会新增折线; 只有新增"组"才受限
-        if (!pickedUnitKeys().has(unitKeyOf(name)) && pickedUnitKeys().size >= MAX_LINES) return;
-        picked.add(name);
+        if (!pickedUnitKeys().has(unitKeyOf(key)) && pickedUnitKeys().size >= MAX_LINES) return;
+        picked.add(key);
       }
       savePicked();
       applyPickedClasses();
@@ -686,7 +731,7 @@
 
     function applyPickedClasses() {
       document.querySelectorAll('tr[data-dialer]').forEach(tr => {
-        tr.classList.toggle('picked', picked.has(tr.dataset.dialer));
+        tr.classList.toggle('picked', picked.has(pickKey(tr.dataset.outbound, tr.dataset.dialer)));
       });
     }
 
@@ -793,8 +838,9 @@
         units.forEach(u => {
           u.outbound = group.outbound;
           u.dialers.forEach(d => {
-            unitByDialer.set(group.outbound + '\u0000' + d.name, u);
-            trendUnits.set(d.name, u);
+            const key = pickKey(group.outbound, d.name);
+            unitByDialer.set(key, u);
+            trendUnits.set(key, u);
           });
         });
 
@@ -820,8 +866,9 @@
             : '';
 
           tr.dataset.dialer = d.name;
-          if (picked.has(d.name)) tr.classList.add('picked');
-          tr.addEventListener('click', () => togglePicked(d.name));
+          tr.dataset.outbound = group.outbound;
+          if (picked.has(pickKey(group.outbound, d.name))) tr.classList.add('picked');
+          tr.addEventListener('click', () => togglePicked(pickKey(group.outbound, d.name)));
           const priText = unit
             ? t('dialer.priLine', { v: unit.set ? (unit.spec || '0') : t('dialer.priNotSet') })
             : '';
@@ -856,17 +903,31 @@
           // 否则图例会挂着一条永远没数据的线。
           // 掉线 (alive=false) 的不清: 那多半是临时抖动, 曲线还要接着看;
           // 只有"后端不再返回"才说明它真的没了。
-          const names = new Set();
-          groups.forEach(g => (g.dialers || []).forEach(d => names.add(d.name)));
+          // 旧存档 (只有名字) 映射到该名字第一次出现的 (outbound, dialer)
           let pruned = false;
-          for (const n of [...picked]) {
-            if (!names.has(n)) { picked.delete(n); pruned = true; }
+          if (legacyPicks.length) {
+            const firstKey = new Map();
+            groups.forEach(g => (g.dialers || []).forEach(d => {
+              const k = pickKey(g.outbound, d.name);
+              if (!firstKey.has(d.name)) firstKey.set(d.name, k);
+            }));
+            for (const n of legacyPicks) {
+              const k = firstKey.get(n);
+              if (k) picked.add(k);
+              pruned = true;
+            }
+            legacyPicks.length = 0;
+          }
+          const keys = new Set();
+          groups.forEach(g => (g.dialers || []).forEach(d => keys.add(pickKey(g.outbound, d.name))));
+          for (const k of [...picked]) {
+            if (!keys.has(k)) { picked.delete(k); pruned = true; }
           }
           // 从没存过 (第一次打开) 才默认选中第一条; 存过空数组 = 用户主动全取消,
           // 保持空着, 不要再自作主张加回来。
           if (!picked.size && !pickedRestored) {
             const first = body.querySelector('tr[data-dialer]');
-            if (first) { picked.add(first.dataset.dialer); pruned = true; }
+            if (first) { picked.add(pickKey(first.dataset.outbound, first.dataset.dialer)); pruned = true; }
           }
           if (pruned) savePicked();
           pickedRestored = true;
