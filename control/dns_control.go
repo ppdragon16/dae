@@ -39,6 +39,18 @@ import (
 
 const (
 	MaxDnsLookupDepth = 3
+	// A response rule can upgrade a query to another upstream (e.g. cn_dns
+	// answering a foreign IP), so every cache hit for that name takes two
+	// probes: the intermediate answer is always discarded. Learning the final
+	// upstream lets the request phase dial it directly. The learned entry is
+	// trusted for as long as the answer that justified it would still be fresh,
+	// so its lifetime follows that answer's TTL, clamped to avoid churn on very
+	// short TTLs and to re-validate very long ones. It stays advisory: the
+	// response rules still run on every answer, so a stale value costs
+	// efficiency, never correctness, and a DNS hot-swap rebuilds the request
+	// cache from scratch.
+	minLearnedRouteTTL = 30 * time.Second
+	maxLearnedRouteTTL = 10 * time.Minute
 )
 
 type IpVersionPrefer int
@@ -745,6 +757,10 @@ func (c *DnsController) handleDNSRequestByUpstream(
 	// harmlessly cheap, so nil doubles as the empty-answer sentinel.
 	var finalIps []netip.Addr
 	var finalTtl uint32
+	// learnedIdx is the response phase's re-resolution target for the current
+	// chain, remembered so the next query for this client+name can dial it
+	// straight away instead of probing the discarded intermediate answer.
+	var learnedIdx consts.DnsRequestOutboundIndex
 Dial:
 	for invokingDepth := 1; invokingDepth <= MaxDnsLookupDepth; invokingDepth++ {
 		// ---- request phase ----
@@ -803,6 +819,17 @@ Dial:
 				break Dial
 			case consts.DnsResponseOutboundIndex_Accept:
 				finalIps, finalTtl = ips, answerTtl
+				// The answer was reached through at least one upgrade: the
+				// intermediate entry is never served as-is, so teach the request
+				// phase the upstream that actually answered. The next query then
+				// probes the cache once instead of twice. The learned entry
+				// expires with the answer (clamped), so a changed answer
+				// re-validates the route instead of pinning it for an hour.
+				if invokingDepth > 1 {
+					ttl := min(max(time.Duration(finalTtl)*time.Second, minLearnedRouteTTL), maxLearnedRouteTTL)
+					hashKey := c.hashKeyForDnsRequest(queryInfo.qname, queryInfo.qtype, req.routingResult.Mac, req.Src.Addr())
+					c.requestSelectCache.SaveWithTTL(hashKey, learnedIdx, ttl)
+				}
 				break Dial
 			default:
 				return common.Errf("unknown upstream: %v", ResponseIndex.String())
@@ -823,6 +850,7 @@ Dial:
 				ips, answerTtl,
 				upstream.String(), nextUpstream.String())
 		}
+		learnedIdx = consts.DnsRequestOutboundIndex(ResponseIndex)
 		upstream = nextUpstream
 		if dnsResp.respData != nil && dnsResp.fromPool {
 			pool.PutBuffer(dnsResp.respData)
