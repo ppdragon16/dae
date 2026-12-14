@@ -138,6 +138,7 @@ Redirect groups are zero-cost: they carry no nodes, skip connectivity checks, an
 dae update sub     # Re-fetch subscriptions, refresh nodes and group topology
 dae update dns     # Apply DNS config changes (upstreams, routing rules)
 dae update routing # Apply routing rule changes
+dae update global  # Apply hot-updatable global settings
 ```
 
 ### `dae update sub`
@@ -177,6 +178,29 @@ hash also covers the group configs, so `filter`/annotation edits picked up
 from the config file are applied even when the node links are identical.
 A failed update is retried on the next tick. The manual command and the
 timer share the same update lock, so they never run concurrently.
+
+### `dae update global`
+
+Hot-updates the `global` fields that do not require rebinding listeners or
+rebuilding the kernel datapath:
+
+- `log_level`, `pprof_port`
+- `enable_traffic_log`
+- `unexpected_exit_behavior`
+- `dial_target_override`, `reroute_mode`, `sniffing_timeout`,
+  `sniff_verify_mode`, `udp_sniff_ports`
+- `subscription_auto_update_interval`
+- `no_connectivity_behavior`, `no_connectivity_try_sniff`
+- `check_interval`, `check_tolerance`, `udp_check_dns` (global defaults; group
+  overrides still win, and groups with partial overrides inherit the rest).
+  Dialers and selectors read these values live from the shared runtime snapshot,
+  so no group or dialer wrapper is rebuilt and existing connections are not
+  interrupted. The check timer reads the latest interval at each expiry; a
+  changed `udp_check_dns` is used by the next probe.
+
+Other `global` changes (for example `tproxy_port`, `lan_interface`,
+`wan_interface`, dialer defaults) are rejected with the changed field names and
+require a full reload (`SIGUSR1`) until reload is deprecated.
 
 ### `dae update dns`
 

@@ -138,6 +138,7 @@ Redirect group 零开销：不携带节点、跳过连通性检查；当 redirec
 dae update sub     # 重新拉取订阅，刷新节点与 group 拓扑
 dae update dns     # 应用 DNS 配置变更（上游、路由规则）
 dae update routing # 应用路由规则变更
+dae update global  # 应用可热更新的 global 设置
 ```
 
 ### `dae update sub`
@@ -174,6 +175,27 @@ global {
 热换——不重建 DialerSet、不扰动连通性检查。哈希同时覆盖 group 配置，因此
 从配置文件中读取到的 `filter`/标注修改即使节点链接完全相同也会生效。失败的
 更新会在下一轮重试。手动命令与定时器共享同一把更新锁，不会并发运行。
+
+### `dae update global`
+
+热更新不需要重建监听器或内核数据面的 `global` 字段：
+
+- `log_level`、`pprof_port`
+- `enable_traffic_log`
+- `unexpected_exit_behavior`
+- `dial_target_override`、`reroute_mode`、`sniffing_timeout`、
+  `sniff_verify_mode`、`udp_sniff_ports`
+- `subscription_auto_update_interval`
+- `no_connectivity_behavior`、`no_connectivity_try_sniff`
+- `check_interval`、`check_tolerance`、`udp_check_dns`（全局默认值；group 里
+  显式 override 的字段仍以 group 为准，部分 override 的 group 其余字段跟随
+  global）。dialer 和 selector 实时从共享 runtime 快照读取这些值，因此不会
+  重建 group 或 dialer wrapper，既有连接也不会被打断；check timer 每轮到期时
+  按最新 interval 安排下一次检查，`udp_check_dns` 变化会在下一次探测生效。
+
+其他 `global` 变更（例如 `tproxy_port`、`lan_interface`、`wan_interface`、
+dialer 默认值）会被拒绝并列出变更字段，需要通过完整重载（`SIGUSR1`）应用；
+在 reload 被废弃前仍然如此。
 
 ### `dae update dns`
 

@@ -401,6 +401,7 @@
     { cmd: 'update-sub',     path: '/api/config/update/sub',     label: 'dae update sub' },
     { cmd: 'update-dns',     path: '/api/config/update/dns',     label: 'dae update dns' },
     { cmd: 'update-routing', path: '/api/config/update/routing', label: 'dae update routing' },
+    { cmd: 'update-global',  path: '/api/config/update/global',  label: 'dae update global' },
     { cmd: 'restart',  path: '/api/system/restart',        labelKey: 'action.restart', danger: true }
   ];
 
