@@ -83,12 +83,19 @@ function loadPage(store, rows) {
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
     'apiJSON','apiText','alert','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-    inline + 'return { render, picked, togglePicked, loadPicked, savePicked, RANGE };');
+    inline + `return { render, picked, togglePicked, loadPicked, savePicked, RANGE,
+      renderTrend, groupPicked, minSeries,
+      pickedLineCount: () => pickedUnitKeys().size,
+      setHistory: (text) => { trendBlocks = HIST.blocks(text); },
+      mergedSeries: () => {
+        const g = groupPicked()[0];
+        return g && g.members.length > 1 ? minSeries(trendBlocks || [], g.members) : [];
+      } };`);
   const apiText = async url => (String(url).includes('/api/metrics/history') ? historyText : metricsText);
   const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
     async () => (rows || priorities), apiText, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
   mod.render(rows || priorities, metricsText);
-  return { mod, doc, store };
+  return { mod, doc, store, gid };
 }
 
 let fail = 0;
@@ -201,6 +208,76 @@ const store = {};
   eq('最多 8 条', mod.picked.size, 8);
   eq('前 8 个被选中', [...mod.picked], ['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7']);
 }
+
+
+// 同组 dialer (共享 owner) 选中 >=2 时合并成一条: 每点取最小值, 图例用共同前缀 + 数量
+{
+  const shared = {
+    outbound: 'us',
+    selected: {},
+    dialers: [
+      { name: 'x-us-a1', subtag: 'ddo', current_priority: 2, cond_priority: '', add_latency_ms: 0,
+        alive: true, networks: 't64', owner: 'us#1', priority_spec: '2', priority_set: true },
+      { name: 'x-us-a2', subtag: 'ddo', current_priority: 2, cond_priority: '', add_latency_ms: 0,
+        alive: true, networks: 't64', owner: 'us#1', priority_spec: '2', priority_set: true },
+      { name: 'y-us-b1', subtag: 'ddo', current_priority: 1, cond_priority: '', add_latency_ms: 0,
+        alive: true, networks: 't64', owner: 'us#2', priority_spec: '1', priority_set: true },
+    ],
+  };
+  const storeShared = { 'dae.dialerPicked': '["x-us-a1","x-us-a2"]' };
+  const page = loadPage(storeShared, [shared]);
+  // 两行 history: a1 = 50/60, a2 = 40/80 -> 最小 = 40/60
+  page.mod.setHistory('#schema 2\n' +
+    'dae_check_latency{outbound="us",subtag="ddo",dialer="x-us-a1",network="tcp4"}\n' +
+    'dae_check_latency{outbound="us",subtag="ddo",dialer="x-us-a2",network="tcp4"}\n' +
+    '#samples\n' +
+    '1000 50 40\n1030 60 80\n');
+  page.mod.renderTrend();
+  const items = page.gid['trend-legend'].children.map(c => (c._q && c._q['.name'] ? c._q['.name'].textContent : ''));
+  eq('同组合并成一条', items, ['x-us-a · 2']);
+  // 每点取最小: 40, 60
+  const pts = page.mod.mergedSeries();
+  eq('每点取组内最小值', pts.map(p => p.v), [40, 60]);
+  // 只选组内一个时不合并
+  page.mod.picked.delete('x-us-a2');
+  page.mod.renderTrend();
+  eq('单个选中不合并', page.gid['trend-legend'].children.length, 1);
+}
+
+
+
+// 上限按"折线条数"算: 同组里加第 9 个 dialer 不受限, 但第 9 条线不行
+{
+  const units = { outbound: 'us', selected: {}, dialers: [] };
+  // 3 个 unit, 每个 3 个 dialer (共享 owner) + 6 个独立 unit
+  for (let g = 0; g < 3; g++) {
+    for (let i = 0; i < 3; i++) {
+      units.dialers.push({ name: 'g' + g + '_d' + i, subtag: 's' + g, current_priority: 1, cond_priority: '',
+        add_latency_ms: 0, alive: true, networks: 't64', owner: 'o' + g, priority_spec: '1', priority_set: true });
+    }
+  }
+  for (let i = 0; i < 6; i++) {
+    units.dialers.push({ name: 'solo' + i, subtag: 'z', current_priority: 1, cond_priority: '',
+      add_latency_ms: 0, alive: true, networks: 't64', owner: 'os' + i, priority_spec: '1', priority_set: true });
+  }
+  const storeLines = { 'dae.dialerPicked': '[]' };
+  const page = loadPage(storeLines, [units]);
+  // 9 个 dialer 只占 3 条线 -> 全部允许
+  for (const g of [0, 1, 2]) for (let i = 0; i < 3; i++) page.mod.togglePicked('g' + g + '_d' + i);
+  eq('9 个 dialer 只占 3 条线', [page.mod.picked.size, page.mod.pickedLineCount()], [9, 3]);
+  // 再加 5 个独立 unit -> 8 条线, 允许
+  for (let i = 0; i < 5; i++) page.mod.togglePicked('solo' + i);
+  eq('凑满 8 条线', page.mod.pickedLineCount(), 8);
+  // 第 9 条线: 拒绝
+  page.mod.togglePicked('solo5');
+  eq('第 9 条线被拒', page.mod.pickedLineCount(), 8);
+  eq('被拒的 dialer 未加入', page.mod.picked.has('solo5'), false);
+  // 但同组里还能再加 (不新增线)
+  page.mod.togglePicked('g0_d0');   // 先取消
+  page.mod.togglePicked('g0_d0');   // 再加回: 组已在, 允许
+  eq('同组加回不受限', page.mod.pickedLineCount(), 8);
+}
+
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

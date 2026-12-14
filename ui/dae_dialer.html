@@ -367,9 +367,10 @@
     }
 
     // ---- 时延趋势: 点表格行选中 dialer, 画 moving(实线) + current(虚线) ----
-    // 调色板有 8 种颜色 (CHART.pieColor 按 8 取模), 所以最多画 8 条还能区分;
-    // 再多就得靠虚线区分同色线, 那时再改这里。
+    // 上限按**折线条数**算 (调色板 8 色), 不按选中的 dialer 个数: 同一 unit 的几个
+    // dialer 合并成一条线, 所以 8 个 dialer 可能只画 3 条 —— 那时还能继续选同组的。
     const MAX_PICKED = 8;
+    const MAX_LINES = MAX_PICKED;
     // 选中的 dialer 记在 localStorage 里, 刷新/换页回来还画同样的几条线。
     // 存的是名字 (与趋势图按 dialer 名过滤同一套标识); 空数组也记, 表示"用户全取消了"。
     const PICK_KEY = 'dae.dialerPicked';
@@ -386,8 +387,40 @@
       try { list = JSON.parse(raw); } catch (_) { return; }
       if (!Array.isArray(list)) return;
       pickedRestored = true;
-      list.filter(n => typeof n === 'string' && n).slice(0, MAX_PICKED)
-        .forEach(n => picked.add(n));
+      list.filter(n => typeof n === 'string' && n).forEach(n => picked.add(n));
+    }
+
+    // 某个 dialer 所属的组 (unit); 单独成组的用名字当 key
+    function unitKeyOf(name) {
+      const u = trendUnits.get(name);
+      return u ? u.key : 'single:' + name;
+    }
+
+    function pickedUnitKeys() {
+      const keys = new Set();
+      for (const n of picked) keys.add(unitKeyOf(n));
+      return keys;
+    }
+
+    // 恢复的选择可能超过 8 条线 (旧版本按 dialer 数存的): unit 已知后截到前 8 组
+    let pickedPruned = false;
+    function prunePickedToLines() {
+      if (pickedPruned || !picked.size) return;
+      pickedPruned = true;
+      const keep = new Set();
+      const keys = [];
+      for (const n of picked) {
+        const k = unitKeyOf(n);
+        if (keys.indexOf(k) < 0) {
+          if (keys.length >= MAX_LINES) break;   // 后面的整组丢掉
+          keys.push(k);
+        }
+        keep.add(n);
+      }
+      if (keep.size === picked.size) return;
+      picked.clear();
+      keep.forEach(n => picked.add(n));
+      savePicked();
     }
 
     function savePicked() {
@@ -417,20 +450,35 @@
       const blocks = trendBlocks || [];
       const seriesList = [];
       const legendItems = [];
+      mergedGroups.clear();
       let i = 0;
-      for (const name of picked) {
+      for (const g of groupPicked()) {
         const color = CHART.pieColor(i++);
         // 只画 current (最近一次探测的时延); moving 是选择依据, 曲线意义不大
-        seriesList.push({
-          points: HIST.series(blocks, 'dae_check_latency', { match: { dialer: name } }),
-          color,
-          label: name,
-        });
-        legendItems.push({ name, color });
+        const points = g.members.length > 1
+          ? minSeries(blocks, g.members)          // 同组: 每个时间点取最小值
+          : HIST.series(blocks, 'dae_check_latency', { match: { dialer: g.members[0] } });
+        const label = g.label;
+        seriesList.push({ points, color, label });
+        const last = points.length ? points[points.length - 1].v : undefined;
+        legendItems.push({ name: label, color, value: last });
+        if (g.members.length > 1) mergedGroups.set(label, g);
       }
       CHART.legend(legend, legendItems, {
         title: t('dialer.trendRemove'),
-        onToggle: (name) => togglePicked(name), // 点图例 = 取消这条线 (与点行同效)
+        fmt: v => Math.round(v) + 'ms',
+        // 点图例 = 取消这条线 (合并项就是取消整组, 与点行同效)
+        onToggle: (label) => {
+          const g = mergedGroups.get(label);
+          if (g) {
+            g.members.forEach(n => picked.delete(n));
+            savePicked();
+            applyPickedClasses();
+            renderTrend();
+            return;
+          }
+          togglePicked(label);
+        },
       });
       const drawn = CHART.line(svg, seriesList, {
         fmtY: v => Math.round(v) + 'ms',
@@ -439,6 +487,102 @@
         height: 150,
       });
       if (!drawn) hint.textContent = t('dialer.trendNoData');
+    }
+
+    // ---- 同组 dialer 合并 ----
+    // 共享同一条 filter 行的 dialer 是同一个出口的备选 (priority 编辑时也是同组),
+    // 全部选中时画成一条"组内最优"曲线 (每个时间点取组内最小), 图例用共同前缀 + 数量。
+    const mergedGroups = new Map();   // legend 标签 -> { members, label }
+
+    function commonPrefix(names) {
+      let pre = names[0] || '';
+      for (const n of names.slice(1)) {
+        let k = 0;
+        while (k < pre.length && k < n.length && pre[k] === n[k]) k++;
+        pre = pre.slice(0, k);
+      }
+      // 去掉尾部的分隔符, 免得图例出现 "新加坡高速0| · 3"
+      return pre.replace(/[\s|·\-_/]+$/, '');
+    }
+
+    function groupLabel(members, unit) {
+      const pre = commonPrefix(members);
+      let base = pre.length >= 3 ? pre : '';
+      if (!base && unit) {
+        const sub = unit.dialers && unit.dialers[0] && unit.dialers[0].subtag;
+        base = sub ? unit.outbound + '|' + sub : (unit.owner || unit.outbound || '');
+      }
+      if (!base) base = members[0];
+      return base + ' · ' + members.length;
+    }
+
+    // 每个时间点取组内最小值 (不是"先各取末值再取最小", 否则曲线形状会失真)
+    function minSeries(blocks, members) {
+      const byT = new Map();
+      for (const name of members) {
+        for (const p of HIST.series(blocks, 'dae_check_latency', { match: { dialer: name } })) {
+          if (p.v == null) continue;
+          const cur = byT.get(p.t);
+          if (cur === undefined || p.v < cur) byT.set(p.t, p.v);
+        }
+      }
+      return [...byT.entries()].sort((a, b) => a[0] - b[0]).map(([t, v]) => ({ t, v }));
+    }
+
+    // 选中的 dialer 按 unit 分组: 同一 unit 且 >=2 个才算合并
+    function groupPicked() {
+      const byUnit = new Map();
+      const out = [];
+      for (const name of picked) {
+        const u = trendUnits.get(name);
+        const key = u ? u.key : 'single:' + name;
+        let g = byUnit.get(key);
+        if (!g) {
+          g = { members: [], unit: u };
+          byUnit.set(key, g);
+          out.push(g);
+        }
+        g.members.push(name);
+      }
+      for (const g of out) {
+        g.label = g.members.length > 1 ? groupLabel(g.members, g.unit) : g.members[0];
+      }
+      return out;
+    }
+
+    // 长按图例项: 看这一组由哪几个 dialer 组成、各自当前时延 (合并项才有)
+    function initLegendDetail(legend) {
+      if (!legend || !legend.addEventListener) return;
+      let timer = null, swallow = false;
+      const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+      legend.addEventListener('pointerdown', (e) => {
+        const item = e.target && e.target.closest ? e.target.closest('.item') : null;
+        if (!item) return;
+        const nameEl = item.querySelector ? item.querySelector('.name') : null;
+        const label = nameEl ? nameEl.textContent : '';
+        const g = mergedGroups.get(label);
+        if (!g) return;
+        timer = setTimeout(() => {
+          timer = null;
+          swallow = true;
+          const rows = g.members.map((n) => {
+            const pts = HIST.series(trendBlocks || [], 'dae_check_latency', { match: { dialer: n } });
+            const last = pts.length ? pts[pts.length - 1].v : null;
+            return [n, last == null ? '—' : Math.round(last) + 'ms'];
+          });
+          togglePopup(item, () => ({ head: label, rows }));
+        }, 550);
+      });
+      legend.addEventListener('pointerup', cancel);
+      legend.addEventListener('pointerleave', cancel);
+      legend.addEventListener('pointercancel', cancel);
+      // 长按已经弹窗了, 这次 click 不要再当"取消这条线"
+      legend.addEventListener('click', (e) => {
+        if (!swallow) return;
+        swallow = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }, true);
     }
 
     // "对数"开关: 时延从几十毫秒到几秒时, 线性刻度会把好的节点压成一条线
@@ -493,7 +637,8 @@
       if (picked.has(name)) {
         picked.delete(name);
       } else {
-        if (picked.size >= MAX_PICKED) return; // 最多 8 条 (调色板用完)
+        // 同一 unit 里再加一个 dialer 不会新增折线; 只有新增"组"才受限
+        if (!pickedUnitKeys().has(unitKeyOf(name)) && pickedUnitKeys().size >= MAX_LINES) return;
         picked.add(name);
       }
       savePicked();
@@ -533,6 +678,7 @@
       // 卡片是脚本里生成的, 插入后要再翻译一次 (DOMContentLoaded 时的 apply 早于它)
       I18N.apply(trendCard);
       initLogToggle();
+      initLegendDetail(document.getElementById('trend-legend'));
       const body = document.createElement('div');
       body.id = 'groups';
       main.appendChild(body);
@@ -646,7 +792,10 @@
         const units = groupByOwner(group.dialers);
         units.forEach(u => {
           u.outbound = group.outbound;
-          u.dialers.forEach(d => unitByDialer.set(group.outbound + '\u0000' + d.name, u));
+          u.dialers.forEach(d => {
+            unitByDialer.set(group.outbound + '\u0000' + d.name, u);
+            trendUnits.set(d.name, u);
+          });
         });
 
         rows.forEach(d => {
@@ -723,6 +872,8 @@
           pickedRestored = true;
         }
         pickedDefaulted = true;
+        // unit 已经建立: 恢复出来的选择按"折线条数"截一次 (旧版本按 dialer 个数存)
+        prunePickedToLines();
         applyPickedClasses();
       }
 
@@ -757,6 +908,7 @@
     }
 
     const unitByDialer = new Map();   // outbound\0name -> unit
+    const trendUnits = new Map();     // dialer 名 -> unit (趋势图归并用)
     let priModal = null;              // 打开中的弹窗
 
     function closePriEditor() {
