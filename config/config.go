@@ -44,21 +44,17 @@ type Global struct {
 	SniffVerifyMode                consts.SniffVerifyMode `mapstructure:"sniff_verify_mode" default:"loose"`
 	SniffingTimeout                time.Duration          `mapstructure:"sniffing_timeout" default:"100ms"`
 	DisableWaitingNetwork          bool                   `mapstructure:"disable_waiting_network" default:"false"`
-	// DEPRECATED: not used as of https://github.com/daeuniverse/dae/pull/912
-	EnableLocalTcpFastRedirect bool `mapstructure:"enable_local_tcp_fast_redirect" default:"false"`
-	AutoConfigKernelParameter  bool `mapstructure:"auto_config_kernel_parameter" default:"false"`
-	// DEPRECATED: not used as of https://github.com/daeuniverse/dae/pull/458
-	AutoConfigFirewallRule bool   `mapstructure:"auto_config_firewall_rule" default:"false"`
-	TlsImplementation      string `mapstructure:"tls_implementation" default:"tls"`
-	UtlsImitate            string `mapstructure:"utls_imitate" default:"chrome_auto"`
-	TlsFragment            bool   `mapstructure:"tls_fragment" default:"false"`
-	TlsFragmentLength      string `mapstructure:"tls_fragment_length" default:"50-100"`
-	TlsFragmentInterval    string `mapstructure:"tls_fragment_interval" default:"10-20"`
-	PprofPort              uint16 `mapstructure:"pprof_port" default:"0"`
-	Mptcp                  bool   `mapstructure:"mptcp" default:"false"`
-	FallbackResolver       string `mapstructure:"fallback_resolver" default:"8.8.8.8:53"`
-	BandwidthMaxTx         string `mapstructure:"bandwidth_max_tx" default:"0"`
-	BandwidthMaxRx         string `mapstructure:"bandwidth_max_rx" default:"0"`
+	AutoConfigKernelParameter      bool                   `mapstructure:"auto_config_kernel_parameter" default:"false"`
+	TlsImplementation              string                 `mapstructure:"tls_implementation" default:"tls"`
+	UtlsImitate                    string                 `mapstructure:"utls_imitate" default:"chrome_auto"`
+	TlsFragment                    bool                   `mapstructure:"tls_fragment" default:"false"`
+	TlsFragmentLength              string                 `mapstructure:"tls_fragment_length" default:"50-100"`
+	TlsFragmentInterval            string                 `mapstructure:"tls_fragment_interval" default:"10-20"`
+	PprofPort                      uint16                 `mapstructure:"pprof_port" default:"0"`
+	Mptcp                          bool                   `mapstructure:"mptcp" default:"false"`
+	FallbackResolver               string                 `mapstructure:"fallback_resolver" default:"8.8.8.8:53"`
+	BandwidthMaxTx                 string                 `mapstructure:"bandwidth_max_tx" default:"0"`
+	BandwidthMaxRx                 string                 `mapstructure:"bandwidth_max_rx" default:"0"`
 	// BandwidthRTT is the RTT assumption used to convert bandwidth_max_rx
 	// into QUIC receive-window maxima (window ~= rate * RTT). It only affects
 	// QUIC outbounds (tuic/juicity/hysteria2); per-link ?rtt= overrides it.
