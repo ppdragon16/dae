@@ -94,6 +94,32 @@ type DialerSet struct {
 	nodeInfos    []*NodeInfo
 	nodeInfosMap map[dialer.Property]*NodeInfo
 	nodeToTagMap map[*dialer.Dialer]string // Only for created dialers
+	// reusable lets a hot transport update keep wrappers whose underlying
+	// dialer is unaffected, avoiding construction of a replacement that would
+	// be discarded immediately.
+	reusable map[dialer.Property]*dialer.Dialer
+}
+
+// AddReusableDialer makes future node creation reuse d without constructing a
+// new underlying dialer for the same Property.
+func (s *DialerSet) AddReusableDialer(d *dialer.Dialer) {
+	if s == nil || d == nil || d.Property == nil {
+		return
+	}
+	if s.reusable == nil {
+		s.reusable = make(map[dialer.Property]*dialer.Dialer)
+	}
+	s.reusable[*d.Property] = d
+}
+
+func (s *DialerSet) createDialerIfNeeded(nodeInfo *NodeInfo) (*dialer.Dialer, error) {
+	if nodeInfo.CreatedDialer == nil {
+		if d, ok := s.reusable[*nodeInfo.Property]; ok {
+			nodeInfo.CreatedDialer = d
+			return d, nil
+		}
+	}
+	return nodeInfo.createDialerIfNeeded(s.option, direct.Direct)
 }
 
 // sortedSubscriptionTags returns the tag map's keys in a stable order so the
@@ -114,6 +140,7 @@ func NewDialerSetFromLinks(option *dialer.GlobalOption, tagToNodeList map[string
 		nodeInfos:    make([]*NodeInfo, 0),
 		nodeInfosMap: make(map[dialer.Property]*NodeInfo),
 		nodeToTagMap: make(map[*dialer.Dialer]string),
+		reusable:     make(map[dialer.Property]*dialer.Dialer),
 	}
 	// Map iteration order is randomized, which made the dialer order (and
 	// therefore what fixed(0) selects — documented in example.dae as "the first
@@ -263,7 +290,7 @@ nextDialerLoop:
 	for _, nodeInfo := range s.nodeInfos {
 		if len(filters) == 0 {
 			// No filters, create all dialers
-			d, err := nodeInfo.createDialerIfNeeded(s.option, direct.Direct)
+			d, err := s.createDialerIfNeeded(nodeInfo)
 			if err != nil {
 				log.Infof("failed to create dialer for node %v: %v", nodeInfo.Link, err)
 				continue
@@ -283,7 +310,7 @@ nextDialerLoop:
 					}
 					s.nodeInfosMap[property] = nextHopNodeInfo
 				}
-				d, err = nextHopNodeInfo.createDialerIfNeeded(s.option, direct.Direct)
+				d, err = s.createDialerIfNeeded(nextHopNodeInfo)
 				if err != nil {
 					log.Infof("failed to create dialer for node %v: %v", nextHopNodeInfo.Link, err)
 					continue
@@ -302,7 +329,7 @@ nextDialerLoop:
 			}
 			if hit {
 				// Create dialer if it hasn't been created yet
-				d, err := nodeInfo.createDialerIfNeeded(s.option, direct.Direct)
+				d, err := s.createDialerIfNeeded(nodeInfo)
 				if err != nil {
 					log.Infof("failed to create dialer for node %v: %v", nodeInfo.Link, err)
 					continue nextDialerLoop
@@ -322,7 +349,7 @@ nextDialerLoop:
 						}
 						s.nodeInfosMap[property] = nextHopNodeInfo
 					}
-					d, err = nextHopNodeInfo.createDialerIfNeeded(s.option, direct.Direct)
+					d, err = s.createDialerIfNeeded(nextHopNodeInfo)
 					if err != nil {
 						log.Infof("failed to create dialer for node %v: %v", nextHopNodeInfo.Link, err)
 						continue nextDialerLoop

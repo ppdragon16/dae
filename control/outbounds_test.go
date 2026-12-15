@@ -209,7 +209,9 @@ type topoTestFixture struct {
 func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *topoTestFixture {
 	t.Helper()
 	common.InitMetrics()
+	runtimeStore := &runtimeConfigStore{}
 	option := dialer.NewGlobalOption(&config.GlobalTrimmed{})
+	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: runtimeStore}
 	directD := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "direct"}}, false)
 	blockD := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "block"}}, false)
 	directG := outbound.NewDialerGroup(option, "direct", []*dialer.Dialer{directD}, []*dialer.Annotation{{}},
@@ -241,6 +243,8 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 		core:           &controlPlaneCore{closed: ctx},
 		groupDefHashes: hashes,
 		config:         &config.ConfigTrimmed{Global: &config.GlobalTrimmed{}},
+		runtimeStore:   runtimeStore,
+		resolvedLinks:  copyResolvedLinks(links),
 	}
 	c.outbounds.Store(testOutboundTable(oldGrps))
 	return &topoTestFixture{c: c, option: option, oldGrps: oldGrps, oldCfg: oldCfg, links: links}

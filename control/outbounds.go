@@ -2,6 +2,7 @@ package control
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -371,6 +372,20 @@ func (c *ControlPlane) prepareOutboundGroups(
 	dialerSet *outbound.DialerSet,
 	option *dialer.GlobalOption,
 ) (plans []*preparedOutboundGroup, created []*dialer.Dialer, err error) {
+	return c.prepareOutboundGroupsWith(layout, groups, dialerSet, option, nil, nil)
+}
+
+// prepareOutboundGroupsWith is the transport-update variant: forceRebuild names
+// groups whose transport options changed, and existing dialers are excluded
+// from the created set so reused wrappers are never discarded on cleanup.
+func (c *ControlPlane) prepareOutboundGroupsWith(
+	layout *outboundLayout,
+	groups []config.Group,
+	dialerSet *outbound.DialerSet,
+	option *dialer.GlobalOption,
+	forceRebuild map[string]bool,
+	existing map[*dialer.Dialer]struct{},
+) (plans []*preparedOutboundGroup, created []*dialer.Dialer, err error) {
 	oldTable := c.outboundTable()
 	directDialer := oldTable.groups[consts.OutboundDirect].Dialers[0]
 	blockDialer := oldTable.groups[consts.OutboundBlock].Dialers[0]
@@ -391,6 +406,11 @@ func (c *ControlPlane) prepareOutboundGroups(
 
 	seenCreated := make(map[*dialer.Dialer]struct{})
 	track := func(d *dialer.Dialer) {
+		if existing != nil {
+			if _, ok := existing[d]; ok {
+				return
+			}
+		}
 		if _, ok := seenCreated[d]; ok {
 			return
 		}
@@ -414,7 +434,7 @@ func (c *ControlPlane) prepareOutboundGroups(
 			old = oldTable.groups[id]
 		}
 		hash := groupDefinitionHash(group)
-		reuse := old != nil && old.Name == group.Name && c.groupDefHashes[group.Name] == hash
+		reuse := old != nil && old.Name == group.Name && c.groupDefHashes[group.Name] == hash && !forceRebuild[group.Name]
 		plan := &preparedOutboundGroup{
 			id:    id,
 			name:  group.Name,
@@ -454,20 +474,32 @@ func (c *ControlPlane) prepareOutboundGroups(
 			}
 			mapped := make([]*dialer.Dialer, len(newDialers))
 			for i, nd := range newDialers {
-				desired := checkOptionKey(nd.GlobalOption)
+				desiredCheck := checkOptionKey(nd.GlobalOption)
+				desiredTransport := transportOptionKey(nd.Property, nd.GlobalOption)
 				if od, exists := ownByProperty[*nd.Property]; exists {
-					if checkOptionKey(od.GlobalOption) == desired {
+					oldCheck := checkOptionKey(od.GlobalOption)
+					oldTransport := transportOptionKey(od.Property, od.GlobalOption)
+					if oldCheck == desiredCheck && oldTransport == desiredTransport {
 						mapped[i] = od
 						continue
 					}
-					cl := od.CloneWithOption(nd.GlobalOption)
-					track(cl)
-					mapped[i] = cl
+					if oldTransport == desiredTransport {
+						cl := od.CloneWithOption(nd.GlobalOption)
+						track(cl)
+						mapped[i] = cl
+						continue
+					}
+					// The underlying transport changed, so cloning the old
+					// wrapper (which shares the old underlying dialer) would be
+					// wrong. Keep the freshly constructed wrapper from the new
+					// DialerSet.
+					mapped[i] = nd
 					continue
 				}
 				var picked *dialer.Dialer
 				for _, cand := range oldByProperty[*nd.Property] {
-					if checkOptionKey(cand.GlobalOption) == desired {
+					if checkOptionKey(cand.GlobalOption) == desiredCheck &&
+						transportOptionKey(cand.Property, cand.GlobalOption) == desiredTransport {
 						picked = cand
 						break
 					}
@@ -476,8 +508,15 @@ func (c *ControlPlane) prepareOutboundGroups(
 					mapped[i] = picked
 					continue
 				}
-				if cands := oldByProperty[*nd.Property]; len(cands) > 0 {
-					cl := cands[0].CloneWithOption(nd.GlobalOption)
+				var sameTransport *dialer.Dialer
+				for _, cand := range oldByProperty[*nd.Property] {
+					if transportOptionKey(cand.Property, cand.GlobalOption) == desiredTransport {
+						sameTransport = cand
+						break
+					}
+				}
+				if sameTransport != nil {
+					cl := sameTransport.CloneWithOption(nd.GlobalOption)
 					track(cl)
 					mapped[i] = cl
 					continue
@@ -600,19 +639,38 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 	return retired, newInuse
 }
 
+// retiredDialerTTL bounds how long a replaced wrapper may keep serving old
+// connections before it is forcibly closed. Without a bound, a long-lived TCP
+// or QUIC flow would retain the old wrapper and its underlying dialer forever.
+// It is a variable so tests can shorten it.
+var retiredDialerTTL = 10 * time.Minute
+
 // retireDialer hands a wrapper with live connections over to idle retirement.
 // A group no longer selects it, but its existing relay connections keep running
-// until they finish; Dialer.Retire closes it then. The close listener removes
-// it from the map so retired wrappers do not accumulate.
+// until they finish or the TTL expires; Dialer.Retire closes it when idle. The
+// close listener stops the timer and removes it from the map so retired
+// wrappers do not accumulate.
 func (c *ControlPlane) retireDialer(d *dialer.Dialer) {
 	if d == nil || d.Closed() {
 		return
 	}
-	c.retiredDialers.Store(d, struct{}{})
+	timer := time.AfterFunc(retiredDialerTTL, func() {
+		if d.Closed() {
+			return
+		}
+		log.WithFields(log.Fields{
+			"dialer":             d.Name,
+			"active_connections": d.ActiveConnCount(),
+		}).Warnln("Retired dialer TTL expired; closing remaining connections")
+		_ = d.Close()
+	})
+	c.retiredDialers.Store(d, timer)
 	_, closed := d.AddCloseListener(func() {
+		timer.Stop()
 		c.retiredDialers.Delete(d)
 	})
 	if closed {
+		timer.Stop()
 		c.retiredDialers.Delete(d)
 		return
 	}

@@ -97,7 +97,8 @@ type ControlPlane struct {
 	inConnections  sync.Map
 	// retiredDialers are wrappers no group references any more but whose
 	// existing connections are still draining (see Dialer.Retire). They close
-	// themselves when idle; plane shutdown closes whatever is left.
+	// themselves when idle or after the retired-dialer TTL; plane shutdown
+	// closes whatever is left.
 	retiredDialers sync.Map
 
 	dnsController *DnsController
@@ -152,6 +153,10 @@ type ControlPlane struct {
 	subscriptionIntervalChanged chan struct{}
 	lastSubHash                 uint64
 	subHash                     maphash.Hash
+	// resolvedLinks is the last successfully resolved subscription content,
+	// kept so a global transport update can rebuild dialers without fetching
+	// subscriptions again. Guarded by muUpdateSub.
+	resolvedLinks map[string][]string
 
 	// dynEntries/dynFP cache the inputs of the last successful dynamic-sections
 	// parse: the files the merge read and a fingerprint of their contents. When
@@ -550,6 +555,7 @@ func NewControlPlane(
 		lanInterface:                global.LanInterface,
 		wanInterface:                global.WanInterface,
 		globalConfig:                globalSnapshot,
+		resolvedLinks:               copyResolvedLinks(tagToNodeList),
 
 		dnsRouteCache:         common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil),
 		dnsRoutingResultCache: common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil),
@@ -1567,6 +1573,14 @@ func (c *ControlPlane) chooseBestDnsDialer(
 // (sequential use under muUpdateSub), and a 64-bit collision between two
 // different states is ~2^-64: even if one happened, the cost is a skipped
 // update that the next round retries.
+func copyResolvedLinks(in map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(in))
+	for tag, links := range in {
+		out[tag] = append([]string(nil), links...)
+	}
+	return out
+}
+
 func (c *ControlPlane) subStateHash(tagToNodeList map[string][]string, groups []config.Group) uint64 {
 	// Entries are combined additively, which is commutative and associative:
 	// the hash is independent of map iteration order and of node order within
@@ -1871,6 +1885,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	}
 
 	log.Warnln("[update-sub] Subscription update completed successfully")
+	c.resolvedLinks = copyResolvedLinks(newTagToNodeList)
 	c.lastSubHash = hash
 	runtime.GC()
 	return nil
@@ -2262,7 +2277,11 @@ func globalHotField(name string) bool {
 		"SniffVerifyMode", "UdpSniffPorts", "PprofPort",
 		"NoConnectivityBehavior", "NoConnectivityTrySniff",
 		"SubscriptionAutoUpdateInterval",
-		"CheckInterval", "CheckTolerance", "UdpCheckDns":
+		"CheckInterval", "CheckTolerance", "UdpCheckDns",
+		"AllowInsecure", "TlsImplementation", "UtlsImitate",
+		"TlsFragment", "TlsFragmentLength", "TlsFragmentInterval",
+		"BandwidthMaxTx", "BandwidthMaxRx", "BandwidthRTT",
+		"UDPHopInterval":
 		return true
 	}
 	return false
@@ -2348,9 +2367,26 @@ func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 			return nil, fmt.Errorf("invalid udp_sniff_ports value %q: %w", p, err)
 		}
 	}
+	if err := validateTransportGlobals(newGlobal); err != nil {
+		return nil, err
+	}
 	runtimeSnapshot, err := newGlobalRuntime(newGlobal)
 	if err != nil {
 		return nil, err
+	}
+	var transport *transportRebuild
+	var newTrimmed *config.GlobalTrimmed
+	if changedTransportOptions(&c.globalConfig, newGlobal) != 0 {
+		c.muUpdateSub.Lock()
+		defer c.muUpdateSub.Unlock()
+		newTrimmed = newGlobal.Trim()
+		transport, err = c.prepareTransportRebuild(newGlobal)
+		if err != nil {
+			return nil, err
+		}
+		if transport != nil {
+			defer transport.close()
+		}
 	}
 	var newTraffic *TrafficLogger
 	var oldTraffic *TrafficLogger
@@ -2380,6 +2416,12 @@ func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 		}
 	}
 	c.runtimeStore.store(runtimeSnapshot)
+	if transport != nil {
+		c.applyTransportRebuild(transport)
+	}
+	if newTrimmed != nil && c.config != nil {
+		c.config.Global = newTrimmed
+	}
 	if c.globalConfig.SubscriptionAutoUpdateInterval != newGlobal.SubscriptionAutoUpdateInterval {
 		select {
 		case c.subscriptionIntervalChanged <- struct{}{}:
@@ -2572,8 +2614,11 @@ func (c *ControlPlane) close() (err error) {
 			}
 		}
 	}
-	c.retiredDialers.Range(func(key, _ any) bool {
+	c.retiredDialers.Range(func(key, value any) bool {
 		if d, ok := key.(*dialer.Dialer); ok {
+			if timer, ok := value.(*time.Timer); ok {
+				timer.Stop()
+			}
 			if e := d.Close(); e != nil {
 				if err != nil {
 					err = common.Errf("%w; %v", err, e)

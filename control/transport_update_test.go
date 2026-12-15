@@ -1,0 +1,247 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ */
+
+package control
+
+import (
+	"context"
+	"net"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/config"
+	D "github.com/daeuniverse/outbound/dialer"
+)
+
+func TestTransportOptionKeyUsesProtocolCapabilities(t *testing.T) {
+	oldTrimmed := &config.GlobalTrimmed{
+		BandwidthRTT:        100 * time.Millisecond,
+		TlsFragment:         false,
+		TlsFragmentLength:   "50-100",
+		TlsFragmentInterval: "10-20",
+	}
+	newTrimmed := *oldTrimmed
+	newTrimmed.BandwidthRTT = 200 * time.Millisecond
+	oldOption := dialer.NewGlobalOption(oldTrimmed)
+	newOption := dialer.NewGlobalOption(&newTrimmed)
+
+	key := func(protocol string, option *dialer.GlobalOption) string {
+		return transportOptionKey(&dialer.Property{Property: D.Property{Protocol: protocol}}, option)
+	}
+	if key("hysteria2", oldOption) == key("hysteria2", newOption) {
+		t.Fatal("bandwidth_rtt change did not affect hysteria2")
+	}
+	if key("tuic", oldOption) == key("tuic", newOption) {
+		t.Fatal("bandwidth_rtt change did not affect tuic")
+	}
+	if key("juicity", oldOption) == key("juicity", newOption) {
+		t.Fatal("bandwidth_rtt change did not affect juicity")
+	}
+	if key("socks5", oldOption) != key("socks5", newOption) {
+		t.Fatal("bandwidth_rtt change affected socks5")
+	}
+	if key("unknown-proto", oldOption) == key("unknown-proto", newOption) {
+		t.Fatal("unknown protocol should be rebuilt conservatively")
+	}
+
+	// tls_fragment_length only matters when fragmentation is enabled.
+	fragOld := &config.GlobalTrimmed{TlsFragment: false, TlsFragmentLength: "50-100", TlsFragmentInterval: "10-20"}
+	fragNew := *fragOld
+	fragNew.TlsFragmentLength = "100-200"
+	if key("vless", dialer.NewGlobalOption(fragOld)) != key("vless", dialer.NewGlobalOption(&fragNew)) {
+		t.Fatal("fragment length affected a disabled fragmentation config")
+	}
+	fragOld.TlsFragment = true
+	fragNew.TlsFragment = true
+	if key("vless", dialer.NewGlobalOption(fragOld)) == key("vless", dialer.NewGlobalOption(&fragNew)) {
+		t.Fatal("fragment length did not affect enabled fragmentation")
+	}
+}
+
+func TestTransportUpdateOnlyRebuildsAffectedProtocols(t *testing.T) {
+	links := map[string][]string{"sub": {
+		"socks5://127.0.0.1:1081#socks",
+		"hysteria2://pass@example.com:443?insecure=1&sni=example.com#hy2",
+	}}
+	text := `group {
+  mix {
+    filter: subtag(sub)
+    policy: min_moving_avg
+  }
+}`
+	f := newTopoFixture(t, text, links)
+	f.c.config.Group = f.oldCfg
+	oldGroup := f.oldGrps[2]
+	var oldSocks, oldHy2 *dialer.Dialer
+	for _, d := range oldGroup.Dialers {
+		if strings.Contains(d.Property.Protocol, "hysteria2") {
+			oldHy2 = d
+		} else {
+			oldSocks = d
+		}
+	}
+	if oldSocks == nil || oldHy2 == nil {
+		t.Fatalf("old group dialers = %v", oldGroup.Dialers)
+	}
+
+	path := writeGlobalTestConfig(t, `global {
+  bandwidth_rtt: 100ms
+}`)
+	f.c.cfgFile = path
+	initial, err := f.c.reparseGlobalSection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.c.globalConfig = *initial
+	f.c.config.Global = initial.Trim()
+	if err := os.WriteFile(path, []byte(`global {
+  bandwidth_rtt: 200ms
+}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	newGlobal, err := f.c.UpdateGlobal()
+	if err != nil {
+		t.Fatalf("UpdateGlobal: %v", err)
+	}
+	if newGlobal.BandwidthRTT != 200*time.Millisecond || f.c.config.Global.BandwidthRTT != 200*time.Millisecond {
+		t.Fatalf("trimmed global not updated: %v / %v", newGlobal.BandwidthRTT, f.c.config.Global.BandwidthRTT)
+	}
+	newGroup := f.c.outboundGroups()[2]
+	if newGroup == nil || newGroup.Name != "mix" {
+		t.Fatalf("group at same id = %v", newGroup)
+	}
+	var newSocks, newHy2 *dialer.Dialer
+	for _, d := range newGroup.Dialers {
+		if strings.Contains(d.Property.Protocol, "hysteria2") {
+			newHy2 = d
+		} else {
+			newSocks = d
+		}
+	}
+	if newSocks != oldSocks {
+		t.Fatal("unaffected socks5 wrapper was rebuilt")
+	}
+	if newHy2 == oldHy2 {
+		t.Fatal("affected hysteria2 wrapper was not rebuilt")
+	}
+	if !oldHy2.Closed() {
+		t.Fatal("old hysteria2 wrapper should be closed when it has no active connections")
+	}
+}
+
+func TestTransportUpdateKeepsUnaffectedGroupObject(t *testing.T) {
+	links := map[string][]string{
+		"socks": {"socks5://127.0.0.1:1081#socks"},
+		"hy2":   {"hysteria2://pass@example.com:443?insecure=1&sni=example.com#hy2"},
+	}
+	text := `group {
+  plain {
+    filter: subtag(socks)
+    policy: min_moving_avg
+  }
+  fast {
+    filter: subtag(hy2)
+    policy: min_moving_avg
+  }
+}`
+	f := newTopoFixture(t, text, links)
+	f.c.config.Group = f.oldCfg
+	oldPlain, oldFast := f.oldGrps[2], f.oldGrps[3]
+	path := writeGlobalTestConfig(t, `global {
+  bandwidth_rtt: 100ms
+}`)
+	f.c.cfgFile = path
+	initial, err := f.c.reparseGlobalSection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.c.globalConfig = *initial
+	f.c.config.Global = initial.Trim()
+	if err := os.WriteFile(path, []byte(`global {
+  bandwidth_rtt: 200ms
+}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.c.UpdateGlobal(); err != nil {
+		t.Fatalf("UpdateGlobal: %v", err)
+	}
+	newPlain, newFast := f.c.outboundGroups()[2], f.c.outboundGroups()[3]
+	if newPlain != oldPlain {
+		t.Fatal("unaffected group object was rebuilt")
+	}
+	if newFast == oldFast {
+		t.Fatal("affected group object was not rebuilt")
+	}
+}
+
+// ttlTestDialer is a minimal netproxy.Dialer for retirement timer tests.
+type ttlTestDialer struct{}
+
+func (ttlTestDialer) Alive() bool       { return true }
+func (ttlTestDialer) Connect() error    { return nil }
+func (ttlTestDialer) Disconnect() error { return nil }
+func (ttlTestDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, nil
+}
+func (ttlTestDialer) ListenPacket(context.Context, string) (net.PacketConn, error) {
+	return nil, nil
+}
+
+func TestRetiredDialerTTLForceCloses(t *testing.T) {
+	oldTTL := retiredDialerTTL
+	retiredDialerTTL = 20 * time.Millisecond
+	defer func() { retiredDialerTTL = oldTTL }()
+
+	d := dialer.NewDialer(ttlTestDialer{}, &dialer.GlobalOption{}, &dialer.Property{}, false)
+	l, r := net.Pipe()
+	defer r.Close()
+	defer l.Close()
+	d.RegisterConn(l, r)
+	c := &ControlPlane{}
+	c.retireDialer(d)
+	if d.Closed() {
+		t.Fatal("active retired dialer closed before TTL")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !d.Closed() {
+		if time.Now().After(deadline) {
+			t.Fatal("retired dialer was not closed after TTL")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, ok := c.retiredDialers.Load(d); ok {
+		t.Fatal("retired dialer remained in the retired map after TTL close")
+	}
+}
+
+func TestUpdateGlobalRejectsInvalidTransportDefaults(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"bandwidth", "bandwidth_max_rx: not-a-rate", "bandwidth_max_rx"},
+		{"fragment", "tls_fragment: true\n  tls_fragment_length: bad", "tls_fragment_length"},
+		{"utls", "tls_implementation: utls\n  utls_imitate: definitely_not_a_fingerprint", "utls_imitate"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, path := newGlobalTestPlane(t, "global {\n  log_level: info\n}")
+			before := c.runtimeConfig()
+			if err := os.WriteFile(path, []byte("global {\n  "+tc.body+"\n}"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.UpdateGlobal(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want error mentioning %q", err, tc.want)
+			}
+			if c.runtimeConfig() != before {
+				t.Fatal("invalid transport update changed runtime snapshot")
+			}
+		})
+	}
+}
