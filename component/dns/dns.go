@@ -99,6 +99,12 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		},
 		staticEntries: make(map[string]*config.DnsStaticEntry, len(dns.Static)),
 	}
+	// Optimize local copies of the routing rules. The caller keeps the parsed
+	// config as its applied-config snapshot, so mutating dns.Routing here would
+	// replace the compact source rules with expanded GeoIP/GeoSite AST and
+	// break equality with a freshly parsed config.
+	requestRouting := dns.Routing.Request
+	responseRouting := dns.Routing.Response
 	// Convert static entries to pointer map
 	for k, v := range dns.Static {
 		entry := v
@@ -171,7 +177,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		}
 		upstreamName2Id[name] = index
 	}
-	for _, rule := range dns.Routing.Request.Rules {
+	for _, rule := range requestRouting.Rules {
 		var urlKey string
 		var rawURL *url.URL
 		var ok bool
@@ -237,14 +243,14 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 	}
 
 	// Optimize routings.
-	if dns.Routing.Request.Rules, err = routing.ApplyRulesOptimizers(dns.Routing.Request.Rules,
+	if requestRouting.Rules, err = routing.ApplyRulesOptimizers(requestRouting.Rules,
 		&routing.DatReaderOptimizer{LocationFinder: opt.LocationFinder},
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	); err != nil {
 		return nil, err
 	}
-	if dns.Routing.Response.Rules, err = routing.ApplyRulesOptimizers(dns.Routing.Response.Rules,
+	if responseRouting.Rules, err = routing.ApplyRulesOptimizers(responseRouting.Rules,
 		&routing.DatReaderOptimizer{LocationFinder: opt.LocationFinder},
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
@@ -253,7 +259,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 	}
 
 	// Parse request routing.
-	reqMatcherBuilder, err := NewRequestMatcherBuilder(dns.Routing.Request.Rules, upstreamName2Id, dns.Routing.Request.Fallback)
+	reqMatcherBuilder, err := NewRequestMatcherBuilder(requestRouting.Rules, upstreamName2Id, requestRouting.Fallback)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build DNS request routing: %w", err)
 	}
@@ -262,7 +268,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		return nil, fmt.Errorf("failed to build DNS request routing: %w", err)
 	}
 	// Parse response routing.
-	s.hasResponseRules = len(dns.Routing.Response.Rules) > 0
+	s.hasResponseRules = len(responseRouting.Rules) > 0
 	// Response rules may match upstream(<race tag>): expand the tag to the
 	// group's member ids, because responses are attributed to the member that
 	// answered. Derived here instead of stored: the groups are all compiled by
@@ -271,7 +277,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 	for _, g := range s.raceGroups {
 		raceMemberIds[g.Tag] = g.Indices
 	}
-	respMatcherBuilder, err := NewResponseMatcherBuilder(dns.Routing.Response.Rules, upstreamName2Id, dns.Routing.Response.Fallback, raceMemberIds)
+	respMatcherBuilder, err := NewResponseMatcherBuilder(responseRouting.Rules, upstreamName2Id, responseRouting.Fallback, raceMemberIds)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build DNS response routing: %w", err)
 	}
@@ -281,7 +287,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 	}
 	// Publish what the explain endpoint needs to describe these two matchers:
 	// the rendered rules, the fallbacks and the upstream index->name table.
-	s.publishExplain(dns.Routing.Request, dns.Routing.Response, upstreamName2Id)
+	s.publishExplain(requestRouting, responseRouting, upstreamName2Id)
 	// Compile the cache policy's domain sets with the same expansion routing
 	// rules get, so geosite:/suffix:/keyword:/regex: all behave identically.
 	if len(dns.NoOptimisticCache) > 0 {
