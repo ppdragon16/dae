@@ -467,6 +467,7 @@ type OpsImpl struct {
 	SignalUpdateDns     func(ctx context.Context) error
 	SignalUpdateRouting func(ctx context.Context) error
 	SignalUpdateGlobal  func(ctx context.Context) error
+	SignalUpdateApi     func(ctx context.Context) error
 	// RestartFunc runs the service restart, detached.
 	RestartFunc func(ctx context.Context) error
 }
@@ -506,6 +507,18 @@ func (o *OpsImpl) UpdateRouting(ctx context.Context) error {
 // subset of the global config section.
 func (o *OpsImpl) UpdateGlobal(ctx context.Context) error {
 	return o.runSignalOp(ctx, "update-global", o.SignalUpdateGlobal, updateGlobalResult)
+}
+
+// UpdateApi sends the update-api signal. Applying api settings restarts the
+// control API server, so this returns after the signal is sent instead of
+// waiting for a terminal code; validation happens in the signal function.
+func (o *OpsImpl) UpdateApi(ctx context.Context) error {
+	o.opMu.Lock()
+	defer o.opMu.Unlock()
+	if o.SignalUpdateApi == nil {
+		return fmt.Errorf("update-api is not wired")
+	}
+	return o.SignalUpdateApi(ctx)
 }
 
 // UpdateSubs waits until the subscription update finishes.

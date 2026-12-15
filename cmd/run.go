@@ -392,6 +392,30 @@ loop:
 					}
 					c.UpdatingGlobal.Store(false)
 					go runtime.GC()
+				case consts.UpdateApiSend:
+					std.Warnln("[update-api] Received update-api signal")
+					if !c.UpdatingApi.CompareAndSwap(false, true) {
+						std.Warnln("[update-api] API update already in progress; skipping duplicate signal")
+						continue
+					}
+					_ = os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateApiProcessing}, 0644)
+					newApi, err := readApiConfig(cfgFile)
+					if err == nil {
+						err = updateControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, newApi, conf.Global.LogLevel, logFile)
+						if err == nil {
+							conf.Api = newApi
+						}
+					}
+					if err != nil {
+						std.WithFields(log.Fields{
+							"err": err,
+						}).Errorln("[update-api] Failed to update API")
+						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateApiError}, []byte("\n"+err.Error())...), 0644)
+					} else {
+						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateApiDone}, []byte("\nOK")...), 0644)
+					}
+					c.UpdatingApi.Store(false)
+					go runtime.GC()
 				case consts.UpdateRoutingSend:
 					std.Warnln("[update-routing] Received update-routing signal")
 					if !c.UpdatingRouting.CompareAndSwap(false, true) {

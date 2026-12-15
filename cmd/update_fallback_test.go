@@ -41,6 +41,7 @@ func TestReloadUpdateFallbackResetsProgressMarker(t *testing.T) {
 		{"update-dns", updateDnsCmd.Run, consts.UpdateDnsSend},
 		{"update-routing", updateRoutingCmd.Run, consts.UpdateRoutingSend},
 		{"update-global", updateGlobalCmd.Run, consts.UpdateGlobalSend},
+		{"update-api", updateApiCmd.Run, consts.UpdateApiSend},
 	}
 
 	for _, tc := range cases {

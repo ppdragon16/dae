@@ -163,13 +163,16 @@ type Ops interface {
 	// Reload triggers a config reload; it returns after the operation finished
 	// (success or failure) with the error text ("" on success).
 	Reload(ctx context.Context) error
-	// UpdateSubs / UpdateDns / UpdateRouting mirror `dae update sub|dns|routing`:
-	// each sends the daemon its progress-file discriminator and waits for that
-	// operation's own terminal code.
+	// UpdateSubs / UpdateDns / UpdateRouting / UpdateGlobal / UpdateApi mirror
+	// `dae update sub|dns|routing|global|api`. The first four send the daemon a
+	// progress-file discriminator and wait for that operation's terminal code.
+	// UpdateApi returns after the signal is sent because applying it restarts
+	// the control API server itself.
 	UpdateSubs(ctx context.Context) error
 	UpdateDns(ctx context.Context) error
 	UpdateRouting(ctx context.Context) error
 	UpdateGlobal(ctx context.Context) error
+	UpdateApi(ctx context.Context) error
 	// Restart asks the system to restart the dae service. It must return
 	// immediately (the process is about to die); the HTTP layer answers 202.
 	Restart(ctx context.Context) error

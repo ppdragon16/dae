@@ -42,7 +42,7 @@ func (s *Server) apiRoutes() []route {
 		{"GET", "/api/config/file", s.guardFiles, s.handleConfigFileGet},
 		{"PUT", "/api/config/file", s.guardFiles, s.handleConfigFilePut},
 		{"POST", "/api/config/reload", s.guardOps, s.handleReload},
-		// One endpoint per dae update target: `dae update sub|dns|routing`.
+		// One endpoint per dae update target: `dae update sub|dns|routing|global|api`.
 		{"POST", "/api/config/update/{target}", s.guardOps, s.handleConfigUpdate},
 		{"POST", "/api/system/restart", s.guardOps, s.handleRestart},
 
@@ -349,6 +349,7 @@ var updateTargets = map[string]func(Ops) func(context.Context) error{
 	"dns":     func(o Ops) func(context.Context) error { return o.UpdateDns },
 	"routing": func(o Ops) func(context.Context) error { return o.UpdateRouting },
 	"global":  func(o Ops) func(context.Context) error { return o.UpdateGlobal },
+	"api":     func(o Ops) func(context.Context) error { return o.UpdateApi },
 }
 
 func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
@@ -356,11 +357,18 @@ func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
 	pick, ok := updateTargets[target]
 	if !ok {
 		writeErr(w, http.StatusNotFound, "unknown_target",
-			fmt.Sprintf("unknown update target %q; want sub, dns, routing or global", target))
+			fmt.Sprintf("unknown update target %q; want sub, dns, routing, global or api", target))
 		return
 	}
 	if err := pick(s.ops)(r.Context()); err != nil {
 		writeErr(w, http.StatusInternalServerError, "update_failed", err.Error())
+		return
+	}
+	if target == "api" {
+		// The API server restarts asynchronously; the caller may lose this
+		// connection while it does, so this is an accepted request, not a
+		// completed update.
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "updating", "target": target})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated", "target": target})

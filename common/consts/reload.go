@@ -39,3 +39,10 @@ const (
 	UpdateGlobalDone
 	UpdateGlobalError
 )
+
+const (
+	UpdateApiSend = 'H' + iota
+	UpdateApiProcessing
+	UpdateApiDone
+	UpdateApiError
+)

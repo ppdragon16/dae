@@ -29,7 +29,8 @@ func isTerminalProgressCode(code byte) bool {
 		consts.UpdateSubDone, consts.UpdateSubError,
 		consts.UpdateDnsDone, consts.UpdateDnsError,
 		consts.UpdateRoutingDone, consts.UpdateRoutingError,
-		consts.UpdateGlobalDone, consts.UpdateGlobalError:
+		consts.UpdateGlobalDone, consts.UpdateGlobalError,
+		consts.UpdateApiDone, consts.UpdateApiError:
 		return true
 	}
 	return false

@@ -177,6 +177,10 @@ type ControlPlane struct {
 	// Global update support.
 	UpdatingGlobal atomic.Bool
 	muUpdateGlobal sync.Mutex
+
+	// API update support (owned by the cmd layer, guarded here alongside the
+	// other update operations).
+	UpdatingApi atomic.Bool
 }
 
 // globalRuntime is the hot-updatable portion of global read on the data path.

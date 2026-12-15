@@ -99,6 +99,7 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 		SignalUpdateDns:     signalUpdate(consts.UpdateDnsSend),
 		SignalUpdateRouting: signalUpdate(consts.UpdateRoutingSend),
 		SignalUpdateGlobal:  signalUpdate(consts.UpdateGlobalSend),
+		SignalUpdateApi:     signalUpdateApi(cfgFile),
 		RestartFunc:         restartDaemon,
 	}
 	// /api/metrics renders natively inside the API (common.MetricsHandler), so
@@ -122,6 +123,46 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	controlAPIServer = srv
 	std.Infof("Control API listening on %v", addr)
 	return nil
+}
+
+// readApiConfig reads and validates the api section from the config file for a
+// hot update. Nothing is stopped or changed until this succeeds.
+func readApiConfig(cfgFile string) (config.Api, error) {
+	conf, _, err := readConfig(cfgFile)
+	if err != nil {
+		return config.Api{}, fmt.Errorf("re-reading api config failed: %w", err)
+	}
+	if err := validateApiConfig(conf); err != nil {
+		return config.Api{}, err
+	}
+	return conf.Api, nil
+}
+
+// updateControlAPIServer applies a validated api config. If starting the new
+// server fails, it attempts to restore the previous API config so a bad listen
+// address does not leave the API permanently down. The caller must have
+// validated newApi first.
+func updateControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, oldApi, newApi config.Api, logLevel, logFile string) error {
+	if err := startControlAPIServer(cfgFile, subscriptionDir, c, newApi, logLevel, logFile); err != nil {
+		if restoreErr := startControlAPIServer(cfgFile, subscriptionDir, c, oldApi, logLevel, logFile); restoreErr != nil {
+			return fmt.Errorf("starting updated Control API: %w; restoring previous Control API: %v", err, restoreErr)
+		}
+		return fmt.Errorf("starting updated Control API: %w", err)
+	}
+	return nil
+}
+
+// signalUpdateApi validates the new api section before writing the update
+// marker. This lets an HTTP-triggered update report validation errors while
+// the old API server is still running; the actual restart happens in the
+// SIGHUP handler, so the triggering request can return without waiting.
+func signalUpdateApi(cfgFile string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if _, err := readApiConfig(cfgFile); err != nil {
+			return err
+		}
+		return signalUpdate(consts.UpdateApiSend)(ctx)
+	}
 }
 
 // stopControlAPIServer shuts the API server down (called on exit).

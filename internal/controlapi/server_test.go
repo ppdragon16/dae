@@ -197,6 +197,7 @@ func (o *stubOps) UpdateSubs(ctx context.Context) error {
 func (o *stubOps) UpdateDns(ctx context.Context) error     { return o.record("dns") }
 func (o *stubOps) UpdateRouting(ctx context.Context) error { return o.record("routing") }
 func (o *stubOps) UpdateGlobal(ctx context.Context) error  { return o.record("global") }
+func (o *stubOps) UpdateApi(ctx context.Context) error     { return o.record("api") }
 func (o *stubOps) Restart(ctx context.Context) error       { o.restarted = true; return nil }
 
 func (o *stubOps) record(target string) error {
@@ -405,7 +406,8 @@ func TestLifecycle(t *testing.T) {
 	}
 }
 
-// TestConfigUpdateTargets covers the `dae update sub|dns|routing|global` endpoints.
+// TestConfigUpdateTargets covers the `dae update sub|dns|routing|global|api`
+// endpoints.
 func TestConfigUpdateTargets(t *testing.T) {
 	s, _, ops := newTestServer(t, "k")
 	for _, target := range []string{"sub", "dns", "routing", "global"} {
@@ -419,11 +421,22 @@ func TestConfigUpdateTargets(t *testing.T) {
 			t.Fatalf("%s body: %v", target, res)
 		}
 	}
-	if !ops.updated["sub"] || !ops.updated["dns"] || !ops.updated["routing"] || !ops.updated["global"] {
+	// api update is asynchronous: the request is accepted before the control
+	// API server restarts.
+	rec := do(t, s, "POST", "/api/config/update/api", "k", "")
+	if rec.Code != 202 {
+		t.Fatalf("api: %d %s", rec.Code, rec.Body.String())
+	}
+	var apiRes map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &apiRes)
+	if apiRes["target"] != "api" || apiRes["status"] != "updating" {
+		t.Fatalf("api body: %v", apiRes)
+	}
+	if !ops.updated["sub"] || !ops.updated["dns"] || !ops.updated["routing"] || !ops.updated["global"] || !ops.updated["api"] {
 		t.Fatalf("ops not called: %v", ops.updated)
 	}
 	// An unknown target is a 404 with a code, not a silent no-op.
-	rec := do(t, s, "POST", "/api/config/update/nope", "k", "")
+	rec = do(t, s, "POST", "/api/config/update/nope", "k", "")
 	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "unknown_target") {
 		t.Fatalf("unknown target: %d %s", rec.Code, rec.Body.String())
 	}
@@ -553,6 +566,23 @@ func TestWaitForDoneRejectsAnotherOperation(t *testing.T) {
 	err = run(string(consts.ReloadDone) + "\nOK")
 	if err == nil || !strings.Contains(err.Error(), "instead of") {
 		t.Fatalf("reload result after update-sub = %v, want an error naming the mismatch", err)
+	}
+}
+
+// UpdateApi must return after sending the signal: applying it restarts the API
+// server, so waiting for a terminal progress code would deadlock the request
+// until the server shutdown timeout.
+func TestUpdateApiDoesNotWaitForProgress(t *testing.T) {
+	called := false
+	ops := &OpsImpl{SignalUpdateApi: func(context.Context) error {
+		called = true
+		return nil
+	}}
+	if err := ops.UpdateApi(context.Background()); err != nil {
+		t.Fatalf("UpdateApi: %v", err)
+	}
+	if !called {
+		t.Fatal("SignalUpdateApi was not called")
 	}
 }
 
