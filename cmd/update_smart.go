@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
 	"github.com/daeuniverse/dae/pkg/logger"
+	log "github.com/sirupsen/logrus"
 )
 
 // errSmartFallback asks the signal loop to hand this request to the canonical
@@ -128,6 +130,7 @@ func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMu
 		c.UpdatingGlobal.Load() || c.UpdatingApi.Load() {
 		return errors.New("another update is in progress")
 	}
+	log.Warnln("[update-smart] Starting smart update; comparing config with applied state")
 	newConf, _, err := readConfig(cfgFile)
 	if err != nil {
 		return fmt.Errorf("re-reading config failed: %w", err)
@@ -137,13 +140,31 @@ func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMu
 	confMu.RUnlock()
 
 	if unsupported := control.UnsupportedGlobalChanges(&oldConf.Global, &newConf.Global); len(unsupported) > 0 {
-		std.Warnf("[update] config changes require a full reload: %v", unsupported)
+		log.Warnf("[update-smart] Config changes require a full reload: %v", unsupported)
 		return errSmartFallback
 	}
 	diff := diffConfig(&oldConf, newConf)
 	if !diff.any() {
+		log.Warnln("[update-smart] No configuration changes; nothing to update")
 		return nil
 	}
+	var changed []string
+	if diff.Global {
+		changed = append(changed, "global")
+	}
+	if diff.Api {
+		changed = append(changed, "api")
+	}
+	if diff.Dynamic {
+		changed = append(changed, "group/node/subscription")
+	}
+	if diff.Dns {
+		changed = append(changed, "dns")
+	}
+	if diff.Routing {
+		changed = append(changed, "routing")
+	}
+	log.Warnf("[update-smart] Applying configuration changes: %s", strings.Join(changed, ", "))
 	if diff.Api {
 		if err := validateApiConfig(newConf); err != nil {
 			return err
@@ -208,5 +229,6 @@ func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMu
 		conf.Api = newConf.Api
 		confMu.Unlock()
 	}
+	log.Warnln("[update-smart] Smart update completed successfully")
 	return nil
 }
