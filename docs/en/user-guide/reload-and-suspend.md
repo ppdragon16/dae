@@ -1,10 +1,10 @@
-# Reload and Suspend
+# Reload, Suspend and Die
 
-dae supports configuration reloading and program suspending, which can help you save a lot of time when modifying the configuration or temporarily suspend dae.
+dae supports configuration reloading, pausing without killing the process, and immediate termination.
 
 ## Reload
 
-Generally, dae won't interrupt connections when reloading configuration. And reloading is much faster than restarting. Reloading will also manually update all subscriptions simultaneously.
+Reloading is faster than restarting and also refreshes all subscriptions, but existing connections may be interrupted.
 
 Usage:
 
@@ -26,4 +26,17 @@ If you want to recover, use reload:
 
 ```shell
 dae reload
+```
+
+## Die
+
+`dae die` sends SIGKILL to the daemon without running cleanup. The eBPF datapath
+stays attached, so `global.unexpected_exit_behavior` decides what happens to
+traffic. Use this to exercise the unexpected-exit policy or force an immediate
+failover; the service manager must restart dae if you want it running again.
+
+Usage:
+
+```shell
+dae die
 ```

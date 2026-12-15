@@ -278,11 +278,11 @@ dns {
 
 如果希望代理 pppoe 接口, 请将 wan/lan_interface 设置为 pppd 生成的接口 (即 ppp0 / pppoe-wan) 而不是物理接口, 对于 wan 接口是 pppoe 的情况, 使用 auto 即可。
 
-## 热重载和暂停
+## 热重载、暂停和终止
 
-当配置变化时，可以方便使用命令进行配置的热重载，在该过程中不会中断已有连接。当想暂停代理时，可使用命令进行暂停。
+当配置变化时，可以方便使用命令进行配置的热重载，但已有连接可能会被中断。`dae suspend` 会暂停 dae 但不杀死进程。`dae die` 会让 dae 不经清理立即终止，从而由配置的 unexpected-exit 数据面策略接管流量。
 
-详见 [Reload and suspend](../en/user-guide/reload-and-suspend.md)。
+详见 [Reload, suspend and die](../en/user-guide/reload-and-suspend.md)。
 
 ## 错误排查
 
