@@ -32,8 +32,9 @@ for (const p of pages) {
   if (/t\('theme\.' \+/.test(s)) { ['theme.auto','theme.light','theme.dark'].forEach(k => used.add(k)); }
   // explain.js 用 t('explain.note.' + code) 拼 key: code 列表以 NOTE_CODES 为准
   if (/'explain\.note\.' \+/.test(s)) { NOTE_CODES.forEach(c => used.add('explain.note.' + c)); }
-  // nav.js 把 key 存在数据里 (nameKey)
+  // nav.js 把 key 存在数据里 (nameKey; 命令项断线提示用 disconnectKey)
   for (const m of s.matchAll(/nameKey:\s*'([^']+)'/g)) used.add(m[1]);
+  for (const m of s.matchAll(/disconnectKey:\s*'([^']+)'/g)) used.add(m[1]);
   if (!p.endsWith('.js')) {
     if (!/src="i18n\.js"/.test(s)) { console.log(`${p}: MISSING i18n.js`); problems++; }
     if (!/I18N\.apply\(document\)/.test(s)) { console.log(`${p}: MISSING I18N.apply()`); problems++; }

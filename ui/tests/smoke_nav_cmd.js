@@ -109,9 +109,9 @@ const menu = cmdBox.children[1];
 eq('菜单默认收起', menu.hidden, true);
 eq('按钮 aria 状态', btn.getAttribute('aria-expanded'), 'false');
 eq('八个动作', menu.children.slice(0, 8).map(c => c.getAttribute('data-cmd')),
-   ['reload', 'update', 'update-sub', 'update-dns', 'update-routing', 'update-global', 'update-api', 'restart']);
+   ['update', 'update-sub', 'update-dns', 'update-routing', 'update-global', 'update-api', 'reload', 'restart']);
 eq('动作文案', menu.children.slice(0, 7).map(c => c.textContent),
-   ['dae reload', 'dae update', 'dae update sub', 'dae update dns', 'dae update routing', 'dae update global', 'dae update api']);
+   ['dae update', 'dae update sub', 'dae update dns', 'dae update routing', 'dae update global', 'dae update api', 'dae reload']);
 eq('restart 用翻译后的名字', menu.children[7].textContent, env.win.I18N.t('action.restart'));
 eq('restart 是危险项', /danger/.test(menu.children[7].className), true);
 
@@ -130,7 +130,7 @@ eq('点别处收起', menu.hidden, true);
 // ---- 执行一个动作 ----
 (async () => {
   btn._handlers.click({ stopPropagation() {} });
-  const subItem = menu.children[2];
+  const subItem = menu.children[1];   // update-sub (第 2 项)
   subItem._handlers.click();
   await new Promise(r => setTimeout(r, 10));
   eq('POST 了对应接口', env.calls, [['/api/config/update/sub', 'POST']]);
@@ -156,7 +156,7 @@ eq('点别处收起', menu.hidden, true);
   const boxApi = envApi.nav.children.find(c => c.className === 'nav-controls').children.find(c => c.className === 'nav-cmd');
   const menuApi = boxApi.children[1];
   boxApi.children[0]._handlers.click({ stopPropagation() {} });
-  menuApi.children[6]._handlers.click();
+  menuApi.children[5]._handlers.click();   // update-api (第 6 项)
   await new Promise(r => setTimeout(r, 10));
   eq('update-api 发到了对应接口', envApi.calls, [['/api/config/update/api', 'POST']]);
   eq('update-api 断开也算已发出', menuApi.children[8].textContent, envApi.win.I18N.t('action.apiRestartSent'));
@@ -167,7 +167,7 @@ eq('点别处收起', menu.hidden, true);
   const boxSmart = envSmart.nav.children.find(c => c.className === 'nav-controls').children.find(c => c.className === 'nav-cmd');
   const menuSmart = boxSmart.children[1];
   boxSmart.children[0]._handlers.click({ stopPropagation() {} });
-  menuSmart.children[1]._handlers.click();
+  menuSmart.children[0]._handlers.click();   // 第一项 = dae update
   await new Promise(r => setTimeout(r, 10));
   eq('smart update 发到了 /api/config/update', envSmart.calls, [['/api/config/update', 'POST']]);
   eq('smart update 断开也算已发出', menuSmart.children[8].textContent, envSmart.win.I18N.t('action.smartUpdateSent'));
@@ -189,7 +189,7 @@ eq('点别处收起', menu.hidden, true);
   eq('非总览页也有命令菜单', !!otherCmd, true);
   eq('非总览页也有状态簇', !!otherControls.children.find(c => c.className === 'nav-status'), true);
   eq('非总览页菜单同样是八项', otherCmd.children[1].children.slice(0, 8).map(c => c.getAttribute('data-cmd')),
-     ['reload', 'update', 'update-sub', 'update-dns', 'update-routing', 'update-global', 'update-api', 'restart']);
+     ['update', 'update-sub', 'update-dns', 'update-routing', 'update-global', 'update-api', 'reload', 'restart']);
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

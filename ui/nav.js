@@ -396,7 +396,6 @@
   // 内容整体往下推. 现在收进右侧一个小按钮里, 点开才是菜单; 动作本身都是全局的,
   // 反馈 (执行中/结果) 写在菜单底部, 菜单收起后也能看到.
   var COMMANDS = [
-    { cmd: 'reload',   path: '/api/config/reload',         label: 'dae reload' },
     // 无参数 update: 按配置 diff 依次热更新；不支持的热字段会回退到完整 reload,
     // 可能重启 API server, 所以连接断开也按"已发出"处理.
     { cmd: 'update',         path: '/api/config/update',         label: 'dae update', disconnect: true, disconnectKey: 'action.smartUpdateSent' },
@@ -408,6 +407,8 @@
     // update-api restarts the control API server; the current request may lose
     // its connection, which is expected rather than a failure.
     { cmd: 'update-api',     path: '/api/config/update/api',     label: 'dae update api', disconnect: true },
+    // reload 挪到倒数第二 (倒数第一是危险动作 restart)
+    { cmd: 'reload',   path: '/api/config/reload',         label: 'dae reload' },
     { cmd: 'restart',  path: '/api/system/restart',        labelKey: 'action.restart', danger: true }
   ];
 
@@ -586,7 +587,8 @@
           setStatus(t('action.restartSent'), 'ok');
           close();
         } else if (c.disconnect && !(err && err.isHttpError)) {
-          setStatus(t(c.disconnectKey || 'action.apiRestartSent'), 'ok');
+          // 断线即成功: 命令自身的提示优先, 没写就用 api 重启那条
+          setStatus(c.disconnectKey ? t(c.disconnectKey) : t('action.apiRestartSent'), 'ok');
           close();
         } else {
           setStatus(label + ' ✗ ' + t('cmd.failed', { msg: err && err.message ? err.message : err }), 'bad');
