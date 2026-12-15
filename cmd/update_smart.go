@@ -150,20 +150,31 @@ func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMu
 		}
 	}
 
-	// Apply global first so dialers rebuilt by later sections use the new
-	// static transport/check settings.
-	if diff.Global {
-		newGlobal, err := c.UpdateGlobal()
+	// When both global and dynamic sections change, rebuild the final topology
+	// once with the new global option. Applying global transport changes to the
+	// old topology first would recreate wrappers that the dynamic update is
+	// about to retire or replace.
+	if diff.Global && diff.Dynamic {
+		newGlobal, err := c.UpdateGlobalWithSubscriptions(&newConf.Global)
 		if err != nil {
 			return err
 		}
 		applyCommandGlobalUpdate(conf, confMu, newGlobal)
-	}
-	if diff.Dynamic {
-		if err := c.UpdateSubscriptions(); err != nil {
-			return err
-		}
 		syncAppliedSubscriptionState(c, conf, confMu)
+	} else {
+		if diff.Global {
+			newGlobal, err := c.UpdateGlobal()
+			if err != nil {
+				return err
+			}
+			applyCommandGlobalUpdate(conf, confMu, newGlobal)
+		}
+		if diff.Dynamic {
+			if err := c.UpdateSubscriptions(); err != nil {
+				return err
+			}
+			syncAppliedSubscriptionState(c, conf, confMu)
+		}
 	}
 	if diff.Dns {
 		if dnsAlreadyApplied(c, newConf.Dns) {

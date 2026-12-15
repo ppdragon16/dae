@@ -158,6 +158,10 @@ dae update api      # 重启控制 API server 以应用 api 设置
 字段相同），daemon 会自动回退到现有的完整 reload 路径。`dae reload` 本身
 行为不变，仍然始终执行完整重载。
 
+`global` 和动态 section 同时变化时，daemon 会用新的 global option 一次性
+重建最终拓扑，而不是先对旧拓扑应用 transport 变更再重建，因此不会为即将被
+拓扑更新淘汰的 dialer 做无谓的重建。
+
 动态配置 section 未变化时，智能更新不会重新拉取订阅；需要刷新订阅请使用
 `dae update sub`。如果顺序执行中某个 section 更新失败，命令会返回错误，
 之前已经应用成功的 section 会保持生效；需要原子应用整份配置时请使用

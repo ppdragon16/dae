@@ -1728,7 +1728,14 @@ func (c *ControlPlane) autoUpdateSubscriptions(ctx context.Context) {
 func (c *ControlPlane) UpdateSubscriptions() error {
 	c.muUpdateSub.Lock()
 	defer c.muUpdateSub.Unlock()
+	return c.updateSubscriptionsLocked(nil, false)
+}
 
+// updateSubscriptionsLocked is UpdateSubscriptions with an optional prebuilt
+// global option and an option to force a rebuild when another change (such as
+// a global transport update) requires fresh wrappers even though the resolved
+// subscription state hash is unchanged. The caller must hold muUpdateSub.
+func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, force bool) error {
 	if c.config == nil {
 		return fmt.Errorf("control plane not initialized for subscription updates")
 	}
@@ -1776,7 +1783,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	// The hash is committed only after the phases below complete, so a
 	// failed round retries on the next trigger.
 	hash := c.subStateHash(newTagToNodeList, c.config.Group)
-	if hash == c.lastSubHash {
+	if !force && hash == c.lastSubHash {
 		log.Infoln("[update-sub] subscriptions unchanged; skipping dialer swap")
 		return nil
 	}
@@ -1799,8 +1806,10 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 			return fmt.Errorf("group topology change rejected: %w", err)
 		}
 	}
-	option := dialer.NewGlobalOption(c.config.Global)
-	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
+	if option == nil {
+		option = dialer.NewGlobalOption(c.config.Global)
+		option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
+	}
 	newDialerSet := outbound.NewDialerSetFromLinks(option, newTagToNodeList)
 
 	// Phase 3: build and commit groups/dialers.
@@ -2295,19 +2304,29 @@ func (c *ControlPlane) reparseGlobalSection() (*config.Global, error) {
 	return nil, fmt.Errorf("global section not found in config")
 }
 
-// UpdateGlobal re-reads the global section and applies the hot-updatable
-// subset. It returns the parsed global for the cmd layer to apply runtime-only
-// settings (logger level, pprof port, control API log level). Changes to any
-// other global field are rejected.
-func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
-	c.muUpdateGlobal.Lock()
-	defer c.muUpdateGlobal.Unlock()
+type globalUpdatePlan struct {
+	global               *config.Global
+	trimmed              *config.GlobalTrimmed
+	runtimeSnapshot      *globalRuntime
+	crashBehavior        consts.CrashBehavior
+	crashBehaviorChanged bool
+	transportChanged     bool
+	newTraffic           *TrafficLogger
+	oldTraffic           *TrafficLogger
+	committed            bool
+}
 
-	log.Warnln("[update-global] Starting global update...")
-	newGlobal, err := c.reparseGlobalSection()
-	if err != nil {
-		return nil, fmt.Errorf("re-reading global config failed: %w", err)
+func (p *globalUpdatePlan) close() {
+	if p == nil || p.committed || p.newTraffic == nil {
+		return
 	}
+	p.newTraffic.Close()
+	p.newTraffic = nil
+}
+
+// prepareGlobalUpdate validates the hot-updatable global fields and prepares
+// the runtime/traffic state without publishing any of it.
+func (c *ControlPlane) prepareGlobalUpdate(newGlobal *config.Global) (*globalUpdatePlan, error) {
 	if changed := unsupportedGlobalChanges(&c.globalConfig, newGlobal); len(changed) > 0 {
 		return nil, fmt.Errorf("global field(s) require a full reload: %s", strings.Join(changed, ", "))
 	}
@@ -2343,13 +2362,91 @@ func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 	if err != nil {
 		return nil, err
 	}
+	plan := &globalUpdatePlan{
+		global:               newGlobal,
+		trimmed:              newGlobal.Trim(),
+		runtimeSnapshot:      runtimeSnapshot,
+		crashBehavior:        crashBehavior,
+		crashBehaviorChanged: c.globalConfig.UnexpectedExitBehavior != newGlobal.UnexpectedExitBehavior,
+		transportChanged:     changedTransportOptions(&c.globalConfig, newGlobal) != 0,
+	}
+	if c.globalConfig.EnableTrafficLog != newGlobal.EnableTrafficLog {
+		if newGlobal.EnableTrafficLog {
+			plan.newTraffic, err = NewTrafficLogger(filepath.Join(LogFileDir, "traffic.log"), 5*time.Minute)
+			if err != nil {
+				return nil, fmt.Errorf("NewTrafficLogger: %w", err)
+			}
+		} else {
+			plan.oldTraffic = c.trafficLogger.Load()
+		}
+	}
+	return plan, nil
+}
+
+// commitGlobalUpdate publishes a prepared global update. transport is optional
+// and is applied only by the standalone global update path.
+func (c *ControlPlane) commitGlobalUpdate(plan *globalUpdatePlan, transport *transportRebuild) error {
+	if plan.crashBehaviorChanged {
+		if c.core == nil || c.core.bpf == nil {
+			return fmt.Errorf("eBPF objects are not available")
+		}
+		if err := c.core.bpf.CrashBehaviorMap.Update(uint32(0), uint8(plan.crashBehavior), ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("updating crash_behavior_map: %w", err)
+		}
+	}
+	c.runtimeStore.store(plan.runtimeSnapshot)
+	if transport != nil {
+		c.applyTransportRebuild(transport)
+	}
+	if c.config != nil {
+		c.config.Global = plan.trimmed
+	}
+	if c.globalConfig.SubscriptionAutoUpdateInterval != plan.global.SubscriptionAutoUpdateInterval {
+		select {
+		case c.subscriptionIntervalChanged <- struct{}{}:
+		default:
+		}
+	}
+	if c.dnsController != nil && c.globalConfig.SniffVerifyMode != plan.global.SniffVerifyMode {
+		c.dnsController.SetSniffVerifyMode(plan.global.SniffVerifyMode)
+	}
+	if plan.newTraffic != nil {
+		c.trafficLogger.Store(plan.newTraffic)
+		plan.newTraffic = nil
+	}
+	if plan.oldTraffic != nil {
+		c.trafficLogger.Store(nil)
+		plan.oldTraffic.Close()
+	}
+	c.globalConfig = *plan.global
+	plan.committed = true
+	log.Warnln("[update-global] Global update completed successfully")
+	return nil
+}
+
+// UpdateGlobal re-reads the global section and applies the hot-updatable
+// subset. It returns the parsed global for the cmd layer to apply runtime-only
+// settings (logger level, pprof port, control API log level). Changes to any
+// other global field are rejected.
+func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
+	c.muUpdateGlobal.Lock()
+	defer c.muUpdateGlobal.Unlock()
+
+	log.Warnln("[update-global] Starting global update...")
+	newGlobal, err := c.reparseGlobalSection()
+	if err != nil {
+		return nil, fmt.Errorf("re-reading global config failed: %w", err)
+	}
+	plan, err := c.prepareGlobalUpdate(newGlobal)
+	if err != nil {
+		return nil, err
+	}
+	defer plan.close()
 	var transport *transportRebuild
-	var newTrimmed *config.GlobalTrimmed
-	if changedTransportOptions(&c.globalConfig, newGlobal) != 0 {
+	if plan.transportChanged {
 		c.muUpdateSub.Lock()
 		defer c.muUpdateSub.Unlock()
-		newTrimmed = newGlobal.Trim()
-		transport, err = c.prepareTransportRebuild(newTrimmed)
+		transport, err = c.prepareTransportRebuild(plan.trimmed)
 		if err != nil {
 			return nil, err
 		}
@@ -2357,59 +2454,37 @@ func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 			defer transport.close()
 		}
 	}
-	var newTraffic *TrafficLogger
-	var oldTraffic *TrafficLogger
-	if c.globalConfig.EnableTrafficLog != newGlobal.EnableTrafficLog {
-		if newGlobal.EnableTrafficLog {
-			newTraffic, err = NewTrafficLogger(filepath.Join(LogFileDir, "traffic.log"), 5*time.Minute)
-			if err != nil {
-				return nil, fmt.Errorf("NewTrafficLogger: %w", err)
-			}
-		} else {
-			oldTraffic = c.trafficLogger.Load()
-		}
+	if err := c.commitGlobalUpdate(plan, transport); err != nil {
+		return nil, err
 	}
-	cleanupNewTraffic := func() {
-		if newTraffic != nil {
-			newTraffic.Close()
-		}
-	}
-	if c.globalConfig.UnexpectedExitBehavior != newGlobal.UnexpectedExitBehavior {
-		if c.core == nil || c.core.bpf == nil {
-			cleanupNewTraffic()
-			return nil, fmt.Errorf("eBPF objects are not available")
-		}
-		if err := c.core.bpf.CrashBehaviorMap.Update(uint32(0), uint8(crashBehavior), ebpf.UpdateAny); err != nil {
-			cleanupNewTraffic()
-			return nil, fmt.Errorf("updating crash_behavior_map: %w", err)
-		}
-	}
-	c.runtimeStore.store(runtimeSnapshot)
-	if transport != nil {
-		c.applyTransportRebuild(transport)
-	}
-	if newTrimmed != nil && c.config != nil {
-		c.config.Global = newTrimmed
-	}
-	if c.globalConfig.SubscriptionAutoUpdateInterval != newGlobal.SubscriptionAutoUpdateInterval {
-		select {
-		case c.subscriptionIntervalChanged <- struct{}{}:
-		default:
-		}
-	}
-	if c.dnsController != nil && c.globalConfig.SniffVerifyMode != newGlobal.SniffVerifyMode {
-		c.dnsController.SetSniffVerifyMode(newGlobal.SniffVerifyMode)
-	}
-	if newTraffic != nil {
-		c.trafficLogger.Store(newTraffic)
-	}
-	if oldTraffic != nil {
-		c.trafficLogger.Store(nil)
-		oldTraffic.Close()
-	}
-	c.globalConfig = *newGlobal
+	return newGlobal, nil
+}
 
-	log.Warnln("[update-global] Global update completed successfully")
+// UpdateGlobalWithSubscriptions applies global changes and refreshes the
+// dynamic sections in one dialer rebuild using the new global option. Smart
+// update uses it when both global and group/node/subscription changed, so old
+// dialers are not rebuilt by a separate global transport update first.
+func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (*config.Global, error) {
+	c.muUpdateGlobal.Lock()
+	defer c.muUpdateGlobal.Unlock()
+	c.muUpdateSub.Lock()
+	defer c.muUpdateSub.Unlock()
+
+	log.Warnln("[update-global] Starting combined global/subscription update...")
+	plan, err := c.prepareGlobalUpdate(newGlobal)
+	if err != nil {
+		return nil, err
+	}
+	defer plan.close()
+
+	option := dialer.NewGlobalOption(plan.trimmed)
+	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
+	if err := c.updateSubscriptionsLocked(option, plan.transportChanged); err != nil {
+		return nil, err
+	}
+	if err := c.commitGlobalUpdate(plan, nil); err != nil {
+		return nil, err
+	}
 	return newGlobal, nil
 }
 

@@ -160,6 +160,11 @@ fields rejected by `dae update global`), the daemon automatically falls back to
 the existing full-reload path. `dae reload` itself is unchanged and still always
 performs a full reload.
 
+When `global` and the dynamic sections change together, the daemon rebuilds the
+final topology once with the new global option instead of applying transport
+changes to the old topology first, so dialers that the topology update is about
+to retire are not recreated unnecessarily.
+
 The smart update does not re-fetch subscriptions when the dynamic config
 sections are unchanged; use `dae update sub` for that. If a section update in
 the sequence fails, the command returns an error and any earlier applied
