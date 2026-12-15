@@ -100,6 +100,7 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 		SignalUpdateRouting: signalUpdate(consts.UpdateRoutingSend),
 		SignalUpdateGlobal:  signalUpdate(consts.UpdateGlobalSend),
 		SignalUpdateApi:     signalUpdateApi(cfgFile),
+		SignalUpdateSmart:   signalUpdate(consts.UpdateSmartSend),
 		RestartFunc:         restartDaemon,
 	}
 	// /api/metrics renders natively inside the API (common.MetricsHandler), so

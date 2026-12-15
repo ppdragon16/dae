@@ -198,6 +198,7 @@ func (o *stubOps) UpdateDns(ctx context.Context) error     { return o.record("dn
 func (o *stubOps) UpdateRouting(ctx context.Context) error { return o.record("routing") }
 func (o *stubOps) UpdateGlobal(ctx context.Context) error  { return o.record("global") }
 func (o *stubOps) UpdateApi(ctx context.Context) error     { return o.record("api") }
+func (o *stubOps) UpdateSmart(ctx context.Context) error   { return o.record("smart") }
 func (o *stubOps) Restart(ctx context.Context) error       { o.restarted = true; return nil }
 
 func (o *stubOps) record(target string) error {
@@ -435,6 +436,19 @@ func TestConfigUpdateTargets(t *testing.T) {
 	if !ops.updated["sub"] || !ops.updated["dns"] || !ops.updated["routing"] || !ops.updated["global"] || !ops.updated["api"] {
 		t.Fatalf("ops not called: %v", ops.updated)
 	}
+	// No target compares the config file with the live config (smart update).
+	rec = do(t, s, "POST", "/api/config/update", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("smart update: %d %s", rec.Code, rec.Body.String())
+	}
+	var smartRes map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &smartRes)
+	if smartRes["status"] != "updated" {
+		t.Fatalf("smart body: %v", smartRes)
+	}
+	if !ops.updated["smart"] {
+		t.Fatalf("smart update op not called: %v", ops.updated)
+	}
 	// An unknown target is a 404 with a code, not a silent no-op.
 	rec = do(t, s, "POST", "/api/config/update/nope", "k", "")
 	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "unknown_target") {
@@ -543,6 +557,34 @@ func TestValidateConfigContentUsesDaeSuffix(t *testing.T) {
 // its own terminal code. Sending the wrong signal made the daemon reload, and
 // the previous "any Done means success" loop reported that as a subscription
 // update.
+func TestUpdateSmartAcceptsReloadFallback(t *testing.T) {
+	dir := t.TempDir()
+	progress := filepath.Join(dir, "dae.progress")
+	for _, content := range []string{
+		string(consts.ReloadDone) + "\nOK",
+		string(consts.UpdateSmartDone) + "\nOK",
+	} {
+		ops := &OpsImpl{
+			ProgressPath: progress,
+			SignalUpdateSmart: func(context.Context) error {
+				return os.WriteFile(progress, []byte(content), 0644)
+			},
+		}
+		if err := ops.UpdateSmart(context.Background()); err != nil {
+			t.Fatalf("smart update with %q: %v", content, err)
+		}
+	}
+	ops := &OpsImpl{
+		ProgressPath: progress,
+		SignalUpdateSmart: func(context.Context) error {
+			return os.WriteFile(progress, []byte(string(consts.ReloadError)+"\nboom"), 0644)
+		},
+	}
+	if err := ops.UpdateSmart(context.Background()); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("smart fallback error = %v, want boom", err)
+	}
+}
+
 func TestWaitForDoneRejectsAnotherOperation(t *testing.T) {
 	dir := t.TempDir()
 	progress := filepath.Join(dir, "dae.progress")

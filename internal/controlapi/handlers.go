@@ -42,7 +42,9 @@ func (s *Server) apiRoutes() []route {
 		{"GET", "/api/config/file", s.guardFiles, s.handleConfigFileGet},
 		{"PUT", "/api/config/file", s.guardFiles, s.handleConfigFilePut},
 		{"POST", "/api/config/reload", s.guardOps, s.handleReload},
-		// One endpoint per dae update target: `dae update sub|dns|routing|global|api`.
+		// No target: `dae update` (smart diff update). One endpoint per dae target:
+		// `dae update sub|dns|routing|global|api`.
+		{"POST", "/api/config/update", s.guardOps, s.handleConfigUpdateSmart},
 		{"POST", "/api/config/update/{target}", s.guardOps, s.handleConfigUpdate},
 		{"POST", "/api/system/restart", s.guardOps, s.handleRestart},
 
@@ -352,12 +354,20 @@ var updateTargets = map[string]func(Ops) func(context.Context) error{
 	"api":     func(o Ops) func(context.Context) error { return o.UpdateApi },
 }
 
+func (s *Server) handleConfigUpdateSmart(w http.ResponseWriter, r *http.Request) {
+	if err := s.ops.UpdateSmart(r.Context()); err != nil {
+		writeErr(w, http.StatusInternalServerError, "update_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+}
+
 func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
 	target := r.PathValue("target")
 	pick, ok := updateTargets[target]
 	if !ok {
 		writeErr(w, http.StatusNotFound, "unknown_target",
-			fmt.Sprintf("unknown update target %q; want sub, dns, routing, global or api", target))
+			fmt.Sprintf("unknown update target %q; want sub, dns, routing, global, api, or no target for a smart update", target))
 		return
 	}
 	if err := pick(s.ops)(r.Context()); err != nil {

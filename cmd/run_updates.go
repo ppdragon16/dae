@@ -6,9 +6,12 @@
 package cmd
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"sync/atomic"
+	"syscall"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -42,9 +45,20 @@ func runUpdateSignal(
 		guard.Store(false)
 		go runtime.GC()
 	}
+	runOnce := func() {
+		err := run()
+		if errors.Is(err, errSmartFallback) {
+			guard.Store(false)
+			if killErr := syscall.Kill(os.Getpid(), syscall.SIGUSR1); killErr != nil {
+				finish(fmt.Errorf("failed to trigger full-reload fallback: %w", killErr))
+			}
+			return
+		}
+		finish(err)
+	}
 	if async {
-		go func() { finish(run()) }()
+		go runOnce()
 		return
 	}
-	finish(run())
+	runOnce()
 }

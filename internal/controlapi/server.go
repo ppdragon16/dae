@@ -173,6 +173,9 @@ type Ops interface {
 	UpdateRouting(ctx context.Context) error
 	UpdateGlobal(ctx context.Context) error
 	UpdateApi(ctx context.Context) error
+	// UpdateSmart compares the config file with the live config and applies
+	// changed hot-updatable sections, falling back to a full reload if needed.
+	UpdateSmart(ctx context.Context) error
 	// Restart asks the system to restart the dae service. It must return
 	// immediately (the process is about to die); the HTTP layer answers 202.
 	Restart(ctx context.Context) error

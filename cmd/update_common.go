@@ -53,7 +53,7 @@ func resolveDaemonPID(cmd *cobra.Command, args []string) int {
 // waitForSignalResult mirrors the progress-file handshake after a signal. If
 // the daemon did not consume the *Send marker (an older daemon), reset it and
 // preserve the historical "OK" fallback.
-func waitForSignalResult(send, done, failed byte) {
+func waitForSignalResult(send, done, failed byte, also ...byte) {
 	time.Sleep(updateSignalAckWait)
 	code, _, _ := readSignalProgressFile()
 	if code == send {
@@ -73,10 +73,16 @@ func waitForSignalResult(send, done, failed byte) {
 			fmt.Println(content)
 			return
 		}
+		for _, codeAlt := range also {
+			if code == codeAlt {
+				fmt.Println(content)
+				return
+			}
+		}
 	}
 }
 
-func runUpdateCommand(cmd *cobra.Command, args []string, send, done, failed byte) {
+func runUpdateCommand(cmd *cobra.Command, args []string, send, done, failed byte, also ...byte) {
 	internal.AutoSu()
 	pid := resolveDaemonPID(cmd, args)
 	if signalProgressInProgress() {
@@ -88,5 +94,5 @@ func runUpdateCommand(cmd *cobra.Command, args []string, send, done, failed byte
 		fmt.Println(err)
 		os.Exit(1)
 	}
-	waitForSignalResult(send, done, failed)
+	waitForSignalResult(send, done, failed, also...)
 }

@@ -135,12 +135,38 @@ Redirect groups are zero-cost: they carry no nodes, skip connectivity checks, an
 `dae update` allows hot-updating specific parts of the running configuration **without a full reload**. It works by re-reading the config file and applying only the changed sections. Existing connections are preserved while their outbound ID remains in use; removing an outbound ID (for example, deleting a group) interrupts connections that use it.
 
 ```bash
-dae update sub     # Re-fetch subscriptions, refresh nodes and group topology
-dae update dns     # Apply DNS config changes (upstreams, routing rules)
-dae update routing # Apply routing rule changes
-dae update global  # Apply hot-updatable global settings
-dae update api     # Apply api settings by restarting the control API server
+dae update          # Smart update: diff the config file and apply changed hot sections
+dae update sub      # Re-fetch subscriptions, refresh nodes and group topology
+dae update dns      # Apply DNS config changes (upstreams, routing rules)
+dae update routing  # Apply routing rule changes
+dae update global   # Apply hot-updatable global settings
+dae update api      # Apply api settings by restarting the control API server
 ```
+
+### `dae update` (smart update)
+
+With no subcommand, `dae update` re-reads the merged config and compares it with
+the last applied config, then dispatches only the changed hot-updatable
+sections in this order:
+
+1. `global` (supported fields)
+2. `group` / `node` / `subscription`
+3. `dns`
+4. `routing`
+5. `api`
+
+If the config changes a `global` field that cannot be hot-updated (the same
+fields rejected by `dae update global`), the daemon automatically falls back to
+the existing full-reload path. `dae reload` itself is unchanged and still always
+performs a full reload.
+
+The smart update does not re-fetch subscriptions when the dynamic config
+sections are unchanged; use `dae update sub` for that. If a section update in
+the sequence fails, the command returns an error and any earlier applied
+sections remain applied; use `dae reload` to apply the whole config atomically.
+
+The same operation is available as `POST /api/config/update` and in the panel's
+command menu under `dae update`.
 
 ### `dae update sub`
 
@@ -578,6 +604,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 
 # hot updates
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/reload
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/sub
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/dns
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/routing

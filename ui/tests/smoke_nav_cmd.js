@@ -1,4 +1,4 @@
-// 顶栏命令菜单: 在总览页出现, 点开是七个动作, 执行时禁用/回填状态, 点别处收起
+// 顶栏命令菜单: 在总览页出现, 点开是八个动作, 执行时禁用/回填状态, 点别处收起
 const path = require('path');
 const fs = require('fs');
 const UI = path.join(__dirname, '..');
@@ -51,6 +51,7 @@ function load(pathname, opts) {
       calls.push([String(url), o && o.method]);
       if (opts.restartFails && String(url).includes('restart')) throw new Error('connection reset');
       if (opts.updateApiFails && String(url).includes('update/api')) throw new Error('connection reset');
+      if (opts.smartUpdateFails && String(url) === '/api/config/update') throw new Error('connection reset');
       return {};
     },
     confirm: () => opts.confirmAnswer !== false,
@@ -107,12 +108,12 @@ const btn = cmdBox.children[0];
 const menu = cmdBox.children[1];
 eq('菜单默认收起', menu.hidden, true);
 eq('按钮 aria 状态', btn.getAttribute('aria-expanded'), 'false');
-eq('七个动作', menu.children.slice(0, 7).map(c => c.getAttribute('data-cmd')),
-   ['reload', 'update-sub', 'update-dns', 'update-routing', 'update-global', 'update-api', 'restart']);
-eq('动作文案', menu.children.slice(0, 6).map(c => c.textContent),
-   ['dae reload', 'dae update sub', 'dae update dns', 'dae update routing', 'dae update global', 'dae update api']);
-eq('restart 用翻译后的名字', menu.children[6].textContent, env.win.I18N.t('action.restart'));
-eq('restart 是危险项', /danger/.test(menu.children[6].className), true);
+eq('八个动作', menu.children.slice(0, 8).map(c => c.getAttribute('data-cmd')),
+   ['reload', 'update', 'update-sub', 'update-dns', 'update-routing', 'update-global', 'update-api', 'restart']);
+eq('动作文案', menu.children.slice(0, 7).map(c => c.textContent),
+   ['dae reload', 'dae update', 'dae update sub', 'dae update dns', 'dae update routing', 'dae update global', 'dae update api']);
+eq('restart 用翻译后的名字', menu.children[7].textContent, env.win.I18N.t('action.restart'));
+eq('restart 是危险项', /danger/.test(menu.children[7].className), true);
 
 // 点按钮展开
 btn._handlers.click({ stopPropagation() {} });
@@ -129,12 +130,12 @@ eq('点别处收起', menu.hidden, true);
 // ---- 执行一个动作 ----
 (async () => {
   btn._handlers.click({ stopPropagation() {} });
-  const subItem = menu.children[1];
+  const subItem = menu.children[2];
   subItem._handlers.click();
   await new Promise(r => setTimeout(r, 10));
   eq('POST 了对应接口', env.calls, [['/api/config/update/sub', 'POST']]);
   eq('成功后收起菜单', menu.hidden, true);
-  const status = menu.children[7];
+  const status = menu.children[8];
   eq('状态显示完成', /dae update sub/.test(status.textContent) && /✓/.test(status.textContent), true);
   eq('按钮恢复可用', subItem.disabled, false);
   eq('按钮文案恢复', subItem.textContent, 'dae update sub');
@@ -144,10 +145,10 @@ eq('点别处收起', menu.hidden, true);
   const box2 = env2.nav.children.find(c => c.className === 'nav-controls').children.find(c => c.className === 'nav-cmd');
   const menu2 = box2.children[1];
   box2.children[0]._handlers.click({ stopPropagation() {} });
-  menu2.children[6]._handlers.click();
+  menu2.children[7]._handlers.click();
   await new Promise(r => setTimeout(r, 10));
   eq('restart 发到了 /api/system/restart', env2.calls, [['/api/system/restart', 'POST']]);
-  eq('restart 断开也算已发出', menu2.children[7].textContent, env2.win.I18N.t('action.restartSent'));
+  eq('restart 断开也算已发出', menu2.children[8].textContent, env2.win.I18N.t('action.restartSent'));
   eq('restart 后收起', menu2.hidden, true);
 
   // ---- update-api: API server 重启导致连接断开, 也算已发出 ----
@@ -155,18 +156,29 @@ eq('点别处收起', menu.hidden, true);
   const boxApi = envApi.nav.children.find(c => c.className === 'nav-controls').children.find(c => c.className === 'nav-cmd');
   const menuApi = boxApi.children[1];
   boxApi.children[0]._handlers.click({ stopPropagation() {} });
-  menuApi.children[5]._handlers.click();
+  menuApi.children[6]._handlers.click();
   await new Promise(r => setTimeout(r, 10));
   eq('update-api 发到了对应接口', envApi.calls, [['/api/config/update/api', 'POST']]);
-  eq('update-api 断开也算已发出', menuApi.children[7].textContent, envApi.win.I18N.t('action.apiRestartSent'));
+  eq('update-api 断开也算已发出', menuApi.children[8].textContent, envApi.win.I18N.t('action.apiRestartSent'));
   eq('update-api 后收起', menuApi.hidden, true);
+
+  // ---- 无参数 update: 可能回退完整 reload 并重启 API server, 断开也算已发出 ----
+  const envSmart = load('/ui/', { smartUpdateFails: true });
+  const boxSmart = envSmart.nav.children.find(c => c.className === 'nav-controls').children.find(c => c.className === 'nav-cmd');
+  const menuSmart = boxSmart.children[1];
+  boxSmart.children[0]._handlers.click({ stopPropagation() {} });
+  menuSmart.children[1]._handlers.click();
+  await new Promise(r => setTimeout(r, 10));
+  eq('smart update 发到了 /api/config/update', envSmart.calls, [['/api/config/update', 'POST']]);
+  eq('smart update 断开也算已发出', menuSmart.children[8].textContent, envSmart.win.I18N.t('action.smartUpdateSent'));
+  eq('smart update 后收起', menuSmart.hidden, true);
 
   // ---- 取消确认就不发请求 ----
   const env3 = load('/ui/', { confirmAnswer: false });
   const box3 = env3.nav.children.find(c => c.className === 'nav-controls').children.find(c => c.className === 'nav-cmd');
   const menu3 = box3.children[1];
   box3.children[0]._handlers.click({ stopPropagation() {} });
-  menu3.children[6]._handlers.click();
+  menu3.children[7]._handlers.click();
   await new Promise(r => setTimeout(r, 10));
   eq('取消确认则不发请求', env3.calls, []);
 
@@ -176,8 +188,8 @@ eq('点别处收起', menu.hidden, true);
   const otherCmd = otherControls.children.find(c => c.className === 'nav-cmd');
   eq('非总览页也有命令菜单', !!otherCmd, true);
   eq('非总览页也有状态簇', !!otherControls.children.find(c => c.className === 'nav-status'), true);
-  eq('非总览页菜单同样是七项', otherCmd.children[1].children.slice(0, 7).map(c => c.getAttribute('data-cmd')),
-     ['reload', 'update-sub', 'update-dns', 'update-routing', 'update-global', 'update-api', 'restart']);
+  eq('非总览页菜单同样是八项', otherCmd.children[1].children.slice(0, 8).map(c => c.getAttribute('data-cmd')),
+     ['reload', 'update', 'update-sub', 'update-dns', 'update-routing', 'update-global', 'update-api', 'restart']);
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

@@ -102,6 +102,12 @@ type ControlPlane struct {
 	retiredDialers sync.Map
 
 	dnsController *DnsController
+	// appliedDnsConfig/appliedRoutingConfig are the last DNS/routing configs
+	// installed by a hot update. They let the cmd layer keep its diff snapshot
+	// in sync without re-reading the config file. Nil until the first hot
+	// update of that section.
+	appliedDnsConfig     *config.Dns
+	appliedRoutingConfig *config.Routing
 
 	routingMatcher *RoutingMatcher
 	// The explain endpoint reports the rule that decided a flow. The matcher
@@ -186,6 +192,10 @@ type ControlPlane struct {
 	// API update support (owned by the cmd layer, guarded here alongside the
 	// other update operations).
 	UpdatingApi atomic.Bool
+
+	// Smart update support: diff the config file against the applied state and
+	// dispatch to the appropriate hot-update path, falling back to reload.
+	UpdatingSmart atomic.Bool
 }
 
 // globalRuntime is the hot-updatable portion of global read on the data path.
@@ -2188,6 +2198,7 @@ func (c *ControlPlane) applyDnsCandidate(cand *dnsUpdateCandidate) error {
 	}
 	cand.ready.flush(c.cacheDnsUpstream)
 
+	c.appliedDnsConfig = dnsCfg
 	log.Warnln("[update-dns] DNS update completed successfully")
 	runtime.GC()
 	return nil
@@ -2512,6 +2523,7 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 	c.dnsRouteCache.Close()
 	c.dnsRouteCache = common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)
 
+	c.appliedRoutingConfig = cand.cfg
 	log.Warnln("[update-routing] Routing update completed successfully")
 	runtime.GC()
 	return nil
@@ -2659,4 +2671,37 @@ func (c *ControlPlane) FilterLineText(outboundName string, line int) (string, bo
 		return "", false
 	}
 	return lines[line], true
+}
+
+// UnsupportedGlobalChanges returns the global fields that cannot be applied by
+// UpdateGlobal and therefore require a full ControlPlane reload.
+func UnsupportedGlobalChanges(old, new *config.Global) []string {
+	return unsupportedGlobalChanges(old, new)
+}
+
+// AppliedDynamicSections returns the group/node/subscription sections last
+// applied by UpdateSubscriptions.
+func (c *ControlPlane) AppliedDynamicSections() ([]config.Group, []config.KeyableString, []config.KeyableString) {
+	c.muUpdateSub.Lock()
+	defer c.muUpdateSub.Unlock()
+	if c.config == nil {
+		return nil, nil, nil
+	}
+	return c.config.Group, c.config.Node, c.config.Sub
+}
+
+// AppliedDnsConfig returns the DNS config last installed by a hot update, or
+// nil when no DNS hot update has run yet.
+func (c *ControlPlane) AppliedDnsConfig() *config.Dns {
+	c.muUpdateDns.Lock()
+	defer c.muUpdateDns.Unlock()
+	return c.appliedDnsConfig
+}
+
+// AppliedRoutingConfig returns the routing config last installed by a hot
+// update, or nil when no routing hot update has run yet.
+func (c *ControlPlane) AppliedRoutingConfig() *config.Routing {
+	c.muUpdateRouting.Lock()
+	defer c.muUpdateRouting.Unlock()
+	return c.appliedRoutingConfig
 }

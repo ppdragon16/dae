@@ -468,13 +468,14 @@ type OpsImpl struct {
 	SignalUpdateRouting func(ctx context.Context) error
 	SignalUpdateGlobal  func(ctx context.Context) error
 	SignalUpdateApi     func(ctx context.Context) error
+	SignalUpdateSmart   func(ctx context.Context) error
 	// RestartFunc runs the service restart, detached.
 	RestartFunc func(ctx context.Context) error
 }
 
 // runSignalOp serializes one signal-based operation and waits for its own
 // terminal progress code. name is used only in the "not wired" error.
-func (o *OpsImpl) runSignalOp(ctx context.Context, name string, send func(context.Context) error, want opResult) error {
+func (o *OpsImpl) runSignalOp(ctx context.Context, name string, send func(context.Context) error, wants ...opResult) error {
 	o.opMu.Lock()
 	defer o.opMu.Unlock()
 	if send == nil {
@@ -483,7 +484,7 @@ func (o *OpsImpl) runSignalOp(ctx context.Context, name string, send func(contex
 	if err := send(ctx); err != nil {
 		return err
 	}
-	return waitForDone(o.ProgressPath, ctx, want)
+	return waitForDone(o.ProgressPath, ctx, wants...)
 }
 
 // Reload waits until the reload finishes, mirroring `dae reload`'s loop.
@@ -507,6 +508,13 @@ func (o *OpsImpl) UpdateRouting(ctx context.Context) error {
 // subset of the global config section.
 func (o *OpsImpl) UpdateGlobal(ctx context.Context) error {
 	return o.runSignalOp(ctx, "update-global", o.SignalUpdateGlobal, updateGlobalResult)
+}
+
+// UpdateSmart compares the config file with the live config and applies the
+// changed hot-updatable sections; an unsupported change makes the daemon fall
+// back to a full reload, whose terminal code is also accepted here.
+func (o *OpsImpl) UpdateSmart(ctx context.Context) error {
+	return o.runSignalOp(ctx, "update-smart", o.SignalUpdateSmart, updateSmartResult, reloadResult)
 }
 
 // UpdateApi sends the update-api signal. Applying api settings restarts the
@@ -545,6 +553,7 @@ var (
 	updateDnsResult     = opResult{consts.UpdateDnsDone, consts.UpdateDnsError}
 	updateRoutingResult = opResult{consts.UpdateRoutingDone, consts.UpdateRoutingError}
 	updateGlobalResult  = opResult{consts.UpdateGlobalDone, consts.UpdateGlobalError}
+	updateSmartResult   = opResult{consts.UpdateSmartDone, consts.UpdateSmartError}
 )
 
 // progressCodeNames maps every terminal code to the operation that writes it.
@@ -559,6 +568,10 @@ var progressCodeNames = map[byte]string{
 	consts.UpdateRoutingError: "update-routing",
 	consts.UpdateGlobalDone:   "update-global",
 	consts.UpdateGlobalError:  "update-global",
+	consts.UpdateApiDone:      "update-api",
+	consts.UpdateApiError:     "update-api",
+	consts.UpdateSmartDone:    "update-smart",
+	consts.UpdateSmartError:   "update-smart",
 }
 
 // waitForDone polls the progress file until the signalled operation reports
@@ -566,7 +579,10 @@ var progressCodeNames = map[byte]string{
 // operation's result is an error, not success: the daemon dispatches on the
 // signal, so seeing the reload's code after signalling update-sub means the
 // request never reached the intended handler.
-func waitForDone(progressPath string, ctx context.Context, want opResult) error {
+func waitForDone(progressPath string, ctx context.Context, wants ...opResult) error {
+	if len(wants) == 0 {
+		return errors.New("no expected operation result")
+	}
 	const poll = 200 * time.Millisecond
 	deadline := time.Now().Add(60 * time.Second)
 	for {
@@ -575,17 +591,20 @@ func waitForDone(progressPath string, ctx context.Context, want opResult) error 
 			firstLine, rest, _ := strings.Cut(string(b), "\n")
 			if len(firstLine) == 1 {
 				code := firstLine[0]
-				switch {
-				case code == want.done:
-					return nil
-				case code == want.failed:
-					if rest != "" {
-						return errors.New(rest)
+				for _, want := range wants {
+					if code == want.done {
+						return nil
 					}
-					return fmt.Errorf("operation failed (code %c)", code)
-				case progressCodeNames[code] != "":
+					if code == want.failed {
+						if rest != "" {
+							return errors.New(rest)
+						}
+						return fmt.Errorf("operation failed (code %c)", code)
+					}
+				}
+				if progressCodeNames[code] != "" {
 					return fmt.Errorf("unexpected result: dae finished %s instead of %s (%q)",
-						progressCodeNames[code], progressCodeNames[want.done], rest)
+						progressCodeNames[code], progressCodeNames[wants[0].done], rest)
 				}
 			}
 		}

@@ -1,0 +1,201 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ */
+
+package cmd
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"sync"
+
+	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/control"
+	"github.com/daeuniverse/dae/pkg/logger"
+)
+
+// errSmartFallback asks the signal loop to hand this request to the canonical
+// SIGUSR1 full-reload path instead of reporting a smart-update terminal code.
+var errSmartFallback = errors.New("smart update requires a full reload")
+
+type configDiff struct {
+	Global  bool
+	Api     bool
+	Dynamic bool
+	Dns     bool
+	Routing bool
+}
+
+func (d configDiff) any() bool {
+	return d.Global || d.Api || d.Dynamic || d.Dns || d.Routing
+}
+
+// diffConfig compares the applied config (conf, kept by the cmd layer) with a
+// freshly parsed config file.
+func diffConfig(old, new *config.Config) configDiff {
+	return configDiff{
+		Global: !reflect.DeepEqual(old.Global, new.Global),
+		Api:    !reflect.DeepEqual(old.Api, new.Api),
+		Dynamic: !reflect.DeepEqual(old.Group, new.Group) ||
+			!reflect.DeepEqual(old.Node, new.Node) ||
+			!reflect.DeepEqual(old.Subscription, new.Subscription),
+		Dns:     !reflect.DeepEqual(old.Dns, new.Dns),
+		Routing: !reflect.DeepEqual(old.Routing, new.Routing),
+	}
+}
+
+func syncAppliedDynamic(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex) {
+	if c == nil || conf == nil {
+		return
+	}
+	groups, nodes, subs := c.AppliedDynamicSections()
+	confMu.Lock()
+	conf.Group, conf.Node, conf.Subscription = groups, nodes, subs
+	confMu.Unlock()
+}
+
+func syncAppliedDns(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex) {
+	if c == nil || conf == nil {
+		return
+	}
+	applied := c.AppliedDnsConfig()
+	if applied == nil {
+		return
+	}
+	confMu.Lock()
+	conf.Dns = *applied
+	confMu.Unlock()
+}
+
+func syncAppliedRouting(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex) {
+	if c == nil || conf == nil {
+		return
+	}
+	applied := c.AppliedRoutingConfig()
+	if applied == nil {
+		return
+	}
+	confMu.Lock()
+	conf.Routing = *applied
+	confMu.Unlock()
+}
+
+func syncAppliedSubscriptionState(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex) {
+	syncAppliedDynamic(c, conf, confMu)
+	// A group topology change also recompiles routing/DNS. If those updates
+	// used the prepared candidates, keep the diff snapshot in sync with them.
+	syncAppliedDns(c, conf, confMu)
+	syncAppliedRouting(c, conf, confMu)
+}
+
+func dnsAlreadyApplied(c *control.ControlPlane, dnsCfg config.Dns) bool {
+	applied := c.AppliedDnsConfig()
+	return applied != nil && reflect.DeepEqual(*applied, dnsCfg)
+}
+
+func routingAlreadyApplied(c *control.ControlPlane, routingCfg config.Routing) bool {
+	applied := c.AppliedRoutingConfig()
+	return applied != nil && reflect.DeepEqual(*applied, routingCfg)
+}
+
+// applyCommandGlobalUpdate mirrors the cmd-side effects of the update-global
+// signal: logger, API log level, pprof listener, and the applied-conf snapshot.
+func applyCommandGlobalUpdate(conf *config.Config, confMu *sync.RWMutex, newGlobal *config.Global) {
+	logger.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
+	if controlAPIServer != nil {
+		controlAPIServer.SetLogLevel(newGlobal.LogLevel)
+	}
+	confMu.Lock()
+	oldPprofPort := conf.Global.PprofPort
+	conf.Global = *newGlobal
+	confMu.Unlock()
+	if oldPprofPort != newGlobal.PprofPort {
+		startPprofServer(newGlobal.PprofPort)
+	}
+}
+
+// smartUpdate compares the config file with the applied snapshot and dispatches
+// only the changed hot-updatable sections. Unsupported global changes fall back
+// to the existing reload path; a partial hot-update failure is returned to the
+// caller and must be repaired with a full reload.
+func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile, subscriptionDir string) error {
+	if c == nil || conf == nil {
+		return errors.New("smart update is not initialized")
+	}
+	if c.UpdatingSub.Load() || c.UpdatingDns.Load() || c.UpdatingRouting.Load() ||
+		c.UpdatingGlobal.Load() || c.UpdatingApi.Load() {
+		return errors.New("another update is in progress")
+	}
+	newConf, _, err := readConfig(cfgFile)
+	if err != nil {
+		return fmt.Errorf("re-reading config failed: %w", err)
+	}
+	confMu.RLock()
+	oldConf := *conf
+	confMu.RUnlock()
+
+	if unsupported := control.UnsupportedGlobalChanges(&oldConf.Global, &newConf.Global); len(unsupported) > 0 {
+		std.Warnf("[update] config changes require a full reload: %v", unsupported)
+		return errSmartFallback
+	}
+	diff := diffConfig(&oldConf, newConf)
+	if !diff.any() {
+		return nil
+	}
+	if diff.Api {
+		if err := validateApiConfig(newConf); err != nil {
+			return err
+		}
+	}
+
+	// Apply global first so dialers rebuilt by later sections use the new
+	// static transport/check settings.
+	if diff.Global {
+		newGlobal, err := c.UpdateGlobal()
+		if err != nil {
+			return err
+		}
+		applyCommandGlobalUpdate(conf, confMu, newGlobal)
+	}
+	if diff.Dynamic {
+		if err := c.UpdateSubscriptions(); err != nil {
+			return err
+		}
+		syncAppliedSubscriptionState(c, conf, confMu)
+	}
+	if diff.Dns {
+		if dnsAlreadyApplied(c, newConf.Dns) {
+			syncAppliedDns(c, conf, confMu)
+		} else {
+			if err := c.UpdateDns(); err != nil {
+				return err
+			}
+			syncAppliedDns(c, conf, confMu)
+		}
+	}
+	if diff.Routing {
+		if routingAlreadyApplied(c, newConf.Routing) {
+			syncAppliedRouting(c, conf, confMu)
+		} else {
+			if err := c.UpdateRouting(); err != nil {
+				return err
+			}
+			syncAppliedRouting(c, conf, confMu)
+		}
+	}
+	if diff.Api {
+		confMu.RLock()
+		oldApi := conf.Api
+		logLevel := conf.Global.LogLevel
+		confMu.RUnlock()
+		if err := updateControlAPIServer(cfgFile, subscriptionDir, c, oldApi, newConf.Api, logLevel, logFile); err != nil {
+			return err
+		}
+		confMu.Lock()
+		conf.Api = newConf.Api
+		confMu.Unlock()
+	}
+	return nil
+}

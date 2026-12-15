@@ -135,12 +135,35 @@ Redirect group 零开销：不携带节点、跳过连通性检查；当 redirec
 `dae update` 支持无需完整重载地热更新配置的特定部分——重新读取配置文件并仅应用变更的部分。只要 outbound ID 仍在使用，现有连接就会被保留；移除 outbound ID（例如删除 group）会中断使用该 ID 的连接。
 
 ```bash
-dae update sub     # 重新拉取订阅，刷新节点与 group 拓扑
-dae update dns     # 应用 DNS 配置变更（上游、路由规则）
-dae update routing # 应用路由规则变更
-dae update global  # 应用可热更新的 global 设置
-dae update api     # 重启控制 API server 以应用 api 设置
+dae update          # 智能更新：对比配置文件，仅应用发生变化的热更新 section
+dae update sub      # 重新拉取订阅，刷新节点与 group 拓扑
+dae update dns      # 应用 DNS 配置变更（上游、路由规则）
+dae update routing  # 应用路由规则变更
+dae update global   # 应用可热更新的 global 设置
+dae update api      # 重启控制 API server 以应用 api 设置
 ```
+
+### `dae update`（智能更新）
+
+不带子命令时，`dae update` 会重新读取合并后的配置，与最后一次已应用的配置
+比较，然后按以下顺序只分派发生变化且支持热更新的 section：
+
+1. `global`（支持的字段）
+2. `group` / `node` / `subscription`
+3. `dns`
+4. `routing`
+5. `api`
+
+如果配置修改了不支持热更新的 `global` 字段（与 `dae update global` 拒绝的
+字段相同），daemon 会自动回退到现有的完整 reload 路径。`dae reload` 本身
+行为不变，仍然始终执行完整重载。
+
+动态配置 section 未变化时，智能更新不会重新拉取订阅；需要刷新订阅请使用
+`dae update sub`。如果顺序执行中某个 section 更新失败，命令会返回错误，
+之前已经应用成功的 section 会保持生效；需要原子应用整份配置时请使用
+`dae reload`。
+
+同样的操作也提供 `POST /api/config/update`，面板命令菜单中对应 `dae update`。
 
 ### `dae update sub`
 
@@ -531,6 +554,7 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 
 # 热更新
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/reload
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/sub
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/dns
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/routing

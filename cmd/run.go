@@ -19,6 +19,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -146,6 +147,7 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 	if subscriptionDir == "" {
 		subscriptionDir = filepath.Dir(cfgFile)
 	}
+	var confMu sync.RWMutex
 	c.SetConfigState(cfgFile, subscriptionDir, conf, includes)
 
 	if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, conf.Global.LogLevel, logFile); err != nil {
@@ -201,7 +203,10 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 		// traffic leaves direct, so the usual cleanup still runs (it also
 		// removes the daens mount and restores sysctls). The two fail-closed
 		// modes are the ones that need the datapath left in place.
-		mode, err := consts.ParseCrashBehavior(conf.Global.UnexpectedExitBehavior)
+		confMu.RLock()
+		unexpectedExitBehavior := conf.Global.UnexpectedExitBehavior
+		confMu.RUnlock()
+		mode, err := consts.ParseCrashBehavior(unexpectedExitBehavior)
 		if err != nil || mode == consts.CrashBehavior_Bypass {
 			return
 		}
@@ -257,6 +262,9 @@ loop:
 				// Load new config.
 				abortConnections = os.Remove(AbortFile) == nil
 				std.Warnln("[Reload] Load new config")
+				confMu.RLock()
+				oldConf := *conf
+				confMu.RUnlock()
 				var newConf *config.Config
 				var newIncludes []string
 				if isSuspend {
@@ -270,7 +278,7 @@ loop:
 						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
 						continue
 					}
-					newConf.Global = deepcopy.Copy(conf.Global).(config.Global)
+					newConf.Global = deepcopy.Copy(oldConf.Global).(config.Global)
 					newConf.Global.WanInterface = nil
 					newConf.Global.LanInterface = nil
 					newConf.Global.LogLevel = "warning"
@@ -295,7 +303,7 @@ loop:
 					reloadingErr = err
 					std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to reload; try to roll back configuration"))
 					// Load last config back.
-					newC, err = newControlPlane(obj, conf, externGeoDataDirs)
+					newC, err = newControlPlane(obj, &oldConf, externGeoDataDirs)
 					if err != nil {
 						// Both the reload and the rollback failed: keep the
 						// running plane untouched (it still owns the datapath)
@@ -308,7 +316,7 @@ loop:
 						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
 						continue
 					}
-					newConf = conf
+					newConf = &oldConf
 					std.Errorln("[Reload] Last reload failed; rolled back configuration")
 				} else {
 					std.Warnln("[Reload] Stopped old control plane")
@@ -320,14 +328,16 @@ loop:
 				// Prepare new context.
 				oldC := c
 				c = newC
+				confMu.Lock()
 				conf = newConf
+				confMu.Unlock()
 
 				// Store config state for subscription updates.
-				subscriptionDir := os.Getenv("DAE_LOCATION_SUBSCRIPTION")
-				if subscriptionDir == "" {
-					subscriptionDir = filepath.Dir(cfgFile)
+				reloadSubscriptionDir := os.Getenv("DAE_LOCATION_SUBSCRIPTION")
+				if reloadSubscriptionDir == "" {
+					reloadSubscriptionDir = filepath.Dir(cfgFile)
 				}
-				c.SetConfigState(cfgFile, subscriptionDir, conf, newIncludes)
+				c.SetConfigState(cfgFile, reloadSubscriptionDir, newConf, newIncludes)
 
 				// Ready to close.
 				if abortConnections {
@@ -336,8 +346,8 @@ loop:
 				oldC.Close()
 				oldC = nil
 
-				startPprofServer(conf.Global.PprofPort)
-				if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, conf.Global.LogLevel, logFile); err != nil {
+				startPprofServer(newConf.Global.PprofPort)
+				if err := startControlAPIServer(cfgFile, reloadSubscriptionDir, c, newConf.Api, newConf.Global.LogLevel, logFile); err != nil {
 					std.Errorf("Failed to start the control API: %v", err)
 				}
 
@@ -347,9 +357,16 @@ loop:
 				code, _, _ := readSignalProgressFile()
 				switch code {
 				case consts.UpdateDnsSend:
+					targetC, targetConf := c, conf
 					runUpdateSignal("update-dns", "DNS",
 						consts.UpdateDnsProcessing, consts.UpdateDnsDone, consts.UpdateDnsError,
-						&c.UpdatingDns, true, c.UpdateDns)
+						&targetC.UpdatingDns, true, func() error {
+							if err := targetC.UpdateDns(); err != nil {
+								return err
+							}
+							syncAppliedDns(targetC, targetConf, &confMu)
+							return nil
+						})
 				case consts.UpdateGlobalSend:
 					runUpdateSignal("update-global", "global",
 						consts.UpdateGlobalProcessing, consts.UpdateGlobalDone, consts.UpdateGlobalError,
@@ -359,14 +376,7 @@ loop:
 								return err
 							}
 							// Runtime-only settings are owned by the cmd layer.
-							logger.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
-							if controlAPIServer != nil {
-								controlAPIServer.SetLogLevel(newGlobal.LogLevel)
-							}
-							if conf.Global.PprofPort != newGlobal.PprofPort {
-								startPprofServer(newGlobal.PprofPort)
-							}
-							conf.Global = *newGlobal
+							applyCommandGlobalUpdate(conf, &confMu, newGlobal)
 							return nil
 						})
 				case consts.UpdateApiSend:
@@ -377,22 +387,48 @@ loop:
 							if err != nil {
 								return err
 							}
-							if err := updateControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, newApi, conf.Global.LogLevel, logFile); err != nil {
+							confMu.RLock()
+							oldApi := conf.Api
+							logLevel := conf.Global.LogLevel
+							confMu.RUnlock()
+							if err := updateControlAPIServer(cfgFile, subscriptionDir, c, oldApi, newApi, logLevel, logFile); err != nil {
 								return err
 							}
+							confMu.Lock()
 							conf.Api = newApi
+							confMu.Unlock()
 							return nil
 						})
 				case consts.UpdateRoutingSend:
+					targetC, targetConf := c, conf
 					runUpdateSignal("update-routing", "Routing",
 						consts.UpdateRoutingProcessing, consts.UpdateRoutingDone, consts.UpdateRoutingError,
-						&c.UpdatingRouting, true, c.UpdateRouting)
+						&targetC.UpdatingRouting, true, func() error {
+							if err := targetC.UpdateRouting(); err != nil {
+								return err
+							}
+							syncAppliedRouting(targetC, targetConf, &confMu)
+							return nil
+						})
+				case consts.UpdateSmartSend:
+					runUpdateSignal("update-smart", "smart",
+						consts.UpdateSmartProcessing, consts.UpdateSmartDone, consts.UpdateSmartError,
+						&c.UpdatingSmart, false, func() error {
+							return smartUpdate(c, conf, &confMu, cfgFile, subscriptionDir)
+						})
 				default:
 					// Fall through to subscription update (backward compatible,
 					// UpdateSubSend or unknown codes all trigger update-sub).
+					targetC, targetConf := c, conf
 					runUpdateSignal("update-sub", "subscriptions",
 						consts.UpdateSubProcessing, consts.UpdateSubDone, consts.UpdateSubError,
-						&c.UpdatingSub, true, c.UpdateSubscriptions)
+						&targetC.UpdatingSub, true, func() error {
+							if err := targetC.UpdateSubscriptions(); err != nil {
+								return err
+							}
+							syncAppliedSubscriptionState(targetC, targetConf, &confMu)
+							return nil
+						})
 				}
 			default:
 				std.Infof("Received signal: %v", sig.String())

@@ -397,6 +397,9 @@
   // 反馈 (执行中/结果) 写在菜单底部, 菜单收起后也能看到.
   var COMMANDS = [
     { cmd: 'reload',   path: '/api/config/reload',         label: 'dae reload' },
+    // 无参数 update: 按配置 diff 依次热更新；不支持的热字段会回退到完整 reload,
+    // 可能重启 API server, 所以连接断开也按"已发出"处理.
+    { cmd: 'update',         path: '/api/config/update',         label: 'dae update', disconnect: true, disconnectKey: 'action.smartUpdateSent' },
     // 与 CLI 一致: `dae update` 的子命令是 sub / dns / routing (空格, 不是连字符)
     { cmd: 'update-sub',     path: '/api/config/update/sub',     label: 'dae update sub' },
     { cmd: 'update-dns',     path: '/api/config/update/dns',     label: 'dae update dns' },
@@ -576,13 +579,14 @@
         close();
       } catch (err) {
         // restart 的请求常常收不到响应 (进程正在退出重启), 这不算失败.
-        // update-api 成功时 API server 也会重启, 但校验失败会收到 HTTP 错误,
-        // 所以只把连接层错误当作 "已发出, 等待重连".
+        // update-api 成功时, 或 smart update 更新 api / 回退完整 reload 时,
+        // API server 也会重启; 校验失败会收到 HTTP 错误, 所以只把连接层错误
+        // 当作 "已发出, 等待重连".
         if (c.danger) {
           setStatus(t('action.restartSent'), 'ok');
           close();
         } else if (c.disconnect && !(err && err.isHttpError)) {
-          setStatus(t('action.apiRestartSent'), 'ok');
+          setStatus(t(c.disconnectKey || 'action.apiRestartSent'), 'ok');
           close();
         } else {
           setStatus(label + ' ✗ ' + t('cmd.failed', { msg: err && err.message ? err.message : err }), 'bad');
