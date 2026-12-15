@@ -238,9 +238,14 @@ const opts = () => gid['fileSelect'].children;
     eq('当前行也平移', gid['curLine'].style.transform, 'translateY(-120px)');
   }
 
-  // ---- 高度来自镜像测量, 不再先把 textarea 清成 auto (那一下会让页面高度抖动) ----
-  eq('高度取自镜像 (19.4 向上取整)', ta.style.height, '20px');
-  eq('没有用 scrollHeight 当高度', ta.style.height === String(ta.scrollHeight) + 'px', false);
+  // ---- 编辑框高度不再由内容决定: 撑满编辑区 (flex), 内容超出时自己滚 ----
+  eq('不写内联高度 (交给 flex)', ta.style.height, '');
+  eq('编辑框自己滚', /\.editor-wrap\s*\{[^}]*flex:\s*1 1 auto/.test(src) &&
+     /#contentArea\s*\{[^}]*overflow:\s*auto/.test(src), true);
+  eq('页面不滚 (conf-page 的 shell 裁剪)',
+     /body\.conf-page \.page-shell\s*\{[^}]*overflow:\s*hidden/.test(src), true);
+  eq('标题行不再靠 sticky (本来就不在滚动区里)',
+     /\.editor-head\s*\{[^}]*position:\s*sticky/.test(src), false);
 
   // ---- 手机地址栏收起/展开: 只有高度变化时不该重排 ----
   const beforeGutter = gid['gutter'].children.length;
@@ -254,12 +259,12 @@ const opts = () => gid['fileSelect'].children;
   await new Promise(r => setTimeout(r, 200));
   eq('宽度变化后重排', gid['gutter'].children.length, 4);
 
-  // ---- 超过 500 行: 退回固定高度 ----
+  // ---- 长文件: 同样不写内联高度 (不再有 500 行的切换, 一直自己滚) ----
   ta.value = Array.from({ length: 501 }, (_, i) => 'line ' + (i + 1)).join('\n');
   ta.scrollHeight = 9000;
   fire(ta, 'input');                  // 输入触发去抖重排
   await new Promise(r => setTimeout(r, 120));
-  eq('长文件用固定高度', ta.classList.contains('long'), true);
+  eq('长文件也走同一套 (无 .long 切换)', ta.classList.contains('long'), false);
   eq('长文件不写死内联高度', ta.style.height, '');
   eq('长文件行号数量', gid['gutter'].children.length, 501);
 
@@ -287,13 +292,15 @@ const opts = () => gid['fileSelect'].children;
     eq('1180px 起 300px', /@media \(min-width: 1180px\)\s*\{\s*\.conf-layout\s*\{\s*grid-template-columns:\s*300px/.test(src), true);
     eq('1440px 起 340px', /@media \(min-width: 1440px\)\s*\{\s*\.conf-layout\s*\{\s*grid-template-columns:\s*340px/.test(src), true);
     eq('页面比其它页宽 (1240px)', /#main\s*\{[^}]*max-width:\s*1240px/.test(src), true);
-    // 标题行吸顶, 滚到文件末尾也能点到保存
-    eq('编辑区标题吸顶', /\.editor-head\s*\{[^}]*position:\s*sticky/.test(src), true);
-    // 内容滚在 .page-shell 里 (顶端已在顶栏下面), 吸顶只需让开一点, 不用再加顶栏高度
-    eq('编辑区标题吸顶', /\.editor-head\s*\{[^}]*position:\s*sticky/.test(src) &&
-       /\.editor-head\s*\{[^}]*top:\s*0/.test(src), true);
-    eq('文件栏吸顶', /\.file-pane\s*\{[^}]*position:\s*sticky/.test(src) &&
-       /\.file-pane\s*\{[^}]*top:\s*8px/.test(src), true);
+    // 标题行固定: 编辑区是定高 flex 列, 只有 textarea 自己滚 (不再靠 sticky)
+    eq('编辑区标题行无可滚动祖先', /\.editor-head\s*\{[^}]*position:\s*sticky/.test(src), false);
+    eq('编辑区撑满 (pane 是 flex 列)', /\.editor-pane\s*\{[^}]*display:\s*flex/.test(src) &&
+       /\.editor-pane\s*\{[^}]*flex-direction:\s*column/.test(src), true);
+    // 网格行: 桌面单行占满; 窄屏文件栏 auto + 编辑区占剩下
+    eq('网格行定义', /\.conf-layout\s*\{[^}]*grid-template-rows:\s*minmax\(0, 1fr\)/.test(src) &&
+       /@media \(max-width: 860px\)[\s\S]*?grid-template-rows:\s*auto minmax\(0, 1fr\)/.test(src), true);
+    eq('本页不滚页面', /body\.conf-page \.page-shell\s*\{[^}]*overflow:\s*hidden/.test(src) &&
+       /body\.conf-page #main\s*\{[^}]*display:\s*flex/.test(src), true);
     eq('触屏: 编辑框限制在可视高度内', /@media \(max-width: 620px\), \(hover: none\) and \(pointer: coarse\)/.test(src) &&
        /max-height:\s*var\(--editor-max-h/.test(src), true);
     // 行号按内容坐标绝对定位, 盒子只有可视那么高: gutter 不能自己裁剪,

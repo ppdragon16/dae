@@ -178,12 +178,25 @@
       border: 1px solid var(--divider-color);
     }
 
+    /* ---- 本页的滚动模型: 页面本身不滚 (#main 撑满 .page-shell 的高度),
+       滚动发生在编辑框和文件列表里, 编辑区标题行因此永远不动 ---- */
+    body.conf-page .page-shell { overflow: hidden; }
+    body.conf-page #main {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
     /* ---- 布局: 桌面左侧文件栏 + 右侧编辑区; 窄屏文件栏折叠成下拉 ---- */
     .conf-layout {
       display: grid;
       grid-template-columns: 240px minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);   /* 单行: 两栏都占满可用高度 */
       gap: 12px;
-      align-items: start;
+      align-items: stretch;      /* 两栏都撑满可用高度 (各自内部滚动) */
+      flex: 1 1 auto;
+      min-height: 0;
     }
     /* 只有一个入口文件时不需要文件栏: 单列, 编辑区占满宽度 */
     .conf-layout.solo { grid-template-columns: minmax(0, 1fr); }
@@ -266,20 +279,17 @@
     .file-item .meta { font-size: 11px; color: var(--muted); flex: 0 0 auto; }
 
     /* ---- 编辑区标题: 标题 / 文件名 / 状态 / 统计 / 保存, 桌面一行 ---- */
-    .editor-pane { min-width: 0; }
-    /* 标题行吸顶: 滚到文件末尾改完配置, 保存按钮仍在手边 (桌面与手机同样) */
+    .editor-pane { min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+    /* 标题行: 编辑区是固定高度的 flex 列, 只有 #contentArea 自己滚, 所以标题行
+       天然固定在最上面 (不用 sticky) */
     .editor-head {
       display: flex;
       align-items: center;
       gap: 10px;
       flex-wrap: wrap;
-      position: sticky;
-      top: 0;   /* 同上: 滚动容器已经从顶栏下面开始 */
-      z-index: 3;
-      /* 卡片是 --card-bg, 吸住时用它盖住滚过去的内容; 左右各补回卡片内边距 */
+      flex: 0 0 auto;
       background: var(--card-bg);
-      margin: 0 -16px;
-      padding: 6px 16px 8px;
+      padding: 6px 0 8px;
       border-radius: 10px 10px 0 0;
     }
     .editor-head .spacer { flex: 1 1 auto; }
@@ -325,6 +335,8 @@
     .editor-wrap {
       position: relative;
       display: flex;
+      flex: 1 1 auto;
+      min-height: 0;             /* 让 textarea 能在 flex 列里收缩并自己滚 */
       margin-top: 10px;
       border: 1px solid var(--divider-color);
       border-radius: 10px;
@@ -351,7 +363,7 @@
     }
     .gutter .ln { position: absolute; right: 8px; left: 0; text-align: right; }
     .gutter .ln.on { color: var(--primary-color); font-weight: 600; }
-    .editor-body { position: relative; flex: 1 1 auto; min-width: 0; }
+    .editor-body { position: relative; flex: 1 1 auto; min-width: 0; display: flex; min-height: 0; }
     .cur-line {
       position: absolute;
       left: 0; right: 0; top: 0; height: 0;
@@ -377,11 +389,11 @@
       line-height: 1.55;
       white-space: pre-wrap;
       overflow-wrap: break-word;
-      overflow: hidden;
+      /* 高度由 flex 决定 (撑满编辑区), 超出部分自己滚 —— 页面不再滚 */
+      height: 100%;
+      overflow: auto;
       tab-size: 2;
     }
-    /* 超过 500 行: 退回固定高度 + 内部滚动 (一次粘贴几万行不会把页面撑爆) */
-    #contentArea.long { height: 70vh; overflow: auto; }
     /* 隐藏镜像: 与 textarea 同宽同字体, 用来量每个逻辑行的真实高度 (含折行) */
     .mirror {
       position: absolute;
@@ -403,7 +415,8 @@
 
     /* 窄屏 (文件栏折叠成下拉) */
     @media (max-width: 860px) {
-      .conf-layout { grid-template-columns: minmax(0, 1fr); }
+      /* 文件栏变成上面一张卡: 行高 auto, 编辑区占剩下的全部高度 */
+      .conf-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
       .file-pane { position: static; max-height: none; }
       .file-list { display: none; }
       .file-select { display: block; }
@@ -433,7 +446,7 @@
     }
   </style>
 </head>
-<body>
+<body class="conf-page">
   <div id="main">
     <div class="conf-layout" id="confLayout">
       <!-- 左栏: 文件列表 (窄屏折叠成下拉) -->
@@ -498,7 +511,6 @@
       let current = null;    // 当前编辑的文件名
 
       // 超过这个行数就不自动长高 (退回固定高度 + 内部滚动)
-      const AUTO_HEIGHT_MAX_LINES = 500;
 
       // ---- 状态: 彩色点 + 短标签, 完整消息放 title, 失败另起一条 ----
       // 状态名用字面量 key (i18n 审计按字面量统计)
@@ -693,10 +705,6 @@
       }
 
       // 是否超过 500 行 (超过就固定高度 + 内部滚动)
-      function isLong() {
-        return contentArea.value.split('\n').length > AUTO_HEIGHT_MAX_LINES;
-      }
-
       // 触屏上编辑框的高度上限: 跟随可视视口 (键盘弹起时 visualViewport 会缩)。
       // 桌面同样执行, 只是键盘不出现、值不变 —— 不需要嗅探 UA 判断"是不是手机"。
       function syncEditorMaxHeight() {
@@ -714,19 +722,12 @@
         }
       }
 
-      // 重排: 先定高度 (影响折行宽度无关) → 量行 → 行号 → 当前行
+      // 重排: 量行 (行号/当前行高亮要用) → 行号 → 当前行。
+      // 编辑框的高度不再由内容决定: 它撑满编辑区 (flex) 并自己滚, 页面不滚。
       function refreshEditor() {
-        const long = isLong();
-        contentArea.classList.toggle('long', long);
         lastWidth = window.innerWidth;
-        const info = measureLines();
-        if (long) {
-          // 固定高度模式: 内部滚动, 行号跟着滚
-          contentArea.style.height = '';
-        } else if (info.total > 0) {
-          // 一次性写到目标高度 (不再先清成 auto), 页面高度不会抖
-          contentArea.style.height = info.total + 'px';
-        }
+        measureLines();
+        contentArea.style.height = '';
         renderGutter();
         renderCurLine();
         if (isScrollable()) syncScroll();
