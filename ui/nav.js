@@ -402,6 +402,9 @@
     { cmd: 'update-dns',     path: '/api/config/update/dns',     label: 'dae update dns' },
     { cmd: 'update-routing', path: '/api/config/update/routing', label: 'dae update routing' },
     { cmd: 'update-global',  path: '/api/config/update/global',  label: 'dae update global' },
+    // update-api restarts the control API server; the current request may lose
+    // its connection, which is expected rather than a failure.
+    { cmd: 'update-api',     path: '/api/config/update/api',     label: 'dae update api', disconnect: true },
     { cmd: 'restart',  path: '/api/system/restart',        labelKey: 'action.restart', danger: true }
   ];
 
@@ -558,13 +561,28 @@
       item.textContent = t('cmd.running');
       setStatus(c.danger ? t('action.restarting') : label + ' …');
       try {
-        await apiFn(c.path, { method: 'POST' });
+        var resp = await apiFn(c.path, { method: 'POST' });
+        if (resp && resp.ok === false) {
+          var msg = 'HTTP ' + resp.status;
+          try {
+            var body = await resp.json();
+            if (body && body.message) msg = body.message;
+          } catch (_) {}
+          var httpErr = new Error(msg);
+          httpErr.isHttpError = true;
+          throw httpErr;
+        }
         setStatus(label + ' ✓', 'ok');
         close();
       } catch (err) {
-        // restart 的请求常常收不到响应 (进程正在退出重启), 这不算失败
+        // restart 的请求常常收不到响应 (进程正在退出重启), 这不算失败.
+        // update-api 成功时 API server 也会重启, 但校验失败会收到 HTTP 错误,
+        // 所以只把连接层错误当作 "已发出, 等待重连".
         if (c.danger) {
           setStatus(t('action.restartSent'), 'ok');
+          close();
+        } else if (c.disconnect && !(err && err.isHttpError)) {
+          setStatus(t('action.apiRestartSent'), 'ok');
           close();
         } else {
           setStatus(label + ' ✗ ' + t('cmd.failed', { msg: err && err.message ? err.message : err }), 'bad');

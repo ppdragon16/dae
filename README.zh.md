@@ -139,6 +139,7 @@ dae update sub     # 重新拉取订阅，刷新节点与 group 拓扑
 dae update dns     # 应用 DNS 配置变更（上游、路由规则）
 dae update routing # 应用路由规则变更
 dae update global  # 应用可热更新的 global 设置
+dae update api     # 重启控制 API server 以应用 api 设置
 ```
 
 ### `dae update sub`
@@ -155,7 +156,7 @@ dae update global  # 应用可热更新的 global 设置
 
 > **改名且不断连接：** 请在**一次** `dae update sub` 中只修改 group 的**名字**（以及所有引用该名字的配置，如 routing、DNS、redirect target、next-hop）。如果还想修改该 group 的其他属性，请分两次执行 `dae update sub`：先只改名，再修改属性。改名同时修改其他属性无法被识别为改名，会被当作删除+新增处理：group 会获得新的 outbound ID，使用旧 ID 的连接会被中断。
 
-> **注意：** `dae update sub` 只覆盖订阅和 group/outbound 配置；`global`、`api` 等 section 的变更仍需完整重载（`SIGUSR1`）。
+> **注意：** `dae update sub` 只覆盖订阅和 group/outbound 配置；其他 section 分别使用 `dae update global`、`dae update dns`、`dae update routing`、`dae update api`，剩余不支持热更新的 `global` 字段仍需完整重载（`SIGUSR1`）。
 
 > **注意：** 同一时间只能执行一个 `dae update` 命令——并发更新会被静默跳过。
 
@@ -196,6 +197,20 @@ global {
 其他 `global` 变更（例如 `tproxy_port`、`lan_interface`、`wan_interface`、
 dialer 默认值）会被拒绝并列出变更字段，需要通过完整重载（`SIGUSR1`）应用；
 在 reload 被废弃前仍然如此。
+
+### `dae update api`
+
+重新读取并校验 `api` 段，然后只重启控制 API server 来应用配置。代理数据面、
+outbound group、routing 和 DNS 都不受影响。由于控制 API server 本身会被替换：
+
+- 当前面板/API 连接会断开；需要用新的 `listen`/`token` 重新连接
+- 校验失败（例如 `api.listen` 没有 `api.token`，或 metrics history 目录的
+  step 非正数）会保持旧 API server 不变
+- 如果新的 listen 地址无法绑定，会尝试恢复之前的 `api` 配置
+- `api.ui_dir` 无效时会像 reload 一样给出警告并禁用 `/ui/`
+
+面板命令菜单提供相同的 `dae update api` 操作；如果重启期间请求断开，面板会
+提示更新已发出，重新连接即可。
 
 ### `dae update dns`
 
@@ -512,6 +527,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/confi
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/sub
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/dns
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/routing
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/global
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/api
 
 # 重启服务
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/system/restart

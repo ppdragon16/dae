@@ -139,6 +139,7 @@ dae update sub     # Re-fetch subscriptions, refresh nodes and group topology
 dae update dns     # Apply DNS config changes (upstreams, routing rules)
 dae update routing # Apply routing rule changes
 dae update global  # Apply hot-updatable global settings
+dae update api     # Apply api settings by restarting the control API server
 ```
 
 ### `dae update sub`
@@ -155,7 +156,7 @@ Subscription update re-resolves all subscriptions and hot-swaps dialers. Group t
 
 > **Renaming a group without dropping connections:** change only the group's **name** (and every reference to that name) in one `dae update sub`. If you also want to change any other group property, do it in two separate `dae update sub` runs: rename first, then change the properties. Combining a rename with any other group property change cannot be recognized as a rename, so it is handled as delete+add: the group gets a new outbound ID and connections using the old ID are interrupted.
 
-> **Note:** `dae update sub` only covers subscriptions and group/outbound configuration; changes to sections such as `global` or `api` still require a full reload (`SIGUSR1`).
+> **Note:** `dae update sub` only covers subscriptions and group/outbound configuration; use `dae update global`, `dae update dns`, `dae update routing` or `dae update api` for the other sections. Remaining non-hot `global` fields still require a full reload (`SIGUSR1`).
 
 > **Note:** Only one `dae update` command can run at a time — concurrent updates are silently skipped.
 
@@ -201,6 +202,25 @@ rebuilding the kernel datapath:
 Other `global` changes (for example `tproxy_port`, `lan_interface`,
 `wan_interface`, dialer defaults) are rejected with the changed field names and
 require a full reload (`SIGUSR1`) until reload is deprecated.
+
+### `dae update api`
+
+Re-reads and validates the `api` section, then restarts only the control API
+server to apply it. The proxy datapath, outbound groups, routing and DNS are
+untouched. Because the control API server itself is replaced:
+
+- active dashboard/API connections are closed; reconnect using the new
+  `listen`/`token`
+- validation failures (for example `api.listen` without `api.token`, or a
+  history directory with a non-positive step) leave the running API server
+  unchanged
+- if the new listen address cannot be bound, the daemon attempts to restore the
+  previous `api` configuration
+- an invalid `api.ui_dir` disables `/ui/` with a warning, matching reload
+
+The panel menu offers the same operation as `dae update api`; if its request
+loses the connection during the restart, it reports that the update was sent
+and the dashboard should reconnect.
 
 ### `dae update dns`
 
@@ -551,6 +571,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/confi
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/sub
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/dns
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/routing
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/global
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/api
 
 # restart the service
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/system/restart
