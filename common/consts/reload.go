@@ -46,3 +46,18 @@ const (
 	UpdateApiDone
 	UpdateApiError
 )
+
+// IsTerminalProgressCode reports whether code is a completed or failed
+// progress marker for any update operation.
+func IsTerminalProgressCode(code byte) bool {
+	switch code {
+	case ReloadDone, ReloadError,
+		UpdateSubDone, UpdateSubError,
+		UpdateDnsDone, UpdateDnsError,
+		UpdateRoutingDone, UpdateRoutingError,
+		UpdateGlobalDone, UpdateGlobalError,
+		UpdateApiDone, UpdateApiError:
+		return true
+	}
+	return false
+}

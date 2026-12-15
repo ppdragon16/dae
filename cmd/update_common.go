@@ -23,25 +23,12 @@ const (
 	updateSignalPoll    = 200 * time.Millisecond
 )
 
-func isTerminalProgressCode(code byte) bool {
-	switch code {
-	case consts.ReloadDone, consts.ReloadError,
-		consts.UpdateSubDone, consts.UpdateSubError,
-		consts.UpdateDnsDone, consts.UpdateDnsError,
-		consts.UpdateRoutingDone, consts.UpdateRoutingError,
-		consts.UpdateGlobalDone, consts.UpdateGlobalError,
-		consts.UpdateApiDone, consts.UpdateApiError:
-		return true
-	}
-	return false
-}
-
 // signalProgressInProgress reports whether the progress file contains a
 // non-terminal code, i.e. another operation is still running or a stale
 // *Send marker was left behind.
 func signalProgressInProgress() bool {
 	code, _, err := readSignalProgressFile()
-	return err == nil && !isTerminalProgressCode(code)
+	return err == nil && !consts.IsTerminalProgressCode(code)
 }
 
 func resolveDaemonPID(cmd *cobra.Command, args []string) int {

@@ -1817,41 +1817,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	// is freed here must already have no stale kernel state before it can be
 	// reused by a later update-sub.
 	c.clearRemovedOutboundState(layout.removed)
-	for _, g := range retired {
-		if err := g.Close(); err != nil {
-			log.WithError(err).Warnf("[update-sub] failed to close retired outbound group %q", g.Name)
-		}
-	}
-	newInuseSet := make(map[*dialer.Dialer]struct{}, len(newInuse))
-	for _, d := range newInuse {
-		newInuseSet[d] = struct{}{}
-	}
-	closedDialers := make(map[*dialer.Dialer]bool)
-	closeDialer := func(d *dialer.Dialer) {
-		if d == nil {
-			return
-		}
-		if _, live := newInuseSet[d]; live || closedDialers[d] {
-			return
-		}
-		closedDialers[d] = true
-		if err := d.Close(); err != nil {
-			log.WithError(err).Warnln("[update-sub] failed to close retired dialer")
-		}
-	}
-	for _, d := range oldInuse {
-		if _, live := newInuseSet[d]; live {
-			continue
-		}
-		if d.ActiveConnCount() > 0 {
-			c.retireDialer(d)
-			continue
-		}
-		closeDialer(d)
-	}
-	for _, d := range created {
-		closeDialer(d)
-	}
+	c.closeReplacedDialerSet(retired, oldInuse, created, newInuse, "update-sub")
 
 	if layout.groupSetChanged {
 		// Outbound ids changed (new/removed groups): recompile the routing
@@ -2380,7 +2346,7 @@ func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 		c.muUpdateSub.Lock()
 		defer c.muUpdateSub.Unlock()
 		newTrimmed = newGlobal.Trim()
-		transport, err = c.prepareTransportRebuild(newGlobal)
+		transport, err = c.prepareTransportRebuild(newTrimmed)
 		if err != nil {
 			return nil, err
 		}

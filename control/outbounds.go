@@ -650,6 +650,53 @@ var retiredDialerTTL = 10 * time.Minute
 // until they finish or the TTL expires; Dialer.Retire closes it when idle. The
 // close listener stops the timer and removes it from the map so retired
 // wrappers do not accumulate.
+// closeReplacedDialerSet finishes a group/dialer swap: it closes retired
+// groups, retires or closes replaced dialers and discards newly created
+// wrappers that did not make it into the live table. logPrefix names the
+// calling update for diagnostics.
+func (c *ControlPlane) closeReplacedDialerSet(
+	retiredGroups []*outbound.DialerGroup,
+	oldInuse, created, newInuse []*dialer.Dialer,
+	logPrefix string,
+) {
+	for _, g := range retiredGroups {
+		if g == nil {
+			continue
+		}
+		if err := g.Close(); err != nil {
+			log.WithError(err).Warnf("[%s] failed to close retired outbound group %q", logPrefix, g.Name)
+		}
+	}
+	seen := make(map[*dialer.Dialer]struct{}, len(newInuse)+len(oldInuse)+len(created))
+	for _, d := range newInuse {
+		if d != nil {
+			seen[d] = struct{}{}
+		}
+	}
+	handle := func(d *dialer.Dialer) {
+		if d == nil {
+			return
+		}
+		if _, ok := seen[d]; ok {
+			return
+		}
+		seen[d] = struct{}{}
+		if d.ActiveConnCount() > 0 {
+			c.retireDialer(d)
+			return
+		}
+		if err := d.Close(); err != nil {
+			log.WithError(err).Warnf("[%s] failed to close retired dialer", logPrefix)
+		}
+	}
+	for _, d := range oldInuse {
+		handle(d)
+	}
+	for _, d := range created {
+		handle(d)
+	}
+}
+
 func (c *ControlPlane) retireDialer(d *dialer.Dialer) {
 	if d == nil || d.Closed() {
 		return

@@ -12,7 +12,6 @@ import (
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
-	log "github.com/sirupsen/logrus"
 )
 
 // transportRebuild holds a prepared selective dialer swap for a hot update of
@@ -28,7 +27,7 @@ type transportRebuild struct {
 // prepareTransportRebuild constructs only the nodes whose protocol-relevant
 // transport options changed. Nodes whose protocol does not consume the changed
 // fields keep their existing wrappers and underlying dialers.
-func (c *ControlPlane) prepareTransportRebuild(newGlobal *config.Global) (*transportRebuild, error) {
+func (c *ControlPlane) prepareTransportRebuild(trimmed *config.GlobalTrimmed) (*transportRebuild, error) {
 	oldTable := c.outboundTable()
 	oldInuse := oldTable.liveDialers()
 	var directDialer, blockDialer *dialer.Dialer
@@ -41,17 +40,25 @@ func (c *ControlPlane) prepareTransportRebuild(newGlobal *config.Global) (*trans
 		blockDialer = oldTable.groups[consts.OutboundBlock].Dialers[0]
 	}
 
-	trimmed := newGlobal.Trim()
 	option := dialer.NewGlobalOption(trimmed)
 	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
 
 	// Only update nodes whose protocol actually reads a field that changed.
+	oldKeys := make(map[*dialer.Dialer]string, len(oldInuse))
+	newKeys := make(map[*dialer.Dialer]string, len(oldInuse))
+	for _, d := range oldInuse {
+		if d.Property == nil {
+			continue
+		}
+		oldKeys[d] = transportOptionKey(d.Property, d.GlobalOption)
+		newKeys[d] = transportOptionKey(d.Property, option)
+	}
 	transportChanged := false
 	for _, d := range oldInuse {
 		if d == directDialer || d == blockDialer || d.Property == nil {
 			continue
 		}
-		if transportOptionKey(d.Property, d.GlobalOption) != transportOptionKey(d.Property, option) {
+		if oldKeys[d] != newKeys[d] {
 			transportChanged = true
 			break
 		}
@@ -91,13 +98,22 @@ func (c *ControlPlane) prepareTransportRebuild(newGlobal *config.Global) (*trans
 		if checkOptionKey(d.GlobalOption) != newCheckKey {
 			continue
 		}
-		if transportOptionKey(d.Property, d.GlobalOption) != transportOptionKey(d.Property, option) {
+		if oldKeys[d] != newKeys[d] {
 			continue
 		}
 		newSet.AddReusableDialer(d)
 	}
 
 	forceRebuild := make(map[string]bool)
+	keyFor := func(d *dialer.Dialer) (string, string) {
+		if old, ok := oldKeys[d]; ok {
+			return old, newKeys[d]
+		}
+		if d.Property == nil {
+			return "", ""
+		}
+		return transportOptionKey(d.Property, d.GlobalOption), transportOptionKey(d.Property, option)
+	}
 	for _, g := range oldTable.groups {
 		if g == nil {
 			continue
@@ -106,7 +122,8 @@ func (c *ControlPlane) prepareTransportRebuild(newGlobal *config.Global) (*trans
 			if d == directDialer || d == blockDialer || d.Property == nil {
 				continue
 			}
-			if transportOptionKey(d.Property, d.GlobalOption) != transportOptionKey(d.Property, option) {
+			old, new := keyFor(d)
+			if old != new {
 				forceRebuild[g.Name] = true
 				break
 			}
@@ -142,39 +159,10 @@ func (c *ControlPlane) applyTransportRebuild(p *transportRebuild) {
 	}
 	retiredGroups, newInuse := c.applyPreparedOutbounds(p.layout, p.plans)
 	p.applied = true
-	for _, g := range retiredGroups {
-		if err := g.Close(); err != nil {
-			log.WithError(err).Warnf("[update-global] failed to close retired outbound group %q", g.Name)
-		}
-	}
+	c.closeReplacedDialerSet(retiredGroups, p.oldInuse, p.created, newInuse, "update-global")
 	oldSet := make(map[*dialer.Dialer]struct{}, len(p.oldInuse))
 	for _, d := range p.oldInuse {
 		oldSet[d] = struct{}{}
-	}
-	newSet := make(map[*dialer.Dialer]struct{}, len(newInuse))
-	for _, d := range newInuse {
-		newSet[d] = struct{}{}
-	}
-	closeIfUnused := func(d *dialer.Dialer) {
-		if d == nil {
-			return
-		}
-		if _, live := newSet[d]; live {
-			return
-		}
-		if d.ActiveConnCount() > 0 {
-			c.retireDialer(d)
-			return
-		}
-		if err := d.Close(); err != nil {
-			log.WithError(err).Warnln("[update-global] failed to close replaced dialer")
-		}
-	}
-	for _, d := range p.oldInuse {
-		closeIfUnused(d)
-	}
-	for _, d := range p.created {
-		closeIfUnused(d)
 	}
 	// Only newly constructed wrappers need check activation; reused wrappers
 	// kept their running check loops. Tests may build a plane with an already

@@ -347,115 +347,52 @@ loop:
 				code, _, _ := readSignalProgressFile()
 				switch code {
 				case consts.UpdateDnsSend:
-					std.Warnln("[update-dns] Received update-dns signal")
-					if !c.UpdatingDns.CompareAndSwap(false, true) {
-						std.Warnln("[update-dns] DNS update already in progress; skipping duplicate signal")
-						continue
-					}
-					_ = os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateDnsProcessing}, 0644)
-					go func() {
-						defer c.UpdatingDns.Store(false)
-						if err := c.UpdateDns(); err != nil {
-							std.WithFields(log.Fields{
-								"err": err,
-							}).Errorln("[update-dns] Failed to update dns")
-							_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateDnsError}, []byte("\n"+err.Error())...), 0644)
-						} else {
-							_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateDnsDone}, []byte("\nOK")...), 0644)
-						}
-						go runtime.GC()
-					}()
+					runUpdateSignal("update-dns", "DNS",
+						consts.UpdateDnsProcessing, consts.UpdateDnsDone, consts.UpdateDnsError,
+						&c.UpdatingDns, true, c.UpdateDns)
 				case consts.UpdateGlobalSend:
-					std.Warnln("[update-global] Received update-global signal")
-					if !c.UpdatingGlobal.CompareAndSwap(false, true) {
-						std.Warnln("[update-global] Global update already in progress; skipping duplicate signal")
-						continue
-					}
-					_ = os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateGlobalProcessing}, 0644)
-					newGlobal, err := c.UpdateGlobal()
-					if err != nil {
-						std.WithFields(log.Fields{
-							"err": err,
-						}).Errorln("[update-global] Failed to update global")
-						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateGlobalError}, []byte("\n"+err.Error())...), 0644)
-					} else {
-						// Runtime-only settings are owned by the cmd layer.
-						logger.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
-						if controlAPIServer != nil {
-							controlAPIServer.SetLogLevel(newGlobal.LogLevel)
-						}
-						if conf.Global.PprofPort != newGlobal.PprofPort {
-							startPprofServer(newGlobal.PprofPort)
-						}
-						conf.Global = *newGlobal
-						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateGlobalDone}, []byte("\nOK")...), 0644)
-					}
-					c.UpdatingGlobal.Store(false)
-					go runtime.GC()
+					runUpdateSignal("update-global", "global",
+						consts.UpdateGlobalProcessing, consts.UpdateGlobalDone, consts.UpdateGlobalError,
+						&c.UpdatingGlobal, false, func() error {
+							newGlobal, err := c.UpdateGlobal()
+							if err != nil {
+								return err
+							}
+							// Runtime-only settings are owned by the cmd layer.
+							logger.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
+							if controlAPIServer != nil {
+								controlAPIServer.SetLogLevel(newGlobal.LogLevel)
+							}
+							if conf.Global.PprofPort != newGlobal.PprofPort {
+								startPprofServer(newGlobal.PprofPort)
+							}
+							conf.Global = *newGlobal
+							return nil
+						})
 				case consts.UpdateApiSend:
-					std.Warnln("[update-api] Received update-api signal")
-					if !c.UpdatingApi.CompareAndSwap(false, true) {
-						std.Warnln("[update-api] API update already in progress; skipping duplicate signal")
-						continue
-					}
-					_ = os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateApiProcessing}, 0644)
-					newApi, err := readApiConfig(cfgFile)
-					if err == nil {
-						err = updateControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, newApi, conf.Global.LogLevel, logFile)
-						if err == nil {
+					runUpdateSignal("update-api", "API",
+						consts.UpdateApiProcessing, consts.UpdateApiDone, consts.UpdateApiError,
+						&c.UpdatingApi, false, func() error {
+							newApi, err := readApiConfig(cfgFile)
+							if err != nil {
+								return err
+							}
+							if err := updateControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, newApi, conf.Global.LogLevel, logFile); err != nil {
+								return err
+							}
 							conf.Api = newApi
-						}
-					}
-					if err != nil {
-						std.WithFields(log.Fields{
-							"err": err,
-						}).Errorln("[update-api] Failed to update API")
-						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateApiError}, []byte("\n"+err.Error())...), 0644)
-					} else {
-						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateApiDone}, []byte("\nOK")...), 0644)
-					}
-					c.UpdatingApi.Store(false)
-					go runtime.GC()
+							return nil
+						})
 				case consts.UpdateRoutingSend:
-					std.Warnln("[update-routing] Received update-routing signal")
-					if !c.UpdatingRouting.CompareAndSwap(false, true) {
-						std.Warnln("[update-routing] Routing update already in progress; skipping duplicate signal")
-						continue
-					}
-					_ = os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateRoutingProcessing}, 0644)
-					go func() {
-						defer c.UpdatingRouting.Store(false)
-						if err := c.UpdateRouting(); err != nil {
-							std.WithFields(log.Fields{
-								"err": err,
-							}).Errorln("[update-routing] Failed to update routing")
-							_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateRoutingError}, []byte("\n"+err.Error())...), 0644)
-						} else {
-							_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateRoutingDone}, []byte("\nOK")...), 0644)
-						}
-						go runtime.GC()
-					}()
+					runUpdateSignal("update-routing", "Routing",
+						consts.UpdateRoutingProcessing, consts.UpdateRoutingDone, consts.UpdateRoutingError,
+						&c.UpdatingRouting, true, c.UpdateRouting)
 				default:
 					// Fall through to subscription update (backward compatible,
 					// UpdateSubSend or unknown codes all trigger update-sub).
-					std.Warnln("[update-sub] Received update-sub signal")
-					if !c.UpdatingSub.CompareAndSwap(false, true) {
-						std.Warnln("[update-sub] Subscription update already in progress; skipping duplicate signal")
-						continue
-					}
-					_ = os.WriteFile(SignalProgressFilePath, []byte{consts.UpdateSubProcessing}, 0644)
-					go func() {
-						defer c.UpdatingSub.Store(false)
-						if err := c.UpdateSubscriptions(); err != nil {
-							std.WithFields(log.Fields{
-								"err": err,
-							}).Errorln("[update-sub] Failed to update subscriptions")
-							_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateSubError}, []byte("\n"+err.Error())...), 0644)
-						} else {
-							_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.UpdateSubDone}, []byte("\nOK")...), 0644)
-						}
-						go runtime.GC()
-					}()
+					runUpdateSignal("update-sub", "subscriptions",
+						consts.UpdateSubProcessing, consts.UpdateSubDone, consts.UpdateSubError,
+						&c.UpdatingSub, true, c.UpdateSubscriptions)
 				}
 			default:
 				std.Infof("Received signal: %v", sig.String())
