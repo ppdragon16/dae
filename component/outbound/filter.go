@@ -49,6 +49,10 @@ type NodeInfo struct {
 	Property      *dialer.Property
 	Dialers       []D.Dialer
 	CreatedDialer *dialer.Dialer
+	// selected is set when this node is matched by a group during
+	// FilterAndAnnotateOwners. ControlPlane keeps only selected links for
+	// transport hot updates, so unused subscription nodes do not stay cached.
+	selected bool
 }
 
 // nodeRequestsTfo reports whether a node link opted into TCP Fast Open via a
@@ -290,6 +294,10 @@ nextDialerLoop:
 	for _, nodeInfo := range s.nodeInfos {
 		if len(filters) == 0 {
 			// No filters, create all dialers
+			nodeInfo.selected = true
+			if nextHopInfo != nil {
+				nextHopInfo.selected = true
+			}
 			d, err := s.createDialerIfNeeded(nodeInfo)
 			if err != nil {
 				log.Infof("failed to create dialer for node %v: %v", nodeInfo.Link, err)
@@ -328,6 +336,10 @@ nextDialerLoop:
 				return nil, nil, nil, err
 			}
 			if hit {
+				nodeInfo.selected = true
+				if nextHopInfo != nil {
+					nextHopInfo.selected = true
+				}
 				// Create dialer if it hasn't been created yet
 				d, err := s.createDialerIfNeeded(nodeInfo)
 				if err != nil {
@@ -368,6 +380,21 @@ nextDialerLoop:
 		}
 	}
 	return dialers, filterAnnotations, owners, nil
+}
+
+// SelectedLinks returns the original links of nodes selected by any group
+// processed through FilterAndAnnotateOwners, grouped by subscription tag and
+// preserving DialerSet's stable node order.
+func (s *DialerSet) SelectedLinks() map[string][]string {
+	out := make(map[string][]string)
+	for _, nodeInfo := range s.nodeInfos {
+		if !nodeInfo.selected || nodeInfo.Property == nil {
+			continue
+		}
+		tag := nodeInfo.Property.SubscriptionTag
+		out[tag] = append(out[tag], nodeInfo.Link)
+	}
+	return out
 }
 
 func (s *DialerSet) findNextHop(nextHop string) (*NodeInfo, error) {

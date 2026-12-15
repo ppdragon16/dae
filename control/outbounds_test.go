@@ -244,7 +244,7 @@ func newTopoFixture(t *testing.T, groupText string, links map[string][]string) *
 		groupDefHashes: hashes,
 		config:         &config.ConfigTrimmed{Global: &config.GlobalTrimmed{}},
 		runtimeStore:   runtimeStore,
-		resolvedLinks:  copyResolvedLinks(links),
+		resolvedLinks:  oldSet.SelectedLinks(),
 	}
 	c.outbounds.Store(testOutboundTable(oldGrps))
 	return &topoTestFixture{c: c, option: option, oldGrps: oldGrps, oldCfg: oldCfg, links: links}

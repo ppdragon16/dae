@@ -153,9 +153,9 @@ type ControlPlane struct {
 	subscriptionIntervalChanged chan struct{}
 	lastSubHash                 uint64
 	subHash                     maphash.Hash
-	// resolvedLinks is the last successfully resolved subscription content,
-	// kept so a global transport update can rebuild dialers without fetching
-	// subscriptions again. Guarded by muUpdateSub.
+	// resolvedLinks holds the links selected by the live groups, so a global
+	// transport update can rebuild dialers without fetching subscriptions again.
+	// Unused resolved nodes are intentionally not retained. Guarded by muUpdateSub.
 	resolvedLinks map[string][]string
 
 	// dynEntries/dynFP cache the inputs of the last successful dynamic-sections
@@ -555,7 +555,6 @@ func NewControlPlane(
 		lanInterface:                global.LanInterface,
 		wanInterface:                global.WanInterface,
 		globalConfig:                globalSnapshot,
-		resolvedLinks:               copyResolvedLinks(tagToNodeList),
 
 		dnsRouteCache:         common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil),
 		dnsRoutingResultCache: common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil),
@@ -570,6 +569,7 @@ func NewControlPlane(
 	for i := range outbounds {
 		order = append(order, consts.OutboundIndex(i))
 	}
+	plane.resolvedLinks = dialerSet.SelectedLinks()
 	plane.outbounds.Store(&outboundTable{groups: outbounds, order: order, name2ID: outboundName2Id})
 	plane.groupDefHashes = make(map[string]uint64, len(groups))
 	for _, g := range groups {
@@ -1573,14 +1573,6 @@ func (c *ControlPlane) chooseBestDnsDialer(
 // (sequential use under muUpdateSub), and a 64-bit collision between two
 // different states is ~2^-64: even if one happened, the cost is a skipped
 // update that the next round retries.
-func copyResolvedLinks(in map[string][]string) map[string][]string {
-	out := make(map[string][]string, len(in))
-	for tag, links := range in {
-		out[tag] = append([]string(nil), links...)
-	}
-	return out
-}
-
 func (c *ControlPlane) subStateHash(tagToNodeList map[string][]string, groups []config.Group) uint64 {
 	// Entries are combined additively, which is commutative and associative:
 	// the hash is independent of map iteration order and of node order within
@@ -1851,7 +1843,7 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 	}
 
 	log.Warnln("[update-sub] Subscription update completed successfully")
-	c.resolvedLinks = copyResolvedLinks(newTagToNodeList)
+	c.resolvedLinks = newDialerSet.SelectedLinks()
 	c.lastSubHash = hash
 	runtime.GC()
 	return nil

@@ -245,3 +245,32 @@ func TestUpdateGlobalRejectsInvalidTransportDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestResolvedLinksKeepOnlyGroupSelectedNodes(t *testing.T) {
+	links := map[string][]string{
+		"used": {
+			"socks5://127.0.0.1:1081#proxy",
+			"socks5://127.0.0.1:1082#hop",
+		},
+		"unused": {"socks5://127.0.0.1:1083#unused"},
+	}
+	text := `group {
+  g {
+    filter: subtag(used) && !name(keyword: 'hop')
+    policy: min_moving_avg
+    next_hop: hop
+  }
+}`
+	f := newTopoFixture(t, text, links)
+	got := f.c.resolvedLinks
+	if len(got) != 1 {
+		t.Fatalf("resolvedLinks tags = %v, want only used", got)
+	}
+	if links := got["used"]; len(links) != 2 ||
+		!strings.Contains(links[0], "#proxy") || !strings.Contains(links[1], "#hop") {
+		t.Fatalf("selected links = %v, want proxy and next-hop node", links)
+	}
+	if _, ok := got["unused"]; ok {
+		t.Fatalf("unused subscription nodes were cached: %v", got)
+	}
+}
