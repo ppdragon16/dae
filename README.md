@@ -158,7 +158,9 @@ sections in this order:
 If the config changes a `global` field that cannot be hot-updated (the same
 fields rejected by `dae update global`), the daemon automatically falls back to
 the existing full-reload path. `dae reload` itself is unchanged and still always
-performs a full reload.
+performs a full reload. It remains a supported operation: it resets the userspace
+control plane while retaining most kernel datapath and eBPF map state, so it is
+also the recovery path for non-hot global settings and for a clean full apply.
 
 When `global` and the dynamic sections change together, the daemon rebuilds the
 final topology once with the new global option instead of applying transport
@@ -241,8 +243,9 @@ rebuilding the kernel datapath:
 
 Other `global` changes (for example `tproxy_port`, `lan_interface`,
 `wan_interface`, `mptcp`, `fallback_resolver`, `so_mark_from_dae`) are rejected
-with the changed field names and require a full reload (`SIGUSR1`) until reload
-is deprecated.
+with the changed field names and require a full reload (`SIGUSR1`). `dae reload`
+is not deprecated: it rebuilds the userspace control plane while retaining most
+of the kernel datapath and eBPF map state.
 
 ### `dae update api`
 

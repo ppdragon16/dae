@@ -156,7 +156,9 @@ dae update api      # 重启控制 API server 以应用 api 设置
 
 如果配置修改了不支持热更新的 `global` 字段（与 `dae update global` 拒绝的
 字段相同），daemon 会自动回退到现有的完整 reload 路径。`dae reload` 本身
-行为不变，仍然始终执行完整重载。
+行为不变，仍然始终执行完整重载。它仍是受支持的操作：重置用户态控制面，
+同时保留大部分内核数据面和 eBPF map 状态，也是非热更新 global 字段和干净
+完整应用配置的恢复路径。
 
 `global` 和动态 section 同时变化时，daemon 会用新的 global option 一次性
 重建最终拓扑，而不是先对旧拓扑应用 transport 变更再重建，因此不会为即将被
@@ -230,7 +232,8 @@ global {
 
 其他 `global` 变更（例如 `tproxy_port`、`lan_interface`、`wan_interface`、
 `mptcp`、`fallback_resolver`、`so_mark_from_dae`）会被拒绝并列出变更字段，
-需要通过完整重载（`SIGUSR1`）应用；在 reload 被废弃前仍然如此。
+需要通过完整重载（`SIGUSR1`）应用。`dae reload` 不是待废弃功能：它会重置
+用户态控制面，同时保留大部分内核数据面和 eBPF map 状态。
 
 ### `dae update api`
 

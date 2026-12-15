@@ -4,7 +4,7 @@ dae supports configuration reloading, pausing without killing the process, and i
 
 ## Reload
 
-Reloading is faster than restarting and also refreshes all subscriptions, but existing connections may be interrupted.
+Reloading is faster than restarting and also refreshes all subscriptions, but existing connections may be interrupted. `dae reload` is not deprecated: it rebuilds the userspace control plane while retaining most of the eBPF/kernel datapath and map state.
 
 Usage:
 
