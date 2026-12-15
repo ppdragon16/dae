@@ -56,7 +56,8 @@ const doc = {
     return f;
   },
   addEventListener(ev, fn) { doc._handlers = doc._handlers || {}; doc._handlers[ev] = fn; },
-  querySelector: () => null, querySelectorAll: () => [],
+  querySelector: (sel) => (sel === '.editor-head' ? (gid['editorHead'] = gid['editorHead'] || el('div')) : null),
+  querySelectorAll: () => [],
 };
 for (const id of ['saveBtn', 'contentArea', 'statusBar', 'statusText', 'fileList',
   'fileSelect', 'filesHint', 'editingName', 'errLine', 'gutter', 'curLine', 'editorBody', 'mirror']) {
@@ -74,7 +75,8 @@ const win = {
   history: { replaceState() {} }, URLSearchParams, URL, innerWidth: 1000, innerHeight: 800,
   // 手机键盘弹起时可视高度会缩: 页面的编辑框上限跟着它走
   visualViewport: { height: 800, addEventListener(ev, fn) { this._handlers = this._handlers || {}; this._handlers[ev] = fn; } },
-  addEventListener(ev, fn) { win._handlers = win._handlers || {}; win._handlers[ev] = fn; },
+  addEventListener(ev, fn) { (win._handlers = win._handlers || {}); (win._handlers[ev] = win._handlers[ev] || []).push(fn); },
+  removeEventListener() {},
 };
 win.window = win;
 for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
@@ -111,7 +113,11 @@ fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, win.CHART, api, apiJSON,
   setTimeout, clearTimeout, () => 0, () => {}, console, localStorage);
 // 页面代码都在 DOMContentLoaded 回调里, 从这里启动
 const boot = () => { if (doc._handlers && doc._handlers.DOMContentLoaded) doc._handlers.DOMContentLoaded(); };
-const fire = (node, ev, arg) => { const f = node._handlers && node._handlers[ev]; if (f) f(arg || {}); };
+const fire = (node, ev, arg) => {
+  const hs = node._handlers && node._handlers[ev];
+  if (!hs) return;
+  (Array.isArray(hs) ? hs : [hs]).forEach(f => f(arg || {}));
+};
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -139,15 +145,20 @@ const opts = () => gid['fileSelect'].children;
   eq('整行 title 带路径/标记/大小', inDir[0].title, 'config.d/dns.dae · include · 2.05 KiB');
   eq('根目录文件不缩进', rows().filter(c => /file-item/.test(c.className) && !/in-dir/.test(c.className)).length, 1);
 
-  // 下拉: 用 optgroup 分组
-  const optGroups = gid['fileSelect'].children.filter(c => c.tagName === 'optgroup');
-  eq('下拉有一个目录分组', optGroups.length, 1);
-  eq('分组标签是目录名', optGroups[0].label, 'config.d/');
-  eq('分组里的选项', optGroups[0].children.map(o => o.value),
-     ['config.d/dns.dae', 'config.d/route.dae', 'config.d/old.dae']);
-  eq('根目录文件在分组外', gid['fileSelect'].children[0].tagName, 'option');
-  eq('选项文案带标记与大小', /dns\.dae · include · 2\.05 KiB/.test(optGroups[0].children[0].textContent), true);
-  eq('当前项在下拉里被选中', gid['fileSelect'].children[0].selected, true);
+  // 下拉: 目录标题是 disabled 的 option (不用 optgroup: 有的手机浏览器能把
+  // optgroup 标签选中, value 为空 -> 会去请求 file?name= 报 "name is required")
+  const selOpts = gid['fileSelect'].children;
+  eq('下拉条目全平铺', selOpts.every(o => o.tagName === 'option'), true);
+  const dirOpt = selOpts.find(o => o.textContent === 'config.d/');
+  eq('目录标题是一个不可选的选项', !!dirOpt && dirOpt.disabled === true && dirOpt.value === '', true);
+  eq('目录里的文件', selOpts.filter(o => !o.disabled).map(o => o.value),
+     ['config.dae', 'config.d/dns.dae', 'config.d/route.dae', 'config.d/old.dae']);
+  eq('选项文案带标记与大小', /dns\.dae · include · 2\.05 KiB/.test(selOpts.find(o => o.value === 'config.d/dns.dae').textContent), true);
+  eq('当前项在下拉里被选中', selOpts.find(o => o.value === 'config.dae').selected, true);
+
+  // 镜像宽度必须与 textarea 的 clientWidth 一致 (有滚动条时内容更窄),
+  // 否则折行位置不同 -> 行号/当前行高亮错位
+  eq('镜像按编辑框 clientWidth 量宽', gid['mirror'].style.width, gid['contentArea'].clientWidth + 'px');
 
   // ---- 行号: 6 行文本 → 6 个行号, 位置来自镜像测量 ----
   eq('行号数量 = 行数', gid['gutter'].children.length, 8);
@@ -170,20 +181,6 @@ const opts = () => gid['fileSelect'].children;
   // ---- 自动高度: 短文件按内容长高 ----
   eq('短文件不用固定高度', ta.classList.contains('long'), false);
 
-  // ---- 触屏: 编辑框高度上限跟随 visualViewport (键盘弹起时缩) ----
-  {
-    const vv = win.visualViewport;
-    // 剩余空间 = 可视底边 - 编辑框顶部(120) - 10
-    eq('无键盘时上限 (800px)', doc.documentElement.style._vars['--editor-max-h'], '670px');
-    vv.height = 420;                  // 键盘弹起
-    fire(vv, 'resize');
-    eq('键盘弹起后按剩余空间收缩 (420px)', doc.documentElement.style._vars['--editor-max-h'], '290px');
-    vv.height = 200;                  // 极矮的可视区
-    fire(vv, 'resize');
-    eq('再矮也有下限 160px', doc.documentElement.style._vars['--editor-max-h'], '160px');
-    vv.height = 800;
-    fire(vv, 'resize');
-  }
   // ---- 触屏编辑时收起文件卡, 但只在键盘真的弹起时; 收起后延迟 300ms 才回来 ----
   {
     const ta3 = gid['contentArea'];
@@ -299,20 +296,57 @@ const opts = () => gid['fileSelect'].children;
     // 网格行: 桌面单行占满; 窄屏文件栏 auto + 编辑区占剩下
     eq('网格行定义', /\.conf-layout\s*\{[^}]*grid-template-rows:\s*minmax\(0, 1fr\)/.test(src) &&
        /@media \(max-width: 860px\)[\s\S]*?grid-template-rows:\s*auto minmax\(0, 1fr\)/.test(src), true);
+    // 镜像宽度跟着编辑框的 clientWidth (滚动条占位), 不能再靠 left:0;right:0 拉满
+    eq('镜像宽度由脚本同步', /\.mirror\s*\{[^}]*right:\s*auto/.test(src) &&
+       /mirror\.style\.width = cw \+ 'px'/.test(src), true);
     eq('本页不滚页面', /body\.conf-page \.page-shell\s*\{[^}]*overflow:\s*hidden/.test(src) &&
        /body\.conf-page #main\s*\{[^}]*display:\s*flex/.test(src), true);
-    eq('触屏: 编辑框限制在可视高度内', /@media \(max-width: 620px\), \(hover: none\) and \(pointer: coarse\)/.test(src) &&
-       /max-height:\s*var\(--editor-max-h/.test(src), true);
+    // 触屏不再给编辑框设独立的 max-height 上限: 容器本身就是定高 + flex, 键盘弹起时
+    // .page-shell 跟着缩, 编辑框自然填满剩下的高度
+    eq('没有 --editor-max-h 上限', /--editor-max-h/.test(src), false);
+    // 文件卡挪走后网格只剩编辑区: 行定义为单行 1fr
+    eq('文件卡挪走后编辑区独占一行',
+       /@media \(max-width: 860px\)[\s\S]*?body\.file-merged \.conf-layout\s*\{[^}]*grid-template-rows:\s*minmax\(0, 1fr\)/.test(src), true);
     // 行号按内容坐标绝对定位, 盒子只有可视那么高: gutter 不能自己裁剪,
     // 否则被 max-height 压住时往下滚, 后面的行号永远出不来 (手机上的"行号没了")
     const gutterBlock = /\.gutter\s*\{([^}]*)\}/.exec(src);
     eq('gutter 不自己裁剪行号', gutterBlock && !/overflow:\s*hidden/.test(gutterBlock[1]), true);
     eq('裁剪交给外层 editor-wrap', /\.editor-wrap\s*\{[^}]*overflow:\s*hidden/.test(src), true);
+    // 文件列表加载失败时不能打出 "name is required": 空名字不请求, 下拉空值不触发,
+    // 且没打开过文件时会自动重试 (已打开过则保持原样)
+    eq('空名字不发请求', /async function loadFile\(name\)\s*\{\s*(?:\/\/[^\n]*\n\s*)*if \(!name\) return;/.test(src), true);
+    eq('下拉空值不触发加载', /fileSelect\.addEventListener\('change', \(\) => \{\s*if \(fileSelect\.value\) loadFile\(fileSelect\.value\);/.test(src), true);
+    eq('列表失败自动重试', /function scheduleFilesRetry\(\)/.test(src) &&
+       /filesRetryTimer = setTimeout\(\(\) => \{[\s\S]*?loadFiles\(\);/.test(src), true);
     // 统计删掉后手机上也显示状态短标签 (只藏 Ctrl+S 提示)
     eq('手机不隐藏状态标签', /#statusText\s*\{[^}]*display:\s*none/.test(src), false);
     eq('手机仍隐藏 Ctrl+S 提示', /\.kbd-hint\s*\{[^}]*display:\s*none/.test(src), true);
   }
 
-  console.log(fail ? 'FAIL' : 'ok   全部通过');
+  
+  // ---- 窄屏: 文件下拉挪进编辑区标题行 (与 "Editor" 同一行), 文件卡不再单独占一行 ----
+  {
+    const head = doc.querySelector('.editor-head');
+    const sel = gid['fileSelect'];
+    const pane = gid['filePane'];
+    // 静态节点在桩里没有父节点 (启动时会被当成窄屏挪进标题行): 手工放回文件卡,
+    // 模拟宽屏下的真实 DOM, 再走一遍"窄屏→宽屏"
+    pane.children.push(sel); sel._parent = pane;
+    win.innerWidth = 700;
+    fire(win, 'resize');
+    eq('窄屏下拉挪进标题行', sel.parentNode === head, true);
+    eq('窄屏文件卡隐藏', pane.classList.contains('moved-away'), true);
+    eq('窄屏标记 file-merged (网格只剩编辑区)', doc.body.classList.contains('file-merged'), true);
+
+    win.innerWidth = 1200;
+    fire(win, 'resize');
+    eq('宽屏文件卡恢复', pane.classList.contains('moved-away'), false);
+    eq('宽屏去掉 file-merged', doc.body.classList.contains('file-merged'), false);
+    if (sel.parentNode) eq('宽屏放回文件卡', sel.parentNode === pane, true);
+    win.innerWidth = 700;
+    fire(win, 'resize');
+  }
+
+console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 })();

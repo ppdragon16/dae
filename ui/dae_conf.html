@@ -399,7 +399,8 @@
       position: absolute;
       top: 0;
       left: 0;
-      right: 0;
+      /* 宽度由脚本按 textarea 的 clientWidth 写 (含滚动条占位), 不能用 right:0 */
+      right: auto;
       height: auto;
       z-index: 0;
       visibility: hidden;
@@ -420,6 +421,14 @@
       .file-pane { position: static; max-height: none; }
       .file-list { display: none; }
       .file-select { display: block; }
+      /* 窄屏时文件下拉被挪进编辑区标题行 (见 layoutFileSelect): 标题行只留
+         一行 —— [编辑区域] [文件下拉] [状态] [保存]; 文件名由下拉本身显示 */
+      .editor-head .editing-name { display: none; }
+      .editor-head .file-select { flex: 1 1 140px; min-width: 0; width: auto; margin: 0; }
+      /* 文件卡整卡片不再显示 (下拉已经在标题行里) */
+      .file-pane.moved-away { display: none; }
+      /* 文件卡挪走后网格里只剩编辑区: 让它占满唯一那一行 (否则会落进 auto 行) */
+      body.file-merged .conf-layout { grid-template-rows: minmax(0, 1fr); }
     }
     /* 手机: 标题行只留文件名 + 状态点, 其余折到第二行 */
     @media (max-width: 620px) {
@@ -436,12 +445,7 @@
        它就会去滚页面、把用户拖着看的位置拽回去; 光标落在编辑框自己的滚动区里时,
        它只会滚编辑框内部, 不碰页面。 */
     @media (max-width: 620px), (hover: none) and (pointer: coarse) {
-      #contentArea {
-        max-height: var(--editor-max-h, 55vh);
-        overflow: auto;
-      }
-      /* 编辑中 (键盘弹起) 收起文件选择卡: 它多半只露出半截压在顶栏下, 还占着
-         本来可以给编辑框的高度; 收起后编辑框顶到上面, 高度上限会重算 */
+      /* 编辑中 (键盘弹起) 收起文件选择卡 (手机窄屏时它本来就已挪进标题行) */
       body.conf-typing .file-pane { display: none; }
     }
   </style>
@@ -552,7 +556,7 @@
       }
 
       // 文件按子目录分组: 目录名单独一行抬头, 里面的文件只显示文件名 (不显示
-      // config.d/xxx 这种长路径)。下拉里用 <optgroup> 表达同样的分组。
+      // config.d/xxx 这种长路径)。下拉里用 disabled 的 option 当分组标题。
       function fileGroups() {
         const groups = new Map();   // '' = 入口配置所在目录
         files.forEach(f => {
@@ -601,7 +605,7 @@
         return opt;
       }
 
-      // 文件列表: 桌面左栏 (按目录分组) + 窄屏下拉 (optgroup 分组)
+      // 文件列表: 桌面左栏 (按目录分组) + 窄屏下拉 (目录标题为 disabled option)
       function renderFiles() {
         fileList.innerHTML = '';
         fileSelect.innerHTML = '';
@@ -612,14 +616,20 @@
             head.textContent = dir + '/';
             fileList.appendChild(head);
           }
-          const group = dir ? document.createElement('optgroup') : null;
-          if (group) {
-            group.label = dir + '/';
-            fileSelect.appendChild(group);
+          // 分组标题用 disabled option, 不用 <optgroup>: 有的手机浏览器 (比如
+          // 鸿蒙浏览器) 允许把 optgroup 的标签选中, 选中后 value 是空串, 就会
+          // 去请求 file?name= 并显示一句 "name is required"。disabled 的 option
+          // 在哪儿都点不动。
+          if (dir) {
+            const head = document.createElement('option');
+            head.value = '';
+            head.disabled = true;
+            head.textContent = dir + '/';
+            fileSelect.appendChild(head);
           }
           list.forEach(f => {
             fileList.appendChild(fileButton(f, !!dir));
-            fileOption(f, group);
+            fileOption(f, null);
           });
         });
         const included = files.filter(f => f.included).length;
@@ -639,24 +649,34 @@
 
       function measureLines() {
         const lines = contentArea.value.split('\n');
-        const frag = document.createDocumentFragment();
-        const els = [];
-        for (let i = 0; i < lines.length; i++) {
-          const div = document.createElement('div');
-          div.className = 'mline';
-          // 空行也要占一个行高: 用零宽字符撑开
-          div.textContent = lines[i] === '' ? '\u200b' : lines[i];
-          els.push(div);
-          frag.appendChild(div);
-        }
-        mirror.innerHTML = '';
-        mirror.appendChild(frag);
+        let heights = [];
+        // 镜像宽度要跟 textarea 的 clientWidth 对齐, 而滚动条的有无又会反过来影响
+        // clientWidth (内容变高出现滚动条 -> 可用宽度变窄 -> 折行更多 -> 更高)。所以
+        // 量完再看一眼宽度, 变了就重排一次 (最多三轮), 保证行号/高亮与文本严格对齐。
+        for (let pass = 0; pass < 3; pass++) {
+          const frag = document.createDocumentFragment();
+          const els = [];
+          for (let i = 0; i < lines.length; i++) {
+            const div = document.createElement('div');
+            div.className = 'mline';
+            // 空行也要占一个行高: 用零宽字符撑开
+            div.textContent = lines[i] === '' ? '\u200b' : lines[i];
+            els.push(div);
+            frag.appendChild(div);
+          }
+          const cw = contentArea.clientWidth;
+          if (cw) mirror.style.width = cw + 'px';
+          mirror.innerHTML = '';
+          mirror.appendChild(frag);
 
-        const base = editorBody.getBoundingClientRect().top;
-        lineHeights = els.map(el => {
-          const r = el.getBoundingClientRect();
-          return { top: r.top - base, height: r.height };
-        });
+          const base = editorBody.getBoundingClientRect().top;
+          heights = els.map(el => {
+            const r = el.getBoundingClientRect();
+            return { top: r.top - base, height: r.height };
+          });
+          if (contentArea.clientWidth === cw) break;
+        }
+        lineHeights = heights;
         // 内容总高度: 直接量镜像 (它在文档流外), 不再把 textarea 高度清成 auto
         // 再读 scrollHeight —— 那一下会把整页高度瞬间抽掉, 滚动中会被浏览器夹回去。
         const box = mirror.getBoundingClientRect();
@@ -705,23 +725,6 @@
       }
 
       // 是否超过 500 行 (超过就固定高度 + 内部滚动)
-      // 触屏上编辑框的高度上限: 跟随可视视口 (键盘弹起时 visualViewport 会缩)。
-      // 桌面同样执行, 只是键盘不出现、值不变 —— 不需要嗅探 UA 判断"是不是手机"。
-      function syncEditorMaxHeight() {
-        const vv = window.visualViewport;
-        if (!vv || !vv.height) return;
-        // 按实际剩余空间算: 可视区底边 - 编辑框顶部 - 一点呼吸。别再固定扣 200px
-        // —— 键盘弹起后可视区本来就只有 350 左右, 一扣就只剩 10 行。
-        const bottom = (vv.offsetTop || 0) + vv.height;
-        const top = contentArea.getBoundingClientRect().top;
-        const room = bottom - top - 10;
-        const cap = Math.max(160, Math.min(room, vv.height));
-        const root = document.documentElement;
-        if (root && root.style && typeof root.style.setProperty === 'function') {
-          root.style.setProperty('--editor-max-h', Math.round(cap) + 'px');
-        }
-      }
-
       // 重排: 量行 (行号/当前行高亮要用) → 行号 → 当前行。
       // 编辑框的高度不再由内容决定: 它撑满编辑区 (flex) 并自己滚, 页面不滚。
       function refreshEditor() {
@@ -759,22 +762,43 @@
         }, 60);
       }
 
+      // 列表加载失败时 (dae 正在重启、网络抖动) 不要停在"空下拉 + 一句 name is
+      // required": 已经打开过文件就保持原样, 什么都没打开就隔几秒再试一次.
+      let filesRetryTimer = null;
+      function scheduleFilesRetry() {
+        if (filesRetryTimer || current) return;
+        filesRetryTimer = setTimeout(() => {
+          filesRetryTimer = null;
+          if (document.hidden) return;   // 回来时 onPageVisible 会再调
+          loadFiles();
+        }, 5000);
+      }
+
       async function loadFiles() {
-        showStatus(t('conf.loadingFiles'), 'info');
+        if (!current) showStatus(t('conf.loadingFiles'), 'info');
         try {
           const data = await apiJSON('/api/config/files');
           files = data.files || [];
+          if (filesRetryTimer) { clearTimeout(filesRetryTimer); filesRetryTimer = null; }
           renderFiles();
-          // 默认打开入口配置; 没有入口时退回第一个
-          const first = files.find(f => f.kind === 'entry') || files[0];
-          if (first) await loadFile(first.name);
+          // 默认打开入口配置; 没有入口时退回第一个; 已经打开过的文件不重置
+          const first = files.find(f => f.name === current) ||
+            files.find(f => f.kind === 'entry') || files[0];
+          if (first && first.name !== current) await loadFile(first.name);
+          else if (first && !contentArea.value) await loadFile(first.name);
         } catch (err) {
-          showStatus(t('common.loadFailed') + ': ' + err.message, 'error');
-          filesHint.textContent = t('conf.loadFilesFailed');
+          if (!current) {
+            showStatus(t('common.loadFailed') + ': ' + err.message, 'error');
+            filesHint.textContent = t('conf.loadFilesFailed');
+            scheduleFilesRetry();
+          }
         }
       }
 
       async function loadFile(name) {
+        // 空名字: 文件列表没加载出来时下拉是空的, 此时不该去请求 file?name=
+        // (服务端只会回 "name is required", 面板上就变成一句莫名其妙的报错)
+        if (!name) return;
         showStatus(t('conf.loadingFile', {name: name}), 'info');
         try {
           const data = await apiJSON('/api/config/file?name=' + encodeURIComponent(name));
@@ -789,7 +813,9 @@
         }
       }
 
-      fileSelect.addEventListener('change', () => loadFile(fileSelect.value));
+      fileSelect.addEventListener('change', () => {
+        if (fileSelect.value) loadFile(fileSelect.value);
+      });
 
       // 手机: 点保存时不让编辑框失焦。失焦会收键盘、文件卡回位, 保存按钮正好被挤走,
       // 那一下 tap 就丢了。阻止 pointerdown 的默认行为即可保住焦点, 桌面无影响。
@@ -847,6 +873,33 @@
         return !!(vv && vv.height && h - vv.height > 140);
       }
 
+      // 窄屏: 文件下拉挪进编辑区标题行, 让 "Config files" 卡片和 "Editor" 标题
+      // 合并成一行 (手机屏幕短, 这两行各占一格很浪费)。宽屏时放回文件卡。
+      const headed = document.querySelector('.editor-head');
+      const headSpacer = headed && headed.querySelector ? headed.querySelector('.spacer') : null;
+      let selectHome = null;
+      function layoutFileSelect() {
+        if (!headed || !filePane || !fileSelect) return;
+        const narrow = (window.innerWidth || 0) <= 860;
+        if (narrow) {
+          // "家"只能记在文件卡里 (已被挪进标题行时不再重记, 否则回不去了)
+          if (!selectHome && fileSelect.parentNode && fileSelect.parentNode !== headed) {
+            selectHome = { parent: fileSelect.parentNode, next: fileSelect.nextSibling };
+          }
+          if (fileSelect.parentNode !== headed) headed.insertBefore(fileSelect, headSpacer);
+          filePane.classList.add('moved-away');
+          if (document.body && document.body.classList) document.body.classList.add('file-merged');
+        } else {
+          filePane.classList.remove('moved-away');
+          if (document.body && document.body.classList) document.body.classList.remove('file-merged');
+          if (selectHome && selectHome.parent && fileSelect.parentNode !== selectHome.parent) {
+            selectHome.parent.insertBefore(fileSelect, selectHome.next);
+          }
+        }
+      }
+      layoutFileSelect();
+      window.addEventListener('resize', layoutFileSelect);
+
       // 触屏上键盘弹起时收起文件卡 (桌面不动: 媒体查询限定在触屏布局里)
       let typingRestoreTimer = null;
 
@@ -854,7 +907,6 @@
         if (document.body && document.body.classList) {
           document.body.classList.toggle('conf-typing', on);
         }
-        syncEditorMaxHeight();
       }
 
       function syncTypingMode() {
@@ -864,8 +916,7 @@
           setTyping(true);
           return;
         }
-        // 键盘收起/失焦: 高度上限立即更新 (可视区变大了), 但文件卡晚 300ms 再回来
-        syncEditorMaxHeight();
+        // 键盘收起/失焦: 文件卡晚 300ms 再回来
         // 退出时晚一点再把文件卡放回来: 点保存/按钮会让编辑框失焦, 卡片立刻出现
         // 会把按钮挤走, 这一下 tap 就落在别的元素上了 (看起来像"没点上")。
         if (!typingRestoreTimer) {
@@ -918,6 +969,9 @@
       });
 
       loadFiles();
+      if (typeof onPageVisible === 'function') {
+        onPageVisible(() => { if (!files.length) loadFiles(); });
+      }
     });
   </script>
 </body>
