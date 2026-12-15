@@ -193,10 +193,17 @@ global {
   global）。dialer 和 selector 实时从共享 runtime 快照读取这些值，因此不会
   重建 group 或 dialer wrapper，既有连接也不会被打断；check timer 每轮到期时
   按最新 interval 安排下一次检查，`udp_check_dns` 变化会在下一次探测生效。
+- `allow_insecure`、`tls_implementation`、`utls_imitate`、`tls_fragment`、
+  `tls_fragment_length`、`tls_fragment_interval`、`bandwidth_max_tx`、
+  `bandwidth_max_rx`、`bandwidth_rtt`、`udphop_interval`（TLS/transport
+  默认值）。只会重建实际读取变更字段的协议节点，其他 wrapper 和底层 dialer
+  保持不动；group 名称和 outbound ID 不变。被替换的 wrapper 会继续服务已有
+  连接直到连接结束，或直到 retired dialer TTL（10 分钟）到期强制关闭，避免
+  长连接永久保留旧 dialer。新连接使用新的 transport 默认值。
 
 其他 `global` 变更（例如 `tproxy_port`、`lan_interface`、`wan_interface`、
-dialer 默认值）会被拒绝并列出变更字段，需要通过完整重载（`SIGUSR1`）应用；
-在 reload 被废弃前仍然如此。
+`mptcp`、`fallback_resolver`、`so_mark_from_dae`）会被拒绝并列出变更字段，
+需要通过完整重载（`SIGUSR1`）应用；在 reload 被废弃前仍然如此。
 
 ### `dae update api`
 

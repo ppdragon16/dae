@@ -198,10 +198,20 @@ rebuilding the kernel datapath:
   so no group or dialer wrapper is rebuilt and existing connections are not
   interrupted. The check timer reads the latest interval at each expiry; a
   changed `udp_check_dns` is used by the next probe.
+- `allow_insecure`, `tls_implementation`, `utls_imitate`, `tls_fragment`,
+  `tls_fragment_length`, `tls_fragment_interval`, `bandwidth_max_tx`,
+  `bandwidth_max_rx`, `bandwidth_rtt`, `udphop_interval` (TLS/transport
+  defaults). Only nodes whose protocol actually consumes a changed field are
+  rebuilt; other wrappers and underlying dialers are kept. Group names and
+  outbound IDs do not change. Replaced wrappers keep serving existing
+  connections until they drain, or until the retired-dialer TTL (10 minutes)
+  expires, whichever comes first, so long-lived connections cannot retain old
+  dialers indefinitely. New connections use the new transport defaults.
 
 Other `global` changes (for example `tproxy_port`, `lan_interface`,
-`wan_interface`, dialer defaults) are rejected with the changed field names and
-require a full reload (`SIGUSR1`) until reload is deprecated.
+`wan_interface`, `mptcp`, `fallback_resolver`, `so_mark_from_dae`) are rejected
+with the changed field names and require a full reload (`SIGUSR1`) until reload
+is deprecated.
 
 ### `dae update api`
 
