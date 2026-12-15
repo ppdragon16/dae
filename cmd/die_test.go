@@ -10,21 +10,30 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"syscall"
 	"testing"
 	"time"
+
+	"github.com/daeuniverse/dae/common/consts"
 )
 
-func TestDieCommandKillsDaemonWithSIGKILL(t *testing.T) {
+func TestDieCommandRequestsGracefulShutdown(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root so internal.AutoSu is a no-op")
 	}
 	dir := t.TempDir()
-	origPid := PidFilePath
-	PidFilePath = filepath.Join(dir, "dae.pid")
-	defer func() { PidFilePath = origPid }()
+	progress := filepath.Join(dir, "dae.progress")
+	ready := filepath.Join(dir, "ready")
+	origPid, origProgress := PidFilePath, SignalProgressFilePath
+	PidFilePath, SignalProgressFilePath = filepath.Join(dir, "dae.pid"), progress
+	defer func() { PidFilePath, SignalProgressFilePath = origPid, origProgress }()
 
-	daemon := exec.Command("sleep", "60")
+	script := `trap 'printf "%s\nOK" "$DIE_DONE" > "$PROGRESS"; exit 0' HUP; touch "$READY"; while :; do sleep 1; done`
+	daemon := exec.Command("sh", "-c", script)
+	daemon.Env = append(os.Environ(),
+		"PROGRESS="+progress,
+		"READY="+ready,
+		"DIE_DONE="+string(consts.DieDone),
+	)
 	if err := daemon.Start(); err != nil {
 		t.Fatalf("start fake daemon: %v", err)
 	}
@@ -32,6 +41,16 @@ func TestDieCommandKillsDaemonWithSIGKILL(t *testing.T) {
 		_ = daemon.Process.Kill()
 		_ = daemon.Wait()
 	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fake daemon did not become ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := os.WriteFile(PidFilePath, []byte(strconv.Itoa(daemon.Process.Pid)), 0o644); err != nil {
 		t.Fatalf("write pid file: %v", err)
 	}
@@ -42,15 +61,17 @@ func TestDieCommandKillsDaemonWithSIGKILL(t *testing.T) {
 	go func() { done <- daemon.Wait() }()
 	select {
 	case err := <-done:
-		exitErr, ok := err.(*exec.ExitError)
-		if !ok {
-			t.Fatalf("fake daemon exit error = %v, want signal termination", err)
-		}
-		status, ok := exitErr.Sys().(syscall.WaitStatus)
-		if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
-			t.Fatalf("fake daemon wait status = %v, want SIGKILL", exitErr)
+		if err != nil {
+			t.Fatalf("fake daemon did not exit cleanly after HUP: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("die command did not kill the fake daemon")
+		t.Fatal("fake daemon was not stopped by die")
+	}
+	code, content, err := readSignalProgressFile()
+	if err != nil {
+		t.Fatalf("read progress file: %v", err)
+	}
+	if code != consts.DieDone || content != "OK" {
+		t.Fatalf("progress = %q/%q, want DieDone/OK", code, content)
 	}
 }

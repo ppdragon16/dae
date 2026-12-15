@@ -270,7 +270,7 @@ If you just using PPPoE interface for wan, simply set wan_interface to "auto".
 
 ## Reload, suspend and die
 
-When the configuration changes, it is convenient to use the command to hot reload the configuration; existing connections may be interrupted. `dae suspend` pauses dae without killing the process. `dae die` terminates dae immediately without cleanup so the configured unexpected-exit datapath policy applies.
+When the configuration changes, it is convenient to use the command to hot reload the configuration; existing connections may be interrupted. `dae suspend` pauses dae without killing the process. `dae die` requests a graceful shutdown; the configured unexpected-exit datapath policy decides whether the eBPF hooks are detached or kept attached.
 
 See [Reload, suspend and die](user-guide/reload-and-suspend.md).
 

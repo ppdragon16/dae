@@ -854,6 +854,16 @@ func convertUdpSniffPorts(ports []string) []uint16 {
 func (c *ControlPlane) EjectBpf() *bpfState {
 	return c.core.EjectBpf()
 }
+
+// MarkDatapathExited records the control-plane exit in the datapath so the
+// configured unexpected_exit_behavior takes effect before userspace finishes
+// shutting down. The normal process-exit tracepoint writes the same state.
+func (c *ControlPlane) MarkDatapathExited() error {
+	if c == nil || c.core == nil || c.core.bpf == nil || c.core.bpf.ExitedMap == nil {
+		return nil
+	}
+	return c.core.bpf.ExitedMap.Update(uint32(0), uint8(1), ebpf.UpdateAny)
+}
 func (c *ControlPlane) InjectBpf(bpf *bpfState) {
 	c.core.InjectBpf(bpf)
 }
@@ -2621,12 +2631,23 @@ func (c *ControlPlane) AbortConnections() (err error) {
 // channel) while also re-running every defer func.
 func (c *ControlPlane) Close() (err error) {
 	c.closeOnce.Do(func() {
-		c.closeErr = c.close()
+		c.closeErr = c.close(false)
 	})
 	return c.closeErr
 }
 
-func (c *ControlPlane) close() (err error) {
+// CloseUserspaceOnly releases userspace resources and connection state but
+// leaves the eBPF programs, TC hooks and maps attached. It is used by a
+// deliberate die when the configured crash policy must keep handling traffic
+// after the process exits.
+func (c *ControlPlane) CloseUserspaceOnly() (err error) {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.close(true)
+	})
+	return c.closeErr
+}
+
+func (c *ControlPlane) close(keepDatapath bool) (err error) {
 	c.dnsRouteCache.Close()
 	c.dnsRoutingResultCache.Close()
 	if tl := c.trafficLogger.Swap(nil); tl != nil {
@@ -2675,11 +2696,13 @@ func (c *ControlPlane) close() (err error) {
 		return true
 	})
 	c.cancel()
-	if e := c.core.Close(); e != nil {
-		if err != nil {
-			err = common.Errf("%w; %v", err, e)
-		} else {
-			err = e
+	if !keepDatapath {
+		if e := c.core.Close(); e != nil {
+			if err != nil {
+				err = common.Errf("%w; %v", err, e)
+			} else {
+				err = e
+			}
 		}
 	}
 	return

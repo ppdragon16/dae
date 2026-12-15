@@ -54,6 +54,13 @@ const (
 	UpdateSmartError
 )
 
+const (
+	DieSend = 'P' + iota
+	DieProcessing
+	DieDone
+	DieError
+)
+
 // IsTerminalProgressCode reports whether code is a completed or failed
 // progress marker for any update operation.
 func IsTerminalProgressCode(code byte) bool {
@@ -64,7 +71,8 @@ func IsTerminalProgressCode(code byte) bool {
 		UpdateRoutingDone, UpdateRoutingError,
 		UpdateGlobalDone, UpdateGlobalError,
 		UpdateApiDone, UpdateApiError,
-		UpdateSmartDone, UpdateSmartError:
+		UpdateSmartDone, UpdateSmartError,
+		DieDone, DieError:
 		return true
 	}
 	return false

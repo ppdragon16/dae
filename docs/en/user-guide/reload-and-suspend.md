@@ -30,10 +30,13 @@ dae reload
 
 ## Die
 
-`dae die` sends SIGKILL to the daemon without running cleanup. The eBPF datapath
-stays attached, so `global.unexpected_exit_behavior` decides what happens to
-traffic. Use this to exercise the unexpected-exit policy or force an immediate
-failover; the service manager must restart dae if you want it running again.
+`dae die` requests a deliberate graceful shutdown: userspace resources and
+connection state are released normally. The eBPF datapath handling follows
+`global.unexpected_exit_behavior`: with `bypass` the TC/BPF hooks are detached,
+while `block` and `respect_routing` keep the hooks and maps attached so the
+policy keeps handling traffic after the process exits. Use it to exercise the
+unexpected-exit policy or force an immediate failover; the service manager must
+restart dae if you want it running again.
 
 Usage:
 

@@ -416,6 +416,8 @@ loop:
 						&c.UpdatingSmart, false, func() error {
 							return smartUpdate(c, conf, &confMu, cfgFile, subscriptionDir)
 						})
+				case consts.DieSend:
+					dieDaemon(c, conf, &confMu)
 				default:
 					// Fall through to subscription update (backward compatible,
 					// UpdateSubSend or unknown codes all trigger update-sub).
@@ -443,6 +445,13 @@ loop:
 }
 
 func exit(c *control.ControlPlane) {
+	cleanupDaemon(c, false)
+}
+
+// cleanupDaemon removes process resources and closes the control plane. When
+// keepDatapath is true, only userspace resources are released; the eBPF
+// programs, TC hooks and maps stay attached for unexpected_exit_behavior.
+func cleanupDaemon(c *control.ControlPlane, keepDatapath bool) {
 	if err := os.Remove(PidFilePath); err != nil {
 		std.Errorf("%+v", common.Wrap(err, "failed to remove pid file"))
 	}
@@ -452,8 +461,14 @@ func exit(c *control.ControlPlane) {
 	if err := control.GetSysctlManager().Close(); err != nil {
 		std.Errorf("%+v", common.Wrap(err, "failed to close sysctl manager"))
 	}
-	if e := c.Close(); e != nil {
-		std.Errorf("%+v", common.Wrap(e, "failed to close control plane"))
+	var err error
+	if keepDatapath {
+		err = c.CloseUserspaceOnly()
+	} else {
+		err = c.Close()
+	}
+	if err != nil {
+		std.Errorf("%+v", common.Wrap(err, "failed to close control plane"))
 	}
 }
 

@@ -572,6 +572,8 @@ var progressCodeNames = map[byte]string{
 	consts.UpdateApiError:     "update-api",
 	consts.UpdateSmartDone:    "update-smart",
 	consts.UpdateSmartError:   "update-smart",
+	consts.DieDone:            "die",
+	consts.DieError:           "die",
 }
 
 // waitForDone polls the progress file until the signalled operation reports

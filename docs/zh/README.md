@@ -280,7 +280,7 @@ dns {
 
 ## 热重载、暂停和终止
 
-当配置变化时，可以方便使用命令进行配置的热重载，但已有连接可能会被中断。`dae suspend` 会暂停 dae 但不杀死进程。`dae die` 会让 dae 不经清理立即终止，从而由配置的 unexpected-exit 数据面策略接管流量。
+当配置变化时，可以方便使用命令进行配置的热重载，但已有连接可能会被中断。`dae suspend` 会暂停 dae 但不杀死进程。`dae die` 会让 dae 优雅退出，并由配置的 unexpected-exit 数据面策略决定是否保留 eBPF hook 接管流量。
 
 详见 [Reload, suspend and die](../en/user-guide/reload-and-suspend.md)。
 
