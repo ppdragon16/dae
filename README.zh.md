@@ -212,7 +212,11 @@ global {
 
 - `log_level`、`pprof_port`
 - `enable_traffic_log`
-- `unexpected_exit_behavior`
+- `unexpected_exit_behavior`：`bypass` 放行全部流量；`block` 丢弃除 DNS 和 ICMP
+  外的流量；`respect_routing` 丢弃有明确 proxy verdict 的流和需要 dae 的新流，但没有
+  routing verdict 的已建立 TCP 流保持历史放行行为（因此 WAN 转发的 TCP 和
+  路由器本机 TCP 服务仍可访问；无 verdict 的 UDP 流仍按 crash 路由处理）。
+  DNS 和 ICMP 始终放行。
 - `dial_target_override`、`reroute_mode`、`sniffing_timeout`、
   `sniff_verify_mode`、`udp_sniff_ports`
 - `subscription_auto_update_interval`

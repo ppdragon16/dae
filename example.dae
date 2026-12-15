@@ -103,14 +103,19 @@ global {
     # has to decide for the traffic dae can no longer handle.
     #   bypass          - keep every packet flowing. Proxied flows silently
     #                     degrade to direct (fail-open).
-    #   block           - drop everything except DNS. No traffic can escape
-    #                     unproxied (fail-closed).
+    #   block           - drop everything except DNS (ICMP also passes). No
+    #                     traffic can escape unproxied (fail-closed).
     #   respect_routing - keep the flows the kernel already classified as
     #                     direct, including a no_connectivity_behavior: direct
     #                     fallback while an outbound group has no live node, and
-    #                     drop the flows that would have needed dae (proxied,
-    #                     sniffed or rerouted). DNS always passes, because a LAN
-    #                     without name resolution is worse than the leak.
+    #                     drop flows with a recorded proxy verdict or new flows
+    #                     that would have needed dae (sniffed or rerouted).
+    #                     Established TCP flows with no routing verdict are
+    #                     passed through (historical behavior), so WAN-forwarded
+    #                     TCP and router-local TCP services stay reachable; UDP
+    #                     flows without a verdict still follow crash routing.
+    #                     DNS always passes, because a LAN without name resolution
+    #                     is worse than the leak.
     # Either block mode takes effect immediately: the exit is noticed by an
     # eBPF tracepoint, not by the next dae startup.
     #unexpected_exit_behavior: 'bypass' # default: bypass

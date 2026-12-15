@@ -220,7 +220,12 @@ rebuilding the kernel datapath:
 
 - `log_level`, `pprof_port`
 - `enable_traffic_log`
-- `unexpected_exit_behavior`
+- `unexpected_exit_behavior`: `bypass` lets everything through; `block` drops
+  traffic other than DNS (ICMP also passes through); `respect_routing` drops flows with a recorded proxy
+  verdict and new flows that would need dae, while established TCP flows with
+  no routing verdict keep the historical pass-through (so WAN-forwarded TCP and
+  router-local TCP services stay reachable; UDP flows without a verdict still
+  follow crash routing). DNS and ICMP always pass.
 - `dial_target_override`, `reroute_mode`, `sniffing_timeout`,
   `sniff_verify_mode`, `udp_sniff_ports`
 - `subscription_auto_update_interval`

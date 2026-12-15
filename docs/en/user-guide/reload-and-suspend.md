@@ -43,3 +43,13 @@ Usage:
 ```shell
 dae die
 ```
+
+> **Warning:** with `block` or `respect_routing`, the old eBPF datapath keeps
+> applying the crash policy after the process exits. With `respect_routing`,
+> flows with a recorded proxy verdict and new flows that would require dae are
+> dropped; established TCP flows with no routing verdict are passed through
+> (the same historical fallback as while dae is alive), which keeps
+> WAN-forwarded TCP and router-local TCP services reachable. UDP flows without
+> a verdict still follow normal crash routing and may be dropped (for example
+> the outer WireGuard UDP tunnel). DNS and ICMP stay reachable. Ensure a direct
+> management path or out-of-band console is available before using `dae die`.

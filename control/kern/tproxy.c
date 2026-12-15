@@ -1832,8 +1832,9 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	//   block           - drop everything except DNS (fail-closed)
 	//   respect_routing - keep the flows the kernel already classified as
 	//                     direct (including a no_connectivity_behavior: direct
-	//                     fallback) and drop the ones that would have had to
-	//                     reach the control plane
+	//                     fallback) and established TCP flows with no routing
+	//                     verdict; drop flows with a proxy verdict that would
+	//                     have needed the control plane
 	// The decision needs the parsed packet (DNS is recognized by port 53), so
 	// the crash check happens below rather than returning here.
 	bool crashed = false;
@@ -1923,14 +1924,11 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 			goto control_plane;
 		}
 
-		// Non-proxy connections or previous connections.
-		//
-		// With the control plane gone there is no way to prove such a flow
-		// was direct: it may predate dae or have been bypassed at SYN time.
-		// Letting it out during a fail-closed crash is the proxied leak those
-		// modes exist to prevent; direct flows have a verdict above.
-		if (crashed)
-			goto block;
+		// A flow with no routing verdict was never classified by this
+		// datapath: it may predate dae, have been bypassed at SYN time, or
+		// come from the WAN side (firewall forwarding / router-local service).
+		// Keep the historical pass-through even after a crash. A flow with a
+		// recorded proxy verdict was handled above and is still blocked.
 		return TC_ACT_PIPE;
 	}
 

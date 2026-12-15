@@ -886,11 +886,11 @@ int testcheck_not_mismtach(struct __sk_buff *skb)
 
 // ---- unexpected-exit (crash) mode ------------------------------------------
 //
-// An established TCP flow with no routing verdict may have been proxied: its
-// SYN predates this daemon or was bypassed. With the control plane gone and a
-// fail-closed policy, letting it out is exactly the leak the policy exists to
-// prevent; the datapath must drop it. Direct flows carry a verdict and are not
-// affected. DNS keeps passing in every mode.
+// An established TCP flow with no routing verdict was never classified by the
+// datapath (it may predate dae, have been bypassed at SYN time, or come from
+// the WAN side). It keeps the historical pass-through even after a crash; a
+// flow with a recorded proxy verdict is still dropped when the control plane is
+// gone. DNS keeps passing in every mode.
 
 SEC("tc/pktgen/crash_established_tcp")
 int testpktgen_crash_established_tcp(struct __sk_buff *skb)
@@ -928,10 +928,48 @@ int testsetup_crash_established_respect(struct __sk_buff *skb)
 SEC("tc/check/crash_established_respect")
 int testcheck_crash_established_respect(struct __sk_buff *skb)
 {
+	// Unknown established TCP keeps the historical pass-through.
+	return check_routing_ipv4_tcp(skb,
+				      TC_ACT_PIPE,
+				      IPV4(192,168,0,1), IPV4(1,1,1,1),
+				      40000, 443);
+}
+
+SEC("tc/pktgen/crash_established_proxy_respect")
+int testpktgen_crash_established_proxy_respect(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp_established(skb,
+					IPV4(192,168,0,1), IPV4(1,1,1,1),
+					40001, 443);
+}
+
+SEC("tc/setup/crash_established_proxy_respect")
+int testsetup_crash_established_proxy_respect(struct __sk_buff *skb)
+{
+	// A known proxy verdict must still be dropped in respect_routing.
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40001);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	struct routing_result result = {};
+	result.outbound = OUTBOUND_USER_DEFINED_MIN;
+	bpf_map_update_elem(&routing_tuples_map, &key, &result, BPF_ANY);
+	set_crash_state(true, CRASH_BEHAVIOR_RESPECT_ROUTING);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/crash_established_proxy_respect")
+int testcheck_crash_established_proxy_respect(struct __sk_buff *skb)
+{
 	return check_routing_ipv4_tcp(skb,
 				      TC_ACT_SHOT,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
-				      40000, 443);
+				      40001, 443);
 }
 
 SEC("tc/setup/crash_established_bypass")
