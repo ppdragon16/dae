@@ -83,7 +83,7 @@ var (
 	abort     bool
 	reloadCmd = &cobra.Command{
 		Use:   "reload [pid]",
-		Short: "To reload config file without interrupt connections.",
+		Short: "Reload config file; existing connections may be interrupted.",
 		Run: func(cmd *cobra.Command, args []string) {
 			internal.AutoSu()
 			pid := resolveDaemonPID(cmd, args)
