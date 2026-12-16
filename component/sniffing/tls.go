@@ -8,6 +8,7 @@ package sniffing
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"strings"
 
 	"github.com/daeuniverse/dae/component/sniffing/internal/quicutils"
@@ -24,6 +25,12 @@ const (
 
 	AssumedTlsClientHelloMaxLength = 4096
 )
+
+// tlsHandshakeMaxSize bounds the handshake bytes reassembled from consecutive
+// TLS records. A single record carries at most 65535 bytes; a stream that
+// needs more than this is treated as not sniffable instead of being buffered
+// without bound.
+const tlsHandshakeMaxSize = 64 << 10
 
 var (
 	Version_Tls1_0 = []byte{0x03, 0x01}
@@ -62,17 +69,126 @@ func sniffTlsBuffer(b []byte, stream bool) (d string, err error) {
 	if len(search) < length {
 		return "", ErrNeedMore
 	}
-	sni, ech, err := extractSniFromTls(quicutils.BuiltinBytesLocator(search[:length]))
+	firstPayload := search[:length]
+	d, err = parseTlsClientHello(firstPayload)
+	if err == nil || !errors.Is(err, ErrNotApplicable) || !tlsClientHelloNeedsMore(firstPayload) {
+		return d, err
+	}
+	// This record carried only the start of a ClientHello (a large ClientHello
+	// such as one with post-quantum key shares or ECH padding does not fit in
+	// one record). Reassemble the handshake bytes of the following handshake
+	// records and parse the completed message once.
+	return reassembleTlsClientHello(b, boundary+length, firstPayload, stream)
+}
+
+// parseTlsClientHello extracts the SNI from one complete ClientHello body and
+// applies the ECH rule: an outer SNI that is an ECH public name is a decoy, so
+// the connection reports "domain unknown" and routing falls back to the IP
+// rules instead of trusting the name.
+func parseTlsClientHello(payload []byte) (string, error) {
+	sni, ech, err := extractSniFromTls(quicutils.BuiltinBytesLocator(payload))
 	if err != nil {
 		return "", err
 	}
 	if ech && IsECHPublicName(sni) {
-		// The outer SNI is an ECH public name: the real destination is inside
-		// the encrypted inner ClientHello. Report "domain unknown" so routing
-		// falls back to the IP rules instead of trusting the decoy name.
 		return "", ErrEncryptedClientHello
 	}
 	return sni, nil
+}
+
+// tlsClientHelloNeedsMore reports whether the handshake bytes parsed so far
+// are a strict prefix of a ClientHello that can still fit in the reassembly
+// bound. A non-ClientHello type, an invalid legacy version, or an oversized
+// declared length stops reassembly so the parser's ErrNotApplicable verdict
+// stands instead of waiting for bytes that cannot help.
+func tlsClientHelloNeedsMore(data []byte) bool {
+	if len(data) == 0 || data[0] != HandShakeType_Hello {
+		return false
+	}
+	if len(data) < 4 {
+		return true
+	}
+	total := tlsHandshakeMessageLength(data)
+	if total > tlsHandshakeMaxSize || total <= len(data) {
+		return false
+	}
+	if len(data) >= 6 && !isTlsClientHelloVersion(data[4:6]) {
+		return false
+	}
+	return true
+}
+
+// tlsHandshakeMessageLength returns the full length of the first handshake
+// message in data: its 4-byte header plus the 3-byte declared body length.
+func tlsHandshakeMessageLength(data []byte) int {
+	return 4 + (int(data[1]) << 16) + (int(data[2]) << 8) + int(data[3])
+}
+
+// isTlsClientHelloVersion reports whether version is a supported ClientHello
+// legacy_version (TLS 1.0 through TLS 1.2; TLS 1.3 uses 0x0303 on the wire).
+func isTlsClientHelloVersion(version []byte) bool {
+	return version[0] == 0x03 && version[1] >= 0x01 && version[1] <= 0x03
+}
+
+// reassembleTlsClientHello continues a ClientHello across consecutive
+// handshake records. recordStart is the offset just past the first record and
+// firstPayload is that record's handshake bytes. The assembled handshake is
+// bounded by tlsHandshakeMaxSize. A stream returns ErrNeedMore for an
+// incomplete record or ClientHello; a packet, which cannot grow, keeps the
+// parser's verdict for the bytes it already has.
+func reassembleTlsClientHello(data []byte, recordStart int, firstPayload []byte, stream bool) (string, error) {
+	handshake := append([]byte(nil), firstPayload...)
+	for {
+		if len(handshake) >= 4 {
+			total := tlsHandshakeMessageLength(handshake)
+			if total > tlsHandshakeMaxSize {
+				return "", ErrNotApplicable
+			}
+			if total <= len(handshake) {
+				return parseTlsClientHello(handshake)
+			}
+			if len(handshake) >= 6 && !isTlsClientHelloVersion(handshake[4:6]) {
+				return "", ErrNotApplicable
+			}
+		} else if len(handshake) > 0 && handshake[0] != HandShakeType_Hello {
+			return "", ErrNotApplicable
+		}
+
+		if recordStart >= len(data) {
+			if stream {
+				return "", ErrNeedMore
+			}
+			return parseTlsClientHello(handshake)
+		}
+
+		record := data[recordStart:]
+		if len(record) < 5 {
+			if stream && isTlsRecordHeaderPrefix(record) {
+				return "", ErrNeedMore
+			}
+			return parseTlsClientHello(handshake)
+		}
+		if record[0] != ContentType_HandShake || record[1] != 0x03 {
+			return parseTlsClientHello(handshake)
+		}
+		length := int(binary.BigEndian.Uint16(record[3:5]))
+		if len(record)-5 < length {
+			return "", ErrNeedMore
+		}
+		payload := record[5 : 5+length]
+		take := len(payload)
+		if len(handshake) >= 4 {
+			if remaining := tlsHandshakeMessageLength(handshake) - len(handshake); remaining < take {
+				take = remaining
+			}
+		} else if room := tlsHandshakeMaxSize - len(handshake); room < take {
+			take = room
+		}
+		if take > 0 {
+			handshake = append(handshake, payload[:take]...)
+		}
+		recordStart += 5 + length
+	}
 }
 
 // isTlsRecordHeaderPrefix reports whether data is the start of a TLS record
