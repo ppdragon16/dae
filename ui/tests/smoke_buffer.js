@@ -35,9 +35,13 @@ const doc = {
 gid['main'] = el('div');
 gid['main'].id = 'main';
 
+const store = { 'dae.bufferShowTiny': '1' };   // 从展开状态开始, 后面用例再验证折叠
 const win = {
   document: doc,
-  localStorage: { getItem: () => null, setItem() {} },
+  localStorage: {
+    getItem: k => (k in store ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+  },
   location: { pathname: '/ui/dae_buffer.html', search: '', href: '', reload() {} },
   navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
   history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
@@ -72,7 +76,7 @@ const apiMod = new Function('window','document','fetch','localStorage','location
 const fn = new Function('document','window','t','I18N','CHART','apiJSON','setTimeout','clearTimeout',
   'setInterval','clearInterval','console','localStorage','togglePopup', inline + 'return { render };');
 const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, win.CHART, apiJSON,
-  setTimeout, clearTimeout, () => 0, () => {}, console, localStorage, apiMod.togglePopup);
+  setTimeout, clearTimeout, () => 0, () => {}, console, win.localStorage, apiMod.togglePopup);
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -84,8 +88,8 @@ const t = (k, v) => win.I18N.t(k, v);
 
 mod.render(DATA);
 const cards = gid['main'].children;
-eq('卡片: 汇总 / 总计 / 中转 / QUIC + 刷新按钮', cards.length, 5);
-eq('最后是刷新按钮', cards[4].tagName, 'button');
+eq('卡片: 汇总 / 中转 / QUIC (刷新按钮在汇总卡标题行里, Total 在表尾)', cards.length, 3);
+eq('不再有独立的刷新按钮', cards.some(c => c.tagName === 'button'), false);
 
 // 页面用 innerHTML 拼静态表格, 桩不解析 HTML: 断言落在 innerHTML 字符串上
 const cellsOf = html => (html.match(/<td[^>]*>([\s\S]*?)<\/td>/g) || [])
@@ -94,6 +98,8 @@ const cellsOf = html => (html.match(/<td[^>]*>([\s\S]*?)<\/td>/g) || [])
 // ---- 汇总卡: Retained 与 In use 并排 ----
 const summaryHtml = cards[0].innerHTML;
 eq('汇总卡标题', summaryHtml.includes(t('buffer.summary')), true);
+// 刷新按钮与标题同一行、靠右: 标题 h3 和按钮都在 .card-head 里
+eq('标题行含刷新按钮', /<div class="card-head">[\s\S]*?<h3>[^<]*<\/h3>[\s\S]*?<button class="refresh" id="refreshBtn"/.test(summaryHtml), true);
 eq('两个分栏标题', [summaryHtml.includes(t('buffer.retained')), summaryHtml.includes(t('buffer.inUse'))], [true, true]);
 eq('Retained 数值', /2,535/.test(summaryHtml) && /8\.13 MiB/.test(summaryHtml), true);
 // 计数 + buffers + 圆点绑在一组里, 折行只会落在字节数之前
@@ -115,8 +121,8 @@ const hitAt = poolHtml.indexOf(t('buffer.col.hitPct'));
 eq('列序: 在用 < 缓存 < 上限 < 命中%', inUseAt > 0 && occAt > inUseAt && capAt > occAt && hitAt > capAt, true);
 // ring/pool 原始计数不再单独成列 (点击命中%看弹窗)
 eq('不再有 ring/pool 列', poolHtml.includes(t('buffer.col.ringHit')) || poolHtml.includes(t('buffer.col.poolHit')), false);
-const poolRows = cards[2].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
-eq('表头 7 列 -> 行 7 列', [poolRows[0].length, poolRows[1].length], [7, 7]);
+const poolRows = cards[1].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
+eq('表头 7 列 -> 行 7 列 (含表尾 Total)', [poolRows[0].length, poolRows[1].length, poolRows[2].length], [7, 7, 7]);
 eq('4 KiB 在用 (个数+字节)', poolRows[0][1], '4,962(19.4 MiB)');
 eq('4 KiB 缓存 (个数+字节)', poolRows[0][2], '4(16.0 KiB)');
 eq('4 KiB 上限', poolRows[0][3], '128');
@@ -124,14 +130,22 @@ eq('第 5 列是命中率', poolRows[0][4], '78.9%');
 eq('4 KiB alloc / 降级 分两列', [poolRows[0][5], poolRows[0][6]], ['4,966', '0']);
 eq('puts>gets 的在用显示 0', poolRows[1][1], '0(0 B)');
 eq('16B 命中率在第 5 列', poolRows[1][4], '99.6%');
+// 表尾 Total 行: 各列分别合计 (在用 4,966+0=4,966 / 缓存 4 / 命中 18,602+39,997 / 39,997+23,568+40,174)
+eq('Total 行首格', poolRows[2][0], t('buffer.total'));
+eq('Total 在用合计', poolRows[2][1], '4,962(19.4 MiB)');
+eq('Total 缓存合计', poolRows[2][2], '4(16.0 KiB)');
+eq('Total 上限不合计', poolRows[2][3], '—');
+eq('Total 命中率', poolRows[2][4], '91.9%');
+eq('Total alloc / demoted', [poolRows[2][5], poolRows[2][6]], ['5,143', '0']);
+eq('Total 是最后一行', cards[1].querySelector('tbody').children[2].className, 'total-row');
 
 // "在用"格子弹 gets/puts; 命中% 格子弹 ring/pool
 {
-  const tbody = cards[2].querySelector('tbody');
+  const tbody = cards[1].querySelector('tbody');
   const rowHtml = tbody.children[0].innerHTML;
   eq('在用格子可点', /<td class="pair fit iu tap"/.test(rowHtml), true);
   eq('在用/缓存列按内容收紧', /<td class="pair fit oc"/.test(rowHtml), true);
-  eq('列宽由数据决定', cards[2].querySelector('table').getAttribute('style'), '--nw-iu:5ch;--nw-oc:1ch');
+  eq('列宽由数据决定 (合计行也计入)', cards[1].querySelector('table').getAttribute('style'), '--nw-iu:5ch;--nw-oc:1ch');
   eq('命中% 格子可点', /<td class="hitcell tap .*data-ring="18602" data-pool="0"/.test(rowHtml), true);
 
   const handlers = tbody._handlers.click;
@@ -152,9 +166,9 @@ eq('16B 命中率在第 5 列', poolRows[1][4], '99.6%');
 }
 
 // ---- QUIC 表: 同样的 7 列, 首列是名称 ----
-const quicHtml = cards[3].innerHTML;
+const quicHtml = cards[2].innerHTML;
 eq('QUIC 表头 7 列', (quicHtml.match(/<th>/g) || []).length, 7);
-const quicRows = cards[3].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
+const quicRows = cards[2].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
 eq('QUIC 首列是名称', quicRows[0][0], 'quic_buffer');
 eq('QUIC 在用 (个数+字节)', quicRows[0][1], '24(35.0 KiB)');
 eq('QUIC 缓存 (个数+字节)', quicRows[0][2], '3(4.37 KiB)');
@@ -169,6 +183,28 @@ eq('QUIC alloc / 降级 分两列', [quicRows[0][5], quicRows[0][6]], ['1,992', 
   eq('窄屏不强制 table 最小宽度', narrow, false);
   eq('横向滚动交给 table-wrap', /\.table-wrap \{[^}]*overflow-x: auto/.test(src), true);
 }
+
+
+  // ---- 小档位 (1B~16B): 一键折叠/展开, 状态记在 localStorage 里 ----
+  {
+    const main = gid['main'];
+    const rowsNow = () => main.children[1].querySelector('tbody').children
+      .map(r => cellsOf(r.innerHTML)[0]);
+    eq('默认折叠 (无偏好时 showTiny=false)',
+       /let showTiny = false;/.test(src) &&
+       /localStorage\.getItem\(TINY_KEY\) === '1'/.test(src) &&
+       /localStorage\.setItem\(TINY_KEY, showTiny \? '1' : '0'\)/.test(src), true);
+    eq('展开时含 16B', rowsNow(), ['4096B', '16B', t('buffer.total')]);
+    const tbtn = main.children[1].querySelector('.tiny-toggle');
+    eq('展开态按钮显示收起文案', gid['main'].children[1].innerHTML.includes(t('buffer.tinyHide', {n: 1})), true);
+    tbtn.onclick();
+    eq('收起后只剩 4096B + Total', rowsNow(), ['4096B', t('buffer.total')]);
+    eq('收起状态写入偏好', store['dae.bufferShowTiny'], '0');
+    eq('收起态按钮显示展开文案', gid['main'].children[1].innerHTML.includes(t('buffer.tinyShow', {n: 1})), true);
+    gid['main'].children[1].querySelector('.tiny-toggle').onclick();
+    eq('再展开恢复 16B', rowsNow(), ['4096B', '16B', t('buffer.total')]);
+    eq('展开状态写入偏好', store['dae.bufferShowTiny'], '1');
+  }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

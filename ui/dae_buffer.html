@@ -155,6 +155,15 @@
       margin: 0 0 10px;
       font-size: 15px;
     }
+    /* 卡片标题行: 标题在左, 刷新按钮靠右 (同一行) */
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .card-head h3 { margin: 0; }
 
     /* 表宽可能超过卡片 (11 列 + nowrap 表头), 让它在卡片里横向滚动,
        而不是溢出到卡片外面 (macOS 的字体更宽, 更容易触发)。 */
@@ -193,6 +202,12 @@
     th:first-child, td:first-child { text-align: left; }
     th { color: var(--grey); font-weight: 600; white-space: nowrap; }
     tr:last-child td { border-bottom: none; }
+    /* 表尾合计行: 加粗 + 上边框 (上限列不合计: 各档位的上限不可比) */
+    tr.total-row td {
+      font-weight: 700;
+      border-top: 1px solid var(--divider-color);
+    }
+    td.dim { color: var(--muted); font-weight: 400; }
 
     .hit { color: var(--green); }
     .warn { color: var(--orange); }
@@ -225,17 +240,28 @@
     .error { text-align: center; color: var(--red); margin-top: 50px; }
 
     .refresh {
-      align-self: flex-end;
       background: var(--primary-color);
       color: var(--card-bg);
       border: none;
-      padding: 8px 18px;
+      padding: 7px 16px;
       border-radius: 8px;
       font-weight: 600;
       cursor: pointer;
       font-size: 13px;
+      flex: 0 0 auto;
     }
     .refresh:disabled { opacity: 0.6; }
+    /* 标题行里的文字按钮 (展开/收起小档位) */
+    .link {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--primary-color);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    /* 加载失败时居中放一个重试按钮 */
+    .refresh.retry { margin: 12px auto 0; display: block; }
 
     /* 窄屏: 7 列统计表在卡片内横向滚动, 而不是把数字挤成竖排 */
     @media (max-width: 620px) {
@@ -251,7 +277,6 @@
 </head>
 <body>
   <div id="main">
-    <button class="refresh" id="refreshBtn" data-i18n="common.refresh">刷新</button>
     <div class="loading" data-i18n="common.loading">加载中...</div>
   </div>
 
@@ -284,6 +309,15 @@
     }
 
     // 一列里最宽的数字 (字符数): 用来给 .n 定宽, 括号才能对齐又不浪费宽度
+    // 小档位 (1B~16B) 默认折叠: 这些级别几乎不承载流量, 却占了表格的几行。
+    // 展开状态记在 localStorage 里 (刷新后保持); 默认折叠。
+    const TINY_MAX = 16;
+    const TINY_KEY = 'dae.bufferShowTiny';
+    let showTiny = false;
+    try {
+      showTiny = localStorage.getItem(TINY_KEY) === '1';
+    } catch (_) {}
+
     function maxDigits(values) {
       return values.reduce((n, v) => Math.max(n, fmt(v).length), 1);
     }
@@ -326,6 +360,7 @@
     }
 
     function render(data) {
+      lastBuffer = data;      // 折叠小档位时用上次的数据重画, 不必重新请求
       const main = document.getElementById('main');
       main.innerHTML = '';
 
@@ -351,7 +386,10 @@
       const summaryCard = document.createElement('div');
       summaryCard.className = 'card';
       summaryCard.innerHTML = `
-        <h3>${t('buffer.summary')}</h3>
+        <div class="card-head">
+          <h3>${t('buffer.summary')}</h3>
+          <button class="refresh" id="refreshBtn" type="button">${t('common.refresh')}</button>
+        </div>
         <div class="metric-row summary-row">
           <div class="metric-summary">
             <div class="summary-title">${t('buffer.retained')}</div>
@@ -370,20 +408,9 @@
             <div class="meta summary-split"><span>${t('buffer.userspacePart', {v: fmtBytesHuman(inUse.userspace_bytes)})}</span><span>·</span><span>${t('buffer.quicPart', {v: fmtBytesHuman(inUse.quic_bytes)})}</span></div>
           </div>
         </div>`;
+      const refreshBtn = summaryCard.querySelector('#refreshBtn');
+      if (refreshBtn) refreshBtn.onclick = load;
       main.appendChild(summaryCard);
-
-      const total = data.total || {};
-      const totalCard = document.createElement('div');
-      totalCard.className = 'card';
-      totalCard.innerHTML = `
-        <h3>${t('buffer.total')}</h3>
-        <div class="meta">
-          gets ${fmt(total.gets)} · puts ${fmt(total.puts)} ·
-          ${t('buffer.ringPoolHit', {ring: fmt(total.ring_hit), pool: fmt(total.pool_hit)})} ·
-          alloc ${fmt(total.alloc)} · occupancy ${fmt(total.occupancy)} ·
-          demoted ${fmt(total.demoted)}
-        </div>`;
-      main.appendChild(totalCard);
 
       // 用户态 TCP/UDP 中转缓冲: 按字节档位一行一档。
       const pools = data.pools || [];
@@ -392,8 +419,15 @@
       if (pools.length) {
         const card = document.createElement('div');
         card.className = 'card';
+        const tiny = pools.filter(p => classSize(p.class) <= TINY_MAX);
+        const visible = showTiny ? pools : pools.filter(p => classSize(p.class) > TINY_MAX);
         card.innerHTML = `
-          <h3>${t('buffer.transit')}</h3>
+          <div class="card-head">
+            <h3>${t('buffer.transit')}</h3>
+            ${tiny.length ? `<button class="link tiny-toggle" type="button">${
+              showTiny ? t('buffer.tinyHide', {n: tiny.length}) : t('buffer.tinyShow', {n: tiny.length})
+            }</button>` : ''}
+          </div>
           <div class="table-wrap">
           <table>
             <thead><tr>
@@ -403,12 +437,28 @@
             <tbody></tbody>
           </table>
           </div>`;
-        const nwInUse = maxDigits(pools.map(p => inUseOf(p.gets, p.puts, p.abandoned)));
-        const nwCached = maxDigits(pools.map(p => p.occupancy));
+        // 汇总行: 与各档位同一套口径 (在用 = gets-puts-abandoned 按档位钳 0)
+        const sum = pools.reduce((a, p) => {
+          const size = classSize(p.class);
+          const n = inUseOf(p.gets, p.puts, p.abandoned);
+          a.gets += p.gets || 0;
+          a.puts += p.puts || 0;
+          a.ring += p.ring_hit || 0;
+          a.pool += p.pool_hit || 0;
+          a.alloc += p.alloc || 0;
+          a.demoted += p.demoted || 0;
+          a.inUse += n;
+          a.inUseBytes += n * size;
+          a.occ += p.occupancy || 0;
+          a.bytes += p.bytes || 0;
+          return a;
+        }, { gets: 0, puts: 0, ring: 0, pool: 0, alloc: 0, demoted: 0, inUse: 0, inUseBytes: 0, occ: 0, bytes: 0 });
+        const nwInUse = maxDigits([...visible.map(p => inUseOf(p.gets, p.puts, p.abandoned)), sum.inUse]);
+        const nwCached = maxDigits([...visible.map(p => p.occupancy), sum.occ]);
         card.querySelector('table').setAttribute('style',
           `--nw-iu:${nwInUse}ch;--nw-oc:${nwCached}ch`);
         const tbody = card.querySelector('tbody');
-        pools.forEach(p => {
+        visible.forEach(p => {
           const tr = document.createElement('tr');
           const inUse = inUseOf(p.gets, p.puts, p.abandoned);
           const size = classSize(p.class);
@@ -422,7 +472,27 @@
             <td class="pair demoted">${p.demoted ? `<span class="warn">${fmt(p.demoted)}</span>` : '0'}</td>`;
           tbody.appendChild(tr);
         });
+        // 表尾合计行 (原来单独一张 Total 卡, 挪进表里更好对照)
+        const totalRow = document.createElement('tr');
+        totalRow.className = 'total-row';
+        totalRow.innerHTML = `
+          <td>${t('buffer.total')}</td>
+          ${pairCell(sum.inUse, sum.inUseBytes, { col: 'iu', tap: true, gets: sum.gets, puts: sum.puts, name: t('buffer.total') })}
+          ${pairCell(sum.occ, sum.bytes, { col: 'oc' })}
+          <td class="dim">—</td>
+          ${hitCell(sum.ring, sum.pool, sum.gets, t('buffer.total'))}
+          <td>${fmt(sum.alloc)}</td>
+          <td class="pair demoted">${sum.demoted ? `<span class="warn">${fmt(sum.demoted)}</span>` : '0'}</td>`;
+        tbody.appendChild(totalRow);
         attachPairPopup(tbody);
+        const toggle = card.querySelector('.tiny-toggle');
+        if (toggle) {
+          toggle.onclick = () => {
+            showTiny = !showTiny;
+            try { localStorage.setItem(TINY_KEY, showTiny ? '1' : '0'); } catch (_) {}
+            if (lastBuffer) render(lastBuffer);
+          };
+        }
         main.appendChild(card);
       }
 
@@ -464,21 +534,20 @@
         attachPairPopup(tbody);
         main.appendChild(card);
       }
-
-      const btn = document.createElement('button');
-      btn.className = 'refresh';
-      btn.id = 'refreshBtn';
-      btn.textContent = t('common.refresh');
-      btn.onclick = load;
-      main.appendChild(btn);
     }
 
+    let lastBuffer = null;
     async function load() {
       const main = document.getElementById('main');
       try {
         render(await apiJSON('/api/buffer'));
       } catch (err) {
         main.innerHTML = `<div class="error">${t('buffer.loadFailed', {msg: err.message})}</div>`;
+        const retry = document.createElement('button');
+        retry.className = 'refresh retry';
+        retry.textContent = t('common.refresh');
+        retry.onclick = load;
+        main.appendChild(retry);
       }
     }
 
