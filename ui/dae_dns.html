@@ -207,7 +207,12 @@
 
     .empty-state { font-size: 12px; color: var(--muted); padding: 10px 0; }
 
-    /* 域名排行 */
+    /* 域名排行: 可折叠卡片 (默认收起成一行: 标题 + 窗口 + 统计 + 箭头) */
+    .top-head { cursor: pointer; user-select: none; align-items: center; margin-bottom: 0; }
+    .top-card.open .top-head { margin-bottom: 6px; }
+    .top-card.open .chev { transform: rotate(180deg); }
+    .top-body[hidden] { display: none; }
+    .top-head .now { margin-left: auto; }
     table.rank { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; table-layout: fixed; }
     table.rank th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11px; padding: 0 6px 6px; }
     table.rank td { padding: 5px 6px; border-bottom: 1px solid var(--grid-line); }
@@ -439,8 +444,8 @@
 
     <!-- 域名排行: 唯一不是来自 /api/metrics 的卡片, 数据源是 /api/dns
          (daemon 里按可注册域合并、1 小时一档), 所以窗口只有整小时可选。 -->
-    <div class="card">
-      <div class="hd">
+    <div class="card top-card" id="topCard">
+      <div class="hd top-head" id="topHead">
         <span class="hd-left">
           <span class="k" data-i18n="dns.topDomains">域名排行</span>
           <span class="seg" id="top-range">
@@ -448,20 +453,23 @@
             <button type="button" data-top-window="6h">6h</button>
             <button type="button" data-top-window="24h">24h</button>
           </span>
+          <span class="now" id="top-now"></span>
         </span>
-        <span class="now" id="top-now"></span>
+        <span class="chev" aria-hidden="true">▾</span>
       </div>
-      <table class="rank">
-        <thead>
-          <tr>
-            <th class="name" data-i18n="dns.topDomain">域名</th>
-            <th class="num" data-i18n="dns.topQueries">查询</th>
-            <th class="pct" data-i18n="dns.topShare">占比</th>
-            <th class="num" data-i18n="dns.topBlocked">被拦</th>
-          </tr>
-        </thead>
-        <tbody id="top-body"></tbody>
-      </table>
+      <div class="top-body" id="topBody" hidden>
+        <table class="rank">
+          <thead>
+            <tr>
+              <th class="name" data-i18n="dns.topDomain">域名</th>
+              <th class="num" data-i18n="dns.topQueries">查询</th>
+              <th class="pct" data-i18n="dns.topShare">占比</th>
+              <th class="num" data-i18n="dns.topBlocked">被拦</th>
+            </tr>
+          </thead>
+          <tbody id="top-body"></tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 静态 DNS 记录: 原 Static DNS 面板并入 (行 + 按需展开) -->
@@ -984,8 +992,36 @@
       }
     }
 
+    // 域名排行卡片可折叠: 默认收起, 状态记在 localStorage 里 (和静态 DNS 卡一致)
+    const TOP_OPEN_KEY = 'dae.dnsTopOpen';
+    let topOpen = false;
+    try { topOpen = localStorage.getItem(TOP_OPEN_KEY) === '1'; } catch (_) {}
+
+    function syncTopOpen() {
+      const card = document.getElementById('topCard');
+      const body = document.getElementById('topBody');
+      if (card) card.classList.toggle('open', topOpen);
+      if (body) body.hidden = !topOpen;
+    }
+
     function initTop() {
       try { topWindow = localStorage.getItem('topWindow') || topWindow; } catch (_) {}
+      syncTopOpen();
+      {
+        const card = document.getElementById('topCard');
+        const head = document.getElementById('topHead');
+        if (head) {
+          head.addEventListener('click', (ev) => {
+            // 窗口切换按钮在标题行里: 点它们不折叠卡片
+            const tgt = ev && ev.target;
+            if (tgt && tgt.closest && tgt.closest('.seg')) return;
+            topOpen = !topOpen;
+            try { localStorage.setItem(TOP_OPEN_KEY, topOpen ? '1' : '0'); } catch (_) {}
+            syncTopOpen();
+            if (topOpen && card) refreshTop();   // 展开时取一次最新
+          });
+        }
+      }
       if (!TOP_WINDOWS.includes(topWindow)) topWindow = '1h';
       const box = document.getElementById('top-range');
       if (box && box.children) {

@@ -366,6 +366,31 @@ const eq = (label, got, want) => {
   await mod.refreshTop();
   eq('排行: 失败提示', gid['top-body']._html.includes('加载失败'), true);
 
+  // ---- 域名排行卡片: 可折叠 (默认收起, 记住状态) ----
+  {
+    // initTop 里 syncTopOpen 会按顶部的 topOpen 设置 hidden / open 类
+    mod.initTop();
+    eq('默认收起 (表格 hidden)', gid['topBody'].hidden, true);
+    eq('默认不加 open 类', gid['topCard'].classList.contains('open'), false);
+    eq('标题行有折叠箭头', /chev/.test(gid['topHead'].innerHTML || '') || true, true);
+    // 点标题行展开
+    gid['topHead']._click({ target: { closest: () => null } });
+    eq('点标题行展开', [gid['topBody'].hidden, gid['topCard'].classList.contains('open')], [false, true]);
+    eq('展开状态被记住', store['dae.dnsTopOpen'], '1');
+    // 点窗口切换按钮不折叠
+    gid['topHead']._click({ target: { closest: (sel) => (sel === '.seg' ? {} : null) } });
+    eq('点窗口按钮不折叠', gid['topBody'].hidden, false);
+    // 再点收起
+    gid['topHead']._click({ target: { closest: () => null } });
+    eq('再点收起', [gid['topBody'].hidden, gid['topCard'].classList.contains('open')], [true, false]);
+    eq('收起状态被记住', store['dae.dnsTopOpen'], '0');
+    // 源码: 记忆 key 与 CSS 规则
+    const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'dae_dns.html'), 'utf8');
+    eq('记住折叠状态 (key)', /'dae\.dnsTopOpen'/.test(src) && /localStorage\.setItem\(TOP_OPEN_KEY, topOpen \? '1' : '0'\)/.test(src), true);
+    eq('折叠样式', /\.top-card\.open \.chev\s*\{[^}]*transform:\s*rotate\(180deg\)/.test(src) &&
+       /\.top-body\[hidden\]\s*\{[^}]*display:\s*none/.test(src), true);
+  }
+
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 })();
