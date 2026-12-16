@@ -16,7 +16,6 @@ const PAGES = {
   'dae_dns.html': ['title.dns', 'tile.dns.name'],
   'dae_dialer.html': ['title.dialer', 'tile.dialer.name'],
   'dae_buffer.html': ['title.buffer', 'tile.buffer.name'],
-  'dae_redir.html': ['title.redir', 'tile.redir.name'],
   'dae_static.html': ['title.static', 'tile.static.name'],
 };
 

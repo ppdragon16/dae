@@ -18,7 +18,6 @@ const required = {
   // 缓冲池表的列宽按内容自适应: 窄屏不再给 table 设 min-width (否则缩到阈值时列会
   // 突然被拉宽), 横向滚动交给 .table-wrap
   'dae_buffer.html':   [/\.table-wrap \{[^}]*overflow-x: auto/],
-  'dae_redir.html':    [/\.row\s*\{[^}]*flex-wrap/],
   'dae_static.html':   [/\.entry-head\s*\{[^}]*flex-wrap/],
   'dae_conf.html':     [/\.conf-layout\s*\{[^}]*grid-template-columns/, /\.kbd-hint\s*\{[^}]*display:\s*none/],
   'dae_traffic.html':  [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/],

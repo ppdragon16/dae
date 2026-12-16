@@ -153,6 +153,76 @@
       box-shadow: var(--shadow);
     }
 
+    /* 折线图下的 Redirects 卡片: 收起一行 / 展开成 flow 列表 */
+    .redir-card { padding: 10px 14px; }
+    .redir-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      cursor: pointer;
+      user-select: none;
+    }
+    .redir-title { font-size: 13px; font-weight: 700; }
+    .redir-count { font-size: 12px; color: var(--grey); }
+    .redir-head .spacer { flex: 1 1 auto; }
+    .redir-pending { font-size: 12px; color: var(--orange); white-space: nowrap; }
+    .redir-head .persist {
+      font-size: 12px;
+      color: var(--grey);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .redir-head button {
+      background: var(--primary-color);
+      color: var(--card-bg);
+      border: none;
+      border-radius: 7px;
+      padding: 4px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .redir-head button:disabled { opacity: 0.6; }
+    .chevron { display: inline-block; color: var(--grey); transition: transform 0.15s; font-size: 12px; }
+    .chevron.open { transform: rotate(180deg); }
+    .redir-body {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .redir-body[hidden] { display: none; }
+    /* 一行一项等宽铺满: 每行几个由 layoutRedirItems 均分 (每行差 ≤1) */
+    .redir-row { display: flex; gap: 8px; align-items: stretch; }
+    /* 每个 group → 下拉 单独一块底色, 一排多个时不会糊成一片 */
+    .redir-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 6px 3px 8px;
+      border-radius: 8px;
+      background: var(--chip-bg);
+      flex: 1 1 0;
+      min-width: 0;
+    }
+    .redir-group { font-size: 12px; font-weight: 600; white-space: nowrap; }
+    .redir-arrow { color: var(--muted); font-size: 12px; }
+    .redir-select {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 12px;
+      padding: 3px 8px;
+      border: 1px solid var(--divider-color);
+      border-radius: 7px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      outline: none;
+    }
+    .redir-select:focus { border-color: var(--primary-color); }
+
     .group-head {
       display: flex;
       align-items: baseline;
@@ -695,6 +765,195 @@
     let lastSig = '';
     let pickedDefaulted = false;
 
+    // ---- outbound 重定向 (原 Redirects 面板并入: 折线图下的可折叠卡片) ----
+    // /api/redirects -> [{outbound, redirect}]; redirect 为空表示它只是别人的
+    // 目标, 不列进来 (那种组没有可改的东西)。只改已有 redirect, 新建仍要改配置。
+    let redirects = [];
+    const redirDirty = new Map();   // outbound -> 未保存的新目标
+    let redirPersist = true;
+    // 默认收起成一行; 展开状态记在 localStorage 里 (刷新/换页回来保持)
+    const REDIR_OPEN_KEY = 'dae.redirOpen';
+    let redirOpen = false;
+    try {
+      redirOpen = localStorage.getItem(REDIR_OPEN_KEY) === '1';
+    } catch (_) {}
+    let redirDataSig = null;
+
+    function escHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+    const escAttr = escHtml;
+
+    function redirModel() {
+      const from = {};
+      (redirects || []).forEach(e => { from[e.outbound] = e.redirect || ''; });
+      const targets = Object.keys(from).filter(n => !from[n]);   // 没被重定向的才能当目标
+      return { from, targets };
+    }
+
+    function redirGroups() {
+      return (redirects || []).filter(e => e.redirect).map(e => e.outbound);
+    }
+
+    function redirOptions(cur) {
+      const { targets } = redirModel();
+      return targets.map(n =>
+        `<option value="${escAttr(n)}"${n === cur ? ' selected' : ''}>${escHtml(n)}</option>`).join('');
+    }
+
+    async function saveRedirects() {
+      const dirty = [...redirDirty.entries()];
+      if (!dirty.length) return;
+      const rm = redirModel();
+      const save = document.getElementById('redirSave');
+      const original = save ? save.textContent : '';
+      if (save) { save.disabled = true; save.textContent = '...'; }
+      const ok = [];
+      const failed = [];
+      try {
+        for (const [outbound, to] of dirty) {
+          try {
+            const body = { to, persist: redirPersist };
+            // persist 时带 from (加载时的值) 做 CAS: 别处改过且未应用时拒绝覆盖
+            if (redirPersist) body.from = rm.from[outbound] || '';
+            const res = await apiJSON('/api/redirects/' + encodeURIComponent(outbound), {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+            redirDirty.delete(outbound);
+            ok.push({ group: outbound, res: res || {} });
+          } catch (err) {
+            failed.push({ group: outbound, msg: err.message });   // 失败的行保留已修改
+          }
+        }
+      } finally {
+        if (save) { save.disabled = false; save.textContent = original; }
+      }
+      renderRedirCard();
+      if (failed.length) {
+        alert(t('redir.saveFailed', { ok: ok.length, failed: failed.length, msg: failed[0].msg }));
+      } else if (ok.length === 1) {
+        const p = ok[0].res.persisted;
+        alert(p ? t('redir.savedPersisted', { file: p.file }) : t('redir.saved'));
+      } else {
+        alert(t('redir.savedN', { n: ok.length }));
+      }
+      if (!failed.length && ok.length) await load();   // 重新拉一次, 让目标集合与服务器一致
+    }
+
+    // 折线图下的 Redirects 卡片: 收起时只有一行 "Redirects · N groups",
+    // 展开后第一行右侧出现待保存操作条, 下面 flow 排列 group → [下拉]。
+    function renderRedirCard() {
+      const main = document.getElementById('main');
+      let card = document.getElementById('redirCard');
+      const groups = redirGroups();
+      if (!groups.length) {
+        if (card && card.parentNode) card.parentNode.removeChild(card);
+        return;
+      }
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'card redir-card';
+        card.id = 'redirCard';
+        const groupsEl = document.getElementById('groups');
+        if (groupsEl && groupsEl.parentNode === main) main.insertBefore(card, groupsEl);
+        else main.appendChild(card);
+      }
+      const rm = redirModel();
+      const dirty = redirDirty.size;
+      const items = groups.map(ob => {
+        const cur = redirDirty.has(ob) ? redirDirty.get(ob) : rm.from[ob];
+        return `<span class="redir-item">
+          <span class="redir-group">${escHtml(ob)}</span>
+          <span class="redir-arrow">→</span>
+          <select class="redir-select" data-redir="${escAttr(ob)}">${redirOptions(cur)}</select>
+        </span>`;
+      }).join('');
+      card.innerHTML = `
+        <div class="redir-head">
+          <span class="redir-title">${escHtml(t('tile.redir.name'))}</span>
+          <span class="redir-count">· ${escHtml(t('redir.groups', {n: groups.length}))}</span>
+          <span class="spacer"></span>
+          ${dirty ? `
+          <span class="redir-pending" id="redirCount">${escHtml(t('redir.pending', {n: dirty}))}</span>
+          <label class="persist"><input type="checkbox" id="redirPersist"${redirPersist ? ' checked' : ''}> ${escHtml(t('pri.persist'))}</label>
+          <button id="redirSave" type="button">${escHtml(t('common.save'))}</button>` : ''}
+          <span class="chevron${redirOpen ? ' open' : ''}" aria-hidden="true">▾</span>
+        </div>
+        <div class="redir-body"${redirOpen ? '' : ' hidden'}>${items}</div>`;
+      const head = card.querySelector('.redir-head');
+      if (head) {
+        head.onclick = (e) => {
+          if (e && e.target && e.target.closest && e.target.closest('.persist, #redirSave')) return;
+          redirOpen = !redirOpen;
+          try { localStorage.setItem(REDIR_OPEN_KEY, redirOpen ? '1' : '0'); } catch (_) {}
+          renderRedirCard();
+        };
+      }
+      const persistBox = card.querySelector('#redirPersist');
+      if (persistBox) persistBox.onchange = (e) => { redirPersist = !!(e.target && e.target.checked); };
+      const save = card.querySelector('#redirSave');
+      if (save) save.onclick = saveRedirects;
+      layoutRedirItems();
+      const selects = card.querySelectorAll ? card.querySelectorAll('.redir-select') : [];
+      for (const sel of selects || []) {
+        sel.onchange = () => {
+          const ob = sel.getAttribute('data-redir');
+          const cur = redirModel().from[ob] || '';
+          if (sel.value === cur) redirDirty.delete(ob); else redirDirty.set(ob, sel.value);
+          renderRedirCard();
+        };
+      }
+    }
+
+    // 展开后的 flow 折行: 按可用宽度决定每行最多放几个 (k), 再把它均分成
+    // r = ceil(n/k) 行 —— 行与行的个数差不超过 1 (6→3+3, 7→4+3, 8→4+4,
+    // 9→5+4), 行内每项 flex:1 等宽铺满整行。窗口宽度变了重新排一次。
+    // 每行的个数: 先按宽度定每行最多 k 个, 再均分成 r = ceil(n/k) 行,
+    // 余数分给前几行 -> 行与行之间差不超过 1 (6→3+3, 7→4+3, 9→5+4 ...)
+    function redirRowCounts(n, k) {
+      if (n <= 0) return [];
+      const r = Math.ceil(n / Math.max(1, Math.min(k, n)));
+      const base = Math.floor(n / r);
+      const extra = n % r;
+      const counts = [];
+      for (let i = 0; i < r; i++) counts.push(base + (i < extra ? 1 : 0));
+      return counts;
+    }
+
+    // 宽度能放几个 (每项至少 140px, 间距 8px)
+    function redirPerRow(n, width) {
+      return Math.max(1, Math.min(n, Math.floor((width + 8) / (140 + 8))));
+    }
+
+    function layoutRedirItems() {
+      const body = document.querySelector('.redir-body');
+      if (!body || body.hidden) return;
+      const items = [...(body.querySelectorAll('.redir-item') || [])];
+      const n = items.length;
+      if (!n) return;
+      const W = body.clientWidth || 0;
+      if (!W) return;
+      const counts = redirRowCounts(n, redirPerRow(n, W));
+      body.innerHTML = '';
+      let idx = 0;
+      for (const count of counts) {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'redir-row';
+        for (let j = 0; j < count; j++) rowEl.appendChild(items[idx++]);
+        body.appendChild(rowEl);
+      }
+    }
+
+    // 只在 redirects 数据变了 (或卡片还不存在) 时重建, 免得 5s 轮询冲掉展开状态
+    function syncRedirCard() {
+      const sig = JSON.stringify((redirects || []).map(e => [e.outbound, e.redirect || '']));
+      if (sig === redirDataSig && document.getElementById('redirCard')) return;
+      redirDataSig = sig;
+      renderRedirCard();
+    }
+
     function ensureLayout() {
       const main = document.getElementById('main');
       if (document.getElementById('groups')) return;
@@ -1156,18 +1415,33 @@
 
     async function load() {
       try {
-        const [priorities, metrics] = await Promise.all([
+        const [priorities, metrics, redirs] = await Promise.all([
           apiJSON('/api/priorities'),
           // 只要两个时延指标: 整份 exposition 约 16 KB, 这两个不到 2 KB
           apiText('/api/metrics?names=dae_check_latency,dae_check_moving_latency'),
+          // 重定向: 原 Redirects 面板的数据源; 失败不影响主列表
+          apiJSON('/api/redirects').catch(() => null),
         ]);
+        if (Array.isArray(redirs)) redirects = redirs;
         render(priorities, metrics);
+        syncRedirCard();
       } catch (err) {
         // 出错时保留趋势卡片, 只把错误写进表格区
         ensureLayout();
         document.getElementById('groups').innerHTML =
           '<div class="error">' + t('dialer.loadFailed', {msg: err.message}) + '</div>';
       }
+    }
+
+    let redirLayoutTimer = null;
+    if (window.addEventListener) {
+      window.addEventListener('resize', () => {
+        if (redirLayoutTimer) clearTimeout(redirLayoutTimer);
+        redirLayoutTimer = setTimeout(() => {
+          redirLayoutTimer = null;
+          layoutRedirItems();
+        }, 120);
+      });
     }
 
     document.addEventListener('DOMContentLoaded', () => {

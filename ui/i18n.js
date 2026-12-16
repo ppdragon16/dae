@@ -42,7 +42,6 @@
     'title.dialer': '拨号器 · dae',
     'title.traffic': '流量 · dae',
     'title.conn': '连接 · dae',
-    'title.redir': '映射 · dae',
     'title.static': '静态 DNS · dae',
     'title.buffer': '缓冲池 · dae',
     'nav.logBlocked': '日志解析页没有内容: 需要 global.log_level 为 info（或更详细）',
@@ -368,8 +367,6 @@
     // ---- 重定向页 ----
     'redir.saved': '✅ 已保存',
     'redir.savedPersisted': '✅ 已保存，并写回配置文件 {file}',
-    'redir.empty': '当前没有任何 outbound 重定向',
-    'redir.modified': '已修改',
     'redir.pending': '{n} 条待保存',
     'redir.savedN': '✅ 已保存 {n} 条',
     'redir.saveFailed': '❌ {ok} 条已保存, {failed} 条失败: {msg}',
@@ -392,7 +389,7 @@
     'static.empty': '还没有静态 DNS 条目',
     'static.loadFailed': '无法加载静态条目: {msg}',
     'static.hint': '这里只能修改配置 dns.static 中已声明的条目；新增条目请编辑配置后执行 dae update dns。多个值用逗号或空格分隔，TTL 为 0 表示沿用原值。',
-    'redir.loadFailed': '无法加载重定向: {msg}'
+    'redir.groups': '{n} 组'
   };
 
   var EN = {
@@ -418,7 +415,6 @@
     'title.dialer': 'Dialers · dae',
     'title.traffic': 'Traffic · dae',
     'title.conn': 'Connections · dae',
-    'title.redir': 'Redirects · dae',
     'title.static': 'Static DNS · dae',
     'title.buffer': 'Buffer pools · dae',
     'nav.logBlocked': 'Nothing to show: the parsed log needs global.log_level info (or more verbose)',
@@ -735,8 +731,6 @@
 
     'redir.saved': '✅ Saved',
     'redir.savedPersisted': '✅ Saved and written back to {file}',
-    'redir.empty': 'No outbound redirects configured',
-    'redir.modified': 'modified',
     'redir.pending': '{n} pending',
     'redir.savedN': '✅ Saved {n} rows',
     'redir.saveFailed': '❌ {ok} saved, {failed} failed: {msg}',
@@ -759,7 +753,7 @@
     'static.empty': 'No static DNS entries yet',
     'static.loadFailed': 'Cannot load static entries: {msg}',
     'static.hint': 'Only entries declared under dns.static in the config can be edited here; add new ones in the config and run dae update dns. Separate multiple values with commas or spaces; a TTL of 0 keeps the current one.',
-    'redir.loadFailed': 'Cannot load redirects: {msg}'
+    'redir.groups': '{n} groups'
   };
 
   var DICT = { zh: ZH, en: EN };

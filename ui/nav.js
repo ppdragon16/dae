@@ -24,7 +24,6 @@
     { href: 'dae_dialer.html',  icon: '📡', nameKey: 'tile.dialer.name' },
     { href: 'dae_traffic.html', icon: '📈', nameKey: 'tile.traffic.name' },
     { href: 'dae_conn.html',    icon: '🔗', nameKey: 'tile.conn.name' },
-    { href: 'dae_redir.html',   icon: '🔀', nameKey: 'tile.redir.name' },
     { href: 'dae_static.html',  icon: '🗂️', nameKey: 'tile.static.name' },
     { href: 'dae_buffer.html',  icon: '🧺', nameKey: 'tile.buffer.name' }
   ];
@@ -42,36 +41,6 @@
   }
 
   // 当前页: 比较 pathname 的最后一段. /ui/ 与 /ui/index.html 都算总览.
-  // 配置里没有任何 outbound 重定向时, 把 dae_redir 入口藏起来: 那个页面只能
-  // 编辑已经存在的映射 (行按"有 redirect 的 outbound"生成), 空着时既没东西看,
-  // 也没法新建, 不如不占位置. 用普通 fetch 而不是 api(): 未登录时不能弹 token
-  // 输入框, 失败就保持可见 (fail-open).
-  function hideEmptyRedirectEntry(items) {
-    if (typeof fetch !== 'function') return;
-    var link = null;
-    for (var i = 0; i < items.children.length; i++) {
-      var child = items.children[i];
-      if (child.getAttribute && child.getAttribute('data-nav') === 'dae_redir.html') {
-        link = child;
-        break;
-      }
-    }
-    if (!link) return;
-    var pending;
-    try {
-      pending = fetch('/api/redirects', { credentials: 'same-origin' });
-    } catch (_) {
-      return;   // 环境不支持, 保持可见
-    }
-    pending
-      .then(function (resp) { return resp.ok ? resp.json() : null; })
-      .then(function (list) {
-        if (!Array.isArray(list)) return;
-        var hasRedirect = list.some(function (e) { return e && e.redirect; });
-        if (!hasRedirect) link.hidden = true;
-      })
-      .catch(function () { /* 保持可见 */ });
-  }
 
   function currentHref() {
     var path = (global.location && global.location.pathname) || '';
@@ -743,7 +712,6 @@
     wireNavScroll(items);
     nav.appendChild(buildControls());
 
-    hideEmptyRedirectEntry(items);
 
     navEl = nav;
     document.body.insertBefore(nav, document.body.firstChild);

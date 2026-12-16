@@ -82,15 +82,32 @@ const metricsText = [
 ].join('\n');
 const historyText = '#schema 2\ndae_check_moving_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}\ndae_check_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}\n#samples\n1000 130 120\n1030 132 121\n';
 
+const calls = [];
+let redirectsData = [];
+let apiFailNext = false;
+const apiJSON = async (url, opts) => {
+  calls.push([String(url), opts && opts.method, opts && opts.body]);
+  if (String(url).includes('/api/redirects')) {
+    if (!opts) return redirectsData;                 // GET
+    if (apiFailNext) throw new Error('redirect conflict: config says "mix", request expected "us"');
+    return { persisted: { file: 'group.dae' } };     // PUT
+  }
+  return priorities;
+};
+
 const src = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
-  'apiJSON','apiText','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
+  'apiJSON','apiText','alert','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { render, ensureLayout, picked, pickedNames: () => [...picked].map(k => splitKey(k).name), RANGE, renderTrend, refreshTrend, load, initLogToggle,
-    blocks: () => trendBlocks, started: () => trendStarted };`);
+    blocks: () => trendBlocks, started: () => trendStarted,
+    redirDirty, redirModel, renderRedirCard, syncRedirCard, saveRedirects, redirRowCounts, redirPerRow,
+    setRedirects: (r) => { redirects = r; },
+    isRedirOpen: () => redirOpen,
+    setRedirOpen: (v) => { redirOpen = !!v; } };`);
 const apiText = async url => (String(url).includes('/api/metrics/history') ? historyText : metricsText);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
-  async () => priorities, apiText, () => 0, () => {}, console, () => {}, () => {}, localStorage);
+  apiJSON, apiText, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -167,6 +184,113 @@ setTimeout(async () => {
   gid['main'] = el('div');
   mod.render(bothDown, metricsText);
   eq('都掉线时按 pri 排', allRows.map(r => r.dataset.dialer), ['b_us_any_v6', 'ddo_us_any_v6']);
+}
+
+// ---- 重定向: 折线图下的可折叠卡片 ----
+{
+  redirectsData = [
+    { outbound: 'us', redirect: 'jp' },
+    { outbound: 'jp', redirect: '' },
+    { outbound: 'hk', redirect: '' },
+  ];
+  mod.setRedirects(redirectsData);
+  mod.setRedirOpen(false);
+  gid['main'] = el('div');
+  mod.render(priorities, metricsText);
+  mod.syncRedirCard();
+  const card = gid['redirCard'];
+  eq('卡片存在', !!card, true);
+  eq('默认收起 (body hidden)', /<div class="redir-body" hidden>/.test(card.innerHTML), true);
+  eq('收起时只有一行: 标题 + 组数', /class="redir-title"/.test(card.innerHTML) &&
+     /1 组|1 groups/.test(card.innerHTML), true);
+  eq('收起时无待保存条', /redir-pending/.test(card.innerHTML), false);
+  eq('展开前有重定向项', /class="redir-item"/.test(card.innerHTML), true);
+  // 每个 group→下拉 单独一块底色 (否则一排多个时糊在一起)
+  eq('重定向项有底色包裹', /\.redir-item\s*\{[^}]*background:\s*var\(--chip-bg\)/.test(src) &&
+     /\.redir-item\s*\{[^}]*border-radius/.test(src), true);
+
+  // 点标题行展开
+  const head = card.querySelector('.redir-head');
+  head.onclick({ target: null });
+  eq('点击标题行展开', mod.isRedirOpen(), true);
+  eq('展开状态写入偏好', store['dae.redirOpen'], '1');
+  const card2 = gid['redirCard'];
+  eq('展开后 body 可见', /<div class="redir-body">/.test(card2.innerHTML), true);
+  eq('组名 + 箭头 + 下拉', /class="redir-group">us</.test(card2.innerHTML) &&
+     /class="redir-arrow">→</.test(card2.innerHTML) &&
+     /class="redir-select" data-redir="us"/.test(card2.innerHTML), true);
+  eq('目标选项 = 未被重定向的 outbound', /<option value="jp" selected/.test(card2.innerHTML) &&
+     /<option value="hk"/.test(card2.innerHTML) && !/<option value="us"/.test(card2.innerHTML), true);
+
+  // 改了 -> 待保存条出现 (只在有改动时)
+  mod.redirDirty.set('us', 'hk');
+  mod.renderRedirCard();
+  const card3 = gid['redirCard'];
+  eq('有待保存条', /class="redir-pending"/.test(card3.innerHTML), true);
+  eq('写回配置勾选框 + 保存按钮', /id="redirPersist" checked/.test(card3.innerHTML) &&
+     /id="redirSave"/.test(card3.innerHTML), true);
+  eq('选择被记住', /<option value="hk" selected/.test(card3.innerHTML), true);
+
+  // 保存: PUT 带 from (CAS) + persist
+  calls.length = 0;
+  await mod.saveRedirects();
+  const put = calls.find(c => c[0] === '/api/redirects/us');
+  eq('保存走 PUT /api/redirects/us', !!put && put[1], 'PUT');
+  eq('带 from 做 CAS', JSON.parse(put[2]).from, 'jp');
+  eq('带 persist', JSON.parse(put[2]).persist, true);
+  eq('保存后 dirty 清空', mod.redirDirty.size, 0);
+  eq('保存后待保存条消失', /redir-pending/.test(gid['redirCard'].innerHTML), false);
+
+  // 409 冲突: 失败的行保留 dirty (不会假装成功)
+  mod.redirDirty.set('us', 'hk');
+  mod.renderRedirCard();
+  const origApi = apiJSON;
+  apiFailNext = true;
+  calls.length = 0;
+  await mod.saveRedirects();
+  eq('冲突后仍保留 dirty', [...mod.redirDirty.entries()], [['us', 'hk']]);
+  eq('冲突后仍是"已修改"条', /redir-pending/.test(gid['redirCard'].innerHTML), true);
+  apiFailNext = false;
+
+  // 再点一次收起 -> 偏好写回 0; 源码上默认收起且恢复时读该偏好
+  const head2 = gid['redirCard'].querySelector('.redir-head');
+  head2.onclick({ target: null });
+  eq('再点收起', mod.isRedirOpen(), false);
+  eq('收起状态写入偏好', store['dae.redirOpen'], '0');
+  eq('打开时读回偏好 (默认收起)',
+     /let redirOpen = false;/.test(src) &&
+     /localStorage\.getItem\(REDIR_OPEN_KEY\) === '1'/.test(src) &&
+     /localStorage\.setItem\(REDIR_OPEN_KEY, redirOpen \? '1' : '0'\)/.test(src), true);
+}
+
+// ---- 重定向项的均衡折行: 每行个数差 ≤1, 行内等宽 ----
+{
+  eq('6 个: 3+3', mod.redirRowCounts(6, 5), [3, 3]);
+  eq('7 个: 4+3', mod.redirRowCounts(7, 5), [4, 3]);
+  eq('8 个: 4+4', mod.redirRowCounts(8, 5), [4, 4]);
+  eq('8 个 宽 3 列: 3+3+2', mod.redirRowCounts(8, 3), [3, 3, 2]);
+  eq('9 个: 5+4', mod.redirRowCounts(9, 5), [5, 4]);
+  eq('9 个 3 列: 3+3+3', mod.redirRowCounts(9, 3), [3, 3, 3]);
+  eq('12 个 5 列: 4+4+4', mod.redirRowCounts(12, 5), [4, 4, 4]);
+  eq('1 个: [1]', mod.redirRowCounts(1, 5), [1]);
+  eq('每行个数差 ≤1', (() => {
+    for (let n = 1; n <= 40; n++) for (let k = 1; k <= 8; k++) {
+      const c = mod.redirRowCounts(n, k);
+      if (Math.max(...c) - Math.min(...c) > 1) return 'n=' + n + ' k=' + k + ' -> ' + c;
+    }
+    return 'ok';
+  })(), 'ok');
+  // 折行后的 DOM: body 是竖排的, 行是 flex 且项等宽铺满
+  eq('body 竖排 + 行是 flex', /\.redir-body\s*\{[^}]*flex-direction:\s*column/.test(src) &&
+     /\.redir-row\s*\{[^}]*display:\s*flex/.test(src), true);
+  eq('项等宽铺满 (flex: 1 1 0)', /\.redir-item\s*\{[^}]*flex:\s*1 1 0/.test(src), true);
+  eq('下拉填满项 (flex: 1 1 auto)', /\.redir-select\s*\{[^}]*flex:\s*1 1 auto/.test(src), true);
+  eq('layoutRedirItems 生成 .redir-row',
+     /rowEl\.className = 'redir-row'/.test(src) &&
+     /rowEl\.appendChild\(items\[idx\+\+\]\)/.test(src), true);
+  eq('按宽度算每行个数 (800px→5, 400px→2, 300px→2, 200px→1)',
+     [mod.redirPerRow(9, 800), mod.redirPerRow(9, 400), mod.redirPerRow(9, 300), mod.redirPerRow(9, 200)],
+     [5, 2, 2, 1]);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
