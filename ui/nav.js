@@ -63,10 +63,9 @@
     return w > 0 && w < NARROW_MAX;
   }
 
-  // 量一次"宽屏布局下"的横向需求。三个阈值, 从宽到窄:
-  //   centered: 导航 + 2*控件 都放得下 -> 三列 grid, 真正居中
-  //   tight:    居中放不下但导航 + 控件放得下 -> 单行, 导航靠左让位
-  //   twoRows:  连单行都放不下 -> 分两行
+  // 量一次"宽屏布局下"的横向需求:
+  //   single:  导航 + 控件放得下 -> 单行 (入口靠左, 控件靠右)
+  //   twoRows: 连单行都放不下 -> 分两行 (入口行居中)
   function measureWide() {
     var items = null, controls = null;
     for (var i = 0; i < navEl.children.length; i++) {
@@ -79,7 +78,6 @@
     var avail = (navEl.clientWidth || 0) - 20 /* 左右 padding */ - 12 /* 两个 6px gap */;
     return {
       avail: avail,
-      needCenter: itemsW + controlsW * 2 + 12,
       needRow: itemsW + controlsW + 6,
     };
   }
@@ -88,17 +86,15 @@
   function applyNarrow() {
     if (!navEl) return false;
 
-    // 先摘掉三种布局类, 按宽屏布局量一次 (否则量到的是当前布局的宽度, 会来回抖)
-    navEl.classList.remove('nav-narrow', 'nav-collide', 'nav-tight');
+    // 先摘掉布局类, 按宽屏布局量一次 (否则量到的是当前布局的宽度, 会来回抖)
+    navEl.classList.remove('nav-narrow', 'nav-collide');
     var m = measureWide();
 
     var narrow = isNarrow();
     var twoRows = !narrow && m.avail > 0 && m.needRow > m.avail;
-    var tight = !narrow && !twoRows && m.avail > 0 && m.needCenter > m.avail;
 
     navEl.classList.toggle('nav-narrow', narrow);
     navEl.classList.toggle('nav-collide', twoRows);
-    navEl.classList.toggle('nav-tight', tight);
 
     // 固定定位的导航不参与页面流。有 .page-shell 时内容滚在 shell 里, shell 顶端
     // 已经在顶栏下方, 所以只需要 --nav-h (给 shell 的 top 用); 没有 shell 的旧结构
@@ -170,20 +166,18 @@
       + '}'
       + '.topnav {'
       + '  position: fixed; top: 0; left: 0; right: 0; z-index: 200;'
-      // 三列 grid: 导航在中间, 两侧都是 1fr, 所以导航在整条顶栏里真正居中
-      + '  display: grid; align-items: center; column-gap: 6px;'
-      + '  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);'
+      // 单行: 入口靠左、右侧控件靠右 (入口撑满中间, 控件贴进右边缘)
+      + '  display: flex; align-items: center; gap: 6px;'
       + '  height: ' + HEIGHT + 'px; padding: 0 10px;'
       + '  background: var(--card-bg);'
       + '  box-shadow: inset 0 -1px 0 var(--divider-color);'
       + '}'
       + '.topnav .nav-items a.nav-blocked { opacity: .45; }'
       + '.topnav .nav-items {'
-      + '  grid-column: 2; grid-row: 1; justify-self: center;'
+      + '  flex: 1 1 auto;'
       + '  display: flex; align-items: center; gap: 2px;'
       + '  min-width: 0; max-width: 100%;'
-      // 空间够就居中; 不够时 safe 关键字退回左对齐, 第一项仍然可达
-      + '  justify-content: safe center;'
+      + '  justify-content: flex-start;'
       + '  overflow-x: auto; overflow-y: hidden;'
       + '  -webkit-overflow-scrolling: touch; scrollbar-width: none;'
       + '}'
@@ -199,15 +193,10 @@
       + '}'
       + '.topnav .nav-items.nav-dragging a { pointer-events: none; }'
       + '.topnav .nav-controls {'
-      + '  grid-column: 3; grid-row: 1; justify-self: end;'
+      + '  flex: 0 0 auto;'
       + '  display: flex; align-items: center; gap: 6px; min-width: 0;'
       + '}'
-      // 居中放不下、但单行还放得下: 放弃居中, 导航靠左给右侧控件让位 (不重叠不换行)。
-      + '.topnav.nav-tight { display: flex; }'
-      // 导航占满控件左侧的空间, 控件才贴住右边缘 (不靠上来)
-      + '.topnav.nav-tight .nav-items { flex: 1 1 auto; min-width: 0; justify-content: flex-start; }'
-      + '.topnav.nav-tight .nav-controls { flex: 0 0 auto; }'
-      // 连单行都放不下 (导航 + 控件超过可用宽度): 才分两行。
+      // 连单行都放不下 (导航 + 控件超过可用宽度): 才分两行, 入口行居中。
       // 这是桌面宽度下的两行, 标签保持图标+文字同一行, 只有窄屏才换成图标在上。
       // 这是桌面宽度下的两行, 标签保持图标+文字同一行, 只有窄屏才换成图标在上。
       + '.topnav.nav-collide {'
@@ -217,7 +206,7 @@
       + '.topnav.nav-collide .nav-controls {'
       + '  order: -1; justify-content: flex-end; width: 100%;'
       + '}'
-      + '.topnav.nav-collide .nav-items { width: 100%; justify-content: flex-start; padding-bottom: 2px; }'
+      + '.topnav.nav-collide .nav-items { width: 100%; justify-content: safe center; padding-bottom: 2px; }'
       + '.nav-seg { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 7px; overflow: hidden; }'
       + '.nav-seg button {'
       + '  font: inherit; font-size: 11.5px; font-weight: 600; line-height: 1.4;'
@@ -298,7 +287,7 @@
       + '.topnav.nav-narrow .nav-controls {'
       + '  order: -1; justify-content: flex-end; width: 100%;'
       + '}'
-      + '.topnav.nav-narrow .nav-items { width: 100%; gap: 0; padding-bottom: 2px; justify-content: flex-start; }'
+      + '.topnav.nav-narrow .nav-items { width: 100%; gap: 0; padding-bottom: 2px; justify-content: safe center; }'
       + '.topnav.nav-narrow .nav-items a {'
       + '  flex-direction: column; gap: 1px; padding: 3px 7px;'
       + '  font-size: 10.5px; line-height: 1.2; text-align: center;'
