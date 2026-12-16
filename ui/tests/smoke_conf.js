@@ -294,6 +294,12 @@ const opts = () => gid['fileSelect'].children;
     eq('编辑区撑满 (pane 是 flex 列)', /\.editor-pane\s*\{[^}]*display:\s*flex/.test(src) &&
        /\.editor-pane\s*\{[^}]*flex-direction:\s*column/.test(src), true);
     // 网格行: 桌面单行占满; 窄屏文件栏 auto + 编辑区占剩下
+    // gutter 宽度按行数位数定, 且在量镜像之前 —— 否则量到的是旧 gutter 宽度下的折行,
+    // textarea 变宽后镜像还按窄宽度折 -> 行号/高亮整体错一行
+    eq('量行前先定 gutter 宽度',
+       /setGutterWidth\(contentArea\.value\.split\('\\n'\)\.length\);\s*\n\s*measureLines\(\);/.test(src) &&
+       /function setGutterWidth\(lines\)/.test(src), true);
+    eq('renderGutter 复用 setGutterWidth', /setGutterWidth\(total\);/.test(src), true);
     eq('网格行定义', /\.conf-layout\s*\{[^}]*grid-template-rows:\s*minmax\(0, 1fr\)/.test(src) &&
        /@media \(max-width: 860px\)[\s\S]*?grid-template-rows:\s*auto minmax\(0, 1fr\)/.test(src), true);
     // 镜像宽度跟着编辑框的 clientWidth (滚动条占位), 不能再靠 left:0;right:0 拉满

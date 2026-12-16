@@ -683,12 +683,18 @@
         return { total: Math.ceil(box.height) };
       }
 
+      // gutter 宽度只取决于行数位数; 它一变, .editor-body 的可用宽度就变,
+      // 所以必须在量镜像**之前**定下来 (否则量到的是旧宽度下的折行)。
+      function setGutterWidth(lines) {
+        const digits = String(Math.max(lines, 1)).length;
+        gutter.style.width = (digits + 1.6) + 'ch';
+      }
+
       let lnNodes = [];
       function renderGutter() {
         const total = lineHeights.length;
-        const digits = String(total).length;
         // 2ch 给左右留白, 位数变了宽度跟着变
-        gutter.style.width = (digits + 1.6) + 'ch';
+        setGutterWidth(total);
         while (lnNodes.length < total) {
           const n = document.createElement('span');
           n.className = 'ln';
@@ -729,6 +735,8 @@
       // 编辑框的高度不再由内容决定: 它撑满编辑区 (flex) 并自己滚, 页面不滚。
       function refreshEditor() {
         lastWidth = window.innerWidth;
+        // 先按行数把 gutter 宽度定好, 量镜像时才是最终的编辑区宽度
+        setGutterWidth(contentArea.value.split('\n').length);
         measureLines();
         contentArea.style.height = '';
         renderGutter();
