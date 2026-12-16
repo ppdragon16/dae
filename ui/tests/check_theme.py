@@ -3,7 +3,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import palette
 
-PAGES = ['index.html','dae_conf.html','dae_log.html','dae_log_raw.html','dae_conn.html',
+PAGES = ['index.html','dae_conf.html','dae_log.html','dae_conn.html',
          'dae_traffic.html','dae_dns.html','dae_dialer.html','dae_buffer.html']
 
 ALLOWED_LITERALS = {'#fff'}   # 白字压在主色上的两处: .theme-switch button.on / mark.current

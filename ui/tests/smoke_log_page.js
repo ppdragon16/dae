@@ -15,10 +15,15 @@ function el(tag) {
     appendChild(c) { c._parent = n; c.parentNode = n; n.children.push(c); return c; },
     removeChild(c) { c.parentNode = null; n.children = n.children.filter(x => x !== c); },
     remove() { if (n.parentNode) n.parentNode.removeChild(n); },
-    querySelector() { return el('span'); }, querySelectorAll: () => [],
+    querySelector() { return el('span'); },
+    querySelectorAll(sel) {
+      if (sel === 'mark') return Array.from((n._html || '').matchAll(/<mark[^>]*>/g)).map(() => el('mark'));
+      return [];
+    },
     addEventListener(ev, fn) { (n._ev = n._ev || {})[ev] = fn; },
     getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; },
-    insertAdjacentHTML() {},
+    insertAdjacentHTML(pos, html) { if (pos === 'beforeend') n._html = (n._html || '') + html; },
+    scrollIntoView() {},
   };
   Object.defineProperty(n, 'innerHTML', {
     get() { return n._html; },
@@ -26,6 +31,12 @@ function el(tag) {
   });
   return n;
 }
+
+const RAW_TEXT = [
+  'time="Dec 02 13:02:25" level=info msg="[TCP4] 192.168.16.180:31043 <-> example.com:443" dialer=d',
+  'time="Dec 02 13:02:24" level=info msg="[DNS] 192.168.16.180:5353 <-> 1.1.1.1:53" dialer=d',
+  'time="Dec 02 13:02:23" level=info msg="Group re-selects dialer" dialer=d',
+].join('\n');
 
 const LINES = [
   'time="Dec 02 13:02:25" level=info msg="[TCP4] 192.168.16.180:31043 <-> example.com:443" network=tcp4 mac="c0:1c:6a:79:06:11" outbound=mix policy=p dialer=d',
@@ -54,12 +65,18 @@ function bootPage(opts) {
   // markup 里跟随默认是开的 (桩的 checked 默认 false)
   byId['followToggle'] = el('input');
   byId['followToggle'].checked = true;
+  byId['rawFollowToggle'] = el('input');
+  byId['rawFollowToggle'].checked = true;
 
+  const store = options.store || {};
   const win = {
-    document: doc, localStorage: { getItem: () => null, setItem() {} },
+    document: doc, localStorage: {
+      getItem: (k) => (k in store ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+    },
     location: { pathname: '/ui/dae_log.html', search: '', href: '', hash: options.hash || '' },
     navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
-    history: { replaceState() {} }, URLSearchParams, URL,
+    history: { replaceState(_s2, _t, url) { win.location.hash = String(url || ''); } }, URLSearchParams, URL,
     addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout, setInterval: () => 0,
     performance: { now: () => 0 }, pageXOffset: 0, pageYOffset: 0, innerWidth: 1200, innerHeight: 800,
   };
@@ -73,6 +90,14 @@ function bootPage(opts) {
       return { ok: true, status: 200, json: async () => ({ clients: {
         '192.168.16.180': { name: 'Pixel-9-Pro-XL', mac: 'c0:1c:6a:79:06:11', source: 'lease' },
       } }) };
+    }
+    if (u.includes('/api/log/raw')) {
+      if (u.includes('stat=1')) return { ok: true, status: 200, json: async () => ({ bytes: 10 }) };
+      if (u.includes('stream=1')) {
+        return { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+      }
+      urls.push(u);
+      return { ok: true, status: 200, text: async () => (options.rawText || RAW_TEXT) + '\n' };
     }
     if (options.blocked) {
       return {
@@ -117,7 +142,7 @@ const NAV = window.NAV;
   // 调试钩子: 注在页面闭包内部 (启动代码之后), 让测试能看到 follow 的内部状态
   inline = inline.replace('      fetchData().then(syncFollow);\n    });',
     '      fetchData().then(syncFollow);\n' +
-    '      window.__dbg = { followAllowed, startFollow, stopFollow, syncFollow, appendRows, currentPage: () => currentPage, allData: () => allData, followChecked: () => followToggle.checked, hasStream: () => !!followStream, parseLogLine, explainRequestFromRow, explainSubtitleFromRow, filteredData: () => filteredData };\n' +
+    '      window.__dbg = { followAllowed, startFollow, stopFollow, syncFollow, appendRows, currentPage: () => currentPage, allData: () => allData, followChecked: () => followToggle.checked, hasStream: () => !!followStream, parseLogLine, explainRequestFromRow, explainSubtitleFromRow, filteredData: () => filteredData, setMode, logMode: () => logMode, loadRaw, render, rawFollowAllowed, rawLines: () => rawLines, matchEls: () => matchEls, compileFind, highlightLine };\n' +
     '    });');
 
 
@@ -402,6 +427,115 @@ const flush = () => new Promise(r => setTimeout(r, 30));
 
     dialer(1)._ev.click({ stopPropagation() {} });
     eq('缺 IP 的行 -> EXPLAIN.fail', typeof page.win.__explainOpens[2].msg, 'string');
+  }
+
+  // ---- raw 视图 (原 Raw log 面板并入): 模式切换 + find/filter + 跟随的启用条件 ----
+  {
+    const page = bootPage({ rawText: RAW_TEXT });
+    page.fire();
+    await flush();
+    const dbg = page.win.__dbg;
+    const b = page.byId;
+    // 默认在表格模式: raw 控件/视图都藏着, 且没去拉 raw 全文
+    eq('默认表格模式', dbg.logMode(), 'table');
+    eq('raw 控件隐藏', b['rawControls'].classList.contains('hidden'), true);
+    eq('raw 卡片隐藏', b['rawCard'].classList.contains('hidden'), true);
+    eq('表格卡片可见', b['tableCard'].classList.contains('hidden'), false);
+    eq('切去 raw 前不拉全文', page.urls.some(u => u.includes('/api/log/raw?lines=')), false);
+
+    // 切到 raw: 懒加载全文 + 渲染行 + meta
+    dbg.setMode('raw');
+    await flush();
+    await flush();
+    eq('切到 raw 后 logMode', dbg.logMode(), 'raw');
+    eq('raw 控件显示', b['rawControls'].classList.contains('hidden'), false);
+    eq('表格控件隐藏', b['tableControls'].classList.contains('hidden'), true);
+    eq('表格卡片隐藏', b['tableCard'].classList.contains('hidden'), true);
+    eq('raw 卡片显示', b['rawCard'].classList.contains('hidden'), false);
+    eq('切到 raw 才拉全文', page.urls.some(u => u.includes('/api/log/raw?lines=')), true);
+    eq('raw 行数 meta', b['raw-meta'].textContent.includes('3'), true);
+    eq('表格 meta 隐藏', b['log-meta'].classList.contains('hidden'), true);
+    eq('三行都画出来了', (b['logView']._html.match(/class="line"/g) || []).length, 3);
+    eq('hash 记下 mode=raw', page.win.location.hash.includes('mode=raw'), true);
+
+    // find: 高亮 mark + matchEls; filter 只留匹配行
+    b['findInput'].value = 'DNS';
+    dbg.render();
+    eq('find 高亮 mark', b['logView']._html.includes('<mark>DNS</mark>'), true);
+    eq('find 状态显示', /1\/1/.test(b['findInfo'].textContent), true);
+    b['filterToggle'].checked = true;
+    dbg.render();
+    eq('filter 只留匹配行', (b['logView']._html.match(/class="line"/g) || []).length, 1);
+    b['filterToggle'].checked = false;
+    b['findInput'].value = '';
+    dbg.render();
+    eq('清空 find 恢复全部行', (b['logView']._html.match(/class="line"/g) || []).length, 3);
+
+    // 跟随开关: 只有 raw 模式才允许 raw 跟随; 表格跟随在 raw 模式停掉
+    eq('raw 模式: 表格跟随不允许', dbg.followAllowed(), false);
+    eq('raw 模式: raw 跟随允许', dbg.rawFollowAllowed(), true);
+
+    // 切回表格: 表格跟随恢复, raw 跟随不允许; hash 去掉 mode
+    dbg.setMode('table');
+    await flush();
+    eq('切回表格 logMode', dbg.logMode(), 'table');
+    eq('表格卡片恢复', b['tableCard'].classList.contains('hidden'), false);
+    eq('raw 卡片隐藏', b['rawCard'].classList.contains('hidden'), true);
+    eq('表格跟随恢复允许', dbg.followAllowed(), true);
+    eq('raw 跟随不允许', dbg.rawFollowAllowed(), false);
+    eq('hash 去掉 mode', page.win.location.hash.includes('mode='), false);
+  }
+
+  // ---- 模式记忆: 上次选 raw, 下次进来 (无 hash) 直接是 raw; hash 的 mode=raw 优先 ----
+  {
+    const store = { 'dae.logMode': 'raw' };
+    const page = bootPage({ rawText: RAW_TEXT, store });
+    page.fire();
+    await flush();
+    await flush();
+    eq('恢复上次的 raw 模式', page.win.__dbg.logMode(), 'raw');
+    eq('raw 卡片显示', page.byId['rawCard'].classList.contains('hidden'), false);
+    eq('raw 全文已加载', page.urls.some(u => u.includes('/api/log/raw?lines=')), true);
+    eq('切回表格后记住 table', (() => { page.win.__dbg.setMode('table'); return store['dae.logMode']; })(), 'table');
+
+    const page2 = bootPage({ rawText: RAW_TEXT, store: {} , hash: '#mode=raw' });
+    page2.fire();
+    await flush();
+    eq('hash 的 mode=raw 优先于记忆', page2.win.__dbg.logMode(), 'raw');
+  }
+
+  // ---- 整页高度: 页面不滚, 表格/raw 各自内部滚 ----
+  {
+    const fs2 = require('fs');
+    const src = fs2.readFileSync(path.join(UI, 'dae_log.html'), 'utf8');
+    eq('页面不滚 (log-page 的 shell 裁剪)', /body\.log-page \.page-shell\s*\{[^}]*overflow:\s*hidden/.test(src) &&
+       /body\.log-page #main\s*\{[^}]*display:\s*flex/.test(src), true);
+    eq('#main 撑满高度', /body\.log-page #main\s*\{[^}]*height:\s*100%/.test(src), true);
+    eq('两个视图各自 flex 撑满', /#tableCard, #rawCard\s*\{[^}]*flex:\s*1 1 auto/.test(src) &&
+       /#tableCard, #rawCard\s*\{[^}]*min-height:\s*0/.test(src), true);
+    eq('表格滚动区交给 flex', /\.table-wrap\s*\{[^}]*max-height:\s*none/.test(src), true);
+    eq('raw 滚动区交给 flex', /#logView\s*\{[^}]*max-height:\s*none/.test(src) &&
+       /#logView\s*\{[^}]*flex:\s*1 1 auto/.test(src), true);
+    eq('body 带 log-page 类', /<body class="log-page">/.test(src), true);
+    // 模式切换在工具栏第一行最左 (meta 在它右边)
+    // 窄屏 raw: 工具栏摊平, find 排到第一行靠右 (order 3, flex 1)
+    eq('窄屏 raw: 行摊平', /\.toolbar\.mode-raw \.toolbar-row\s*\{[^}]*display:\s*contents/.test(src), true);
+    eq('窄屏 raw: find 在第一行 (order 3)',
+       /\.toolbar\.mode-raw #findInput\s*\{[^}]*order:\s*3/.test(src) &&
+       /\.toolbar\.mode-raw #findInput\s*\{[^}]*flex:\s*1 1 140px/.test(src), true);
+    eq('切模式时给工具栏加 mode-raw 类',
+       /toolbarCard\.classList\.toggle\('mode-raw', isRaw\)/.test(src) &&
+       /id="logToolbar"/.test(src), true);
+    // 工具栏固定成列方向的两行; 搜索框/find 撑满各自的控件行 (不再有固定 220px / 26rem 上限)
+    eq('工具栏是列方向的行', /\.toolbar\s*\{[^}]*flex-direction:\s*column/.test(src), true);
+    eq('搜索框占满控件行', /\.toolbar #search-input\s*\{[^}]*flex:\s*1 1 240px/.test(src) &&
+       /\.toolbar #search-input\s*\{[^}]*width:\s*auto/.test(src), true);
+    eq('raw 控件行可折行, 不固定成 flex:1', /\.toolbar-row-raw\s*\{[^}]*flex-wrap:\s*wrap/.test(src) &&
+       /\.toolbar-row-raw\s*\{[^}]*flex:\s*0 0 auto/.test(src), true);
+    eq('find 框撑满控件行 (去掉 26rem 上限)', /#findInput\s*\{[^}]*flex:\s*1 1 200px/.test(src) &&
+       !/max-width:\s*26rem/.test(src), true);
+    eq('模式切换在最左',
+       /<div class="toolbar-row toolbar-row-main">\s*<span class="seg toolbar-mode" id="logMode">[\s\S]*?<\/span>\s*<div class="meta toolbar-meta" id="log-meta">/.test(src), true);
   }
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');

@@ -63,7 +63,6 @@ const cases = [
   ['/ui/',              '',          'index.html'],
   ['/ui/index.html',    '',          'index.html'],
   ['/ui/dae_conn.html', '',          'dae_conn.html'],
-  ['/ui/dae_log_raw.html', '',       'dae_log_raw.html'],
 ];
 let fail = 0;
 for (const [pathname, search, wantCurrent] of cases) {
@@ -88,7 +87,7 @@ if (!allCarry) fail++;
 // 顺序: Overview, Config, Log, Raw Log, DNS, Dialers, Traffic, Connections,
 // Redirects, Static DNS, Buffer pools
 console.log('导航顺序:', items2.children.map(a => a.getAttribute('data-nav')).join(' | '));
-const wantOrder = ['index.html', 'dae_conf.html', 'dae_log.html', 'dae_log_raw.html',
+const wantOrder = ['index.html', 'dae_conf.html', 'dae_log.html',
                    'dae_dns.html', 'dae_dialer.html', 'dae_traffic.html', 'dae_conn.html',
                    'dae_buffer.html'];
 const gotOrder = items2.children.map(a => a.getAttribute('data-nav'));

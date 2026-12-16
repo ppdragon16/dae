@@ -19,7 +19,6 @@
     { href: 'index.html',       icon: '🏠', nameKey: 'nav.overview' },
     { href: 'dae_conf.html',    icon: '⚙️', nameKey: 'tile.conf.name' },
     { href: 'dae_log.html',     icon: '📋', nameKey: 'tile.log.name' },
-    { href: 'dae_log_raw.html', icon: '📜', nameKey: 'tile.logRaw.name' },
     { href: 'dae_dns.html',     icon: '🌐', nameKey: 'tile.dns.name' },
     { href: 'dae_dialer.html',  icon: '📡', nameKey: 'tile.dialer.name' },
     { href: 'dae_traffic.html', icon: '📈', nameKey: 'tile.traffic.name' },

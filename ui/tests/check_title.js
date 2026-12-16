@@ -10,7 +10,6 @@ const PAGES = {
   'index.html': ['title.overview', 'nav.overview'],
   'dae_conf.html': ['title.conf', 'tile.conf.name'],
   'dae_log.html': ['title.log', 'tile.log.name'],
-  'dae_log_raw.html': ['title.logRaw', 'tile.logRaw.name'],
   'dae_conn.html': ['title.conn', 'tile.conn.name'],
   'dae_traffic.html': ['title.traffic', 'tile.traffic.name'],
   'dae_dns.html': ['title.dns', 'tile.dns.name'],

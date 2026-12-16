@@ -12,6 +12,7 @@
   <script src="theme.js"></script>
   <script src="i18n.js"></script>
   <script src="api.js"></script>
+  <script src="chart.js"></script>
   <script src="nav.js"></script>
   <script src="explain.js"></script>
   <style>
@@ -34,6 +35,14 @@
       --yellow: #ffcc00;
       --row-hover: #f7f8fa;
       --row-zebra: #fafafc;
+      --chart-1: #0071e3;
+      --chart-2: #30b0c7;
+      --chart-3: #5e5ce6;
+      --chart-4: #af52de;
+      --chart-5: #ff9500;
+      --chart-6: #ffcc00;
+      --chart-7: #34c759;
+      --chart-8: #8e8e93;
       --mark-bg: #ffe58f;
       --mark-current: #ff9500;
       --mark-fg: #1d1d1f;
@@ -79,6 +88,14 @@
       --yellow: #ffd60a;
       --row-hover: #3a3a3c;
       --row-zebra: #232325;
+      --chart-1: #0a84ff;
+      --chart-2: #40c8e0;
+      --chart-3: #7d7aff;
+      --chart-4: #bf5af2;
+      --chart-5: #ff9f0a;
+      --chart-6: #ffd60a;
+      --chart-7: #30d158;
+      --chart-8: #98989d;
       --mark-bg: #7a5b00;
       --mark-current: #ff9f0a;
       --mark-fg: #f2f2f7;
@@ -141,20 +158,21 @@
 
     .meta { font-size: 12px; color: var(--grey); }
 
+    /* 工具栏固定三行: 第一行模式切换 + meta, 第二行是当前模式的控件行。
+       列方向而不是 wrap: 两行不会因为宽度合适就挤到同一行, 控件行里搜索/find
+       才好在同一行内伸展。 */
     .toolbar {
       display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
     }
     .toolbar-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .toolbar-row-main { flex: 1 1 auto; }
-    .toolbar-row-actions { flex: 0 0 auto; justify-content: flex-end; }
-    /* 行数靠左, raw/follow 靠这一行的右端 (桌面端与搜索框相邻) */
+    .toolbar-row-main { flex: 0 0 auto; }
+    .toolbar-row-actions { flex: 0 0 auto; }
     .toolbar #log-meta { flex: 1 1 auto; min-width: 0; margin-right: auto; }
 
-    /* 自动跟随开关: 与 dae_log_raw 的 filter 开关同一套样式 */
+    /* 自动跟随 / filter 开关 (两个视图同一套样式) */
     .switch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
     .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
     .switch .track {
@@ -201,6 +219,9 @@
       outline: none;
     }
     input[type="search"] { width: 220px; }
+    /* 表格模式的搜索框占满控件行的剩余宽度 (提示语不再被截断) */
+    .toolbar #search-input { flex: 1 1 240px; width: auto; min-width: 0; }
+    .toolbar-perpage, .toolbar .switch { flex: 0 0 auto; }
     input[type="search"]:focus, select:focus { border-color: var(--primary-color); }
 
     /* 表格: 固定列宽 + 横向滚动, 与后几张面板的表格观感一致 */
@@ -282,6 +303,106 @@
     #error-section { color: var(--red); }
     .hidden { display: none !important; }
 
+    /* 视图切换 (表格 | raw): 同一套脉冲式小开关, 放工具栏第一行右侧 */
+    .seg.toolbar-mode {
+      display: inline-flex;
+      flex: 0 0 auto;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .toolbar-mode button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-size: 12px;
+      padding: 5px 12px;
+      cursor: pointer;
+    }
+    .toolbar-mode button.on {
+      background: var(--primary-color);
+      color: var(--card-bg);
+      font-weight: 600;
+    }
+    /* raw 模式的工具栏行 */
+    .toolbar-row-raw { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; }
+    .toolbar #findInput {
+      flex: 1 1 200px;
+      width: auto;
+      min-width: 0;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      padding: 7px 10px;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      outline: none;
+    }
+    .toolbar #findInput:focus { border-color: var(--primary-color); }
+    .toolbar #findInput.invalid { border-color: var(--red); }
+    .toolbar-info { font-size: 12px; color: var(--grey); white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .toolbar-info.error { color: var(--red); }
+    .toolbar-btn, .toolbar-reload {
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--divider-color);
+      background: var(--card-bg);
+      color: var(--text-color);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .toolbar-btn:hover, .toolbar-reload:hover { background: var(--row-hover); }
+    .toolbar-btn:disabled { opacity: .45; cursor: not-allowed; }
+    .toolbar-reload.primary { background: var(--primary-color); border-color: var(--primary-color); color: var(--card-bg); }
+    .toolbar-reload.primary:hover { opacity: .88; }
+
+    /* raw 日志正文: 每一行一个块, 内部滚动 */
+    #logView {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      overflow: auto;
+      max-height: calc(100vh - 300px);
+      border-top: 1px solid var(--divider-color);
+      padding-top: 6px;
+    }
+    .line { padding: 1px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .line:nth-child(odd) { background: var(--row-zebra); }
+    .line:nth-child(even) { background: var(--card-bg); }
+    mark { background: var(--mark-bg); color: var(--mark-fg); border-radius: 2px; padding: 0 1px; }
+    mark.current { background: var(--mark-current); color: #fff; }
+    #rawErrorSection { color: var(--red); }
+
+    /* ---- 整页高度模型: 页面本身不滚, 内容卡撑满剩余高度 ----
+       表格视图滚 .table-wrap, raw 视图滚 #logView, 分页条/工具栏固定可见 */
+    body.log-page .page-shell { overflow: hidden; }
+    body.log-page #main {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .toolbar { flex: 0 0 auto; }
+    #tableCard, #rawCard {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+    #table-section {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+    }
+    .table-wrap { flex: 1 1 auto; min-height: 0; max-height: none; }
+    #logView { flex: 1 1 auto; min-height: 0; max-height: none; }
+
     /* lookup 气泡: 独立样式, 不依赖任何外部 CSS */
 
     /* 窄屏: 工具栏右侧换行, 搜索框占满剩余宽度; 表格横向滚动 */
@@ -289,11 +410,34 @@
       body { padding: 12px; }
       .card { padding: 13px; }
       /* 两行: 第一行 meta 靠左 + raw/follow 靠右; 第二行搜索框 + 每页 */
-      .toolbar { flex-direction: column; align-items: stretch; gap: 8px 10px; }
+      .toolbar { gap: 8px; }
       .toolbar-row { width: 100%; }
-      .toolbar-row-main { flex: 0 0 auto; }
-      .toolbar #search-input { flex: 1 1 120px; width: auto; min-width: 0; }
+      .toolbar #search-input { flex: 1 1 120px; }
       .toolbar-perpage { white-space: nowrap; }
+      /* raw 模式: 窄屏也把 find 放在第一行靠右 (紧跟模式切换/meta),
+         其余控件折到下一行 —— 把两行工具栏摊平后用 order 重排 */
+      .toolbar.mode-raw {
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: flex-start;
+        gap: 6px 8px;
+      }
+      .toolbar.mode-raw .toolbar-row { display: contents; }
+      .toolbar.mode-raw #logMode { order: 1; }
+      .toolbar.mode-raw #log-meta, .toolbar.mode-raw #raw-meta { order: 2; }
+      .toolbar.mode-raw #findInput {
+        order: 3;
+        flex: 1 1 140px;
+        width: auto;
+        max-width: none;
+        min-width: 0;
+        margin-left: auto;
+      }
+      .toolbar.mode-raw #findInfo { order: 4; flex: 1 1 100%; text-align: left; }
+      .toolbar.mode-raw .toolbar-btn, .toolbar.mode-raw .switch,
+      .toolbar.mode-raw .toolbar-reload { order: 5; }
+      .toolbar.mode-raw .toolbar-btn, .toolbar.mode-raw .toolbar-reload { padding: 5px 8px; font-size: 11.5px; }
       /* 列宽交给内容自适应 (width:100% + auto layout): 内容窄就铺满, 内容宽就
          横向滚动。不再强制 720px —— 那会让 time/src 之后永远在屏幕外。 */
       .table-wrap table { min-width: 0; }
@@ -301,20 +445,20 @@
     }
   </style>
 </head>
-<body>
+<body class="log-page">
   <div id="main">
-    <!-- 工具栏: 标题 + 匹配数 + 搜索 + 每页条数 -->
-    <div class="card toolbar">
+    <!-- 工具栏: 模式切换 (最左) + 匹配数/行数 + 当前模式自己的控件 -->
+    <div class="card toolbar" id="logToolbar">
       <div class="toolbar-row toolbar-row-main">
+        <span class="seg toolbar-mode" id="logMode">
+          <button type="button" data-mode="table" class="on" data-i18n="log.modeTable">表格</button>
+          <button type="button" data-mode="raw" data-i18n="log.modeRaw">raw</button>
+        </span>
         <div class="meta toolbar-meta" id="log-meta"></div>
-        <a href="dae_log_raw.html" class="btn-link toolbar-raw" title="全量 raw log（支持正则 find）" data-i18n="log.rawLink" data-i18n-title="log.rawLinkTitle">raw 全量</a>
-        <label class="switch toolbar-follow" title="开：每 5 秒取一次新日志，停在最新一页" data-i18n-title="log.followTitle">
-          <input type="checkbox" id="followToggle" checked>
-          <span class="track"></span>
-          <span data-i18n="common.follow">跟随</span>
-        </label>
+        <div class="meta toolbar-meta hidden" id="raw-meta"></div>
       </div>
-      <div class="toolbar-row toolbar-row-actions">
+      <!-- 表格模式: 搜索 + 每页 + 跟随 (每 5 秒取一次新日志, 停在最新一页) -->
+      <div class="toolbar-row toolbar-row-actions" id="tableControls">
         <input type="search" id="search-input" class="toolbar-search" placeholder="搜索 time / src / dst / dialer…" data-i18n-placeholder="log.searchPlaceholder">
         <label class="meta toolbar-perpage"><span data-i18n="log.perPage">每页</span>
           <select id="page-size">
@@ -323,11 +467,34 @@
             <option value="1000">1000</option>
           </select>
         </label>
+        <label class="switch toolbar-follow" title="开：每 5 秒取一次新日志，停在最新一页" data-i18n-title="log.followTitle">
+          <input type="checkbox" id="followToggle" checked>
+          <span class="track"></span>
+          <span data-i18n="common.follow">跟随</span>
+        </label>
+      </div>
+      <!-- raw 模式: find(正则) + 上/下一个 + filter + 跟随(追加) + 重新加载 -->
+      <div class="toolbar-row toolbar-row-raw hidden" id="rawControls">
+        <input type="text" id="findInput" class="toolbar-find" placeholder="find（支持正则）…" spellcheck="false" data-i18n-placeholder="raw.findPlaceholder">
+        <span id="findInfo" class="toolbar-info"></span>
+        <button id="prevBtn" class="toolbar-btn" title="上一个 (Shift+Enter)" data-i18n="raw.prev" data-i18n-title="raw.prevTitle">上一个</button>
+        <button id="nextBtn" class="toolbar-btn" title="下一个 (Enter)" data-i18n="raw.next" data-i18n-title="raw.nextTitle">下一个</button>
+        <label class="switch toolbar-filter" title="开：只显示匹配行；关：高亮匹配文字" data-i18n-title="raw.filterTitle">
+          <input type="checkbox" id="filterToggle">
+          <span class="track"></span>
+          <span data-i18n="raw.filter">filter</span>
+        </label>
+        <label class="switch toolbar-follow" title="开：每 2 秒追加新行并滚到底部" data-i18n-title="raw.followTitle">
+          <input type="checkbox" id="rawFollowToggle" checked>
+          <span class="track"></span>
+          <span data-i18n="common.follow">跟随</span>
+        </label>
+        <button id="reloadBtn" class="primary toolbar-reload" data-i18n="raw.reload">重新加载</button>
       </div>
     </div>
 
-    <!-- 数据区 -->
-    <div class="card">
+    <!-- 表格视图 -->
+    <div class="card" id="tableCard">
       <div id="loading-section" class="state"><span class="spinner"></span><span data-i18n="log.loading">正在加载数据…</span></div>
       <div id="error-section" class="state hidden"></div>
       <div id="table-section" class="hidden">
@@ -346,6 +513,13 @@
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- raw 视图 (第一次切过来才加载) -->
+    <div class="card hidden" id="rawCard">
+      <div id="rawLoadingSection" class="state"><span class="spinner"></span><span id="rawLoadingText" data-i18n="raw.loading">正在加载日志…</span></div>
+      <div id="rawErrorSection" class="state error hidden"></div>
+      <div id="logView" class="hidden"></div>
     </div>
   </div>
 
@@ -389,6 +563,30 @@
       const nextPageButton = document.getElementById('next-page');
       const pageNumbers = document.getElementById('page-numbers');
       const pageSummary = document.getElementById('page-summary');
+
+      // ---- 视图切换: 表格 | raw (原 Raw log 面板并入) ----
+      // raw 视图第一次切过去才加载 (大日志先确认); 两个视图各自的状态留在页面
+      // 内存里, 切回来原样恢复。
+      const rawMeta = document.getElementById('raw-meta');
+      const modeSwitch = document.getElementById('logMode');
+      const tableControls = document.getElementById('tableControls');
+      const rawControls = document.getElementById('rawControls');
+      const tableCard = document.getElementById('tableCard');
+      const rawCard = document.getElementById('rawCard');
+      const rawLoadingSection = document.getElementById('rawLoadingSection');
+      const rawLoadingText = document.getElementById('rawLoadingText');
+      const rawErrorSection = document.getElementById('rawErrorSection');
+      const findInput = document.getElementById('findInput');
+      const findInfo = document.getElementById('findInfo');
+      const prevBtn = document.getElementById('prevBtn');
+      const nextBtn = document.getElementById('nextBtn');
+      const filterToggle = document.getElementById('filterToggle');
+      const rawFollowToggle = document.getElementById('rawFollowToggle');
+      const reloadBtn = document.getElementById('reloadBtn');
+      const logView = document.getElementById('logView');
+      let logMode = 'table';
+      let rawLoaded = false;
+      let rawLoadingNow = false;
 
       // 数据和分页状态
       let allData = [];
@@ -459,7 +657,8 @@
       function followAllowed() {
         // 搜索词只影响"追加的行要不要显示", 不影响要不要跟随 —— 新行进来后按
         // 同一个谓词重新过滤即可 (以前这里要求搜索框为空, 打字跟随就静默停了)。
-        return followToggle.checked &&
+        return logMode === 'table' &&
+          followToggle.checked &&
           currentPage === 1 &&
           !document.hidden &&
           allData.length > 0;
@@ -965,26 +1164,432 @@
       function showTable() { tableSection.classList.remove('hidden'); }
       function hideTable() { tableSection.classList.add('hidden'); }
 
-      followToggle.addEventListener('change', () => {
-        localStorage.setItem('dae.follow', followToggle.checked ? '1' : '0');
+      // ---- raw 视图 (原独立的 Raw log 面板, 现在和表格同页) ----
+      // 全量加载纯文本, 之后跟随用 NDJSON 流追加; find 支持正则, 匹配高亮并可
+      // 用 filter 只看匹配行。和表格模式共用同一份日志文件, 只是看法不同。
+      const MAX_LINES = 200000;
+      // 下载前先问一句的门槛: 手机可能走流量, 大日志不该悄悄拉下来。
+      // 只 stat 大小 (?stat=1), 不读内容, 微秒级。
+      const RAW_LARGE_BYTES = 1 << 20;
+      let confirmedBytes = 0;
+      let rawLines = [];
+      let viewLines = [];
+      let currentMatch = -1;
+      let matchEls = [];
+      let lastMatchedLines = 0;
+
+      const escapeHtml = (s) => s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+      // 把用户输入编译成全局正则; 非法正则返回 null (输入框标红)
+      function compileFind(text) {
+        if (!text) return null;
+        try {
+          return new RegExp(text, 'g');
+        } catch (_) {
+          try {
+            return new RegExp(text, 'gi');
+          } catch (__) {
+            return null;
+          }
+        }
+      }
+
+      // 单行高亮: 直接在原文上切分, 每段单独转义, 避免转义后再匹配导致错位
+      function highlightLine(line, re) {
+        if (!re) return { html: escapeHtml(line), matched: false };
+        re.lastIndex = 0;
+        let out = '';
+        let last = 0;
+        let m;
+        let matched = false;
+        while ((m = re.exec(line)) !== null) {
+          if (m[0] === '') { re.lastIndex++; continue; }   // 零宽匹配防死循环
+          matched = true;
+          out += escapeHtml(line.slice(last, m.index));
+          out += '<mark>' + escapeHtml(m[0]) + '</mark>';
+          last = m.index + m[0].length;
+        }
+        if (!matched) return { html: escapeHtml(line), matched: false };
+        out += escapeHtml(line.slice(last));
+        return { html: out, matched: true };
+      }
+
+      // 分块渲染: 20 万行一次性拼出来约 40 MB, 按 CHUNK 行分批插入, 峰值降到 1 MB
+      const RENDER_CHUNK = 4000;
+      let renderGen = 0;
+      let scrollAfterRender = false;
+      const nextFrame = window.requestAnimationFrame
+        ? (fn) => window.requestAnimationFrame(fn)
+        : (fn) => setTimeout(fn, 0);
+
+      function render(onDone) {
+        const text = findInput.value;
+        const re = compileFind(text);
+        const filterOn = filterToggle.checked;
+
+        findInput.classList.toggle('invalid', text !== '' && re === null);
+
+        const rows = [];
+        let matchedLines = 0;
+        for (let i = 0; i < rawLines.length; i++) {
+          const { html, matched } = highlightLine(rawLines[i], re);
+          if (matched) matchedLines++;
+          if (filterOn && re && !matched) continue;   // filter 开: 只留有匹配的行
+          rows.push({ i, html });
+        }
+
+        viewLines = rows.map(r => r.i);
+        lastMatchedLines = matchedLines;
+
+        const gen = ++renderGen;
+        logView.innerHTML = '';
+
+        const slow = rows.length > RENDER_CHUNK;
+        const showSpinner = !!onDone && slow;
+        const showInFind = !onDone && slow;
+        const setProgress = (n) => {
+          const msg = t('raw.rendering', {done: n, total: rows.length});
+          if (showSpinner) rawLoadingText.textContent = msg;
+          else if (showInFind) findInfo.textContent = msg;
+        };
+        if (showSpinner) setProgress(0);
+
+        const finish = () => {
+          matchEls = Array.from(logView.querySelectorAll('mark'));
+          currentMatch = matchEls.length ? 0 : -1;
+          applyCurrent();
+          updateFindInfo(re);
+          prevBtn.disabled = nextBtn.disabled = matchEls.length === 0;
+          logView.classList.remove('hidden');
+          if (scrollAfterRender) {
+            scrollAfterRender = false;
+            scrollToBottom();
+          }
+          if (onDone) onDone();
+        };
+
+        let at = 0;
+        const paintChunk = () => {
+          if (gen !== renderGen) return;   // 被新一轮渲染取代
+          const end = Math.min(at + RENDER_CHUNK, rows.length);
+          let buf = '';
+          for (; at < end; at++) buf += '<div class="line">' + (rows[at].html || '&nbsp;') + '</div>';
+          logView.insertAdjacentHTML('beforeend', buf);
+          if (at < rows.length) {
+            if (slow) setProgress(at);
+            nextFrame(paintChunk);
+            return;
+          }
+          finish();
+        };
+        paintChunk();
+      }
+
+      // find 状态行: n/total 处 · m 行(命中行数, 过滤时等于可见行数)
+      function updateFindInfo(re) {
+        if (!findInput.value) {
+          findInfo.className = 'toolbar-info';
+          findInfo.textContent = '';
+          return;
+        }
+        if (re === null) {
+          findInfo.className = 'toolbar-info error';
+          findInfo.textContent = t('raw.invalidRegex');
+          return;
+        }
+        findInfo.className = 'toolbar-info';
+        const pos = matchEls.length ? (currentMatch + 1) : 0;
+        findInfo.textContent = t('raw.matches', {pos: pos, total: matchEls.length, lines: lastMatchedLines});
+      }
+
+      function applyCurrent() {
+        if (!matchEls.length) return;
+        if (currentMatch >= matchEls.length) currentMatch = 0;
+        if (currentMatch < 0) currentMatch = matchEls.length - 1;
+        matchEls.forEach((el, idx) => el.classList.toggle('current', idx === currentMatch));
+        const el = matchEls[currentMatch];
+        if (el) el.scrollIntoView({ block: 'center', behavior: 'auto' });
+      }
+
+      function stepMatch(delta) {
+        if (!matchEls.length) return;
+        currentMatch = (currentMatch + delta + matchEls.length) % matchEls.length;
+        applyCurrent();
+        updateFindInfo(compileFind(findInput.value));
+      }
+
+      // 大日志先问: 返回 true 表示继续加载
+      async function confirmLarge() {
+        let bytes = 0;
+        try {
+          const info = await apiJSON('/api/log/raw?stat=1');
+          bytes = info && info.bytes ? info.bytes : 0;
+        } catch (_) {
+          return true;   // 拿不到大小就按原样加载, 别因为探测失败卡住
+        }
+        if (bytes <= RAW_LARGE_BYTES || bytes <= confirmedBytes) return true;
+        const ok = confirm(t('raw.largeConfirm', {size: CHART.fmtBytes(bytes)}));
+        if (ok) confirmedBytes = bytes;
+        else showLargeSkipped(bytes);
+        return ok;
+      }
+
+      function showLargeSkipped(bytes) {
+        rawErrorSection.textContent = t('raw.largeSkipped', {size: CHART.fmtBytes(bytes)});
+        rawErrorSection.className = 'state';
+        rawErrorSection.classList.remove('hidden');
+        rawLoadingSection.classList.add('hidden');
+        logView.classList.add('hidden');
+      }
+
+      async function loadRaw() {
+        rawErrorSection.classList.add('hidden');
+        if (!(await confirmLarge())) return false;
+
+        if (rawLoadingNow) return false;
+        rawLoadingNow = true;
+        rawLoadingSection.classList.remove('hidden');
+        rawLoadingText.textContent = t('raw.loading');
+        logView.classList.add('hidden');
+        let rendering = false;
+
+        try {
+          const resp = await api(`/api/log/raw?lines=${MAX_LINES}`);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const text = await resp.text();
+
+          rawLines = text.split('\n');
+          if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop();
+
+          rawMeta.textContent = t('raw.metaCount', {n: rawLines.length});
+          rawLoaded = true;
+
+          scrollAfterRender = rawFollowToggle.checked;
+          rendering = true;
+          render(() => {
+            rendering = false;
+            rawLoadingSection.classList.add('hidden');
+          });
+          return true;
+        } catch (err) {
+          rawErrorSection.textContent = t('raw.loadFailed', {msg: err.message});
+          rawErrorSection.classList.remove('hidden');
+          return false;
+        } finally {
+          rawLoadingNow = false;
+          if (!rendering) rawLoadingSection.classList.add('hidden');
+        }
+      }
+
+      // ---- raw 跟随 (服务端长连接, 每秒推送新增行) ----
+      const RESYNC_WINDOW = 200;
+      let rawFollowStream = null;
+
+      function rawFollowAllowed() {
+        return logMode === 'raw' && rawFollowToggle.checked && !document.hidden;
+      }
+
+      // 返回合并后的数组; 没有任何重叠说明文件被轮转/截断, 返回 null
+      function mergeTail(existing, incoming) {
+        const max = Math.min(existing.length, incoming.length);
+        for (let k = max; k > 0; k--) {
+          let ok = true;
+          for (let i = 0; i < k; i++) {
+            if (existing[existing.length - k + i] !== incoming[i]) { ok = false; break; }
+          }
+          if (ok) return existing.concat(incoming.slice(k));
+        }
+        return null;
+      }
+
+      // #logView 自己是滚动容器 (overflow:auto + max-height), 不是 window
+      function atBottom() {
+        return logView.scrollTop + logView.clientHeight >= logView.scrollHeight - 40;
+      }
+
+      function scrollToBottom() {
+        logView.scrollTop = logView.scrollHeight;
+      }
+
+      function appendLines(fresh) {
+        if (!fresh || !fresh.length) return;
+        if (rawLines.length + fresh.length > MAX_LINES) { loadRaw().then(syncFollowRaw); return; }
+        // 只有原本就贴在底部时才自动跟随滚动; 用户往上翻看历史时不要抢滚动条
+        const stick = atBottom();
+        rawLines = rawLines.concat(fresh);
+
+        const text = findInput.value;
+        const re = compileFind(text);
+        const filterOn = filterToggle.checked;
+        let buf = '';
+        let matched = 0;
+        for (const line of fresh) {
+          const { html, matched: hit } = highlightLine(line, re);
+          if (hit) matched++;
+          if (filterOn && re && !hit) continue;
+          buf += '<div class="line">' + (html || '&nbsp;') + '</div>';
+        }
+        if (buf) logView.insertAdjacentHTML('beforeend', buf);
+        if (matched) {
+          lastMatchedLines += matched;
+          matchEls = Array.from(logView.querySelectorAll('mark'));
+          updateFindInfo(re);
+          prevBtn.disabled = nextBtn.disabled = matchEls.length === 0;
+        }
+        rawMeta.textContent = t('raw.metaCount', {n: rawLines.length});
+        if (stick) scrollToBottom();
+      }
+
+      async function resyncTail() {
+        const resp = await api(`/api/log/raw?lines=${RESYNC_WINDOW}`);
+        if (!resp.ok) return;
+        const text = await resp.text();
+        const tail = text.split('\n');
+        if (tail.length && tail[tail.length - 1] === '') tail.pop();
+        const merged = mergeTail(rawLines, tail);
+        if (merged === null) { await loadRaw(); return; }
+        appendLines(merged.slice(rawLines.length));
+      }
+
+      function rawStartFollow() {
+        if (rawFollowStream || !rawFollowAllowed()) return;
+        rawFollowStream = apiStream('/api/log/raw?stream=1', {
+          onMessage: (msg) => {
+            if (msg.type === 'append') { appendLines(msg.lines); return; }
+            if (msg.type === 'reset') {
+              rawStopFollow();
+              loadRaw().then(syncFollowRaw);
+            }
+          },
+          onError: () => {
+            rawStopFollow();
+            setTimeout(() => {
+              if (!rawFollowAllowed()) return;
+              resyncTail().catch(() => {}).then(syncFollowRaw);
+            }, 3000);
+          },
+        });
+      }
+
+      function rawStopFollow() {
+        if (rawFollowStream) { rawFollowStream.close(); rawFollowStream = null; }
+      }
+
+      function syncFollowRaw() {
+        if (rawFollowAllowed()) rawStartFollow(); else rawStopFollow();
+      }
+
+      // 跟随偏好两个视图共用一个 key: 改一个就把另一个的勾选也同步过去
+      function setFollowPref(on) {
+        try { localStorage.setItem('dae.follow', on ? '1' : '0'); } catch (_) {}
+        followToggle.checked = on;
+        rawFollowToggle.checked = on;
         syncFollow();
+        syncFollowRaw();
+      }
+
+      // ---- 模式切换 ----
+      function ensureRawLoaded() {
+        if (rawLoaded || rawLoadingNow) return Promise.resolve();
+        return loadRaw().then(() => {});
+      }
+
+      function setMode(mode) {
+        const isRaw = mode === 'raw';
+        logMode = isRaw ? 'raw' : 'table';
+        tableControls.classList.toggle('hidden', isRaw);
+        rawControls.classList.toggle('hidden', !isRaw);
+        tableCard.classList.toggle('hidden', isRaw);
+        rawCard.classList.toggle('hidden', !isRaw);
+        logMetaSpan.classList.toggle('hidden', isRaw);
+        rawMeta.classList.toggle('hidden', !isRaw);
+        const toolbarCard = document.getElementById('logToolbar');
+        if (toolbarCard && toolbarCard.classList) toolbarCard.classList.toggle('mode-raw', isRaw);
+        const btns = modeSwitch.querySelectorAll('button[data-mode]');
+        for (const b of btns || []) {
+          b.classList.toggle('on', b.getAttribute('data-mode') === logMode);
+        }
+        setHashParam('mode', isRaw ? 'raw' : '');
+        // 记住模式: 下次从导航点进来 (没有 hash) 还是这个视图
+        try { localStorage.setItem('dae.logMode', logMode); } catch (_) {}
+        if (isRaw) {
+          syncFollow();                              // 表格跟随停掉
+          ensureRawLoaded().then(syncFollowRaw);
+        } else {
+          syncFollowRaw();                           // raw 跟随停掉
+          syncFollow();
+        }
+      }
+
+      if (modeSwitch) {
+        modeSwitch.addEventListener('click', (e) => {
+          const b = e.target && e.target.closest ? e.target.closest('button[data-mode]') : null;
+          if (!b) return;
+          const m = b.getAttribute('data-mode');
+          if (m !== logMode) setMode(m);
+        });
+      }
+
+      // raw 输入/控件
+      let findTimer = null;
+      findInput.addEventListener('input', () => {
+        if (findTimer) clearTimeout(findTimer);
+        findTimer = setTimeout(render, 180);
+        syncFollowRaw();
+      });
+      findInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          stepMatch(e.shiftKey ? -1 : 1);
+        }
+      });
+      prevBtn.addEventListener('click', () => stepMatch(-1));
+      nextBtn.addEventListener('click', () => stepMatch(1));
+      filterToggle.addEventListener('change', () => { render(); syncFollowRaw(); });
+      reloadBtn.addEventListener('click', () => { loadRaw().then(syncFollowRaw); });
+
+      followToggle.addEventListener('change', () => setFollowPref(followToggle.checked));
+      rawFollowToggle.addEventListener('change', () => {
+        if (rawFollowToggle.checked) scrollToBottom();
+        setFollowPref(rawFollowToggle.checked);
       });
       // 隐藏期间跟随是停的 (followAllowed 要求 !document.hidden): 回来不能只重连
-      // 流 —— 服务端从文件当前末尾开始推, 隐藏期间的匹配行会丢, 所以先整份重读。
+      // 流 —— 服务端从文件当前末尾开始推, 隐藏期间的匹配行会丢, 所以先整份重读
+      // (raw 视图补尾部窗口)。
       document.addEventListener('visibilitychange', () => {
+        if (logMode === 'raw') {
+          if (!rawFollowAllowed()) { syncFollowRaw(); return; }
+          resyncTail().then(syncFollowRaw).catch(() => syncFollowRaw());
+          return;
+        }
         if (!followAllowed()) { syncFollow(); return; }
         fetchData().then(syncFollow);
       });
 
+      // 首屏模式: hash 里 mode=raw 优先 (刷新/分享); 否则用上次选的那个 (记住)
+      let savedMode = 'table';
+      try {
+        if (localStorage.getItem('dae.logMode') === 'raw') savedMode = 'raw';
+      } catch (_) {}
+      setMode(initialParams.mode === 'raw' ? 'raw' : savedMode);
       fetchData().then(syncFollow);
     });
 
     // 切语言会整页重载; 开关状态存在 localStorage, 脚本执行时立即恢复,
     // 否则 markup 上的 checked 会把用户关掉的"跟随"又打开
     (function restoreFollowToggle() {
-      const cb = document.getElementById('followToggle');
-      if (cb && localStorage.getItem('dae.follow') === '0') cb.checked = false;
+      if (localStorage.getItem('dae.follow') !== '0') return;
+      for (const id of ['followToggle', 'rawFollowToggle']) {
+        const cb = document.getElementById(id);
+        if (cb) cb.checked = false;
+      }
     })();
+
+    // 切语言会整页重载; 开关状态存在 localStorage, 脚本执行时立即恢复,
   </script>
 </body>
 </html>

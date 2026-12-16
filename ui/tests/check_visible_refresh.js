@@ -15,7 +15,6 @@ const PAGES = [
   'dae_dialer.html',   // 5s 列表 + 60s 时延趋势
   'dae_dns.html',      // 轮询 + 历史 + top
   'dae_log.html',      // 跟随流 (隐藏时停, 回来重连)
-  'dae_log_raw.html',  // 同上
 ];
 
 // 真正的取数动作 (syncFollow 只是开关流, 不算)
@@ -40,11 +39,12 @@ for (const page of PAGES) {
   }
 }
 
-// 窄屏工具栏行数: log / raw log 都压到两行 (meta 与 find 一行, 控件一行)
-for (const page of ['dae_log.html', 'dae_log_raw.html']) {
+// 窄屏工具栏: 行满宽堆叠 (工具栏已是列方向的固定行, 窄屏只是让每行占满并允许折行)
+for (const page of ['dae_log.html']) {
   const src = fs.readFileSync(path.join(UI, page), 'utf8');
-  const narrow = /media \(max-width: 620px\)[\s\S]*?\.toolbar-row-actions\s*\{[^}]*grid-column:\s*1 \/ -1|media \(max-width: 620px\)[\s\S]*?\.toolbar\s*\{[^}]*flex-direction:\s*column/.test(src);
-  if (!narrow) bad(`${page}: 窄屏工具栏不是 grid 两行`);
+  const stacked = /\.toolbar\s*\{[^}]*flex-direction:\s*column/.test(src) &&
+    /media \(max-width: 620px\)[\s\S]*?\.toolbar-row\s*\{[^}]*width:\s*100%/.test(src);
+  if (!stacked) bad(`${page}: 窄屏工具栏没有堆叠成满宽的行`);
 }
 
 // 连接列表: 长列表自己滚, 高度按视口算 (与日志面板同款), 否则页面会多一条滚动条

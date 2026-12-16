@@ -12,8 +12,8 @@ const bad = (msg) => { fail++; console.log('  FAIL ' + msg); };
 const required = {
   'index.html':        [/\.pie-body svg/],
   'dae_conn.html':     [/\.scroll table\s*\{[^}]*min-width/, /\.toolbar\s*\{[^}]*flex-wrap/],
-  'dae_log.html':      [/\.table-wrap table\s*\{[^}]*min-width/, /\.toolbar-row-main/, /\.toolbar\s*\{[^}]*flex-direction:\s*column/],
-  'dae_log_raw.html':  [/\.toolbar\s*\{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\)/, /\.toolbar-row-actions\s*\{[^}]*grid-column:\s*1 \/ -1/, /\.toolbar-row-actions\s*\{[^}]*flex-wrap:\s*wrap/],
+  // 表格/工具栏: 表格列宽自适应, 工具栏行满宽; raw 模式把两行摊平重排 (find 仍在第一行)
+  'dae_log.html':      [/\.table-wrap table\s*\{[^}]*min-width/, /\.toolbar-row\s*\{[^}]*width:\s*100%/, /\.toolbar\.mode-raw/],
   'dae_dialer.html':   [/\.scroll table\s*\{[^}]*min-width/, /\.group-head\s*\{[^}]*flex-wrap/],
   // 缓冲池表的列宽按内容自适应: 窄屏不再给 table 设 min-width (否则缩到阈值时列会
   // 突然被拉宽), 横向滚动交给 .table-wrap

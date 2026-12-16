@@ -54,7 +54,6 @@ let fail = 0;
 const cases = [
   ['/ui/', 'zh-CN', '总览 · dae'],
   ['/ui/dae_conn.html', 'zh-CN', '连接 · dae'],
-  ['/ui/dae_log_raw.html', 'zh-CN', '原始日志 · dae'],
   ['/ui/dae_conn.html', 'en-US', 'Connections · dae'],
   ['/ui/dae_log.html', 'en-US', 'Log · dae'],
   ['/ui/', 'en-US', 'Overview · dae'],
@@ -66,7 +65,7 @@ for (const [path, lang, want] of cases) {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${path} [${lang}]: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
 }
 // 静态 <title> 的形态: 兜底 "dae" + data-i18n 的 key (文案与导航标签同源)
-const pages = ['index.html','dae_conf.html','dae_log.html','dae_log_raw.html','dae_conn.html',
+const pages = ['index.html','dae_conf.html','dae_log.html','dae_conn.html',
                'dae_traffic.html','dae_dns.html','dae_dialer.html','dae_buffer.html'];
 for (const f of pages) {
   const m = fs.readFileSync(UI + '/' + f, 'utf8').match(/<title([^>]*)>([^<]*)<\/title>/);
