@@ -209,6 +209,8 @@ const eq = (label, got, want) => {
   eq('桌面两行入口行居中', /\.topnav\.nav-collide \.nav-items\s*\{[^}]*justify-content:\s*safe center/.test(css), true);
   eq('窄屏入口行居中', /\.topnav\.nav-narrow \.nav-items\s*\{[^}]*justify-content:\s*safe center/.test(css), true);
   eq('不再有居左让位这一档', /\.nav-tight/.test(css), false);
+  // 量导航自然宽度时要临时取消 flex 伸缩 (否则 flex:1 撑满会被当成"放不下")
+  eq('量宽时临时不伸缩', /items\.style\.flex = '0 0 auto'/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'nav.js'), 'utf8')), true);
   eq('桌面两行也有控件置顶', /\.topnav\.nav-collide \.nav-controls\s*\{[^}]*order:\s*-1/.test(css), true);
   eq('桌面两行保持图标内联', /\.topnav\.nav-collide \.nav-items a\s*\{[^}]*flex-direction:\s*column/.test(css), false);
 }

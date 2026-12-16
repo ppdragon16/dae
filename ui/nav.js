@@ -73,8 +73,14 @@
       if (c.className === 'nav-items') items = c;
       else if (c.className === 'nav-controls') controls = c;
     }
+    // 量导航内容的自然宽度: 单行布局里 .nav-items 是 flex:1 1 auto (会撑满),
+    // 直接读 scrollWidth 拿到的是撑满后的宽度 -> 永远"放不下" -> 永远两行.
+    // 量的时候临时让它不伸缩, 量完恢复.
+    var prevFlex = items && items.style ? items.style.flex : '';
+    if (items && items.style) items.style.flex = '0 0 auto';
     var itemsW = (items && items.scrollWidth) || 0;
     var controlsW = (controls && controls.offsetWidth) || 0;
+    if (items && items.style) items.style.flex = prevFlex || '';
     var avail = (navEl.clientWidth || 0) - 20 /* 左右 padding */ - 12 /* 两个 6px gap */;
     return {
       avail: avail,
