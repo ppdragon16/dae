@@ -42,7 +42,6 @@
     'title.dialer': '拨号器 · dae',
     'title.traffic': '流量 · dae',
     'title.conn': '连接 · dae',
-    'title.static': '静态 DNS · dae',
     'title.buffer': '缓冲池 · dae',
     'nav.logBlocked': '日志解析页没有内容: 需要 global.log_level 为 info（或更详细）',
     'nav.label': '面板导航',
@@ -389,6 +388,7 @@
     'static.empty': '还没有静态 DNS 条目',
     'static.loadFailed': '无法加载静态条目: {msg}',
     'static.hint': '这里只能修改配置 dns.static 中已声明的条目；新增条目请编辑配置后执行 dae update dns。多个值用逗号或空格分隔，TTL 为 0 表示沿用原值。',
+    'static.entries': '{n} 条',
     'redir.groups': '{n} 组'
   };
 
@@ -415,7 +415,6 @@
     'title.dialer': 'Dialers · dae',
     'title.traffic': 'Traffic · dae',
     'title.conn': 'Connections · dae',
-    'title.static': 'Static DNS · dae',
     'title.buffer': 'Buffer pools · dae',
     'nav.logBlocked': 'Nothing to show: the parsed log needs global.log_level info (or more verbose)',
     'nav.label': 'Dashboard sections',
@@ -479,6 +478,7 @@
     'tile.conf.name': 'Config',
     'tile.redir.name': 'Redirects',
     'tile.static.name': 'Static DNS',
+    'static.entries': '{n} entries',
 
     'conf.files': 'Config files',
     'conf.filesSummary': '{files} files · {included} merged',

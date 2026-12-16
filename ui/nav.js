@@ -24,7 +24,6 @@
     { href: 'dae_dialer.html',  icon: '📡', nameKey: 'tile.dialer.name' },
     { href: 'dae_traffic.html', icon: '📈', nameKey: 'tile.traffic.name' },
     { href: 'dae_conn.html',    icon: '🔗', nameKey: 'tile.conn.name' },
-    { href: 'dae_static.html',  icon: '🗂️', nameKey: 'tile.static.name' },
     { href: 'dae_buffer.html',  icon: '🧺', nameKey: 'tile.buffer.name' }
   ];
 

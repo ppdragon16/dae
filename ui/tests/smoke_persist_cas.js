@@ -46,7 +46,7 @@ function loadPanel(file, opts) {
     document, localStorage,
     location: { pathname: '/' + file, search: '', href: '' },
     navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
-    history: { replaceState() {} }, URLSearchParams, URL,
+    history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
   };
   win.window = win;
   for (const f of ['theme.js', 'i18n.js']) {
@@ -54,11 +54,12 @@ function loadPanel(file, opts) {
       fs.readFileSync(UI + '/' + f, 'utf8'))(
       win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
   }
-  const fn = new Function('window','document','t','I18N','apiJSON','apiText','alert','setInterval','console',
+  const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','PROM','api','apiJSON','apiText','alert','setInterval','console',
     inline + '\nreturn { savePriority: typeof savePriority !== "undefined" ? savePriority : null,' +
     ' putEntry: typeof putEntry !== "undefined" ? putEntry : null };');
-  const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, apiJSON, apiText,
-    m => alerts.push(m), () => 0, console);
+  const stubApi = async () => ({ ok: false, status: 500, json: async () => ({}) });
+  const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
+    stubApi, apiJSON, apiText, m => alerts.push(m), () => 0, console);
   return { mod, calls, alerts };
 }
 
@@ -84,8 +85,8 @@ function loadPanel(file, opts) {
   await p.mod.savePriority('mix', unitUnset, { value: '5' }, { checked: true }, { textContent: '', disabled: false });
   eq('未设置时 from=""', p.calls[0].body.from, '');
 
-  // ---- dae_static: 冲突时输入框退回记录 ----
-  const st = loadPanel('dae_static.html', { conflictStatic: true });
+  // ---- 静态 DNS (已并入 dae_dns): 冲突时输入框退回记录 ----
+  const st = loadPanel('dae_dns.html', { conflictStatic: true });
   const fields = { a: { value: '7.7.7.7' }, aaaa: { value: '' }, txt: { value: '' }, ttl: { value: '30' } };
   const loaded = { a: ['1.1.1.1'], aaaa: ['::1'], txt: ['hello'], ttl: 600 };
   await st.mod.putEntry('op', loaded, loaded, fields, true, { textContent: '', disabled: false });

@@ -15,7 +15,7 @@ const NOTE_CODES = (() => {
   return m ? [...m[1].matchAll(/'([^']+)'/g)].map(x => x[1]) : [];
 })();
 const pages = ['index.html','dae_conf.html','dae_log.html','dae_log_raw.html','dae_conn.html',
-               'dae_traffic.html','dae_dns.html','dae_dialer.html','dae_buffer.html','dae_static.html',
+               'dae_traffic.html','dae_dns.html','dae_dialer.html','dae_buffer.html',
                'theme.js', 'nav.js', 'chart.js', 'api.js', 'explain.js'];
 let problems = 0;
 const used = new Set();

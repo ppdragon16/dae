@@ -90,7 +90,7 @@ if (!allCarry) fail++;
 console.log('导航顺序:', items2.children.map(a => a.getAttribute('data-nav')).join(' | '));
 const wantOrder = ['index.html', 'dae_conf.html', 'dae_log.html', 'dae_log_raw.html',
                    'dae_dns.html', 'dae_dialer.html', 'dae_traffic.html', 'dae_conn.html',
-                   'dae_static.html', 'dae_buffer.html'];
+                   'dae_buffer.html'];
 const gotOrder = items2.children.map(a => a.getAttribute('data-nav'));
 console.log(`${JSON.stringify(gotOrder) === JSON.stringify(wantOrder) ? 'ok  ' : 'FAIL'} 导航顺序固定`);
 if (JSON.stringify(gotOrder) !== JSON.stringify(wantOrder)) fail++;

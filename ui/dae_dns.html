@@ -234,7 +234,103 @@
       .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
       .pie-body svg { width: 120px; height: 120px; }
       .pie-legend { flex: 1 1 100%; width: 100%; }
+      /* 静态 DNS 摘要: 名称一行, 字段换到下一行 */
+      .entry-summary { flex-wrap: wrap; }
+      .entry-name { max-width: 100%; }
+      .entry-fields { flex-basis: 100%; order: 3; }
+      .entry-row .chev { margin-left: auto; }
+      .entry-grid input.ttl { width: 100%; }
     }
+
+    /* ---- 静态 DNS: 行 + 按需展开 (原 Static DNS 面板并入) ---- */
+    .static-head { cursor: pointer; user-select: none; align-items: center; }
+    .static-count { font-size: 12px; color: var(--grey); }
+    .chev { display: inline-block; color: var(--grey); font-size: 11px; transition: transform 0.15s; }
+    .static-card.open .chev { transform: rotate(180deg); }
+    .static-body { margin-top: 8px; }
+    .static-body[hidden] { display: none; }
+    .entry-row + .entry-row { border-top: 1px solid var(--divider-color); }
+    .static-card .entry-summary {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 9px 0;
+      background: none;
+      border: none;
+      border-radius: 0;
+      color: var(--text-color);
+      text-align: left;
+      cursor: pointer;
+      font-weight: 400;
+    }
+    .entry-name {
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 600;
+      flex: 0 1 auto;
+      max-width: 40%;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    /* 摘要: 只列有值的类型 (空的不显示), 太长就省略号 */
+    .entry-fields {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--grey);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .entry-row .chev { flex: 0 0 auto; }
+    .entry-row.open .chev { transform: rotate(180deg); }
+    .entry-form { padding: 2px 0 12px; }
+    .entry-form[hidden] { display: none; }
+    .entry-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .entry-actions .spacer { flex: 1 1 auto; }
+    .entry-grid {
+      display: grid;
+      grid-template-columns: 54px minmax(0, 1fr);
+      gap: 8px 10px;
+      align-items: center;
+    }
+    .entry-grid label { font-size: 12px; color: var(--grey); font-family: var(--font-mono); }
+    .entry-grid input {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      padding: 7px 10px;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      outline: none;
+      min-width: 0;
+      width: 100%;
+    }
+    .entry-grid input:focus { border-color: var(--primary-color); }
+    .entry-grid input.ttl { width: 110px; }
+    .persist { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--grey); white-space: nowrap; cursor: pointer; }
+    .persist input { margin: 0; }
+    .hint { font-size: 11.5px; color: var(--grey); line-height: 1.6; }
+    .static-card button:not(.entry-summary) {
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: none;
+      background: var(--green);
+      color: #fff;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .static-card button:not(.entry-summary):hover { opacity: .88; }
+    .static-card button:not(.entry-summary):disabled { opacity: .5; cursor: not-allowed; }
+    .static-card button.ghost { background: transparent; color: var(--grey); border: 1px solid var(--divider-color); }
+    .static-card button.ghost:hover { color: var(--text-color); background: var(--row-hover); }
   </style>
 </head>
 <body>
@@ -366,6 +462,21 @@
         </thead>
         <tbody id="top-body"></tbody>
       </table>
+    </div>
+
+    <!-- 静态 DNS 记录: 原 Static DNS 面板并入 (行 + 按需展开) -->
+    <div class="card static-card" id="staticCard">
+      <div class="hd static-head" id="staticHead">
+        <span class="hd-left">
+          <span class="k" data-i18n="tile.static.name">静态 DNS</span>
+          <span class="static-count" id="staticCount"></span>
+        </span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </div>
+      <div class="static-body" id="staticBody" hidden>
+        <div id="staticRows"></div>
+        <div class="hint" data-i18n="static.hint">这里只能修改配置 dns.static 中已声明的条目…</div>
+      </div>
     </div>
 
   </div>
@@ -919,6 +1030,343 @@
       };
     }
 
+    // ---- 静态 DNS 记录: 原 Static DNS 面板并入这里 (行 + 按需展开) ----
+    // /api/static -> { name: {a:[], aaaa:[], txt:[], ttl} }; 只改 dns.static 里
+    // 声明过的条目 (新建也走 PUT, 服务端要求写回配置)。这块不参与指标轮询:
+    // 自己取数、自己重画, 指标 5s 刷新不会动它。
+    const STATIC_OPEN_KEY = 'dae.staticOpen';
+    let staticOpen = false;
+    try { staticOpen = localStorage.getItem(STATIC_OPEN_KEY) === '1'; } catch (_) {}
+    let staticLoadedAt = 0;
+
+    const expanded = new Set();       // 展开中的条目名 (NEW_KEY = 新建表单)
+    const NEW_KEY = '\u0000new';
+    const staticRoot = () => document.getElementById('staticRows');
+
+    function syncStaticOpen() {
+      const card = document.getElementById('staticCard');
+      const body = document.getElementById('staticBody');
+      if (!card || !body) return;
+      card.classList.toggle('open', staticOpen);
+      body.hidden = !staticOpen;
+    }
+
+    async function loadStatic() {
+      const root = staticRoot();
+      if (!root) return;
+      try {
+        const data = await apiJSON('/api/static');
+        staticLoadedAt = Date.now();
+        renderStatic(data || {});
+      } catch (err) {
+        root.innerHTML = '<div class="error">' + t('static.loadFailed', {msg: err.message}) + '</div>';
+      }
+      syncStaticOpen();
+    }
+
+    // 输入框: 逗号或空格分隔
+    const splitList = s => s.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+
+    // from = 该条目在配置里的当前记录 (面板加载时看到的); 服务端写回前校验,
+    // 不一致就拒绝 (409), 避免覆盖别处未应用的改动。
+    async function putEntry(name, from, original, fields, persist, btn) {
+      const btnText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '...';
+      // fields 是输入框元素 (还没保存的输入在 .value 里); restoreFields 回滚时也写回它们
+      const val = k => {
+        const f = fields[k];
+        return f && typeof f === 'object' ? (f.value || '') : (f || '');
+      };
+      try {
+        const res = await apiJSON('/api/static/' + encodeURIComponent(name), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            a: splitList(val('a')),
+            aaaa: splitList(val('aaaa')),
+            txt: splitList(val('txt')),
+            ttl: parseInt(val('ttl'), 10) || 0,
+            persist: persist,
+            from: persist ? (from || {}) : undefined
+          })
+        });
+        if (res.created && res.dns_updated) {
+          alert(t('static.created', {name: name, file: res.persisted.file}));
+          loadStatic();
+        } else if (res.created) {
+          alert(t('static.createdNoDns', {name: name, err: res.dns_update_error || ''}));
+          loadStatic();
+        } else if (res.persisted) {
+          alert(t('static.savedPersisted', {name: name, file: res.persisted.file}));
+        } else {
+          alert(t('static.saved', {name: name}));
+        }
+      } catch (err) {
+        // 没写成功: 输入框退回保存前的记录 (新建时没有旧值, 保留用户输入)
+        if (original) restoreFields(fields, original);
+        alert(t('static.saveFailed', {msg: err.message}));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = btnText;
+      }
+    }
+
+    // 把输入框写回成配置里当前的记录 (保存失败时用)
+    function restoreFields(fields, entry) {
+      fields.a.value = (entry.a || []).join(', ');
+      fields.aaaa.value = (entry.aaaa || []).join(', ');
+      fields.txt.value = (entry.txt || []).join(', ');
+      fields.ttl.value = String(entry.ttl || 0);
+    }
+
+    function save(name, from, aInput, aaaaInput, txtInput, ttlInput, persist, btn) {
+      return putEntry(name, from, from, {
+        a: aInput, aaaa: aaaaInput, txt: txtInput, ttl: ttlInput
+      }, persist, btn);
+    }
+
+    async function clearEntry(name, from, persist, btn) {
+      if (!confirm(t('static.confirmClear', {name: name}))) return;
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '...';
+      try {
+        // DELETE 是"清空记录": 条目本身保留 (底层只是把三组记录置空)
+        let url = '/api/static/' + encodeURIComponent(name);
+        if (persist) {
+          url += '?persist=true&from=' + encodeURIComponent(JSON.stringify(from || {}));
+        }
+        await apiJSON(url, {method: 'DELETE'});
+        alert(t('static.cleared', {name: name}));
+        loadStatic();
+      } catch (err) {
+        alert(t('static.saveFailed', {msg: err.message}));
+        btn.disabled = false;
+        btn.textContent = original;
+      }
+    }
+
+    // 一个字段: 标签 + 输入框; 返回 input
+    function field(grid, label, value, cls, placeholder) {
+      const lab = document.createElement('label');
+      lab.textContent = label;
+      grid.appendChild(lab);
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.value = value;
+      input.spellcheck = false;
+      if (cls) input.className = cls;
+      if (placeholder) input.placeholder = placeholder;
+      grid.appendChild(input);
+      return input;
+    }
+
+    function chevron() {
+      const chev = document.createElement('span');
+      chev.className = 'chev';
+      chev.setAttribute('aria-hidden', 'true');
+      chev.textContent = '▾';
+      return chev;
+    }
+
+    // 摘要: 只列有值的类型 (空的不显示), TTL 跟在后面
+    function summaryText(e) {
+      const parts = [];
+      if (e.a && e.a.length) parts.push('A ' + e.a.join(', '));
+      if (e.aaaa && e.aaaa.length) parts.push('AAAA ' + e.aaaa.join(', '));
+      if (e.txt && e.txt.length) parts.push('TXT ' + e.txt.join(', '));
+      if (e.ttl) parts.push('TTL ' + e.ttl);
+      return parts.join(' · ') || '—';
+    }
+
+    // 展开/收起一行 (不重建 DOM, 表单里未保存的输入不会丢)
+    function bindToggle(row, form, summary) {
+      const name = row.dataset.name;
+      const setOpen = (open) => {
+        row.classList.toggle('open', open);
+        form.hidden = !open;
+        summary.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) expanded.add(name); else expanded.delete(name);
+      };
+      setOpen(expanded.has(name));
+      summary.onclick = () => setOpen(!row.classList.contains('open'));
+      return setOpen;
+    }
+
+    // 新建条目: 摘要一行 "＋ 新建条目", 点开是 名字 + A/AAAA/TXT/TTL + 写回配置 + 新增
+    function buildCreateRow() {
+      const row = document.createElement('div');
+      row.className = 'entry-row';
+      row.dataset.name = NEW_KEY;
+
+      const summary = document.createElement('button');
+      summary.type = 'button';
+      summary.className = 'entry-summary create-toggle';
+      const title = document.createElement('span');
+      title.className = 'entry-name';
+      title.textContent = '＋ ' + t('static.new');
+      const fields = document.createElement('span');
+      fields.className = 'entry-fields';
+      summary.appendChild(title);
+      summary.appendChild(fields);
+      summary.appendChild(chevron());
+      row.appendChild(summary);
+
+      const form = document.createElement('div');
+      form.className = 'entry-form';
+
+      const grid = document.createElement('div');
+      grid.className = 'entry-grid';
+      grid.setAttribute('data-no-i18n', '');
+
+      const nameInput = field(grid, t('static.name'), '', '', 'nas');
+      const aInput = field(grid, 'A', '');
+      const aaaaInput = field(grid, 'AAAA', '');
+      const txtInput = field(grid, 'TXT', '');
+      const ttlInput = field(grid, 'TTL', '600', 'ttl');
+      form.appendChild(grid);
+
+      const actions = document.createElement('div');
+      actions.className = 'entry-actions';
+
+      const persistLabel = document.createElement('label');
+      persistLabel.className = 'persist';
+      const persistBox = document.createElement('input');
+      persistBox.type = 'checkbox';
+      persistBox.checked = true;
+      persistLabel.appendChild(persistBox);
+      persistLabel.appendChild(document.createTextNode(' ' + t('static.persist')));
+      actions.appendChild(persistLabel);
+
+      const spacer = document.createElement('span');
+      spacer.className = 'spacer';
+      actions.appendChild(spacer);
+
+      const btn = document.createElement('button');
+      btn.textContent = t('static.create');
+      btn.onclick = () => {
+        const name = nameInput.value.trim();
+        if (!name) { alert(t('static.needName')); nameInput.focus(); return; }
+        if (!persistBox.checked) { alert(t('static.needPersist')); return; }
+        // 新建条目: 期望"配置里还没有它" = 空记录
+        putEntry(name, {}, null, {
+          a: aInput, aaaa: aaaaInput, txt: txtInput, ttl: ttlInput
+        }, true, btn).then(() => {
+          nameInput.value = ''; aInput.value = ''; aaaaInput.value = '';
+          txtInput.value = ''; ttlInput.value = '600';
+        });
+      };
+      actions.appendChild(btn);
+      form.appendChild(actions);
+      row.appendChild(form);
+
+      bindToggle(row, form, summary);
+      return row;
+    }
+
+    // 已有条目: 一行摘要; 展开后是 A/AAAA/TXT/TTL + 写回配置 + 保存/清空
+    function buildEntryRow(name, e) {
+      const row = document.createElement('div');
+      row.className = 'entry-row';
+      row.dataset.name = name;
+
+      const summary = document.createElement('button');
+      summary.type = 'button';
+      summary.className = 'entry-summary';
+      const title = document.createElement('span');
+      title.className = 'entry-name';
+      title.textContent = name;
+      title.title = name;
+      const fields = document.createElement('span');
+      fields.className = 'entry-fields';
+      fields.textContent = summaryText(e);
+      fields.title = fields.textContent;
+      summary.appendChild(title);
+      summary.appendChild(fields);
+      summary.appendChild(chevron());
+      row.appendChild(summary);
+
+      const form = document.createElement('div');
+      form.className = 'entry-form';
+
+      const grid = document.createElement('div');
+      grid.className = 'entry-grid';
+      grid.setAttribute('data-no-i18n', '');
+
+      const aInput = field(grid, 'A', (e.a || []).join(', '));
+      const aaaaInput = field(grid, 'AAAA', (e.aaaa || []).join(', '));
+      const txtInput = field(grid, 'TXT', (e.txt || []).join(', '));
+      const ttlInput = field(grid, 'TTL', String(e.ttl || 0), 'ttl');
+      form.appendChild(grid);
+
+      const actions = document.createElement('div');
+      actions.className = 'entry-actions';
+
+      const persistLabel = document.createElement('label');
+      persistLabel.className = 'persist';
+      const persistBox = document.createElement('input');
+      persistBox.type = 'checkbox';
+      persistBox.checked = true;
+      persistLabel.appendChild(persistBox);
+      persistLabel.appendChild(document.createTextNode(' ' + t('static.persist')));
+      actions.appendChild(persistLabel);
+
+      const spacer = document.createElement('span');
+      spacer.className = 'spacer';
+      actions.appendChild(spacer);
+
+      const btn = document.createElement('button');
+      btn.textContent = t('static.save');
+      // e 是 /api/static 里该条目的记录, 写回时作为 CAS 的期望值
+      btn.onclick = () => save(name, e, aInput, aaaaInput, txtInput, ttlInput, persistBox.checked, btn);
+
+      const clearBtn = document.createElement('button');
+      clearBtn.className = 'ghost';
+      clearBtn.textContent = t('static.clear');
+      clearBtn.onclick = () => clearEntry(name, e, persistBox.checked, clearBtn);
+
+      actions.appendChild(btn);
+      actions.appendChild(clearBtn);
+      form.appendChild(actions);
+      row.appendChild(form);
+
+      bindToggle(row, form, summary);
+      return row;
+    }
+
+    function renderStatic(entries) {
+      const root = staticRoot();
+      if (!root) return;
+      const names = Object.keys(entries).sort();
+      const count = document.getElementById('staticCount');
+      if (count) count.textContent = names.length ? '· ' + t('static.entries', {n: names.length}) : '';
+
+      root.innerHTML = '';
+      if (!names.length) {
+        root.innerHTML = '<div class="error">' + t('static.empty') + '</div>';
+        return;
+      }
+      // 新建条目也是一行 (点开才显示表单)
+      root.appendChild(buildCreateRow());
+      names.forEach(name => root.appendChild(buildEntryRow(name, entries[name] || {})));
+    }
+
+    // 卡片收起/展开 (记在 localStorage 里)
+    function initStaticCard() {
+      const head = document.getElementById('staticHead');
+      const card = document.getElementById('staticCard');
+      if (!head || !card) return;
+      syncStaticOpen();
+      head.onclick = () => {
+        staticOpen = !staticOpen;
+        try { localStorage.setItem(STATIC_OPEN_KEY, staticOpen ? '1' : '0'); } catch (_) {}
+        syncStaticOpen();
+        // 展开时数据旧了就重取一次; 有行正在编辑时不打扰
+        if (staticOpen && !expanded.size && Date.now() - staticLoadedAt > 30000) loadStatic();
+      };
+    }
+
     function startHistory() {
       if (historyStarted) return;
       historyStarted = true;
@@ -934,6 +1382,8 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
       initLogToggle();
+      initStaticCard();
+      loadStatic();
       pollLive();
       setInterval(() => { if (!document.hidden) pollLive(); }, 10000);
       startHistory();

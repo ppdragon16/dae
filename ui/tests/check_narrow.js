@@ -18,10 +18,11 @@ const required = {
   // 缓冲池表的列宽按内容自适应: 窄屏不再给 table 设 min-width (否则缩到阈值时列会
   // 突然被拉宽), 横向滚动交给 .table-wrap
   'dae_buffer.html':   [/\.table-wrap \{[^}]*overflow-x: auto/],
-  'dae_static.html':   [/\.entry-head\s*\{[^}]*flex-wrap/],
   'dae_conf.html':     [/\.conf-layout\s*\{[^}]*grid-template-columns/, /\.kbd-hint\s*\{[^}]*display:\s*none/],
   'dae_traffic.html':  [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/],
-  'dae_dns.html':      [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 100%/],
+  'dae_dns.html':      [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 100%/,
+                        // 静态 DNS 摘要行在窄屏折行: 名称一行, 字段/值换到下一行
+                        /\.entry-summary\s*\{[^}]*flex-wrap:\s*wrap/],
 };
 
 for (const page of pages) {
