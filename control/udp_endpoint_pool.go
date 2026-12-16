@@ -52,6 +52,15 @@ type UdpEndpoint struct {
 
 type ReadPacketFunc func(buf []byte) (int, netip.AddrPort, error)
 
+const (
+	// udpReadSize is the reply buffer an endpoint starts with: one MTU's worth
+	// of payload, which covers the overwhelming majority of datagrams.
+	udpReadSize = 2048
+	// udpMaxReadSize is the largest UDP payload (16-bit length). It replaces
+	// udpReadSize once the transport has dropped a datagram as oversized.
+	udpMaxReadSize = 65535
+)
+
 func (ue *UdpEndpoint) run() {
 	var deadlineTimer *time.Timer
 	deadlineTimer = time.AfterFunc(ue.natTimeout, func() {
@@ -97,15 +106,19 @@ func (ue *UdpEndpoint) run() {
 		// non-QUIC (e.g. Games): always direct, no batching for latency.
 		writeFunc = ue.af.WriteToUDPAddrPort
 	}
+	// readSize grows once, after the transport drops a datagram as oversized.
+	readSize := udpReadSize
 	var reuseBuf []byte
 	if !ownsBuf {
-		reuseBuf = pool.GetBuffer(2048)
-		defer pool.PutBuffer(reuseBuf)
+		reuseBuf = pool.GetBuffer(readSize)
+		// Release whatever reuseBuf holds at return: it is replaced, not
+		// mutated, when readSize grows.
+		defer func() { pool.PutBuffer(reuseBuf) }()
 	}
 	for {
 		buf := reuseBuf
 		if ownsBuf {
-			buf = pool.GetBuffer(2048)
+			buf = pool.GetBuffer(readSize)
 		}
 		n, from, e := readFunc(buf)
 		if e != nil {
@@ -119,6 +132,18 @@ func (ue *UdpEndpoint) run() {
 			// (Contract ported from olicesx/outbound 7f939b6.)
 			var dropped *netproxy.ErrDatagramDropped
 			if errors.As(e, &dropped) && !ue.IsClosed() {
+				// A short-buffer drop means the transport drained a datagram
+				// larger than this loop's buffer. Only the datagrams after it
+				// can be saved: read those with a max-size buffer from now on,
+				// instead of dropping every oversized reply of the session.
+				// (Idea ported from kdae 246eb44d.)
+				if errors.Is(e, io.ErrShortBuffer) && readSize < udpMaxReadSize {
+					readSize = udpMaxReadSize
+					if !ownsBuf {
+						pool.PutBuffer(reuseBuf)
+						reuseBuf = pool.GetBuffer(readSize)
+					}
+				}
 				continue
 			}
 			if ue.IsClosed() {

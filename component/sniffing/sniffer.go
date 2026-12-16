@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -159,7 +160,15 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 		}
 
 		if rerr != nil {
-			s.dataError = rerr
+			// A timeout here is the sniff window's deadline, not a stream
+			// error: the relay phase replays dataError as its first read and
+			// takes a timeout as normal termination, so storing it would close
+			// the connection at the moment sniffing gave up. Only a real read
+			// error belongs in dataError.
+			var netErr net.Error
+			if !errors.As(rerr, &netErr) || !netErr.Timeout() {
+				s.dataError = rerr
+			}
 			return "", rerr
 		}
 
