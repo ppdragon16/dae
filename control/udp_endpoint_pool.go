@@ -56,10 +56,36 @@ const (
 	// udpReadSize is the reply buffer an endpoint starts with: one MTU's worth
 	// of payload, which covers the overwhelming majority of datagrams.
 	udpReadSize = 2048
-	// udpMaxReadSize is the largest UDP payload (16-bit length). It replaces
-	// udpReadSize once the transport has dropped a datagram as oversized.
-	udpMaxReadSize = 65535
+	// udpMaxReadSize is the largest buffer a reply can need: a UDP datagram's
+	// length field is 16 bits, so no reply is larger.
+	udpMaxReadSize = 64 << 10
+	// udpReadShrinkAfter is the number of consecutive replies using less than
+	// half of the buffer before it shrinks one step. A single oversized datagram
+	// raises the buffer; only a sustained run of small replies lowers it, so a
+	// flow alternating between large and small datagrams does not thrash.
+	udpReadShrinkAfter = 8
 )
+
+// udpReadSizeAfterDrop returns the buffer size to use after the transport
+// dropped a datagram as oversized. The datagram's size is not reported, so the
+// buffer grows one step: jumping straight to udpMaxReadSize would pin 64 KiB on
+// every flow that ever carried a single large reply.
+func udpReadSizeAfterDrop(size int) int {
+	if size >= udpMaxReadSize {
+		return udpMaxReadSize
+	}
+	return min(size*2, udpMaxReadSize)
+}
+
+// udpReadSizeAfterShrinkStep returns the buffer size one step toward
+// udpReadSize, so a flow that is back to small replies releases the memory a
+// past large datagram made it hold.
+func udpReadSizeAfterShrinkStep(size int) int {
+	if size <= udpReadSize {
+		return udpReadSize
+	}
+	return max(size>>1, udpReadSize)
+}
 
 func (ue *UdpEndpoint) run() {
 	var deadlineTimer *time.Timer
@@ -106,14 +132,26 @@ func (ue *UdpEndpoint) run() {
 		// non-QUIC (e.g. Games): always direct, no batching for latency.
 		writeFunc = ue.af.WriteToUDPAddrPort
 	}
-	// readSize grows once, after the transport drops a datagram as oversized.
+	// readSize tracks the largest reply this flow has recently needed: it grows
+	// a step per oversized drop and shrinks a step after a run of small replies.
 	readSize := udpReadSize
+	smallReplies := 0
 	var reuseBuf []byte
 	if !ownsBuf {
 		reuseBuf = pool.GetBuffer(readSize)
 		// Release whatever reuseBuf holds at return: it is replaced, not
-		// mutated, when readSize grows.
+		// mutated, when readSize changes.
 		defer func() { pool.PutBuffer(reuseBuf) }()
+	}
+	resizeReadBuf := func(next int) {
+		if next == readSize {
+			return
+		}
+		readSize = next
+		if !ownsBuf {
+			pool.PutBuffer(reuseBuf)
+			reuseBuf = pool.GetBuffer(readSize)
+		}
 	}
 	for {
 		buf := reuseBuf
@@ -134,15 +172,13 @@ func (ue *UdpEndpoint) run() {
 			if errors.As(e, &dropped) && !ue.IsClosed() {
 				// A short-buffer drop means the transport drained a datagram
 				// larger than this loop's buffer. Only the datagrams after it
-				// can be saved: read those with a max-size buffer from now on,
+				// can be saved: read those with a larger buffer from now on,
 				// instead of dropping every oversized reply of the session.
-				// (Idea ported from kdae 246eb44d.)
-				if errors.Is(e, io.ErrShortBuffer) && readSize < udpMaxReadSize {
-					readSize = udpMaxReadSize
-					if !ownsBuf {
-						pool.PutBuffer(reuseBuf)
-						reuseBuf = pool.GetBuffer(readSize)
-					}
+				// (Idea ported from kdae 246eb44d, grown in steps so a single
+				// large datagram does not pin 64 KiB for the flow's lifetime.)
+				if errors.Is(e, io.ErrShortBuffer) {
+					resizeReadBuf(udpReadSizeAfterDrop(readSize))
+					smallReplies = 0
 				}
 				continue
 			}
@@ -158,6 +194,20 @@ func (ue *UdpEndpoint) run() {
 			ue.connEntry.Down.Add(int64(n))
 		}
 		atomic.AddInt64(&ue.trafficSinceLastCheck, int64(n))
+		// A reply that uses less than half of the buffer does not need this
+		// size; release the buffer a past large datagram made the flow hold,
+		// one step at a time and only after a sustained run of small replies.
+		// This follows the datagram the transport handed us, so it counts
+		// whether or not the write to the client succeeds below.
+		if readSize > udpReadSize && n < readSize>>1 {
+			smallReplies++
+			if smallReplies >= udpReadShrinkAfter {
+				smallReplies = 0
+				resizeReadBuf(udpReadSizeAfterShrinkStep(readSize))
+			}
+		} else {
+			smallReplies = 0
+		}
 		// Only print routing for new connection to avoid the log exploded (Quic and BT).
 		if !ue.receivedReply {
 			fastlog.LogUdpReply(ue.Src, from)
