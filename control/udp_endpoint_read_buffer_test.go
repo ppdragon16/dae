@@ -88,14 +88,12 @@ func newReplyTestEndpoint(t *testing.T, conn net.PacketConn) *UdpEndpoint {
 			Src: client.LocalAddr().(*net.UDPAddr).AddrPort(),
 			Dst: netip.MustParseAddrPort("10.0.0.1:53"),
 		},
-		conn:            conn,
-		af:              af,
-		ctx:             ctx,
-		cancel:          cancel,
-		natTimeout:      time.Minute,
-		bonusNatTimeout: time.Minute,
-		bonusTraffic:    1 << 20,
-		counterTraffic:  new(common.Series),
+		conn:           conn,
+		af:             af,
+		ctx:            ctx,
+		cancel:         cancel,
+		natTimeout:     time.Minute,
+		counterTraffic: new(common.Series),
 	}
 }
 

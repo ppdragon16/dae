@@ -31,10 +31,14 @@ type UdpEndpoint struct {
 
 	af *Anyfrom
 
-	natTimeout            time.Duration
-	bonusNatTimeout       time.Duration
-	bonusTraffic          int64
-	trafficSinceLastCheck int64
+	natTimeout time.Duration
+	// lastTrafficNano is the monotonic instant (udpNatNowNano) of the last
+	// tick that saw traffic in its window; the endpoint closes once it is
+	// natTimeout in the past. It is only moved by natTick, not by packets.
+	lastTrafficNano atomic.Int64
+	// sawTraffic is set by any datagram in either direction and consumed by
+	// the next tick: one atomic store per packet, no time source.
+	sawTraffic atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -89,20 +93,10 @@ func udpReadSizeAfterShrinkStep(size int) int {
 
 func (ue *UdpEndpoint) run() {
 	var deadlineTimer *time.Timer
-	deadlineTimer = time.AfterFunc(ue.natTimeout, func() {
-		if ue.IsClosed() {
-			return
+	deadlineTimer = time.AfterFunc(udpNatTickInterval, func() {
+		if ue.natTick(udpNatNowNano()) {
+			deadlineTimer.Reset(udpNatTickInterval)
 		}
-		traffic := atomic.SwapInt64(&ue.trafficSinceLastCheck, 0)
-		if traffic <= 0 {
-			ue.Close()
-			return
-		}
-		newTimeout := ue.natTimeout
-		if traffic > ue.bonusTraffic {
-			newTimeout = ue.bonusNatTimeout
-		}
-		deadlineTimer.Reset(newTimeout)
 	})
 
 	activeConnectionCounter := common.Metrics.ActiveConnections.With4(ue.labels)
@@ -193,7 +187,7 @@ func (ue *UdpEndpoint) run() {
 		if ue.connEntry != nil {
 			ue.connEntry.Down.Add(int64(n))
 		}
-		atomic.AddInt64(&ue.trafficSinceLastCheck, int64(n))
+		ue.markNatTraffic()
 		// A reply that uses less than half of the buffer does not need this
 		// size; release the buffer a past large datagram made the flow hold,
 		// one step at a time and only after a sustained run of small replies.
@@ -251,6 +245,32 @@ func (ue *UdpEndpoint) run() {
 	}
 }
 
+// markNatTraffic notes that a datagram in either direction traversed the
+// endpoint. Both directions count: a packet from the client refreshes the NAT
+// binding just like a reply does (the same rule conntrack applies), so a flow
+// the client keeps sending into is not retired under it.
+func (ue *UdpEndpoint) markNatTraffic() {
+	ue.sawTraffic.Store(true)
+}
+
+// natTick runs every udpNatTickInterval. When the window that just ended saw
+// traffic, the tick moves the last-traffic instant to itself; the endpoint is
+// closed once that instant is natTimeout in the past. It reports whether the
+// timer should keep firing.
+func (ue *UdpEndpoint) natTick(nowNano int64) bool {
+	if ue.IsClosed() {
+		return false
+	}
+	if ue.sawTraffic.Swap(false) {
+		ue.lastTrafficNano.Store(nowNano)
+	}
+	if nowNano-ue.lastTrafficNano.Load() >= int64(ue.natTimeout) {
+		ue.Close()
+		return false
+	}
+	return true
+}
+
 func (ue *UdpEndpoint) IsClosed() bool {
 	return ue.ctx.Err() != nil
 }
@@ -265,6 +285,10 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 	recordTraffic(true, int64(n))
 	if ue.connEntry != nil {
 		ue.connEntry.Up.Add(int64(n))
+	}
+	if n > 0 {
+		// Client-to-upstream traffic counts toward the NAT window too.
+		ue.markNatTraffic()
 	}
 	return n, err
 }
@@ -320,6 +344,7 @@ func (p *UdpEndpointPool) Create(
 		cancel:         cancel,
 		af:             af,
 	}
+	ue.lastTrafficNano.Store(udpNatNowNano())
 	p.pool.Store(key, ue)
 	return
 }

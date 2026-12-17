@@ -20,11 +20,6 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-var (
-	// Values from OpenWRT default sysctl config
-	DefaultNatTimeoutUDP = 90 * time.Second
-)
-
 const (
 	AnyfromTimeoutDefault = 5 * time.Second // Do not cache too long.
 )
@@ -158,13 +153,12 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 		}
 		return nil, nil
 	}
-	// Create & init ue.
-	ue, err = DefaultUdpEndpointPool.Create(ueKey, udpConn, 30*time.Second)
+	// Create & init ue. The first datagram and the sniffed domain classify the
+	// flow for its NAT window; see udpNatTimeoutFor.
+	ue, err = DefaultUdpEndpointPool.Create(ueKey, udpConn, udpNatTimeoutFor(dialOption.Dialer, sniffingResult.domain, data))
 	if err != nil {
 		return nil, err
 	}
-	ue.bonusNatTimeout = DefaultNatTimeoutUDP
-	ue.bonusTraffic = 1024 * 1024 // 1MB traffic will extend BonusNatTimeout
 	ue.dialer = dialOption.Dialer
 	ue.labels = labels
 	ue.counterTraffic = common.Metrics.TrafficBytes.With4(labels)

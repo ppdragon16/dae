@@ -38,6 +38,26 @@ const (
 	QuicReassemblePolicy_Slow
 )
 
+// IsLikelyQuicInitialPacket reports whether buf starts like a QUIC Initial
+// packet: the long header form bit and the Initial long packet type. Version
+// and the FixedBit are deliberately not checked, to stay liberal toward QUIC
+// versions and implementations; the caller only uses this as a classification
+// hint (the NAT window tier), not as a validation.
+func IsLikelyQuicInitialPacket(buf []byte) bool {
+	const minQuicInitialHeaderLen = 7
+	if len(buf) < minQuicInitialHeaderLen {
+		return false
+	}
+	protectedFlag := buf[0]
+	if ((protectedFlag >> QuicFlag_HeaderForm) & 0b1) != QuicFlag_HeaderForm_LongHeader {
+		return false
+	}
+	if ((protectedFlag >> QuicFlag_LongPacketType) & 0b11) != QuicFlag_LongPacketType_Initial {
+		return false
+	}
+	return true
+}
+
 func (s *Sniffer) SniffQuic() (d string, err error) {
 	nextBlock := s.buf.Bytes()[s.quicNextRead:]
 
