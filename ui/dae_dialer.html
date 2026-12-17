@@ -436,6 +436,12 @@
       return { current, moving };
     }
 
+    // 表格里的"current"时延与 alive 状态 (render 每次刷新时更新);
+    // 趋势图图例显示的是"当前时延", 和表格 current 列同一个来源 —— 不是历史
+    // 曲线的最后一个点 (掉线的 dialer 历史还在, 但当前值不该再显示).
+    let curLatByName = new Map();     // dialer 名 -> current 时延
+    let aliveByKey = new Map();       // outbound\0dialer -> alive
+
     // ---- 时延趋势: 点表格行选中 dialer, 画 moving(实线) + current(虚线) ----
     // 上限按**折线条数**算 (调色板 8 色), 不按选中的 dialer 个数: 同一 unit 的几个
     // dialer 合并成一条线, 所以 8 个 dialer 可能只画 3 条 —— 那时还能继续选同组的。
@@ -545,8 +551,15 @@
           : seriesOfPick(blocks, g.members[0]);
         const label = g.label;
         seriesList.push({ points, color, label });
-        const last = points.length ? points[points.length - 1].v : undefined;
-        legendItems.push({ name: label, color, value: last });
+        // 图例值 = 这一条线当前(Dialer 当前探测)的时延: 只算 alive 的成员,
+        // 组内取最小的; 全都不在/没样本就不显示值 (和表格 current 列的 — 一致)
+        let cur = null;
+        for (const k of g.members) {
+          if (aliveByKey.get(k) === false) continue;
+          const v = curLatByName.get(splitKey(k).name);
+          if (Number.isFinite(v) && v > 0 && (cur === null || v < cur)) cur = v;
+        }
+        legendItems.push({ name: label, color, value: cur === null ? undefined : cur });
         if (g.members.length > 1) mergedGroups.set(label, g);
         else singleByLabel.set(label, g.members[0]);
       }
@@ -998,6 +1011,11 @@
       ensureLayout();
       const body = document.getElementById('groups');
       const { current: curLat, moving: movLat } = parseLatencies(latencyText || '');
+      curLatByName = curLat;
+      aliveByKey = new Map();
+      ((data || [])).forEach(g => (g.dialers || []).forEach(d => {
+        aliveByKey.set(pickKey(g.outbound, d.name), !!d.alive);
+      }));
       const groups = (data || []).filter(isRealGroup);
 
       if (!groups.length) {

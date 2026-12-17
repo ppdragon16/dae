@@ -293,6 +293,28 @@ setTimeout(async () => {
      [5, 2, 2, 1]);
 }
 
+// ---- 趋势图图例的数值: 当前时延 (和表格 current 同源), 掉线的不显示 ----
+{
+  const dead = JSON.parse(JSON.stringify(priorities));
+  dead[0].dialers[0].alive = false;        // b_us_any_v6 掉线 (current 200ms 还在指标里)
+  const page = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
+    apiJSON, apiText, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
+  gid['main'] = el('div');
+  page.render(dead, metricsText);
+  page.picked.clear();
+  page.picked.add('us\u0000ddo_us_any_v6');   // 活着的: current 120
+  page.picked.add('us\u0000b_us_any_v6');     // 掉线的: 指标里还有 200
+  page.renderTrend();
+  const rows = gid['trend-legend'].children;
+  const valOf = (i) => rows[i]._q && rows[i]._q['.val'] ? rows[i]._q['.val'] : null;
+  const nameOf = (i) => rows[i]._q && rows[i]._q['.name'] ? rows[i]._q['.name'].textContent : '';
+  const idxOf = (label) => rows.findIndex((_, i) => nameOf(i) === label);
+  const aliveIdx = idxOf('ddo_us_any_v6');
+  const deadIdx = idxOf('b_us_any_v6');
+  eq('图例: 活着显示当前时延', valOf(aliveIdx) && valOf(aliveIdx).textContent, '120ms');
+  eq('图例: 掉线的不显示时延', deadIdx >= 0 && (valOf(deadIdx).textContent === '' || valOf(deadIdx).style.display === 'none'), true);
+}
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 }, 20);
