@@ -67,6 +67,20 @@ type outboundTable struct {
 	groups  []*outbound.DialerGroup // indexed by stable OutboundIndex; nil = free slot
 	order   []consts.OutboundIndex  // live outbounds in config declaration order
 	name2ID map[string]uint8
+	// retired holds removed user outbounds whose id is still referenced by
+	// cached routing results or draining connections. Their ids stay reserved
+	// and no live rule selects them; reclaimRetiredOutbounds releases them
+	// once those references are gone.
+	retired map[consts.OutboundIndex]*outbound.DialerGroup
+}
+
+// isRetired reports whether id names a removed outbound that is still draining.
+func (t *outboundTable) isRetired(id consts.OutboundIndex) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := t.retired[id]
+	return ok
 }
 
 func (c *ControlPlane) outboundTable() *outboundTable {
@@ -97,8 +111,7 @@ type ControlPlane struct {
 	inConnections  sync.Map
 	// retiredDialers are wrappers no group references any more but whose
 	// existing connections are still draining (see Dialer.Retire). They close
-	// themselves when idle or after the retired-dialer TTL; plane shutdown
-	// closes whatever is left.
+	// themselves when idle; plane shutdown closes whatever is left.
 	retiredDialers sync.Map
 
 	dnsController *DnsController
@@ -1800,9 +1813,12 @@ func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, fo
 
 	// Phase 2: plan the new outbound topology against the live table.
 	log.Infoln("[update-sub] Phase 2: planning outbound layout and building new dialer set...")
+	// Release retired ids whose references have drained before planning, so
+	// they are allocatable in this update.
+	c.reclaimRetiredOutbounds()
 	oldTable := c.outboundTable()
 	oldInuse := oldTable.liveDialers()
-	layout, err := planOutboundLayout(oldTable.groups, c.groupDefHashes, c.config.Group)
+	layout, err := planOutboundLayout(oldTable.groups, oldTable.retired, c.groupDefHashes, c.config.Group)
 	if err != nil {
 		return fmt.Errorf("plan outbound layout: %w", err)
 	}
@@ -1830,14 +1846,20 @@ func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, fo
 	}
 	retired, newInuse := c.applyPreparedOutbounds(layout, plans)
 
-	// Phase 4: redirects, sweep removed kernel state, retirement and cleanup.
+	// Phase 4: redirects, retirement of removed outbounds and cleanup.
 	if err := c.rebuildOutboundRedirects(c.config.Group); err != nil {
 		return fmt.Errorf("redirect update failed: %w", err)
 	}
-	// Sweep before rebuilding routing/DNS: if either rebuild fails, an id that
-	// is freed here must already have no stale kernel state before it can be
-	// reused by a later update-sub.
-	c.clearRemovedOutboundState(layout.removed)
+	// A removed outbound is retired, not purged: its cached routing results
+	// stay so existing relays keep reaching the control plane, and its id
+	// stays reserved until reclaimRetiredOutbounds sees no references. Keep
+	// the connectivity shortcut on the control plane so an existing UDP flow
+	// is not short-circuited to direct/block now that the rule is gone.
+	if len(layout.removed) > 0 {
+		log.WithField("retired", oldTable.describeOutbounds(layout.removed)).Infoln(
+			"[update-sub] outbounds retired; cached routing results and draining connections keep their verdict until they end")
+	}
+	c.retireOutboundConnectivity(layout.removed)
 	c.closeReplacedDialerSet(retired, oldInuse, created, newInuse, "update-sub")
 
 	if layout.groupSetChanged {
@@ -2682,9 +2704,6 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 	}
 	c.retiredDialers.Range(func(key, value any) bool {
 		if d, ok := key.(*dialer.Dialer); ok {
-			if timer, ok := value.(*time.Timer); ok {
-				timer.Stop()
-			}
 			if e := d.Close(); e != nil {
 				if err != nil {
 					err = common.Errf("%w; %v", err, e)

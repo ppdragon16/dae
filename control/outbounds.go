@@ -2,7 +2,6 @@ package control
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -67,11 +66,41 @@ func isReservedOutboundName(name string) bool {
 	return name == consts.OutboundDirect.String() || name == consts.OutboundBlock.String()
 }
 
+// describeOutbounds renders outbound ids with their group names for logs.
+// Retired ids are no longer in the live group slice, so both tables are
+// consulted.
+func (t *outboundTable) describeOutbounds(ids []consts.OutboundIndex) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		name := ""
+		if t != nil {
+			if int(id) < len(t.groups) && t.groups[id] != nil {
+				name = t.groups[id].Name
+			}
+			if name == "" && t.retired[id] != nil {
+				name = t.retired[id].Name
+			}
+		}
+		if name == "" {
+			out = append(out, fmt.Sprintf("id=%d", id))
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s(id=%d)", name, id))
+	}
+	return out
+}
+
 // planOutboundLayout keeps every surviving group on its old stable id, gives
 // new groups the lowest free id, and never reuses an id that was live before
-// this update (its kernel entries are only swept after the commit). A pure
-// reorder therefore does not touch any outbound id.
-func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, oldDefHashes map[string]uint64, groups []config.Group) (*outboundLayout, error) {
+// this update or that belongs to a retired outbound (whose cached routing
+// results and draining relays may still name it). A pure reorder therefore
+// does not touch any outbound id.
+func planOutboundLayout(
+	oldOutbounds []*outbound.DialerGroup,
+	oldRetired map[consts.OutboundIndex]*outbound.DialerGroup,
+	oldDefHashes map[string]uint64,
+	groups []config.Group,
+) (*outboundLayout, error) {
 	oldNameID := make(map[string]consts.OutboundIndex, len(oldOutbounds))
 	oldLiveIDs := make(map[consts.OutboundIndex]struct{}, len(oldOutbounds))
 	for i, g := range oldOutbounds {
@@ -146,10 +175,14 @@ func planOutboundLayout(oldOutbounds []*outbound.DialerGroup, oldDefHashes map[s
 
 	// All old live ids stay occupied for the duration of this update: an id
 	// freed here may still be referenced by routing tuples / connectivity
-	// entries, so it becomes allocatable only on the next update, after
-	// clearRemovedOutboundState has swept it.
-	used := make(map[consts.OutboundIndex]struct{}, len(oldLiveIDs)+len(groups))
+	// entries, so it becomes allocatable only after reclaimRetiredOutbounds
+	// has seen every reference gone. An already-retired id stays reserved for
+	// the same reason.
+	used := make(map[consts.OutboundIndex]struct{}, len(oldLiveIDs)+len(oldRetired)+len(groups))
 	for id := range oldLiveIDs {
+		used[id] = struct{}{}
+	}
+	for id := range oldRetired {
 		used[id] = struct{}{}
 	}
 	used[consts.OutboundDirect] = struct{}{}
@@ -632,24 +665,53 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 		}
 	}
 
-	c.outbounds.Store(&outboundTable{groups: newGroups, order: layout.order, name2ID: layout.name2ID})
+	retiredIDs := make(map[consts.OutboundIndex]*outbound.DialerGroup, len(oldTable.retired)+len(layout.removed))
+	for id, g := range oldTable.retired {
+		retiredIDs[id] = g
+	}
+	for _, id := range layout.removed {
+		if g := oldTable.groups[id]; g != nil {
+			retiredIDs[id] = g
+		}
+	}
+	c.outbounds.Store(&outboundTable{
+		groups:  newGroups,
+		order:   layout.order,
+		name2ID: layout.name2ID,
+		retired: retiredIDs,
+	})
 	c.groupDefHashes = newHashes
 	fl := newFilterLines
 	c.filterLines.Store(&fl)
 	return retired, newInuse
 }
 
-// retiredDialerTTL bounds how long a replaced wrapper may keep serving old
-// connections before it is forcibly closed. Without a bound, a long-lived TCP
-// or QUIC flow would retain the old wrapper and its underlying dialer forever.
-// It is a variable so tests can shorten it.
-var retiredDialerTTL = 10 * time.Minute
-
 // retireDialer hands a wrapper with live connections over to idle retirement.
 // A group no longer selects it, but its existing relay connections keep running
-// until they finish or the TTL expires; Dialer.Retire closes it when idle. The
-// close listener stops the timer and removes it from the map so retired
-// wrappers do not accumulate.
+// until they finish; Dialer.Retire closes the wrapper as soon as its last
+// connection or UDP endpoint is gone. There is no forced-close timer: an
+// existing connection must not be cut by a bookkeeping update. The wrapper is
+// tracked until close so plane shutdown can close whatever is left.
+func (c *ControlPlane) retireDialer(d *dialer.Dialer) {
+	if d == nil || d.Closed() {
+		return
+	}
+	log.WithFields(log.Fields{
+		"dialer":             d.Name,
+		"active_connections": d.ActiveConnCount(),
+	}).Infoln("Retiring dialer; existing connections keep running until they end")
+	c.retiredDialers.Store(d, struct{}{})
+	_, closed := d.AddCloseListener(func() {
+		c.retiredDialers.Delete(d)
+		log.WithField("dialer", d.Name).Debugln("Retired dialer closed after its last connection ended")
+	})
+	if closed {
+		c.retiredDialers.Delete(d)
+		return
+	}
+	d.Retire()
+}
+
 // closeReplacedDialerSet finishes a group/dialer swap: it closes retired
 // groups, retires or closes replaced dialers and discards newly created
 // wrappers that did not make it into the live table. logPrefix names the
@@ -697,82 +759,141 @@ func (c *ControlPlane) closeReplacedDialerSet(
 	}
 }
 
-func (c *ControlPlane) retireDialer(d *dialer.Dialer) {
-	if d == nil || d.Closed() {
+// retireOutboundConnectivity points the kernel connectivity shortcut of a
+// removed outbound at the control plane (value 0) instead of leaving it on
+// whatever direct/block short-circuit it previously had. Its cached routing
+// results are kept, so an existing UDP flow still reaches the control plane
+// and continues on the relay that is already draining rather than being
+// short-circuited to direct/block now that the outbound is gone.
+func (c *ControlPlane) retireOutboundConnectivity(removed []consts.OutboundIndex) {
+	if len(removed) == 0 || c.core == nil || c.core.bpf == nil || c.core.bpf.OutboundConnectivityMap == nil {
 		return
 	}
-	timer := time.AfterFunc(retiredDialerTTL, func() {
-		if d.Closed() {
-			return
+	for _, id := range removed {
+		if err := c.writeOutboundConnectivity(id, 0); err != nil {
+			log.WithError(err).Warnf("retire outbound %v: write connectivity", id)
 		}
-		log.WithFields(log.Fields{
-			"dialer":             d.Name,
-			"active_connections": d.ActiveConnCount(),
-		}).Warnln("Retired dialer TTL expired; closing remaining connections")
-		_ = d.Close()
-	})
-	c.retiredDialers.Store(d, timer)
-	_, closed := d.AddCloseListener(func() {
-		timer.Stop()
-		c.retiredDialers.Delete(d)
-	})
-	if closed {
-		timer.Stop()
-		c.retiredDialers.Delete(d)
-		return
 	}
-	d.Retire()
 }
 
-// clearRemovedOutboundState sweeps kernel entries that still reference an
-// outbound id no longer in the live table. Stable ids mean surviving groups
-// need no remapping; only removed groups' cached routing decisions and
-// connectivity shortcuts must go, so a future reuse of the slot starts clean.
-func (c *ControlPlane) clearRemovedOutboundState(removed []consts.OutboundIndex) {
-	if len(removed) == 0 || c.core == nil || c.core.bpf == nil {
+// deleteOutboundConnectivity removes the kernel connectivity shortcuts of the
+// given outbound ids. Called once a retired outbound is reclaimed.
+func (c *ControlPlane) deleteOutboundConnectivity(ids []consts.OutboundIndex) {
+	if len(ids) == 0 || c.core == nil || c.core.bpf == nil || c.core.bpf.OutboundConnectivityMap == nil {
 		return
 	}
-	gone := make(map[uint8]struct{}, len(removed))
-	for _, id := range removed {
+	gone := make(map[uint8]struct{}, len(ids))
+	for _, id := range ids {
 		gone[uint8(id)] = struct{}{}
 	}
+	m := c.core.bpf.OutboundConnectivityMap
+	var key bpfOutboundConnectivityQuery
+	var val uint32
+	var toDelete []bpfOutboundConnectivityQuery
+	iter := m.Iterate()
+	for iter.Next(&key, &val) {
+		if _, ok := gone[key.Outbound]; ok {
+			toDelete = append(toDelete, key)
+		}
+	}
+	if err := iter.Err(); err != nil {
+		log.Warnf("delete reclaimed outbound connectivity: %v", err)
+	}
+	for _, k := range toDelete {
+		if err := m.Delete(k); err != nil {
+			log.Debugf("delete reclaimed outbound connectivity entry: %v", err)
+		}
+	}
+}
 
-	if m := c.core.bpf.RoutingTuplesMap; m != nil {
-		var key bpfTuplesKey
-		var val bpfRoutingResult
-		var toDelete []bpfTuplesKey
-		iter := m.Iterate()
-		for iter.Next(&key, &val) {
-			if _, ok := gone[val.Outbound]; ok {
-				toDelete = append(toDelete, key)
-			}
+// retiredOutboundDialerBusy reports whether a retired outbound still has a
+// connection that only it can be serving: a dialer not referenced by any live
+// group that still carries an active connection or UDP endpoint. Dialers that
+// a live group also uses do not hold the id back: the live group keeps the
+// dialer alive, and an old flow on a shared dialer does not resolve the
+// retired id again.
+func retiredOutboundDialerBusy(g *outbound.DialerGroup, liveDialers map[*dialer.Dialer]struct{}) bool {
+	if g == nil {
+		return false
+	}
+	for _, d := range g.Dialers {
+		if _, live := liveDialers[d]; live {
+			continue
 		}
-		if err := iter.Err(); err != nil {
-			log.Warnf("clear removed outbound routing tuples: %v", err)
-		}
-		for _, k := range toDelete {
-			if err := m.Delete(k); err != nil {
-				log.Debugf("delete removed outbound routing tuple: %v", err)
-			}
+		if d.ActiveConnCount() > 0 {
+			return true
 		}
 	}
-	if m := c.core.bpf.OutboundConnectivityMap; m != nil {
-		var key bpfOutboundConnectivityQuery
-		var val uint32
-		var toDelete []bpfOutboundConnectivityQuery
-		iter := m.Iterate()
-		for iter.Next(&key, &val) {
-			if _, ok := gone[key.Outbound]; ok {
-				toDelete = append(toDelete, key)
-			}
-		}
-		if err := iter.Err(); err != nil {
-			log.Warnf("clear removed outbound connectivity entries: %v", err)
-		}
-		for _, k := range toDelete {
-			if err := m.Delete(k); err != nil {
-				log.Debugf("delete removed outbound connectivity entry: %v", err)
-			}
+	return false
+}
+
+// reclaimRetiredOutbounds releases retired outbound ids that have no remaining
+// references. A retired id stays reserved while a cached routing result still
+// names it or an exclusive dialer of the retired group still has a live
+// connection/endpoint; once both are gone no new flow can resolve the id, so
+// the next update may safely give it to a new group. The retired outbound's
+// connectivity entries are deleted at the same point.
+func (c *ControlPlane) reclaimRetiredOutbounds() {
+	table := c.outboundTable()
+	if len(table.retired) == 0 {
+		return
+	}
+	if c.core == nil || c.core.bpf == nil || c.core.bpf.RoutingTuplesMap == nil {
+		return
+	}
+	referenced := make(map[uint8]struct{}, len(table.retired))
+	var key bpfTuplesKey
+	var val bpfRoutingResult
+	iter := c.core.bpf.RoutingTuplesMap.Iterate()
+	for iter.Next(&key, &val) {
+		if _, retired := table.retired[consts.OutboundIndex(val.Outbound)]; retired {
+			referenced[val.Outbound] = struct{}{}
 		}
 	}
+	if err := iter.Err(); err != nil {
+		log.Warnf("reclaim retired outbounds: iterate routing tuples: %v", err)
+		return
+	}
+	liveDialers := make(map[*dialer.Dialer]struct{})
+	for _, d := range table.liveDialers() {
+		liveDialers[d] = struct{}{}
+	}
+	kept := make(map[consts.OutboundIndex]*outbound.DialerGroup, len(table.retired))
+	var reclaimed []consts.OutboundIndex
+	for id, g := range table.retired {
+		if _, ok := referenced[uint8(id)]; ok {
+			kept[id] = g
+			continue
+		}
+		if retiredOutboundDialerBusy(g, liveDialers) {
+			kept[id] = g
+			continue
+		}
+		reclaimed = append(reclaimed, id)
+	}
+	if log.IsLevelEnabled(log.DebugLevel) && len(kept) > 0 {
+		reasons := make([]string, 0, len(kept))
+		for id, g := range kept {
+			reason := "active connections"
+			if _, ok := referenced[uint8(id)]; ok {
+				reason = "cached routing results"
+			}
+			reasons = append(reasons, fmt.Sprintf("%s(%s)", g.Name, reason))
+		}
+		log.WithField("retired", reasons).Debugln("Retired outbound ids still reserved")
+	}
+	if len(reclaimed) == 0 {
+		return
+	}
+	// Delete the connectivity entries before publishing: an id becomes
+	// allocatable as soon as the pruned table is stored, so its old kernel
+	// state must already be gone by then.
+	c.deleteOutboundConnectivity(reclaimed)
+	c.outbounds.Store(&outboundTable{
+		groups:  table.groups,
+		order:   table.order,
+		name2ID: table.name2ID,
+		retired: kept,
+	})
+	log.WithField("outbounds", table.describeOutbounds(reclaimed)).Infoln("Reclaimed retired outbound ids")
 }

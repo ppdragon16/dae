@@ -73,6 +73,17 @@ func (c *ControlPlane) RouteDialOption(
 	routingResult *bpfRoutingResult,
 	dialOptionOut *DialOption) (err error) {
 	outboundIndex := consts.OutboundIndex(routingResult.Outbound)
+	// A new connection may carry a verdict for a removed outbound from a
+	// cached result (or from rules not yet rebuilt when this connection was
+	// classified). Its id is still reserved but no current rule selects it:
+	// re-evaluate with the userspace matcher instead of dialing a retired
+	// group or failing the connection.
+	if c.outboundTable().isRetired(outboundIndex) {
+		if log.IsLevelEnabled(log.DebugLevel) {
+			log.WithField("outboundId", uint8(outboundIndex)).Debugln("Routing result names a retired outbound; rerouting in control plane")
+		}
+		outboundIndex = consts.OutboundControlPlaneRouting
+	}
 	// mark := p.routingResult.Mark
 
 	globalCfg := c.runtimeConfig()
@@ -101,6 +112,14 @@ func (c *ControlPlane) RouteDialOption(
 			)
 		}
 	default:
+	}
+	if c.outboundTable().isRetired(outboundIndex) {
+		// The userspace matcher can still return a retired id in the short
+		// window between publishing the new outbound table and rebuilding the
+		// routing rules. Fail closed rather than resolving the id to a group
+		// that may be reused later.
+		err = common.Errf("outbound id %v is retired", outboundIndex)
+		return
 	}
 	groups := c.outboundGroups()
 	if int(outboundIndex) >= len(groups) {

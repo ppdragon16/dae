@@ -192,11 +192,7 @@ func (ttlTestDialer) ListenPacket(context.Context, string) (net.PacketConn, erro
 	return nil, nil
 }
 
-func TestRetiredDialerTTLForceCloses(t *testing.T) {
-	oldTTL := retiredDialerTTL
-	retiredDialerTTL = 20 * time.Millisecond
-	defer func() { retiredDialerTTL = oldTTL }()
-
+func TestRetiredDialerClosesWhenIdle(t *testing.T) {
 	d := dialer.NewDialer(ttlTestDialer{}, &dialer.GlobalOption{}, &dialer.Property{}, false)
 	l, r := net.Pipe()
 	defer r.Close()
@@ -205,17 +201,30 @@ func TestRetiredDialerTTLForceCloses(t *testing.T) {
 	c := &ControlPlane{}
 	c.retireDialer(d)
 	if d.Closed() {
-		t.Fatal("active retired dialer closed before TTL")
+		t.Fatal("retired dialer with an active connection was closed")
 	}
+	// Retiring schedules no forced close: only the connection ending may
+	// release the wrapper.
+	time.Sleep(20 * time.Millisecond)
+	if d.Closed() {
+		t.Fatal("retired dialer was closed while its connection was active")
+	}
+	d.UnregisterConn(r)
 	deadline := time.Now().Add(2 * time.Second)
 	for !d.Closed() {
 		if time.Now().After(deadline) {
-			t.Fatal("retired dialer was not closed after TTL")
+			t.Fatal("retired dialer was not closed after its last connection ended")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if _, ok := c.retiredDialers.Load(d); ok {
-		t.Fatal("retired dialer remained in the retired map after TTL close")
+	for {
+		if _, ok := c.retiredDialers.Load(d); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("retired dialer remained in the retired map after close")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

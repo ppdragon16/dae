@@ -73,7 +73,7 @@ func (c *ControlPlane) prepareTransportRebuild(trimmed *config.GlobalTrimmed) (*
 		return nil, fmt.Errorf("no resolved node links available for transport update")
 	}
 
-	layout, err := planOutboundLayout(oldTable.groups, c.groupDefHashes, c.config.Group)
+	layout, err := planOutboundLayout(oldTable.groups, oldTable.retired, c.groupDefHashes, c.config.Group)
 	if err != nil {
 		return nil, fmt.Errorf("plan outbound layout: %w", err)
 	}

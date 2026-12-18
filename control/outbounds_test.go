@@ -2,7 +2,10 @@ package control
 
 import (
 	"context"
+	"net"
+	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,7 +39,7 @@ func cfgGroups(names ...string) []config.Group {
 
 func TestPlanOutboundLayoutKeepsIDsAcrossReorder(t *testing.T) {
 	old := layoutGroups("a", "b", "c")
-	layout, err := planOutboundLayout(old, nil, cfgGroups("c", "a", "b"))
+	layout, err := planOutboundLayout(old, nil, nil, cfgGroups("c", "a", "b"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +63,7 @@ func TestPlanOutboundLayoutKeepsIDsAcrossReorder(t *testing.T) {
 func TestPlanOutboundLayoutAddRemoveAndSlotReuse(t *testing.T) {
 	// Start with a=2, b=3. Remove b and add c: c must get a fresh id (4), not b's
 	// stale id 3, because b's kernel entries are only swept after this update.
-	layout, err := planOutboundLayout(layoutGroups("a", "b"), nil, cfgGroups("a", "c"))
+	layout, err := planOutboundLayout(layoutGroups("a", "b"), nil, nil, cfgGroups("a", "c"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +86,7 @@ func TestPlanOutboundLayoutAddRemoveAndSlotReuse(t *testing.T) {
 		nil,
 		{Name: "c"},
 	}
-	layout2, err := planOutboundLayout(next, nil, cfgGroups("a", "c", "d"))
+	layout2, err := planOutboundLayout(next, nil, nil, cfgGroups("a", "c", "d"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +104,7 @@ func TestPlanOutboundLayoutRenameWithChangedDefinitionAllocatesNewID(t *testing.
 	newCfg := cfgGroups("b")
 	newCfg[0].Redirect = "block"
 	oldDefs := map[string]uint64{"a": groupDefinitionHash(oldCfg[0])}
-	layout, err := planOutboundLayout(layoutGroups("a"), oldDefs, newCfg)
+	layout, err := planOutboundLayout(layoutGroups("a"), nil, oldDefs, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +127,7 @@ func TestPlanOutboundLayoutPureRenameKeepsID(t *testing.T) {
 		"a": groupDefinitionHash(oldCfg[0]),
 		"b": groupDefinitionHash(oldCfg[1]),
 	}
-	layout, err := planOutboundLayout(layoutGroups("a", "b"), oldDefs, newCfg)
+	layout, err := planOutboundLayout(layoutGroups("a", "b"), nil, oldDefs, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +148,7 @@ func TestPlanOutboundLayoutPureRedirectRenameKeepsID(t *testing.T) {
 	newCfg := cfgGroups("r2")
 	newCfg[0].Redirect = "direct"
 	oldDefs := map[string]uint64{"r1": groupDefinitionHash(oldCfg[0])}
-	layout, err := planOutboundLayout(layoutGroups("r1"), oldDefs, newCfg)
+	layout, err := planOutboundLayout(layoutGroups("r1"), nil, oldDefs, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,15 +170,15 @@ func TestGroupDefinitionHashIgnoresName(t *testing.T) {
 }
 
 func TestPlanOutboundLayoutRejectsBadNamesAndRedirect(t *testing.T) {
-	if _, err := planOutboundLayout(layoutGroups("a"), nil, cfgGroups("a", "a")); err == nil {
+	if _, err := planOutboundLayout(layoutGroups("a"), nil, nil, cfgGroups("a", "a")); err == nil {
 		t.Fatal("duplicate group name accepted")
 	}
-	if _, err := planOutboundLayout(layoutGroups("a"), nil, cfgGroups(consts.OutboundDirect.String())); err == nil {
+	if _, err := planOutboundLayout(layoutGroups("a"), nil, nil, cfgGroups(consts.OutboundDirect.String())); err == nil {
 		t.Fatal("reserved group name accepted")
 	}
 	bad := cfgGroups("a")
 	bad[0].Redirect = "missing"
-	if _, err := planOutboundLayout(layoutGroups("a"), nil, bad); err == nil {
+	if _, err := planOutboundLayout(layoutGroups("a"), nil, nil, bad); err == nil {
 		t.Fatal("unknown redirect target accepted")
 	}
 }
@@ -263,7 +266,7 @@ func TestPrepareAndApplyReuseGroupAndDialers(t *testing.T) {
 	oldDialer := oldGroup.Dialers[0]
 
 	newCfg := mustParseGroups(t, text)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), nil, f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +330,7 @@ func TestApplyTopologyAddsAndRemovesGroups(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), nil, f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +364,7 @@ func TestApplyTopologyAddsAndRemovesGroups(t *testing.T) {
   }
 }`
 	removeCfg := mustParseGroups(t, removeText)
-	layout2, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, removeCfg)
+	layout2, err := planOutboundLayout(f.c.outboundGroups(), nil, f.c.groupDefHashes, removeCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,6 +381,33 @@ func TestApplyTopologyAddsAndRemovesGroups(t *testing.T) {
 	}
 	if len(f.c.outboundGroups()) != 3 {
 		t.Fatalf("groups len = %d, want 3", len(f.c.outboundGroups()))
+	}
+	// The removed id stays reserved while the retired group is still there.
+	table := f.c.outboundTable()
+	if !table.isRetired(3) || table.retired[3] != retired2[0] {
+		t.Fatalf("retired state = %+v, want b held at id 3", table.retired)
+	}
+	// A later update must not reuse a retired id, and allocates past it.
+	newText2 := `group {
+  a {
+    filter: name(keyword: '1081')
+    policy: min_moving_avg
+  }
+  c {
+    filter: name(keyword: '1082')
+    policy: min_moving_avg
+  }
+}`
+	newCfg2 := mustParseGroups(t, newText2)
+	layout3, err := planOutboundLayout(f.c.outboundGroups(), table.retired, f.c.groupDefHashes, newCfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if layout3.ids["c"] != 4 {
+		t.Fatalf("c id = %v, want 4 (retired 3 stays reserved)", layout3.ids["c"])
+	}
+	if len(layout3.removed) != 0 {
+		t.Fatalf("removed = %v, want none", layout3.removed)
 	}
 	for _, d := range append(created, created2...) {
 		_ = d.Close()
@@ -421,7 +451,7 @@ func TestPrepareKeepsPerGroupOverrideWrappers(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), nil, f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +509,7 @@ func TestPrepareNewGroupPicksMatchingCheckOptionWrapper(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), nil, f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,7 +563,7 @@ func TestPrepareClonesSharedWrapperForCheckOptionChange(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), nil, f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,7 +638,7 @@ func TestPrepareToleranceOnlyChangeReusesWrapper(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), nil, f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,7 +673,7 @@ func TestPreparePureRenameKeepsIDAndDialer(t *testing.T) {
   }
 }`
 	newCfg := mustParseGroups(t, newText)
-	layout, err := planOutboundLayout(f.c.outboundGroups(), f.c.groupDefHashes, newCfg)
+	layout, err := planOutboundLayout(f.c.outboundGroups(), nil, f.c.groupDefHashes, newCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -666,5 +696,145 @@ func TestPreparePureRenameKeepsIDAndDialer(t *testing.T) {
 	}
 	for _, d := range created {
 		_ = d.Close()
+	}
+}
+
+func TestPlanOutboundLayoutReservesRetiredIDs(t *testing.T) {
+	old := layoutGroups("a", "b") // a=2, b=3
+	retired := map[consts.OutboundIndex]*outbound.DialerGroup{
+		4: {Name: "gone"},
+	}
+	layout, err := planOutboundLayout(old, retired, nil, cfgGroups("a", "b", "d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// used = {direct, block, a, b, retired 4}; the lowest free id is 5.
+	if layout.ids["d"] != 5 {
+		t.Fatalf("d id = %v, want 5 (retired 4 stays reserved)", layout.ids["d"])
+	}
+	if len(layout.removed) != 0 {
+		t.Fatalf("removed = %v, want none", layout.removed)
+	}
+}
+
+func TestRouteDialOptionReroutesRetiredOutbound(t *testing.T) {
+	links := map[string][]string{
+		"sub": {"socks5://127.0.0.1:1081", "socks5://127.0.0.1:1082"},
+	}
+	text := `group {
+  proxy {
+    filter: name(keyword: '1081')
+    policy: min_moving_avg
+  }
+  other {
+    filter: name(keyword: '1082')
+    policy: min_moving_avg
+  }
+}`
+	f := newTopoFixture(t, text, links)
+	f.c.routingMatcher = buildExplainMatcher(t, `routing {
+    ip(1.2.3.4) -> other
+    fallback: proxy
+}
+`)
+	// Retire proxy (id 2).
+	tbl := *f.c.outboundTable()
+	tbl.retired = map[consts.OutboundIndex]*outbound.DialerGroup{2: f.oldGrps[2]}
+	f.c.outbounds.Store(&tbl)
+
+	networkType := common.GetNetworkType(consts.L4ProtoStr_TCP, netip.MustParseAddr("1.2.3.4"))
+	var opt DialOption
+	// A new connection carrying a retired verdict must be routed by the
+	// current userspace rules (other, id 3), not handed to the retired group.
+	res := &bpfRoutingResult{Outbound: uint8(2)}
+	if err := f.c.RouteDialOption(
+		netip.MustParseAddrPort("192.168.1.5:40000"),
+		netip.MustParseAddrPort("1.2.3.4:443"),
+		"", networkType, res, &opt,
+	); err != nil {
+		t.Fatalf("RouteDialOption: %v", err)
+	}
+	if opt.Outbound == nil || opt.Outbound.Name != "other" {
+		t.Fatalf("outbound = %v, want other", opt.Outbound)
+	}
+}
+
+func TestRouteDialOptionRejectsRetiredFallback(t *testing.T) {
+	links := map[string][]string{
+		"sub": {"socks5://127.0.0.1:1081", "socks5://127.0.0.1:1082"},
+	}
+	text := `group {
+  proxy {
+    filter: name(keyword: '1081')
+    policy: min_moving_avg
+  }
+  other {
+    filter: name(keyword: '1082')
+    policy: min_moving_avg
+  }
+}`
+	f := newTopoFixture(t, text, links)
+	f.c.routingMatcher = buildExplainMatcher(t, `routing {
+    ip(1.2.3.4) -> other
+    fallback: proxy
+}
+`)
+	tbl := *f.c.outboundTable()
+	tbl.retired = map[consts.OutboundIndex]*outbound.DialerGroup{2: f.oldGrps[2]}
+	f.c.outbounds.Store(&tbl)
+
+	networkType := common.GetNetworkType(consts.L4ProtoStr_TCP, netip.MustParseAddr("5.6.7.8"))
+	var opt DialOption
+	res := &bpfRoutingResult{Outbound: uint8(2)}
+	err := f.c.RouteDialOption(
+		netip.MustParseAddrPort("192.168.1.5:40000"),
+		netip.MustParseAddrPort("5.6.7.8:443"),
+		"", networkType, res, &opt,
+	)
+	if err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("err = %v, want a retired-outbound error", err)
+	}
+}
+
+func TestRetiredOutboundDialerBusy(t *testing.T) {
+	d := dialer.NewDialer(&raceStubProxy{}, &dialer.GlobalOption{}, &dialer.Property{}, false)
+	g := &outbound.DialerGroup{Dialers: []*dialer.Dialer{d}}
+
+	if retiredOutboundDialerBusy(g, nil) {
+		t.Fatal("idle dialer reported busy")
+	}
+	l, r := net.Pipe()
+	defer l.Close()
+	d.RegisterConn(l, r)
+	if !retiredOutboundDialerBusy(g, nil) {
+		t.Fatal("active exclusive dialer not reported busy")
+	}
+	// A dialer shared with a live group keeps that group's traffic alive, so
+	// it must not hold the retired id back.
+	live := map[*dialer.Dialer]struct{}{d: {}}
+	if retiredOutboundDialerBusy(g, live) {
+		t.Fatal("shared dialer reported busy")
+	}
+	d.UnregisterConn(r)
+	if retiredOutboundDialerBusy(g, nil) {
+		t.Fatal("dialer still reported busy after the connection ended")
+	}
+	_ = r.Close()
+}
+
+func TestOutboundTableDescribeOutbounds(t *testing.T) {
+	table := testOutboundTable([]*outbound.DialerGroup{
+		{Name: consts.OutboundDirect.String()},
+		{Name: consts.OutboundBlock.String()},
+		{Name: "a"},
+		nil, // live slot of the retired id
+	})
+	table.retired = map[consts.OutboundIndex]*outbound.DialerGroup{
+		3: {Name: "gone"},
+	}
+	got := table.describeOutbounds([]consts.OutboundIndex{2, 3, 7})
+	want := []string{"a(id=2)", "gone(id=3)", "id=7"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("describeOutbounds = %v, want %v", got, want)
 	}
 }
