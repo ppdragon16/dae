@@ -419,6 +419,50 @@ func (j *bpfMapJanitor) cleanupRedirectTrackMap() int {
 
 // ---- routing_tuples cleanup ----
 
+// routingTuplesTimeoutFor returns the idle timeout of a routing tuple entry:
+// UDP flows 1m, live TCP flows 2h, closing TCP flows 10s.
+func routingTuplesTimeoutFor(key bpfTuplesKey, val bpfRoutingResult) time.Duration {
+	switch {
+	case key.L4proto == unix.IPPROTO_UDP:
+		return routingTuplesTimeoutUdp
+	case key.L4proto == unix.IPPROTO_TCP && val.State == 0:
+		return routingTuplesTimeoutActive
+	default:
+		return routingTuplesTimeoutClosing
+	}
+}
+
+// routingTuplesStale reports whether an entry whose last activity is
+// val.LastSeenNs is old enough to delete at nowNano.
+func routingTuplesStale(key bpfTuplesKey, val bpfRoutingResult, nowNano int64) bool {
+	return nowNano-int64(val.LastSeenNs) > routingTuplesTimeoutFor(key, val).Nanoseconds()
+}
+
+// routingTuplesFilterStale re-reads every scan candidate and keeps only the
+// keys whose current map value is still stale at nowNano. The batch scan is a
+// snapshot: a packet can refresh or re-create the entry for the same key
+// before the delete runs, and deleting it from the stale snapshot would remove
+// a live flow's routing result (the control plane looks the result up right
+// after the datapath redirects a new flow to it).
+func routingTuplesFilterStale(
+	candidates []bpfTuplesKey,
+	lookup func(*bpfTuplesKey, *bpfRoutingResult) error,
+	nowNano int64,
+) []bpfTuplesKey {
+	kept := candidates[:0]
+	for _, key := range candidates {
+		var cur bpfRoutingResult
+		if err := lookup(&key, &cur); err != nil {
+			// Already gone (or unreadable): nothing to delete.
+			continue
+		}
+		if routingTuplesStale(key, cur, nowNano) {
+			kept = append(kept, key)
+		}
+	}
+	return kept
+}
+
 func (j *bpfMapJanitor) cleanupRoutingTuplesMap() int {
 	bpf := j.bpf()
 	if bpf == nil {
@@ -430,9 +474,6 @@ func (j *bpfMapJanitor) cleanupRoutingTuplesMap() int {
 		log.Error("cleanupRoutingTuplesMap: failed to get monotonic time")
 		return 0
 	}
-	activeTimeout := routingTuplesTimeoutActive.Nanoseconds()
-	udpTimeout := routingTuplesTimeoutUdp.Nanoseconds()
-	closingTimeout := routingTuplesTimeoutClosing.Nanoseconds()
 
 	scratch := &j.routingTuplesScratch
 	defer recycleScratchDelete(&scratch.delete)
@@ -444,15 +485,8 @@ func (j *bpfMapJanitor) cleanupRoutingTuplesMap() int {
 		if count > 0 {
 			total += count
 			for i := range count {
-				val := scratch.values[i]
 				key := scratch.keys[i]
-				timeout := closingTimeout
-				if key.L4proto == unix.IPPROTO_UDP {
-					timeout = udpTimeout
-				} else if key.L4proto == unix.IPPROTO_TCP && val.State == 0 {
-					timeout = activeTimeout
-				}
-				if nowNano-int64(val.LastSeenNs) > timeout {
+				if routingTuplesStale(key, scratch.values[i], nowNano) {
 					scratch.delete = append(scratch.delete, key)
 				}
 			}
@@ -470,13 +504,24 @@ func (j *bpfMapJanitor) cleanupRoutingTuplesMap() int {
 		common.Metrics.RoutingTuplesEntries.With0().Set(int64(total))
 	}
 
-	if len(scratch.delete) > 0 {
-		if _, err := BpfMapBatchDelete(m, scratch.delete); err != nil &&
-			log.IsLevelEnabled(log.DebugLevel) {
-			log.WithError(err).Debug("cleanupRoutingTuplesMap: batch delete error")
-		}
+	if len(scratch.delete) == 0 {
+		return 0
 	}
-	return len(scratch.delete)
+	verifyNow := monotonicNowNano()
+	if verifyNow < 0 {
+		verifyNow = nowNano
+	}
+	stale := routingTuplesFilterStale(scratch.delete, func(k *bpfTuplesKey, v *bpfRoutingResult) error {
+		return m.Lookup(k, v)
+	}, verifyNow)
+	if len(stale) == 0 {
+		return 0
+	}
+	if _, err := BpfMapBatchDelete(m, stale); err != nil &&
+		log.IsLevelEnabled(log.DebugLevel) {
+		log.WithError(err).Debug("cleanupRoutingTuplesMap: batch delete error")
+	}
+	return len(stale)
 }
 
 func isIgnorableBatchLookupErr(err error) bool {
