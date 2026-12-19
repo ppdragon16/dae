@@ -91,6 +91,8 @@ const full = [
   '1000 40000 3 1000 2000', '1030 41000 5 4000 5000', '1060 42000 7 7000 9000',
 ].join('\n');
 mod.renderTrends(mod.rowsFromHistory(win.HIST.blocks(full)));
+eq('有数据时显示三张趋势卡片', ['trendMemCard', 'trendConnCard', 'trendTrafficCard'].map(id => gid[id].hidden),
+   [false, false, false]);
 eq('内存图有内容', gid['spark-mem'].children.length > 0, true);
 eq('连接图有内容', gid['spark-conn'].children.length > 0, true);
 eq('流量图两条线 (面积+描边+点 各 2)', gid['spark-traffic'].children.filter(c => c.tagName === 'path').length, 4);
@@ -101,9 +103,10 @@ eq('当前内存值', gid['now-mem'].textContent, '41.0 MiB');
 eq('当前连接数', gid['now-conn'].textContent, '7');
 eq('当前速率含上下行', /↑/.test(gid['now-traffic'].textContent) && /↓/.test(gid['now-traffic'].textContent), true);
 
-// 数据不足时隐藏整行
+// 数据不足时隐藏三张趋势卡片
 mod.renderTrends([{ t: 1, rss: 1, conn: 1, up: 1, down: 1 }]);
-eq('数据不足时隐藏趋势', gid['liveTrends'].hidden, true);
+eq('数据不足时隐藏趋势卡片', ['trendMemCard', 'trendConnCard', 'trendTrafficCard'].map(id => gid[id].hidden),
+   [true, true, true]);
 
 // 格式化
 // 趋势纵轴的值是 KB, 格式化后与其它面板同一套二进制单位

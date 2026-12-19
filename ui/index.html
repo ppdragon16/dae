@@ -139,6 +139,9 @@
     #main {
       width: 100%;
       max-width: 860px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
     }
 
 
@@ -160,7 +163,6 @@
       grid-template-columns: max-content minmax(0, 1fr);
       column-gap: 0;
       align-items: baseline;
-      margin-bottom: 12px;
     }
     /* 行距用 padding 而不是 row-gap: 分隔线是横跨两列的元素, 行距仍由单元格
        padding 撑开, 线条上下留白一致 */
@@ -172,6 +174,9 @@
        拼起来, 两行的右端会因为列宽/内容换行而对不齐。 */
     .live-sep { grid-column: 1 / -1; border-top: 1px solid var(--divider-color); }
     .live-vals .kv { display: inline-flex; align-items: baseline; gap: 6px; }
+    /* 连接一行拆两行: 第一行 连接数 + ↑ + ↓, 第二行单独"累计 …" */
+    .live-vals.conn-vals { flex-direction: column; align-items: flex-start; gap: 2px; }
+    .conn-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; }
     .live-vals .k { font-size: 11.5px; color: var(--grey); }
     .live-vals .v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
     .live-vals .v.up { color: var(--primary-color); }
@@ -190,9 +195,8 @@
     .lat-mid { color: var(--orange); }
     .lat-bad { color: var(--red); }
     .out-item .sub { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
-    /* 趋势块与错误提示横跨两列 */
-    .live-trends, .live-card .err { grid-column: 1 / -1; }
-    .live-card .err { font-size: 11px; color: var(--red); }
+    /* 错误提示横跨两列 */
+    .live-card .err { grid-column: 1 / -1; font-size: 11px; color: var(--red); }
 
     /* 出站下载量饼图: 左环右图例, 与截图一致 */
     /* 出站流量 + DNS 缓存: 同一行两张卡片, 窄屏自动堆叠 */
@@ -200,9 +204,8 @@
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
       gap: 12px;
-      margin-bottom: 12px;
     }
-    .pie-card {
+    .pie-card, .trend-card {
       background: var(--card-bg);
       padding: 14px 16px 16px;
       border-radius: var(--border-radius);
@@ -218,7 +221,7 @@
       gap: 10px;
       margin-bottom: 6px;
     }
-    .dns-head .k { font-size: 12.5px; font-weight: 700; }
+    .dns-head .k { font-size: 12.5px; font-weight: 700; flex: 1 1 auto; }
     .dns-head .now { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
     .dns-card svg { display: block; width: 100%; flex: 1; min-height: 120px; overflow: visible; }
     .pie-head {
@@ -268,24 +271,8 @@
     .pie-legend .pct { color: var(--muted); text-align: right; min-width: 34px; }
     .pie-legend .empty { font-size: 11.5px; color: var(--muted); }
 
-    /* 趋势图: 最近 10 分钟的 metrics history, 纵向排列, 带纵横坐标 */
-    .live-trends {
-      display: grid;
-      grid-template-columns: 1fr;
-      gap: 14px;
-      border-top: 1px solid var(--divider-color);
-      padding-top: 10px;
-    }
-    .trend { min-width: 0; }
-    .trend .k {
-      display: flex;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 11px;
-      color: var(--grey);
-      margin-bottom: 2px;
-    }
-    .trend .k .now { color: var(--text-color); font-variant-numeric: tabular-nums; }
+    /* 三个趋势图各一张小卡片 (最近窗口的 metrics history, 带纵横坐标) */
+    .trend-card svg { display: block; width: 100%; height: 120px; overflow: visible; }
     /* 流量趋势的"对数刻度"开关 (偏好与流量面板共享) */
     .log-inline {
       display: inline-flex; align-items: center; gap: 3px;
@@ -293,7 +280,6 @@
       cursor: pointer; white-space: nowrap;
     }
     .log-inline input { margin: 0; }
-    .trend svg { display: block; width: 100%; height: 120px; overflow: visible; }
     .trend-legend {
       display: flex;
       flex-wrap: wrap;
@@ -314,20 +300,11 @@
       align-items: center;
       justify-content: flex-end;
       gap: 8px;
-      margin-bottom: 12px;
     }
     .range-bar .k { font-size: 11.5px; color: var(--grey); }
-    .trend-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding-bottom: 2px;
-    }
-    .trend-bar .k { font-size: 11.5px; color: var(--grey); }
 
     .footer {
-      margin-top: 16px;
+      margin-top: 4px;
       font-size: 11px;
       color: var(--muted);
       text-align: center;
@@ -341,7 +318,6 @@
       .live-vals { gap: 4px 14px; }
       .out-list { gap: 4px 12px; }
       .range-bar { flex-wrap: wrap; justify-content: flex-end; }
-      .trend-bar { flex-wrap: wrap; }
       .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
       .pie-body svg { width: 120px; height: 120px; }
       .pie-legend { flex: 1 1 100%; width: 100%; }
@@ -357,7 +333,7 @@
       <div class="range-dd" id="rangeWindow"></div>
     </div>
 
-    <div class="live-card" id="liveCard">
+    <div class="live-card" id="liveCard" data-card-id="live">
       <!-- 三行统一成"标签 | 内容"两列 (扁平写: 每行就是相邻的两个网格单元),
            右边内容从同一条竖线开始; 标签列宽 = 当前语言里最宽的标签 -->
       <span class="live-key" data-i18n="live.memory">内存</span>
@@ -367,11 +343,15 @@
 
       <div class="live-sep" role="presentation"></div>
       <span class="live-key" data-i18n="live.connections">连接</span>
-      <div class="live-vals">
-        <span class="v" id="v-conn">—</span>
-        <span class="kv"><span class="k">↑</span><span class="v up" id="v-up">—</span></span>
-        <span class="kv"><span class="k">↓</span><span class="v down" id="v-down">—</span></span>
-        <span class="kv"><span class="k" data-i18n="live.total">累计</span><span class="sub" id="s-total">—</span></span>
+      <div class="live-vals conn-vals">
+        <div class="conn-row">
+          <span class="v" id="v-conn">—</span>
+          <span class="kv"><span class="k">↑</span><span class="v up" id="v-up">—</span></span>
+          <span class="kv"><span class="k">↓</span><span class="v down" id="v-down">—</span></span>
+        </div>
+        <div class="conn-row">
+          <span class="kv"><span class="k" data-i18n="live.total">累计</span><span class="sub" id="s-total">—</span></span>
+        </div>
       </div>
 
       <div class="live-sep" role="presentation"></div>
@@ -380,39 +360,43 @@
         <div class="out-list" id="v-outbounds"><span class="sub">—</span></div>
       </div>
 
-      <div class="live-trends" id="liveTrends" hidden>
-        <div class="trend-bar">
-          <span class="k" data-i18n="live.trends">趋势</span>
-          <span class="k" id="trendRange"></span>
-        </div>
-        <div class="trend">
-          <span class="k"><span data-i18n="live.trendMemory">内存</span><span class="now" id="now-mem"></span></span>
-          <svg id="spark-mem"></svg>
-        </div>
-        <div class="trend">
-          <span class="k"><span data-i18n="live.trendConn">连接</span><span class="now" id="now-conn"></span></span>
-          <svg id="spark-conn"></svg>
-        </div>
-        <div class="trend">
-          <span class="k">
-            <span><span data-i18n="live.trendTraffic">流量</span>
-              <label class="log-inline" title="">
-                <input type="checkbox" id="logToggle">
-                <span data-i18n="chart.logScale">对数</span>
-              </label>
-            </span>
-            <span class="now" id="now-traffic"></span>
-          </span>
-          <svg id="spark-traffic"></svg>
-          <div class="trend-legend" id="legend-traffic"></div>
-        </div>
-      </div>
       <span class="err" id="liveErr"></span>
+    </div>
+
+    <!-- 三个趋势图各一张小卡片 (原来合在实时卡里) -->
+    <div class="trend-card" id="trendMemCard" data-card-id="trendMem">
+      <div class="dns-head">
+        <span class="k" data-i18n="live.trendMemory">内存趋势</span>
+        <span class="now" id="now-mem"></span>
+      </div>
+      <div class="pie-sub"><span id="trendRangeMem"></span></div>
+      <svg id="spark-mem"></svg>
+    </div>
+    <div class="trend-card" id="trendConnCard" data-card-id="trendConn">
+      <div class="dns-head">
+        <span class="k" data-i18n="live.trendConn">连接趋势</span>
+        <span class="now" id="now-conn"></span>
+      </div>
+      <div class="pie-sub"><span id="trendRangeConn"></span></div>
+      <svg id="spark-conn"></svg>
+    </div>
+    <div class="trend-card" id="trendTrafficCard" data-card-id="trendTraffic">
+      <div class="dns-head">
+        <span class="k" data-i18n="live.trendTraffic">流量趋势</span>
+        <label class="log-inline" title="">
+          <input type="checkbox" id="logToggle">
+          <span data-i18n="chart.logScale">对数</span>
+        </label>
+        <span class="now" id="now-traffic"></span>
+      </div>
+      <div class="pie-sub"><span id="trendRangeTraffic"></span></div>
+      <svg id="spark-traffic"></svg>
+      <div class="trend-legend" id="legend-traffic"></div>
     </div>
 
     <!-- 一行两张卡片: 出站流量分布 + DNS 缓存条数趋势 (共用下面的时间窗口) -->
     <div class="split">
-      <div class="pie-card" id="pieCard">
+      <div class="pie-card" id="pieCard" data-card-id="pie">
         <div class="pie-head">
           <span class="k" data-i18n="pie.title">出站流量</span>
           <span class="pie-by" id="pieBy">
@@ -427,7 +411,7 @@
         </div>
       </div>
 
-      <div class="pie-card dns-card">
+      <div class="pie-card dns-card" data-card-id="dns">
         <div class="dns-head">
           <span class="k" data-i18n="dns.title">DNS 缓存</span>
           <span class="now" id="dnsNow"></span>
@@ -514,15 +498,23 @@
       };
     }
 
+    // 三个趋势图现在各是一张卡片: 数据不够时整组卡片隐藏
+    const TREND_CARDS = ['trendMemCard', 'trendConnCard', 'trendTrafficCard'];
+    function setTrendsHidden(hidden) {
+      for (const id of TREND_CARDS) {
+        const el = document.getElementById(id);
+        if (el) el.hidden = hidden;
+      }
+    }
+
     // 画三张图; rows 变化或窗口尺寸变化都走这里
     function renderTrends(rows) {
       lastTrendRows = rows;
-      const trends = document.getElementById('liveTrends');
       if (!rows || rows.length < 2) {
-        trends.hidden = true; // 历史还没攒到两个点
+        setTrendsHidden(true); // 历史还没攒到两个点
         return;
       }
-      trends.hidden = false;
+      setTrendsHidden(false);
 
       const memPts = rows.map(r => ({ t: r.t, v: r.rss })).filter(p => p.v != null);
       const connPts = rows.map(r => ({ t: r.t, v: r.conn })).filter(p => p.v != null);
@@ -584,9 +576,8 @@
         trendRows = rowsFromHistory(HIST.blocks(text));
         renderTrends(trendRows);
       } catch (err) {
-        // 历史没配置时后端返回 503: 隐藏趋势行, 数字部分照常工作
-        const trends = document.getElementById('liveTrends');
-        if (trends) trends.hidden = true;
+        // 历史没配置时后端返回 503: 隐藏趋势卡片, 数字部分照常工作
+        setTrendsHidden(true);
         console.debug('metrics history unavailable:', err.message);
       } finally {
         trendBusy = false;
@@ -723,7 +714,10 @@
       const label = RANGE.label();
       document.getElementById('pieRange').textContent = label + ' · ' + t('pie.total');
       document.getElementById('dnsRange').textContent = label;
-      document.getElementById('trendRange').textContent = label;
+      for (const id of ['trendRangeMem', 'trendRangeConn', 'trendRangeTraffic']) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = label;
+      }
     }
 
     async function pollPie() {
