@@ -182,12 +182,12 @@ Subscription update re-resolves all subscriptions and hot-swaps dialers. Group t
 | Supported | Notes |
 |---|---|
 | Add/remove nodes via subscription; add/remove subscription blocks | Nodes and dialers are refreshed from the subscriptions |
-| Add or delete a `group` block | A new group gets a free outbound ID; a deleted group releases its ID and cached kernel state, and connections using that ID are interrupted |
+| Add or delete a `group` block | A new group gets a free outbound ID. A deleted group's ID is retired, not reused immediately: cached routing results and established connections keep working through the old wrappers until they drain, and a later `dae update sub` releases the ID once no cached routing result names it |
 | Reorder `group` blocks | Outbound IDs stay the same; only the config/display order changes |
 | Modify `filter` rules/annotations, `policy`, check options, redirect target, `next_hop` | The group is rebuilt at the same outbound ID; dialer instances are reused by node property where possible |
 | Rename a group | A name-only rename keeps the outbound ID and existing connections; update all references to that name (routing, DNS, redirect target, next-hop) in the same config |
 
-> **Renaming a group without dropping connections:** change only the group's **name** (and every reference to that name) in one `dae update sub`. If you also want to change any other group property, do it in two separate `dae update sub` runs: rename first, then change the properties. Combining a rename with any other group property change cannot be recognized as a rename, so it is handled as delete+add: the group gets a new outbound ID and connections using the old ID are interrupted.
+> **Renaming a group without dropping connections:** change only the group's **name** (and every reference to that name) in one `dae update sub`. If you also want to change any other group property, do it in two separate `dae update sub` runs: rename first, then change the properties. Combining a rename with any other group property change cannot be recognized as a rename, so it is handled as delete+add: the group gets a new outbound ID, while the old ID is retired and its established connections continue on the old wrappers until they end; a later `dae update sub` releases the old ID once cached routing results stop naming it.
 
 > **Note:** `dae update sub` only covers subscriptions and group/outbound configuration; use `dae update global`, `dae update dns`, `dae update routing` or `dae update api` for the other sections. Remaining non-hot `global` fields still require a full reload (`SIGUSR1`).
 
@@ -242,9 +242,8 @@ rebuilding the kernel datapath:
   defaults). Only nodes whose protocol actually consumes a changed field are
   rebuilt; other wrappers and underlying dialers are kept. Group names and
   outbound IDs do not change. Replaced wrappers keep serving existing
-  connections until they drain, or until the retired-dialer TTL (10 minutes)
-  expires, whichever comes first, so long-lived connections cannot retain old
-  dialers indefinitely. New connections use the new transport defaults.
+  connections until they drain (the last relay connection or UDP endpoint
+  ends); there is no forced TTL. New connections use the new transport defaults.
 
 Other `global` changes (for example `tproxy_port`, `lan_interface`,
 `wan_interface`, `mptcp`, `fallback_resolver`, `so_mark_from_dae`) are rejected
@@ -516,23 +515,29 @@ domains" card reads it.
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/connections
 ```
 
-Each row: `id, network(tcp|udp), src, mac, dst, outbound, dialer, domain, up, down,
-start_unix_ms`. `mac` is the client's NIC as the datapath saw it -- the same value the
+Each row: `id, network(tcp|udp), src, mac, dst, outbound, dialer, dialer_retired, domain, up, down,
+start_unix_ms`. `dialer_retired` is present when the connection's dialer wrapper has
+been retired (a replaced wrapper, or a removed outbound's wrapper) and the connection
+is still draining. `mac` is the client's NIC as the datapath saw it -- the same value the
 log line carries, and what the dashboard uses to name a device when its address alone
 says nothing. `domain` comes from sniffing: blocking-sniff connections carry it
 at registration, the rest get it backfilled when the sniffer sees it during the
 relay.
 
 **Delta stream**: `?stream=1` returns NDJSON -- a full snapshot line first, then
-one line per second carrying only the rows whose counters moved (a few dozen
-bytes in steady state):
+one line per second carrying only the rows whose counters moved, newly added
+connections, and any retired-dialer flag flips (a few dozen bytes in steady state):
 
 ```bash
 curl -N -H "Authorization: Bearer $TOKEN" \
   'http://192.168.1.1:1112/api/connections?stream=1'
 # {"type":"snapshot","connections":[...]}
-# {"type":"delta","changes":[{"id":12,"up":..,"down":..}],"removed":[7]}
+# {"type":"delta","added":[{...}],"changes":[{"id":12,"up":..,"down":..,"dialer_retired":true}],"removed":[7]}
 ```
+
+`added` carries full rows for connections first seen since the previous tick;
+`changes` carries the counters that moved, plus `dialer_retired` only when that
+flag flips; `removed` lists ids only, so a client keeps the last row it held.
 
 **Closing**:
 
@@ -672,6 +677,19 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 (read-only -- never write it back); `add_latency_ms` is the offset added at
 selection time (may be negative); `selected` reports the dialer chosen per
 network type.
+
+```bash
+# Retired dialers: wrappers no live group selects any more but which still
+# drain established connections / UDP endpoints
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/dialers/retired
+# [{"name":"hk-01","active_connections":3}]
+```
+
+`/api/dialers/retired` returns only wrappers that are still open while draining,
+as a bare array; closed wrappers disappear on their own. Retired outbound ids
+are an internal reservation state and are not exposed here -- a later
+`dae update sub` releases an id once no cached routing result names it. The
+dialers panel shows this list read-only at the bottom.
 
 > Redirects plus priorities give manual node switching: redirect a group to a
 > single-node group, or raise one node's priority so traffic is forced through it.

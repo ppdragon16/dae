@@ -178,12 +178,12 @@ dae update api      # 重启控制 API server 以应用 api 设置
 | 支持 | 说明 |
 |---|---|
 | 通过订阅增删节点；增删 subscription 块 | 从订阅刷新节点和 dialer |
-| 新增或删除 `group` 块 | 新增 group 获得空闲 outbound ID；删除 group 释放 ID 并清理内核缓存，使用该 ID 的连接会被中断 |
+| 新增或删除 `group` 块 | 新增 group 获得空闲 outbound ID。删除 group 后旧 ID 进入 retired，不会立即复用：旧的缓存 routing 结果和已建立连接继续通过旧 wrapper 工作直到流结束，之后的 `dae update sub` 在确认没有缓存 routing 结果引用它后才释放该 ID |
 | 调整 `group` 块顺序 | outbound ID 不变，仅配置/展示顺序变化 |
 | 修改 `filter` 规则/标注、`policy`、check 选项、redirect target、`next_hop` | 在相同 outbound ID 上重建 group；尽可能按节点 Property 复用 dialer 实例 |
 | 重命名 group | 仅改名字时保留 outbound ID 和现有连接；需在同一次配置中更新所有对该名字的引用（routing、DNS、redirect target、next-hop） |
 
-> **改名且不断连接：** 请在**一次** `dae update sub` 中只修改 group 的**名字**（以及所有引用该名字的配置，如 routing、DNS、redirect target、next-hop）。如果还想修改该 group 的其他属性，请分两次执行 `dae update sub`：先只改名，再修改属性。改名同时修改其他属性无法被识别为改名，会被当作删除+新增处理：group 会获得新的 outbound ID，使用旧 ID 的连接会被中断。
+> **改名且不断连接：** 请在**一次** `dae update sub` 中只修改 group 的**名字**（以及所有引用该名字的配置，如 routing、DNS、redirect target、next-hop）。如果还想修改该 group 的其他属性，请分两次执行 `dae update sub`：先只改名，再修改属性。改名同时修改其他属性无法被识别为改名，会被当作删除+新增处理：group 会获得新的 outbound ID；旧 ID 会进入 retired，现有连接继续走旧 wrapper 直到结束，待缓存 routing 结果不再引用旧 ID 后由后续 `dae update sub` 回收。
 
 > **注意：** `dae update sub` 只覆盖订阅和 group/outbound 配置；其他 section 分别使用 `dae update global`、`dae update dns`、`dae update routing`、`dae update api`，剩余不支持热更新的 `global` 字段仍需完整重载（`SIGUSR1`）。
 
@@ -231,8 +231,8 @@ global {
   `bandwidth_max_rx`、`bandwidth_rtt`、`udphop_interval`（TLS/transport
   默认值）。只会重建实际读取变更字段的协议节点，其他 wrapper 和底层 dialer
   保持不动；group 名称和 outbound ID 不变。被替换的 wrapper 会继续服务已有
-  连接直到连接结束，或直到 retired dialer TTL（10 分钟）到期强制关闭，避免
-  长连接永久保留旧 dialer。新连接使用新的 transport 默认值。
+  连接直到连接结束（最后一个 relay 连接或 UDP endpoint 关闭），没有强制 TTL。
+  新连接使用新的 transport 默认值。
 
 其他 `global` 变更（例如 `tproxy_port`、`lan_interface`、`wan_interface`、
 `mptcp`、`fallback_resolver`、`so_mark_from_dae`）会被拒绝并列出变更字段，
@@ -469,20 +469,24 @@ curl -H "Authorization: Bearer $TOKEN" \
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/connections
 ```
 
-每行字段：`id, network(tcp|udp), src, mac, dst, outbound, dialer, domain, up, down,
-start_unix_ms`。`mac` 是数据面看到的客户端网卡，和日志行里的是同一个值——面板正是
+每行字段：`id, network(tcp|udp), src, mac, dst, outbound, dialer, dialer_retired, domain, up, down,
+start_unix_ms`。`dialer_retired` 在该连接的 dialer wrapper 已退休（被替换的 wrapper，
+或已删除 outbound 的 wrapper）且连接仍在排空时出现。`mac` 是数据面看到的客户端网卡，和日志行里的是同一个值——面板正是
 靠它给「地址本身说明不了什么」的设备起名。`domain` 来自嗅探：blocking-sniff 连接在
 注册时就有，其余在 relay 期间嗅到后回填。
 
 **增量流**：`?stream=1` 返回 NDJSON —— 首行是完整快照，之后每秒一行只带计数
-变化的行（稳态几十字节）：
+变化的行、新出现的连接以及 retired 标记翻转（稳态几十字节）：
 
 ```bash
 curl -N -H "Authorization: Bearer $TOKEN" \
   'http://192.168.1.1:1112/api/connections?stream=1'
 # {"type":"snapshot","connections":[...]}
-# {"type":"delta","changes":[{"id":12,"up":..,"down":..}],"removed":[7]}
+# {"type":"delta","added":[{...}],"changes":[{"id":12,"up":..,"down":..,"dialer_retired":true}],"removed":[7]}
 ```
+
+`added` 携带上一拍之后新出现连接的完整行；`changes` 携带计数变化，且仅在
+`dialer_retired` 翻转时附带该字段；`removed` 只给 id，客户端保留自己已有的行。
 
 **关闭连接**：
 
@@ -615,6 +619,16 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 返回里 `priority` 是配置里写的注解值（可编辑），`current_priority` 是按条件
 规则与延迟解算后的**生效值**（只读，不要写回）；`add_latency_ms` 是该节点在
 选择时叠加的延迟偏移（可正可负），`selected` 给出每种网络当前选中的 dialer。
+
+```bash
+# 列出仍在排空的 retired dialers（已不被任何 live group 选中，但仍在服务已有连接/UDP endpoint）
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/dialers/retired
+# [{"name":"hk-01","active_connections":3}]
+```
+
+`/api/dialers/retired` 以裸数组返回仍在排空且尚未关闭的 wrapper；关闭后自然消失。
+retired outbound id 只是内部保留状态，不在这里暴露——后续 `dae update sub` 在确认
+没有缓存 routing 结果引用它时才会释放该 id。dialers 面板底部以只读方式显示这份列表。
 
 > 结合 redirect 和 priority API 可以实现**手动切换节点**：将某个 group redirect 到单节点 group，或将特定节点的 priority 提升到最大值以强制流量走该节点。
 

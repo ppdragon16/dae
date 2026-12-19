@@ -38,12 +38,14 @@ api {
 
 - The dashboard is installable: `ui/manifest.webmanifest` plus a network-first `ui/sw.js` (API responses are never cached) mean Chrome offers "Install app" on the HTTPS URL, and the installed window is the overview in standalone mode
 - Clients: address -> device name (`name` from the host's leases/static hosts/neighbour table, else its MAC, else nothing); `/api/clients` plus `api.clients_file` for what the host cannot identify
-- Connections: list/filter, streamed deltas (`?stream=1`), close by id or by filter
+- Connections: list/filter, streamed deltas (`?stream=1`, with `added`/`changes`/`removed`), close by id or by filter; rows carry `dialer_retired` while their dialer wrapper drains
 - Traffic: cumulative counters plus `?stream=1` deltas; rates are computed client-side from the delta and the client's own elapsed time
 - Metrics: native Prometheus exposition at same origin (no separate listener); no `metrics_port` any more
 - Metrics history: gauge samples every `metrics_history_step`, stored as columnar text with a total size budget, read back via `/api/metrics/history?window=1h&names=...` for the dashboard's trend charts
 - Logs: raw tail with constant memory, filtered/paginated events with `X-Total-Matched`, and `?stream=1` NDJSON follow (started/append/reset) so a reader never re-downloads the file
 - Config: read/write the entry file and the included fragments, hot `reload`/`update sub`/`update dns`/`update routing`
+- Topology: removing a group (or a rename combined with other property changes) retires its outbound id instead of dropping cached routing results; existing connections keep running through the old wrappers and a later `dae update sub` releases the id once no routing tuple names it. Retired dialers close when their last connection/UDP endpoint ends (no forced TTL)
+- Dialers: `GET /api/dialers/retired` returns the wrappers no live group selects any more but which still drain connections (`name` + `active_connections`)
 - Write-back: outbound redirects, dialer priorities and static DNS entries are saved into the config with format-preserving patches; every write carries the value the panel loaded (`from`) and the server answers `409 config_conflict` with `current`/`expected` when the file moved on, so one tab cannot silently overwrite an edit made in another
 - Auth: `Authorization: Bearer`, `dae_token` cookie or `?token=`; `POST /api/auth/login` swaps a token for an `HttpOnly` cookie session
 - `/api/metrics?names=a,b` narrows the exposition to the named gauges (the panels poll a handful of values, not the whole document), and JSON responses are compact unless `?pretty=1`
@@ -84,7 +86,9 @@ Worth calling out:
   preference is shared per kind (traffic across the overview and traffic page, latency
   across the dialers and DNS pages)
 - Dialers: every row shows the `priority:` annotation from the config, and one editor
-  covers all dialers that share a `filter:` line (the standalone priorities page is gone)
+  covers all dialers that share a `filter:` line (the standalone priorities page is gone);
+  the bottom card lists retired dialers that are still draining, and connection rows mark
+  a retired dialer
 - Redirects: rows are edited freely and saved in one batch; an edited row carries a mark
   until it is saved, and a conflicting row keeps its selection so the other edits survive
 - Narrow screens: the top bar degrades in three steps as the window shrinks (centred tabs,
