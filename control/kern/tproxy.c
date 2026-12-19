@@ -2091,6 +2091,14 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 						     2, (__s32)update_ret);
 				return TC_ACT_SHOT;
 			}
+		} else if (l4proto == IPPROTO_TCP) {
+			// A direct(mark:0) connection needs no cached entry, but a
+			// previous proxied connection with the same 4-tuple may still
+			// be draining in the map. Drop it: leaving it behind would
+			// classify this new connection's ACK/data as the old proxied
+			// flow (for example after an update-routing switched the rule
+			// to direct).
+			bpf_map_delete_elem(&routing_tuples_map, &tuples.five);
 		}
 		goto direct;
 	case OUTBOUND_BLOCK:

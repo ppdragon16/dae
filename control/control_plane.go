@@ -2597,6 +2597,21 @@ func (c *ControlPlane) buildRoutingCandidate(routingCfg *config.Routing, outboun
 	}, nil
 }
 
+// clearRoutingCaches drops the ephemeral caches derived from the routing
+// tables. dnsRoutingResultCache holds the datapath bpfRoutingResult per DNS
+// client IP; its Must flag gates whether the DNS module handles a query, so a
+// routing update must not keep handing the old verdicts to new queries.
+func (c *ControlPlane) clearRoutingCaches() {
+	if c.dnsRouteCache != nil {
+		_ = c.dnsRouteCache.Close()
+	}
+	c.dnsRouteCache = common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)
+	if c.dnsRoutingResultCache != nil {
+		_ = c.dnsRoutingResultCache.Close()
+	}
+	c.dnsRoutingResultCache = common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)
+}
+
 func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error {
 	c.core.domainBitLength = cand.builder.DomainBitLength()
 
@@ -2628,8 +2643,7 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 	}
 
 	// Clear routing-dependent ephemeral caches.
-	c.dnsRouteCache.Close()
-	c.dnsRouteCache = common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)
+	c.clearRoutingCaches()
 
 	c.appliedRoutingConfig = cand.cfg
 	log.Warnln("[update-routing] Routing update completed successfully")

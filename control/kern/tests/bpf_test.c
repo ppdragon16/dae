@@ -1007,3 +1007,54 @@ int testcheck_online_established_pipe(struct __sk_buff *skb)
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      40000, 443);
 }
+
+SEC("tc/pktgen/direct_syn_drops_stale_tuple")
+int testpktgen_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192,168,0,1), IPV4(1,1,1,1), 40002, 443);
+}
+
+SEC("tc/setup/direct_syn_drops_stale_tuple")
+int testsetup_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
+{
+	// New direct(mark:0) SYN reusing a 4-tuple with a draining proxied
+	// entry. The datapath must drop that stale entry, otherwise the new
+	// connection's ACK/data is treated as the old proxied flow.
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40002);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	struct routing_result result = {};
+	result.outbound = OUTBOUND_USER_DEFINED_MIN;
+	bpf_map_update_elem(&routing_tuples_map, &key, &result, BPF_ANY);
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/direct_syn_drops_stale_tuple")
+int testcheck_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
+{
+	if (check_routing_ipv4_tcp(skb, TC_ACT_PIPE,
+				   IPV4(192,168,0,1), IPV4(1,1,1,1),
+				   40002, 443))
+		return TC_ACT_SHOT;
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40002);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	if (bpf_map_lookup_elem(&routing_tuples_map, &key)) {
+		bpf_printk("stale routing tuple survived a new direct SYN\n");
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}
