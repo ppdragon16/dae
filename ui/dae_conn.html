@@ -15,6 +15,7 @@
   <script src="chart.js"></script>
   <script src="explain.js"></script>
   <script src="nav.js"></script>
+  <script src="cards.js"></script>
   <style>
 
     /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
@@ -159,6 +160,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+      margin-bottom: 10px;
     }
 
     input[type="search"] {
@@ -352,6 +354,7 @@
       const trend = document.createElement('div');
       trend.className = 'card';
       trend.id = 'trend-card';
+      trend.setAttribute('data-card-id', 'trend');
       trend.innerHTML = `
         <div class="range-bar">
           <span class="k" data-i18n="range.title">时间范围</span>
@@ -369,8 +372,11 @@
         </div>`;
       main.appendChild(trend);
       I18N.apply(trend);
+      // 连接列表这张卡: 工具栏/统计行/表格都在里面 (#body 就是它, 不再套一层 div)
       const body = document.createElement('div');
       body.id = 'body';
+      body.className = 'card';
+      body.setAttribute('data-card-id', 'conns');
       main.appendChild(body);
     }
 
@@ -381,40 +387,11 @@
 
     function ensureTable(body) {
       if (connEls) return connEls;
+      const card = body;   // 卡片本身由 ensureLayout 建好 (#body)
 
-      const bar = document.createElement('div');
-      bar.className = 'card toolbar';
-      const search = document.createElement('input');
-      search.type = 'search';
-      search.placeholder = t('conn.searchPlaceholder');
-      search.value = searchTerm;
-      search.oninput = () => { searchTerm = search.value; render(); };
-
-      const btn = document.createElement('button');
-      btn.className = 'danger';
-      btn.onclick = closeVisible;
-
-      bar.appendChild(search);
-
-      // "显示已关闭" 开关: 默认开, 记住选择 (关掉后表里只剩活着的连接)
-      const showBox = document.createElement('label');
-      showBox.className = 'switch closed-switch';
-      showBox.innerHTML = `<input type="checkbox" id="connShowClosed"><span class="track"></span>` +
-        `<span>${t('conn.showClosed')}</span>`;
-      const showInput = showBox.querySelector('input');
-      showInput.checked = showClosed;
-      showInput.addEventListener('change', () => {
-        showClosed = showInput.checked;
-        try { localStorage.setItem(CLOSED_KEY, showClosed ? '1' : '0'); } catch (_) {}
-        render();
-      });
-      bar.appendChild(showBox);
-      bar.appendChild(btn);
-
-      // 表头/列宽只建一次; 行由 syncRows 维护
-      const card = document.createElement('div');
-      card.className = 'card';
+      // 过滤栏和连接列表是同一张卡片: 工具栏、统计行、表格都在这张卡里
       card.innerHTML = `
+        <div class="toolbar" id="connBar"></div>
         <div class="meta" style="margin-bottom:10px" id="connMeta"></div>
         <div class="scroll" data-no-i18n>
         <table>
@@ -440,6 +417,33 @@
           </tr></thead>
           <tbody></tbody>
         </table></div>`;
+      const bar = card.querySelector('#connBar');
+      const search = document.createElement('input');
+      search.type = 'search';
+      search.placeholder = t('conn.searchPlaceholder');
+      search.value = searchTerm;
+      search.oninput = () => { searchTerm = search.value; render(); };
+      bar.appendChild(search);
+
+      const btn = document.createElement('button');
+      btn.className = 'danger';
+      btn.onclick = closeVisible;
+
+      // "显示已关闭" 开关: 默认开, 记住选择 (关掉后表里只剩活着的连接)
+      const showBox = document.createElement('label');
+      showBox.className = 'switch closed-switch';
+      showBox.innerHTML = `<input type="checkbox" id="connShowClosed"><span class="track"></span>` +
+        `<span>${t('conn.showClosed')}</span>`;
+      const showInput = showBox.querySelector('input');
+      showInput.checked = showClosed;
+      showInput.addEventListener('change', () => {
+        showClosed = showInput.checked;
+        try { localStorage.setItem(CLOSED_KEY, showClosed ? '1' : '0'); } catch (_) {}
+        render();
+      });
+      bar.appendChild(showBox);
+      bar.appendChild(btn);
+
       const meta = card.querySelector('#connMeta');
       const tbody = card.querySelector('tbody');
       const thead = card.querySelector('thead');
@@ -451,9 +455,6 @@
           toggleSort(th.getAttribute('data-sort'));
         });
       }
-      body.appendChild(bar);
-      body.appendChild(card);
-
       connEls = {
         meta: meta, btn: btn, search: search, tbody: tbody, rows: new Map(),
         scroll: card.querySelector('.scroll'), thead: thead,
@@ -950,9 +951,16 @@
         .sort((a, b) => b.at - a.at);
     }
 
+    let cardsReady = false;
+
     function render() {
       ensureLayout();
       const els = ensureTable(document.getElementById('body'));
+      // 卡片可拖动排序: 两张卡建好之后初始化一次 (抓手 + 恢复顺序)
+      if (!cardsReady) {
+        cardsReady = true;
+        if (window.CARDS) window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.conn', title: t('card.dragTitle') });
+      }
       const visible = sortConns(allConnections.filter(matches));
       const closed = closedVisible();
 

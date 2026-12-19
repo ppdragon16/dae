@@ -475,7 +475,6 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
 {
   store['dae.connHidden'] = JSON.stringify(['mix|evo']);
   const mod2 = fn(...pageArgs);     // 重新执行页面脚本 = 刷新
-  mod2.render();
   eq('加载时恢复上次关掉的分组', mod2.hidden().sort(), ['mix|evo']);
   eq('有记忆时不套用默认(只显示 all)', mod2.hidden().indexOf('us|ddo'), -1);
   delete store['dae.connHidden'];
@@ -641,6 +640,35 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   const mod3 = fn(...pageArgs);
   eq('坏偏好按默认排序', mod3.sortState(), { key: null, dir: 'asc' });
   delete store['dae.connSort'];
+}
+
+// 过滤栏和连接列表在同一张卡片里 (原来工具栏是独立的一张卡)
+{
+  const html = require('fs').readFileSync(require('path').join(__dirname, '..', 'dae_conn.html'), 'utf8');
+  eq('工具栏在列表卡片的模板里', /card\.innerHTML = `\s*<div class="toolbar" id="connBar"><\/div>\s*<div class="meta"/.test(html), true);
+  eq('工具栏不再是独立卡片', /className = 'card toolbar'/.test(html), false);
+  eq('ensureTable 不再新建卡片 (卡就是 #body)', /body\.appendChild\(card\)/.test(html), false);
+  eq('#body 本身就是卡片 (class + data-card-id)', /body\.className = 'card'/.test(html) &&
+     /body\.setAttribute\('data-card-id', 'conns'\)/.test(html), true);
+  eq('工具栏和统计行留间距', /\.toolbar\s*\{[^}]*margin-bottom:\s*10px/.test(html), true);
+}
+
+// ---- 卡片拖动: 趋势卡和连接列表卡可拖动排序 ----
+{
+  const html = require('fs').readFileSync(require('path').join(__dirname, '..', 'dae_conn.html'), 'utf8');
+  eq('趋势卡带 data-card-id', /trend\.setAttribute\('data-card-id', 'trend'\)/.test(html), true);
+  eq('页面引入 cards.js', html.includes('<script src="cards.js"></script>'), true);
+  eq('render 后初始化拖动 (#main / dae.cardOrder.conn)', /CARDS\.init\(\{ container: '#main', orderKey: 'dae\.cardOrder\.conn'/.test(html), true);
+  eq('拖动只初始化一次 (不是每次 render)', /if \(!cardsReady\) \{[^}]*cardsReady = true;/.test(html), true);
+  // 断言运行时: 用 CARDS 桩重跑一次新实例
+  const calls = [];
+  win.CARDS = { init: (o) => calls.push(o) };
+  const modX = fn(...pageArgs);
+  modX.render();
+  modX.render();
+  eq('新实例 render 两次只初始化一次', calls.length, 1);
+  eq('初始化参数', calls[0], { container: '#main', orderKey: 'dae.cardOrder.conn', title: win.I18N.t('card.dragTitle') });
+  delete win.CARDS;
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

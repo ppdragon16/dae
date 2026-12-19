@@ -402,7 +402,7 @@
         ev.stopPropagation();
         startDrag(ev, card, grip, container, orderKey);
       });
-      const hd = card.querySelector('.hd') || card.querySelector('.card-head');
+      const hd = card.querySelector('.hd') || card.querySelector('.card-head') || card.querySelector('.toolbar');
       const row = card.querySelector('.live-row');
       (hd || row || card).appendChild(grip);
     }
