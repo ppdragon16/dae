@@ -248,7 +248,7 @@ eq('排行顺序(数据层)', ordered, ['d1', 'd2']);
   eq('合计条是 flex (文字撑开, 抓手靠右)', /\.totals\s*\{[^}]*display:\s*flex/.test(html) && /\.totals > span\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
   eq('标题行让右侧元素和抓手同排', /\.hd-left\s*\{[^}]*flex:\s*1 1 auto/.test(html) && /\.hd \.k\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
   const cardsSrc = fs.readFileSync(UI + '/cards.js', 'utf8');
-  eq('指标条抓手靠行尾 (cards.js)', /\.metric-row > \.card-grip\s*\{[^}]*margin-left:\s*auto/.test(cardsSrc), true);
+  eq('指标条抓手靠行尾 (cards.js)', /\.metric-row > \.card-grip[^{]*\{[^}]*margin-left:\s*auto/.test(cardsSrc), true);
 }
 
 // 实时流量指标条: 数值和"↑ 上行"同一行 (标签不再另起一行), 卡片变矮

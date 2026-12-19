@@ -38,7 +38,7 @@
     '}',
     // 没有 .hd 的卡片 (实时摘要的 .live-row / 指标条的 .metric-row): 抓手靠行尾,
     // 别跟在最后一项后面
-    '.live-row > .card-grip, .metric-row > .card-grip { margin-left: auto; }',
+    '.live-row > .card-grip, .metric-row > .card-grip, .live-vals > .card-grip { margin-left: auto; }',
     '.card-grip:hover { background: var(--row-hover); color: var(--text-color); }',
     '.card-grip:active { cursor: grabbing; }',
     // 被抓卡片原来的位置: 同尺寸的虚线空框, 保持布局不塌
@@ -62,8 +62,6 @@
     '  border: 2px dashed var(--green); border-radius: var(--border-radius);',
     '  background: transparent; pointer-events: none;',
     '}',
-    // 分组 (.split) 里的卡都搬走了: 留一行空位, 拖回来还能插进这个分组
-    '.split-empty { min-height: 64px; border: 2px dashed var(--divider-color); border-radius: var(--border-radius); }',
     'body.card-dragging { user-select: none; }',
   ].join('\n');
 
@@ -148,11 +146,13 @@
   }
 
   // 分组里的卡都被搬走后, 加个类留一行虚线空位 (还能作为插入目标)
-  function markEmptySplits(container) {
-    const splits = container.querySelectorAll('.split');
+  // 分组里的卡都搬走了: 空的 .split 直接删掉 (不留虚线占位行)
+  function pruneEmptySplits(container) {
+    const splits = Array.from(container.querySelectorAll('.split'));
     for (const sp of splits) {
       if (!sp.classList) continue;
-      sp.classList.toggle('split-empty', sp.querySelectorAll('[data-card-id]').length === 0);
+      if (sp.classList.contains('card-insert-split')) continue;   // 拖动中的临时分组
+      if (sp.querySelectorAll('[data-card-id]').length === 0) removeNode(sp);
     }
   }
 
@@ -183,28 +183,80 @@
     return { before: null, after: lastRow };
   }
 
+  // ---- 半宽插入提示: 整行提示出现后向左拖过阈值 -> 框变成左半行 (右边留空) ----
+  // 向右拖不变半宽: 抓手在卡片右侧, 指针通常已经接近页面右边缘了.
+  // 参照点是这次整行提示刚出现时被拖卡片的横向位置, 目标行不变就不重置.
+  const HALF_X = 0.15;
+
+  function withHalfLeft(drag, ins, rect) {
+    if (!ins || ins.split) { drag.half = null; return ins; }
+    const row = ins.before || ins.after;
+    const cx = (rect.left + rect.right) / 2;
+    if (!drag.half || drag.half.row !== row) drag.half = { row: row, ref: cx };
+    const r = rectOf(row);
+    const thr = Math.max(40, r.width * HALF_X);
+    return cx <= drag.half.ref - thr ? { half: ins } : ins;
+  }
+
   // 插入位置的绿色虚线空框: 直接插到目标行前/后 (在流里, 下面的卡片让位,
   // 就能看到松手后卡片会落在哪儿). 高度跟被拖卡片一样.
+  // 半宽 (ins.half): 临时包一个 .split, 空框占左边那格, 右边那格空着 ——
+  // 松手后是一张半宽卡, 之后还能把别的半宽卡拖进右边空格 (emptySplitAt).
   let insertSlot = null;
+  let halfSplit = null;
 
-  function paintInsertSlot(ins, card) {
-    if (!ins) {
-      removeNode(insertSlot);
-      insertSlot = null;
-      return;
-    }
+  function clearHalfSlot() {
+    const sp = halfSplit;
+    halfSplit = null;
+    if (!sp) return;
+    if (insertSlot && insertSlot.parentNode === sp) { removeNode(insertSlot); insertSlot = null; }
+    removeNode(sp);
+  }
+
+  function makeSlot(card) {
     if (!insertSlot) {
       insertSlot = document.createElement('div');
       insertSlot.className = 'card-insert-slot';
       insertSlot.setAttribute('data-card-insert-slot', '');
     }
     if (card) insertSlot.style.height = rectOf(card).height + 'px';
+    return insertSlot;
+  }
+
+  function paintInsertSlot(ins, card) {
+    if (!ins) {
+      clearHalfSlot();
+      removeNode(insertSlot);
+      insertSlot = null;
+      return;
+    }
+    if (ins.half) {
+      const base = ins.half;
+      if (!halfSplit || !halfSplit.parentNode) {
+        halfSplit = document.createElement('div');
+        halfSplit.className = 'split card-insert-split';
+      }
+      const slot = makeSlot(card);
+      if (base.before && base.before.parentNode) {
+        base.before.parentNode.insertBefore(halfSplit, base.before);
+        halfSplit.appendChild(slot);
+      } else if (base.after && base.after.parentNode) {
+        base.after.parentNode.insertBefore(halfSplit, base.after.nextSibling);
+        halfSplit.appendChild(slot);
+      } else {
+        clearHalfSlot();
+      }
+      return;
+    }
+    // 整行/分组插入: 先拆掉半宽用的临时 .split (空框若是它的子节点也会被删, 稍后重建)
+    clearHalfSlot();
+    const slot = makeSlot(card);
     if (ins.split) {
-      ins.split.appendChild(insertSlot);
+      ins.split.appendChild(slot);
     } else if (ins.before && ins.before.parentNode) {
-      ins.before.parentNode.insertBefore(insertSlot, ins.before);
+      ins.before.parentNode.insertBefore(slot, ins.before);
     } else if (ins.after && ins.after.parentNode) {
-      ins.after.parentNode.insertBefore(insertSlot, ins.after.nextSibling);
+      ins.after.parentNode.insertBefore(slot, ins.after.nextSibling);
     }
   }
 
@@ -267,6 +319,7 @@
         }
       }
     }
+    ins = withHalfLeft(drag, ins, rect);
     if (target !== drag.target) {
       if (drag.target && drag.target.classList) drag.target.classList.remove('card-drop-target');
       drag.target = target;
@@ -341,7 +394,18 @@
     } else if (commit && d.ins) {
       // 空白目标: 插入到对应行的前/后 (其他卡片依次让位, 不交换)
       const ins = d.ins;
-      if (ins.split) {
+      if (ins.half) {
+        // 左半行: 卡片进临时 .split 的左边那格, 右边留空 (组本身保留)
+        const sp = halfSplit;
+        removeNode(insertSlot);
+        insertSlot = null;
+        if (sp && sp.parentNode) {
+          sp.appendChild(d.card);
+          if (sp.classList) sp.classList.remove('card-insert-split');
+          halfSplit = null;
+          moved = true;
+        }
+      } else if (ins.split) {
         // 插回分组里 (并排的窄卡): 排在现有卡片后面
         removeNode(insertSlot);
         insertSlot = null;
@@ -357,7 +421,7 @@
     }
     removeNode(d.placeholder);
     paintInsertSlot(null);
-    markEmptySplits(d.container);
+    pruneEmptySplits(d.container);
     if (moved) save(d.container, d.orderKey, d.direct);
   }
 
@@ -380,6 +444,7 @@
     if (card.classList) card.classList.add('card-dragging');
     if (document.body && document.body.classList) document.body.classList.add('card-dragging');
     drag = {
+      half: null,
       card, grip, container, orderKey, id: ev.pointerId,
       startX: ev.clientX, startY: ev.clientY, px: ev.clientX, py: ev.clientY, moved: false, home: rect,
       target: null, ins: null, placeholder, cards: cardsOf(container, direct), direct: !!direct, raf: 0,
@@ -412,7 +477,9 @@
       });
       const hd = card.querySelector('.hd') || card.querySelector('.card-head') || card.querySelector('.toolbar') ||
         card.querySelector('.group-head') || card.querySelector('.redir-head') ||
-        card.querySelector('.live-row') || card.querySelector('.metric-row');
+        card.querySelector('.dns-head') || card.querySelector('.pie-head') ||
+        card.querySelector('.live-row') || card.querySelector('.metric-row') ||
+        card.querySelector('.live-vals');
       (hd || card).appendChild(grip);
     }
   }
@@ -503,7 +570,7 @@
     if (flat.length !== cur.length || new Set(flat).size !== flat.length || !flat.every(id => byId.has(id))) return false;
     if (structured) {
       restoreRows(container, saved, byId, direct);
-      markEmptySplits(container);
+      pruneEmptySplits(container);
       return true;
     }
     // 旧格式: 只有顺序 -> 每个原位置一个注释标记, 按保存顺序放回槽位
@@ -529,7 +596,7 @@
     const direct = !!o.direct;
     injectHandles(container, orderKey, o.title, direct);
     restore(container, orderKey, direct);
-    markEmptySplits(container);
+    pruneEmptySplits(container);
     return {
       ids: () => cardsOf(container, direct).map(c => c.getAttribute('data-card-id')),
       rows: () => layoutOf(container, direct),

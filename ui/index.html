@@ -14,6 +14,7 @@
   <script src="api.js"></script>
   <script src="chart.js"></script>
   <script src="nav.js"></script>
+  <script src="cards.js"></script>
   <style>
 
     /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
@@ -174,9 +175,6 @@
        拼起来, 两行的右端会因为列宽/内容换行而对不齐。 */
     .live-sep { grid-column: 1 / -1; border-top: 1px solid var(--divider-color); }
     .live-vals .kv { display: inline-flex; align-items: baseline; gap: 6px; }
-    /* 连接一行拆两行: 第一行 连接数 + ↑ + ↓, 第二行单独"累计 …" */
-    .live-vals.conn-vals { flex-direction: column; align-items: flex-start; gap: 2px; }
-    .conn-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; }
     .live-vals .k { font-size: 11.5px; color: var(--grey); }
     .live-vals .v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
     .live-vals .v.up { color: var(--primary-color); }
@@ -202,7 +200,7 @@
     /* 出站流量 + DNS 缓存: 同一行两张卡片, 窄屏自动堆叠 */
     .split {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
       gap: 12px;
     }
     .pie-card, .trend-card {
@@ -232,7 +230,7 @@
       margin-bottom: 6px;
     }
     .pie-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-    .pie-head .k { font-size: 12.5px; font-weight: 700; }
+    .pie-head .k { font-size: 12.5px; font-weight: 700; flex: 1 1 auto; }
     .pie-by { display: inline-flex; gap: 2px; margin-left: auto; }
     .pie-group { margin-left: auto; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .pie-by button {
@@ -245,7 +243,7 @@
       cursor: pointer;
     }
     .pie-by button.on { background: var(--primary-color); border-color: var(--primary-color); color: #fff; }
-    .pie-sub { font-size: 11px; color: var(--muted); margin: -1px 0 6px; }
+    .pie-sub { display: flex; align-items: baseline; gap: 8px; font-size: 11px; color: var(--muted); margin: -1px 0 6px; }
     .pie-body {
       display: flex;
       align-items: center;
@@ -344,15 +342,11 @@
 
       <div class="live-sep" role="presentation"></div>
       <span class="live-key" data-i18n="live.connections">连接</span>
-      <div class="live-vals conn-vals">
-        <div class="conn-row">
-          <span class="v" id="v-conn">—</span>
-          <span class="kv"><span class="k">↑</span><span class="v up" id="v-up">—</span></span>
-          <span class="kv"><span class="k">↓</span><span class="v down" id="v-down">—</span></span>
-        </div>
-        <div class="conn-row">
-          <span class="kv"><span class="k" data-i18n="live.total">累计</span><span class="sub" id="s-total">—</span></span>
-        </div>
+      <div class="live-vals">
+        <span class="v" id="v-conn">—</span>
+        <span class="kv"><span class="k">↑</span><span class="v up" id="v-up">—</span></span>
+        <span class="kv"><span class="k">↓</span><span class="v down" id="v-down">—</span></span>
+        <span class="kv"><span class="k" data-i18n="live.total">累计</span><span class="sub" id="s-total">—</span></span>
       </div>
 
       <div class="live-sep" role="presentation"></div>
@@ -396,9 +390,11 @@
       <div class="pie-card" id="connPieCard" data-card-id="connPie">
         <div class="pie-head">
           <span class="k" data-i18n="pie.connTitle">活动连接</span>
+        </div>
+        <div class="pie-sub">
+          <span data-i18n="pie.connNow">当前</span>
           <span class="pie-group">outbound|subtag</span>
         </div>
-        <div class="pie-sub"><span data-i18n="pie.connNow">当前</span></div>
         <div class="pie-body">
           <svg id="connPie" viewBox="0 0 140 140"></svg>
           <div class="pie-legend" id="connPieLegend"><span class="empty" data-i18n="pie.connEmpty">还没有连接</span></div>
@@ -423,12 +419,14 @@
       <div class="pie-card" id="pieCard" data-card-id="pie">
         <div class="pie-head">
           <span class="k" data-i18n="pie.title">出站流量</span>
+        </div>
+        <div class="pie-sub">
+          <span id="pieRange"></span>
           <span class="pie-by" id="pieBy">
             <button type="button" data-by="subtag">outbound|subtag</button>
             <button type="button" data-by="network">outbound|network</button>
           </span>
         </div>
-        <div class="pie-sub"><span id="pieRange"></span></div>
         <div class="pie-body">
           <svg id="pie" viewBox="0 0 140 140"></svg>
           <div class="pie-legend" id="pieLegend"><span class="empty" data-i18n="pie.empty">还没有流量</span></div>
@@ -759,7 +757,7 @@
     // 三处副标题跟着窗口走 (控件本身由 chart.js 的 RANGE 管理)
     function syncRangeLabels() {
       const label = RANGE.label();
-      document.getElementById('pieRange').textContent = label + ' · ' + t('pie.total');
+      document.getElementById('pieRange').textContent = label;
       document.getElementById('dnsRange').textContent = label;
       for (const id of ['trendRangeMem', 'trendRangeConn', 'trendRangeTraffic']) {
         const el = document.getElementById(id);
@@ -1068,8 +1066,16 @@
       });
     }
 
+    // 卡片可拖动排序 (抓手按住拖, 松手交换/插入); 顺序记在 dae.cardOrder.index.
+    // 卡片是静态结构 (只更新内容), 所以初始化一次就够.
+    function initCardDrag() {
+      if (!window.CARDS) return;
+      window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.index', title: t('card.dragTitle') });
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
+      initCardDrag();    // 卡片拖动 (抓手 + 恢复顺序)
       initLogToggle();   // 对数开关的初始状态来自共享偏好
       initPieBy();       // 饼图分组: outbound|subtag / outbound|network
       // 轮询由 nav.js 的 dae-status 事件启动 (见文件上方的监听)

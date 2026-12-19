@@ -174,11 +174,13 @@
     canvas { width: 100%; height: 160px; display: block; }
 
     .meta { font-size: 11px; color: var(--grey); }
+    /* 出站流量: 时间范围 (左) + 分组切换 (右) 同一行 */
+    .meta.pie-meta { display: flex; align-items: baseline; gap: 8px; }
 
     /* 页面级时间范围 (与 index 同一个控件样式) */
     .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
     /* 趋势卡片的"对数刻度"开关: 放在标题和右上角数值之间 */
-    .pie-by { display: inline-flex; gap: 2px; margin-left: 8px; }
+    .pie-by { display: inline-flex; gap: 2px; margin-left: auto; }
     .pie-by button {
       border: 1px solid var(--divider-color);
       background: var(--card-bg);
@@ -425,12 +427,14 @@
             <div class="card" data-card-id="outbound">
               <div class="hd">
                 <span class="k" data-i18n="pie.title">出站流量</span>
+              </div>
+              <div class="meta pie-meta" id="pie-label" style="margin-bottom:6px">
+                <span id="pie-label-text"></span>
                 <span class="pie-by" id="pieBy">
                   <button type="button" data-by="subtag">outbound|subtag</button>
                   <button type="button" data-by="network">outbound|network</button>
                 </span>
               </div>
-              <div class="meta" id="pie-label" style="margin-bottom:6px"></div>
               <div class="pie-body">
                 <svg id="pie" viewBox="0 0 140 140"></svg>
                 <div class="pie-legend" id="pie-legend"></div>
@@ -652,7 +656,7 @@
 
     function renderHistoryLabels() {
       const label = RANGE.label();
-      for (const id of ['range-label', 'pie-label']) {
+      for (const id of ['range-label', 'pie-label-text']) {
         const el = document.getElementById(id);
         if (el) el.textContent = label;
       }

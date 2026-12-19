@@ -54,6 +54,7 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
   return { renderPie, initPieBy, sig: () => pieSignature, renderConnPie, parseMetrics,
+    initCardDrag,
     setPieBlocks: (b) => { lastPieBlocks = b; } };`);
 const mod = fn(document, win, win.t, win.I18N, async () => '', async () => ({}), () => 0, noop, console,
   noop, noop, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
@@ -174,6 +175,42 @@ eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
   eq('三行 .split', (html.match(/<div class="split">/g) || []).length, 3);
   eq('连接饼图用实时指标的分组', /renderConnPie\(m\.connByGroup\)/.test(html) &&
      /out\.connByGroup\.set\(key,/.test(html), true);
+}
+
+// ---- 卡片拖动: #main 里的六张卡 (live / 三个趋势 / 两个饼图 + DNS) ----
+{
+  const calls = [];
+  win.CARDS = { init: (o) => calls.push(o) };
+  mod.initCardDrag();
+  eq('卡片拖动初始化 (#main / dae.cardOrder.index)', calls[0] || null,
+     { container: '#main', orderKey: 'dae.cardOrder.index', title: win.t('card.dragTitle') });
+  delete win.CARDS;
+
+  const html = fs.readFileSync(UI + '/index.html', 'utf8');
+  eq('页面引入 cards.js', html.includes('<script src="cards.js"></script>'), true);
+  eq('六张卡都有 data-card-id (含两个饼图 + DNS)', ['live', 'trendMem', 'dns', 'trendConn', 'connPie', 'trendTraffic', 'pie']
+    .filter(id => !html.includes('data-card-id="' + id + '"')), []);
+  eq('DOMContentLoaded 里初始化拖动', /I18N\.apply\(document\);\s*\n\s*initCardDrag\(\);/.test(html), true);
+  eq('.split 用 auto-fill (剩一张保持半宽, 空位可插回)', /\.split\s*\{[^}]*repeat\(auto-fill,\s*minmax\(280px, 1fr\)\)/.test(html), true);
+  const cardsSrc = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('抓手落点认 index 的标题行', /querySelector\('\.dns-head'\)/.test(cardsSrc) && /querySelector\('\.pie-head'\)/.test(cardsSrc) &&
+     /querySelector\('\.live-vals'\)/.test(cardsSrc), true);
+  eq('live 卡抓手靠右', /\.live-vals > \.card-grip\s*\{[^}]*margin-left:\s*auto/.test(cardsSrc), true);
+}
+
+// 分组切换标签在第二行 (时间范围那行) 靠右, 标题行只剩标题 + 抓手
+{
+  const html = fs.readFileSync(UI + '/index.html', 'utf8');
+  eq('切换标签在 .pie-sub 行里 (#pieBy)', /<div class="pie-sub">\s*<span id="pieRange"><\/span>\s*<span class="pie-by" id="pieBy">/.test(html), true);
+  eq('.pie-sub 两栏 + 切换靠右', /\.pie-sub\s*\{[^}]*display:\s*flex/.test(html) &&
+     /\.pie-by\s*\{[^}]*margin-left:\s*auto/.test(html), true);
+  eq('标题撑开, 抓手留在标题行末尾', /\.pie-head \.k\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
+  eq('活动连接的分组标签也在第二行', /<div class="pie-sub">\s*<span data-i18n="pie\.connNow">当前<\/span>\s*<span class="pie-group">outbound\|subtag<\/span>/.test(html), true);
+  const traffic = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
+  eq('流量页: 切换标签在第二行 (.meta.pie-meta) 靠右', /<div class="hd">\s*<span class="k" data-i18n="pie\.title">出站流量<\/span>\s*<\/div>/.test(traffic) &&
+     /<div class="meta pie-meta" id="pie-label"[\s\S]{0,200}?<span class="pie-by" id="pieBy">/.test(traffic) &&
+     /\.meta\.pie-meta\s*\{[^}]*display:\s*flex/.test(traffic) && /\.pie-by\s*\{[^}]*margin-left:\s*auto/.test(traffic) &&
+     /'pie-label-text'/.test(traffic), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

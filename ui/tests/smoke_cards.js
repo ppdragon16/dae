@@ -147,7 +147,7 @@ eq('抓手插到每张卡的 .hd 行尾', [rate.querySelector('[data-card-grip]'
 eq('抓手是 .hd 的最后一个子节点', rate.querySelector('.hd').children[rate.querySelector('.hd').children.length - 1].getAttribute('data-card-grip'), '');
 eq('实时卡 (无 .hd) 的抓手进 .live-row', liveCard.querySelector('.live-row').querySelector('[data-card-grip]') !== null, true);
 eq('实时卡的抓手靠右 (margin-left:auto)', /\.live-row > \.card-grip[^{]*\{[^}]*margin-left:\s*auto/.test(src), true);
-eq('指标条的抓手靠右 (margin-left:auto)', /\.metric-row > \.card-grip\s*\{[^}]*margin-left:\s*auto/.test(src), true);
+eq('指标条的抓手靠右 (margin-left:auto)', /\.metric-row > \.card-grip[^{]*\{[^}]*margin-left:\s*auto/.test(src), true);
 eq('抓手文案是 ⋮⋮', rate.querySelector('[data-card-grip]').textContent, '⋮⋮');
 eq('抓手带 tooltip', rate.querySelector('[data-card-grip]').title, '拖动');
 eq('每张卡一个抓手', queryAll(main, '[data-card-grip]').length, 8);
@@ -457,7 +457,7 @@ delete store['dae.cardOrder.test'];
   eq('形状还原 (回到原来的半宽顺序)', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
   eq('分组里不再留空框', queryAll(main, '.card-insert-slot').length, 0);
 
-  // 两张卡都搬走: 分组留一个空位行 (.split-empty), 还能把卡插回去
+  // 两张卡都搬走: 空的 .split 直接删掉 (不留虚线占位行)
   hit.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 22, button: 0, clientX: 420, clientY: 10 });
   win.fire('pointermove', { pointerId: 22, clientX: 420, clientY: 2000 });
   win.fire('pointerup', { pointerId: 22, type: 'pointerup' });
@@ -465,21 +465,15 @@ delete store['dae.cardOrder.test'];
   win.fire('pointermove', { pointerId: 23, clientX: 10, clientY: 2000 });
   win.fire('pointerup', { pointerId: 23, type: 'pointerup' });
   eq('splitA 空了', splitA.children.map(c => c.getAttribute('data-card-id')), []);
-  eq('空分组标记 .split-empty', splitA.classList.contains('split-empty'), true);
+  eq('空分组直接移除 (不留虚线占位行)', [main.children.indexOf(splitA), splitA.parentNode],
+     [-1, null]);
+  eq('没有空的 .split 残留', queryAll(main, '.split').filter(sp => sp.querySelectorAll('[data-card-id]').length === 0).length, 0);
 
-  // 指针落在空分组上 -> 插入空框放进分组 -> 松手插回一张
-  hit.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 24, button: 0, clientX: 800, clientY: 10 });
-  win.fire('pointermove', { pointerId: 24, clientX: 400, clientY: 90 });
-  eq('空分组: 虚线框放进分组', splitA.children.filter(c => c.classList.contains('card-insert-slot')).length, 1);
-  win.fire('pointerup', { pointerId: 24, type: 'pointerup' });
-  eq('空分组: 插回一张 (又是窄卡)', splitA.children.map(c => c.getAttribute('data-card-id')), ['hit']);
-  eq('空分组标记消失', splitA.classList.contains('split-empty'), false);
-
-  // 源码: 分组用 auto-fill (只剩一张卡时保持半宽), 锚定插入空分组
+  // 源码: 分组用 auto-fill (只剩一张卡时保持半宽), 空分组删掉而不是留占位
   const dnsSrc = fs.readFileSync(UI + '/dae_dns.html', 'utf8');
   eq('DNS 分组用 auto-fill 保持半宽', /\.split\s*\{[^}]*repeat\(auto-fill,\s*minmax\(300px, 1fr\)\)/.test(dnsSrc), true);
   const c2 = fs.readFileSync(UI + '/cards.js', 'utf8');
-  eq('空分组留一行 + 空分组可插入', /\.split-empty\s*\{[^}]*min-height/.test(c2) &&
+  eq('空分组直接删掉 (没有 .split-empty 占位)', !/split-empty/.test(c2) && /function pruneEmptySplits\(/.test(c2) &&
      /function emptySplitAt\(/.test(c2) && /ins\.split\.appendChild\(d\.card\)/.test(c2), true);
 }
 
@@ -626,6 +620,61 @@ eq('点抓手不触发卡片点击', bubbled, 0);
 // 源码: 样式是注入的, 不依赖页面另外写 CSS
 eq('cards.js 注入样式 (#cards-style)', /STYLE_ID = 'cards-style'/.test(src) && /\.card-grip/.test(src), true);
 eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true);
+
+// 半宽插入提示: 整行提示出现后向左拖过阈值 -> 提示变左半行 (右边留空), 向右不变
+{
+  const box = makeNode('div');
+  const a = mkCard('a', box), b = mkCard('b', box), c = mkCard('c', box);
+  a._rect = { left: 0, top: 0, width: 800, height: 100 };
+  b._rect = { left: 0, top: 200, width: 800, height: 100 };
+  c._rect = { left: 0, top: 400, width: 800, height: 100 };
+  const api = CARDS.init({ container: box, orderKey: 'dae.cardOrder.half', title: '拖动' });
+  const g = a.querySelector('[data-card-grip]');
+  g.fire('pointerdown', { pointerId: 60, button: 0, clientX: 400, clientY: 50 });
+  win.fire('pointermove', { pointerId: 60, clientX: 400, clientY: 215 });   // b 顶部区: 整行提示在 b 前
+  let slot = queryAll(box, '.card-insert-slot')[0];
+  eq('半宽: 先给整行提示 (框在 b 前)', [!!slot, slot.parentNode === box, box.children.indexOf(slot)], [true, true, box.children.indexOf(b) - 1]);
+  eq('半宽: 还没有临时分组', queryAll(box, '.card-insert-split').length, 0);
+  win.fire('pointermove', { pointerId: 60, clientX: 280, clientY: 215 });   // 往左 120 = 800 * 0.15
+  const sp = queryAll(box, '.card-insert-split')[0];
+  slot = queryAll(box, '.card-insert-slot')[0];
+  eq('半宽: 往左过阈值 -> 临时 .split, 空框在左边那格 (组里还没有卡)', [!!sp, !!slot, slot.parentNode === sp,
+    sp && sp.children.filter(x => x.getAttribute('data-card-id')).length, box.children.indexOf(sp)],
+    [true, true, true, 0, box.children.indexOf(b) - 1]);
+  win.fire('pointermove', { pointerId: 60, clientX: 400, clientY: 215 });   // 拖回中线
+  eq('半宽: 拖回中线恢复整行 (临时组拆掉)', [queryAll(box, '.card-insert-split').length,
+    queryAll(box, '.card-insert-slot')[0].parentNode === box], [0, true]);
+  win.fire('pointermove', { pointerId: 60, clientX: 560, clientY: 215 });   // 往右 160
+  eq('半宽: 往右拖不变半宽 (还是整行提示)', [queryAll(box, '.card-insert-split').length,
+    queryAll(box, '.card-insert-slot')[0].parentNode === box], [0, true]);
+  // 再往左 -> 左半, 松手: 新建 .split 里只有 a (半宽), 右边留空, 行顺序不变
+  win.fire('pointermove', { pointerId: 60, clientX: 250, clientY: 215 });
+  win.fire('pointerup', { pointerId: 60, type: 'pointerup' });
+  eq('半宽: 松手后 a 单独占一行的左半 (.split 里 1 张卡, 右边空着)', [a.parentNode !== box, /^split\b/.test(a.parentNode.className),
+    a.parentNode.children.length, api.ids()], [true, true, 1, ['a', 'b', 'c']]);
+  eq('半宽: 临时标记已去掉', /card-insert-split/.test(a.parentNode.className), false);
+  // 之后可以把别的半宽卡拖到右边空格: 点空洞 -> emptySplitAt -> 插进这个 .split
+  const sp2 = a.parentNode;
+  sp2._rect = { left: 0, top: 0, width: 800, height: 100 };
+  a._rect = { left: 0, top: 0, width: 390, height: 100 };
+  b._rect = { left: 0, top: 200, width: 800, height: 100 };
+  c._rect = { left: 0, top: 400, width: 800, height: 100 };
+  const gc = c.querySelector('[data-card-grip]');
+  gc.fire('pointerdown', { pointerId: 61, button: 0, clientX: 600, clientY: 440 });
+  win.fire('pointermove', { pointerId: 61, clientX: 600, clientY: 50 });    // 右半空格
+  eq('半宽: 拖到右边空格 -> 提示框在这个 .split 里', [queryAll(box, '.card-insert-slot')[0].parentNode === sp2,
+    queryAll(box, '.card-insert-split').length], [true, 0]);
+  win.fire('pointerup', { pointerId: 61, type: 'pointerup' });
+  eq('半宽: 松手后两张并排 (a | c)', [sp2.parentNode === box, sp2.children.map(x => x.getAttribute('data-card-id'))],
+     [true, ['a', 'c']]);
+  delete store['dae.cardOrder.half'];
+
+  const src2 = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('半宽只向左: withHalfLeft 用 ref - thr, 没有向右分支', /function withHalfLeft/.test(src2) &&
+     /cx <= drag\.half\.ref - thr/.test(src2) && /ref \+ thr/.test(src2) === false, true);
+  eq('半宽提示: 临时 .split + 空框, 松手保留组', /card-insert-split/.test(src2) && /ins\.half/.test(src2) &&
+     /halfSplit = null;\s*\n\s*moved = true/.test(src2), true);
+}
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);
