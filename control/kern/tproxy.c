@@ -156,7 +156,7 @@ struct routing_result {
 	__u32 ifindex;
 	__u8 dscp;
 	__u8 state;
-	__u8 padding[2];
+	__u32 syn_seq;
 	__u64 last_seen_ns;
 };
 
@@ -2028,6 +2028,12 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	routing_result->ifindex = ifindex;
 	__builtin_memcpy(routing_result->mac, ethh.h_source,
 			 sizeof(routing_result->mac));
+	if (l4proto == IPPROTO_TCP) {
+		// Record the SYN sequence number so a later pure SYN can tell a
+		// retransmit/duplicate of this connection (same ISN) from a new
+		// connection reusing the 4-tuple (different ISN).
+		routing_result->syn_seq = tcph.seq;
+	}
 	routing_result->last_seen_ns = bpf_ktime_get_ns();
 
 	if (l4proto == IPPROTO_UDP) {
@@ -2092,13 +2098,17 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 				return TC_ACT_SHOT;
 			}
 		} else if (l4proto == IPPROTO_TCP) {
-			// A direct(mark:0) connection needs no cached entry, but a
-			// previous proxied connection with the same 4-tuple may still
-			// be draining in the map. Drop it: leaving it behind would
-			// classify this new connection's ACK/data as the old proxied
-			// flow (for example after an update-routing switched the rule
-			// to direct).
-			bpf_map_delete_elem(&routing_tuples_map, &tuples.five);
+			// A direct(mark:0) connection needs no cached entry. A previous
+			// connection with the same 4-tuple may still have one, though:
+			// drop it only when it is no longer ACTIVE and this SYN starts a
+			// new lifecycle (ISN differs). A same-ISN SYN is a retransmit or
+			// delayed duplicate of the old connection, and an ACTIVE entry is
+			// protected from an illegal mid-stream SYN.
+			struct routing_result *old =
+				bpf_map_lookup_elem(&routing_tuples_map, &tuples.five);
+			if (old && old->state != STATE_ACTIVE &&
+			    old->syn_seq != tcph.seq)
+				bpf_map_delete_elem(&routing_tuples_map, &tuples.five);
 		}
 		goto direct;
 	case OUTBOUND_BLOCK:

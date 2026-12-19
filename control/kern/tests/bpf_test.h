@@ -11,6 +11,8 @@
 
 #define IPV4(a, b, c, d) (((a) << 24) | ((b) << 16) | ((c) << 8) | (d))
 
+#define TEST_TCP_SYN_SEQ 0x12345678U
+
 static const __u32 two_key = 2;
 static const __u32 three_key = 3;
 static const __u32 four_key = 4;
@@ -63,6 +65,7 @@ set_ipv4_tcp(struct __sk_buff *skb,
 	}
 	tcp->source = bpf_htons(sport);
 	tcp->dest = bpf_htons(dport);
+	tcp->seq = bpf_htonl(TEST_TCP_SYN_SEQ);
 	tcp->syn = 1;
 
 	return TC_ACT_OK;

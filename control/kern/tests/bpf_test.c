@@ -1017,9 +1017,9 @@ int testpktgen_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
 SEC("tc/setup/direct_syn_drops_stale_tuple")
 int testsetup_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
 {
-	// New direct(mark:0) SYN reusing a 4-tuple with a draining proxied
-	// entry. The datapath must drop that stale entry, otherwise the new
-	// connection's ACK/data is treated as the old proxied flow.
+	// New direct(mark:0) SYN reusing a 4-tuple with a closing proxied
+	// entry and a new ISN. The datapath must drop that stale entry,
+	// otherwise the new connection's ACK/data is treated as the old flow.
 	struct tuples_key key = {};
 	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
 	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
@@ -1030,6 +1030,8 @@ int testsetup_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
 	key.l4proto = IPPROTO_TCP;
 	struct routing_result result = {};
 	result.outbound = OUTBOUND_USER_DEFINED_MIN;
+	result.state = STATE_CLOSING;
+	result.syn_seq = bpf_htonl(TEST_TCP_SYN_SEQ ^ 1U);
 	bpf_map_update_elem(&routing_tuples_map, &key, &result, BPF_ANY);
 	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
 	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
@@ -1054,6 +1056,114 @@ int testcheck_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
 	key.l4proto = IPPROTO_TCP;
 	if (bpf_map_lookup_elem(&routing_tuples_map, &key)) {
 		bpf_printk("stale routing tuple survived a new direct SYN\n");
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/direct_syn_keeps_active_same_isn")
+int testpktgen_direct_syn_keeps_active_same_isn(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192,168,0,1), IPV4(1,1,1,1), 40003, 443);
+}
+
+SEC("tc/setup/direct_syn_keeps_active_same_isn")
+int testsetup_direct_syn_keeps_active_same_isn(struct __sk_buff *skb)
+{
+	// Same-ISN SYN on an ACTIVE proxied entry is a retransmit/duplicate SYN
+	// of the old connection; its entry must survive.
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40003);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	struct routing_result result = {};
+	result.outbound = OUTBOUND_USER_DEFINED_MIN;
+	result.state = STATE_ACTIVE;
+	result.syn_seq = bpf_htonl(TEST_TCP_SYN_SEQ);
+	bpf_map_update_elem(&routing_tuples_map, &key, &result, BPF_ANY);
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/direct_syn_keeps_active_same_isn")
+int testcheck_direct_syn_keeps_active_same_isn(struct __sk_buff *skb)
+{
+	if (check_routing_ipv4_tcp(skb, TC_ACT_PIPE,
+				   IPV4(192,168,0,1), IPV4(1,1,1,1),
+				   40003, 443))
+		return TC_ACT_SHOT;
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40003);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	struct routing_result *r =
+		bpf_map_lookup_elem(&routing_tuples_map, &key);
+	if (!r || r->outbound != OUTBOUND_USER_DEFINED_MIN) {
+		bpf_printk("same-ISN SYN deleted the active tuple\n");
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/direct_syn_keeps_active_new_isn")
+int testpktgen_direct_syn_keeps_active_new_isn(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192,168,0,1), IPV4(1,1,1,1), 40004, 443);
+}
+
+SEC("tc/setup/direct_syn_keeps_active_new_isn")
+int testsetup_direct_syn_keeps_active_new_isn(struct __sk_buff *skb)
+{
+	// Even a new-ISN SYN must not delete an ACTIVE entry; it may be a
+	// spoofed mid-stream SYN while the real connection is still alive.
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40004);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	struct routing_result result = {};
+	result.outbound = OUTBOUND_USER_DEFINED_MIN;
+	result.state = STATE_ACTIVE;
+	result.syn_seq = bpf_htonl(TEST_TCP_SYN_SEQ ^ 1U);
+	bpf_map_update_elem(&routing_tuples_map, &key, &result, BPF_ANY);
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/direct_syn_keeps_active_new_isn")
+int testcheck_direct_syn_keeps_active_new_isn(struct __sk_buff *skb)
+{
+	if (check_routing_ipv4_tcp(skb, TC_ACT_PIPE,
+				   IPV4(192,168,0,1), IPV4(1,1,1,1),
+				   40004, 443))
+		return TC_ACT_SHOT;
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40004);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	struct routing_result *r =
+		bpf_map_lookup_elem(&routing_tuples_map, &key);
+	if (!r || r->outbound != OUTBOUND_USER_DEFINED_MIN) {
+		bpf_printk("new-ISN SYN deleted the active tuple\n");
 		return TC_ACT_SHOT;
 	}
 	return TC_ACT_OK;
