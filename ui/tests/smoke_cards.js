@@ -146,7 +146,8 @@ const api = CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.test', tit
 eq('抓手插到每张卡的 .hd 行尾', [rate.querySelector('[data-card-grip]') !== null, hit.querySelector('[data-card-grip]') !== null], [true, true]);
 eq('抓手是 .hd 的最后一个子节点', rate.querySelector('.hd').children[rate.querySelector('.hd').children.length - 1].getAttribute('data-card-grip'), '');
 eq('实时卡 (无 .hd) 的抓手进 .live-row', liveCard.querySelector('.live-row').querySelector('[data-card-grip]') !== null, true);
-eq('实时卡的抓手靠右 (margin-left:auto)', /\.live-row > \.card-grip\s*\{[^}]*margin-left:\s*auto/.test(src), true);
+eq('实时卡的抓手靠右 (margin-left:auto)', /\.live-row > \.card-grip[^{]*\{[^}]*margin-left:\s*auto/.test(src), true);
+eq('指标条的抓手靠右 (margin-left:auto)', /\.metric-row > \.card-grip\s*\{[^}]*margin-left:\s*auto/.test(src), true);
 eq('抓手文案是 ⋮⋮', rate.querySelector('[data-card-grip]').textContent, '⋮⋮');
 eq('抓手带 tooltip', rate.querySelector('[data-card-grip]').title, '拖动');
 eq('每张卡一个抓手', queryAll(main, '[data-card-grip]').length, 8);

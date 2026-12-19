@@ -235,5 +235,32 @@ eq('排行顺序(数据层)', ordered, ['d1', 'd2']);
   eq('切回 出口·子标签', names().sort(), ['mix|evo', 'us|ddo']);
 }
 
+// ---- traffic 卡片拖动: 六张卡 id + 合计条文字放进 span (否则抓手被 textContent 清掉) ----
+{
+  const html = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
+  eq('六张卡都有 data-card-id', ['metrics', 'live', 'trend', 'outbound', 'dialer', 'totals']
+    .filter(id => !html.includes('data-card-id="' + id + '"')), []);
+  eq('页面引入 cards.js', html.includes('<script src="cards.js"></script>'), true);
+  eq('布局建好后初始化拖动 (#main / dae.cardOrder.traffic)',
+     /CARDS\.init\(\{ container: '#main', orderKey: 'dae\.cardOrder\.traffic'/.test(html), true);
+  eq('合计条文字写进 span (不是卡片本身)', /totalsText/.test(html) &&
+     /getElementById\('totalsText'\)\.textContent/.test(html) && !/getElementById\('totals'\)\.textContent/.test(html), true);
+  eq('合计条是 flex (文字撑开, 抓手靠右)', /\.totals\s*\{[^}]*display:\s*flex/.test(html) && /\.totals > span\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
+  eq('标题行让右侧元素和抓手同排', /\.hd-left\s*\{[^}]*flex:\s*1 1 auto/.test(html) && /\.hd \.k\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
+  const cardsSrc = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('指标条抓手靠行尾 (cards.js)', /\.metric-row > \.card-grip\s*\{[^}]*margin-left:\s*auto/.test(cardsSrc), true);
+}
+
+// 实时流量指标条: 数值和"↑ 上行"同一行 (标签不再另起一行), 卡片变矮
+{
+  const html = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
+  eq('指标是一行 (flex + baseline 对齐)', /\.metric\s*\{[^}]*display:\s*flex[^}]*align-items:\s*baseline/.test(html), true);
+  eq('标签不再 margin-top 另起一行', /\.metric \.label\s*\{[^}]*margin-top/.test(html), false);
+  eq('指标条高度变小 (padding 8px)', /\.metric\s*\{[^}]*padding:\s*8px 0/.test(html), true);
+  eq('标签只有箭头 (不带"上行/下行"字样)', /class="metric up"><div class="value" id="v-up"><\/div><div class="label">↑<\/div>/.test(html) &&
+     /class="metric down"><div class="value" id="v-down"><\/div><div class="label">↓<\/div>/.test(html) &&
+     !/metric up"[\s\S]{0,120}traffic\.up/.test(html), true);
+}
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

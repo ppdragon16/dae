@@ -34,8 +34,9 @@
     '  font-size: 13px; line-height: 1; letter-spacing: -2px;',
     '  cursor: grab; touch-action: none; user-select: none;',
     '}',
-    // 没有 .hd 的卡片 (实时摘要的 .live-row): 抓手靠行尾, 别跟在最后一项后面
-    '.live-row > .card-grip { margin-left: auto; }',
+    // 没有 .hd 的卡片 (实时摘要的 .live-row / 指标条的 .metric-row): 抓手靠行尾,
+    // 别跟在最后一项后面
+    '.live-row > .card-grip, .metric-row > .card-grip { margin-left: auto; }',
     '.card-grip:hover { background: var(--row-hover); color: var(--text-color); }',
     '.card-grip:active { cursor: grabbing; }',
     // 被抓卡片原来的位置: 同尺寸的虚线空框, 保持布局不塌
@@ -402,9 +403,9 @@
         ev.stopPropagation();
         startDrag(ev, card, grip, container, orderKey);
       });
-      const hd = card.querySelector('.hd') || card.querySelector('.card-head') || card.querySelector('.toolbar');
-      const row = card.querySelector('.live-row');
-      (hd || row || card).appendChild(grip);
+      const hd = card.querySelector('.hd') || card.querySelector('.card-head') || card.querySelector('.toolbar') ||
+        card.querySelector('.live-row') || card.querySelector('.metric-row');
+      (hd || card).appendChild(grip);
     }
   }
 

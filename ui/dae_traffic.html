@@ -14,6 +14,7 @@
   <script src="api.js"></script>
   <script src="chart.js"></script>
   <script src="nav.js"></script>
+  <script src="cards.js"></script>
   <style>
 
     /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
@@ -152,17 +153,23 @@
     }
 
     .metric-row { display: flex; gap: 12px; }
+    /* 一行: 数值 + "↑ 上行" (原来标签另起一行, 卡片白高一截) */
     .metric {
       flex: 1;
+      display: flex;
+      align-items: baseline;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 0;
       text-align: center;
-      padding: 14px 0;
     }
     .metric .value { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
-    .metric .label { font-size: 12px; color: var(--grey); margin-top: 4px; }
+    .metric .label { font-size: 12px; color: var(--grey); white-space: nowrap; }
     .up .value { color: var(--primary-color); }
     .down .value { color: var(--green); }
 
-    .totals { font-size: 12px; color: var(--grey); text-align: center; }
+    .totals { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--grey); text-align: center; }
+    .totals > span { flex: 1 1 auto; }
 
     canvas { width: 100%; height: 160px; display: block; }
 
@@ -191,8 +198,8 @@
 
     /* 卡片标题行: 左标题 (后面跟"对数"开关), 右当前值 */
     .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; }
-    .hd .k { font-size: 12.5px; font-weight: 700; }
+    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; flex: 1 1 auto; }
+    .hd .k { font-size: 12.5px; font-weight: 700; flex: 1 1 auto; }
     .hd .now { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
     .chart { display: block; width: 100%; height: 130px; overflow: visible; }
 
@@ -251,7 +258,7 @@
       body { padding: 12px; }
       .card { padding: 13px; }
       .metric-row { flex-wrap: wrap; }
-      .metric { flex: 1 1 40%; padding: 8px 0; }
+      .metric { flex: 1 1 40%; padding: 6px 0; }
       .metric .value { font-size: 22px; }
       .split { grid-template-columns: 1fr; }
       .range-bar { flex-wrap: wrap; justify-content: flex-end; }
@@ -383,11 +390,11 @@
             <span class="k" data-i18n="range.title">时间范围</span>
             <div class="range-dd" id="rangeWindow"></div>
           </div>
-          <div class="card" data-no-i18n><div class="metric-row">
-            <div class="metric up"><div class="value" id="v-up"></div><div class="label">${t('traffic.up')}</div></div>
-            <div class="metric down"><div class="value" id="v-down"></div><div class="label">${t('traffic.down')}</div></div>
+          <div class="card" data-no-i18n data-card-id="metrics"><div class="metric-row">
+            <div class="metric up"><div class="value" id="v-up"></div><div class="label">↑</div></div>
+            <div class="metric down"><div class="value" id="v-down"></div><div class="label">↓</div></div>
           </div></div>
-          <div class="card">
+          <div class="card" data-card-id="live">
             <div class="hd">
               <span class="k" data-i18n="traffic.liveTitle">实时流量</span>
               <label class="log-switch">
@@ -398,7 +405,7 @@
             <canvas id="chart" height="160"></canvas>
             <div class="meta" style="margin-top:8px">${t('traffic.hint', {n: MAX_POINTS})}</div>
           </div>
-          <div class="card">
+          <div class="card" data-card-id="trend">
             <div class="hd">
               <span class="hd-left">
                 <span class="k" data-i18n="traffic.historyTitle">流量趋势</span>
@@ -415,7 +422,7 @@
             <div class="trend-legend" id="rate-legend"></div>
           </div>
           <div class="split">
-            <div class="card">
+            <div class="card" data-card-id="outbound">
               <div class="hd">
                 <span class="k" data-i18n="pie.title">出站流量</span>
                 <span class="pie-by" id="pieBy">
@@ -429,23 +436,25 @@
                 <div class="pie-legend" id="pie-legend"></div>
               </div>
             </div>
-            <div class="card">
+            <div class="card" data-card-id="dialer">
               <div class="hd"><span class="k" data-i18n="traffic.byDialer">按 dialer 排行</span></div>
               <div class="meta" style="margin-bottom:6px"></div>
               <table class="rank" data-no-i18n><tbody id="rank-body"></tbody></table>
             </div>
           </div>
-          <div class="card totals" id="totals"></div>`;
+          <div class="card totals" id="totals" data-card-id="totals"><span id="totalsText"></span></div>`;
         // 这段模板是脚本里生成的, 插入后要再翻译一次 (load 时的 I18N.apply 早于它)
         I18N.apply(main);
         chart = document.getElementById('chart');
         initLogToggle();       // 整块布局刚注入, 这里才拿得到 #logToggle
         initLiveLogToggle();   // 实时流量图的对数开关 (独立偏好)
         initPieBy();           // 饼图分组: 出口·子标签 / 出口·协议
+        // 卡片可拖动排序 (抓手按住拖, 松手交换/插入); 顺序记在 dae.cardOrder.traffic
+        if (window.CARDS) window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.traffic', title: t('card.dragTitle') });
       }
       document.getElementById('v-up').textContent = fmtRate(rate.up);
       document.getElementById('v-down').textContent = fmtRate(rate.down);
-      document.getElementById('totals').textContent =
+      document.getElementById('totalsText').textContent =
         t('traffic.totals', {up: fmtBytes(rate.upTotal), down: fmtBytes(rate.downTotal)});
       drawChart(chart);
       startHistory();
