@@ -234,6 +234,7 @@
     .pie-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
     .pie-head .k { font-size: 12.5px; font-weight: 700; }
     .pie-by { display: inline-flex; gap: 2px; margin-left: auto; }
+    .pie-group { margin-left: auto; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .pie-by button {
       border: 1px solid var(--divider-color);
       background: var(--card-bg);
@@ -363,39 +364,62 @@
       <span class="err" id="liveErr"></span>
     </div>
 
-    <!-- 三个趋势图各一张小卡片 (原来合在实时卡里) -->
-    <div class="trend-card" id="trendMemCard" data-card-id="trendMem">
-      <div class="dns-head">
-        <span class="k" data-i18n="live.trendMemory">内存趋势</span>
-        <span class="now" id="now-mem"></span>
+    <!-- 三行: 每行左边趋势图, 右边相关图 (窄屏自动堆叠) -->
+    <div class="split">
+      <div class="trend-card" id="trendMemCard" data-card-id="trendMem">
+        <div class="dns-head">
+          <span class="k" data-i18n="live.trendMemory">内存趋势</span>
+          <span class="now" id="now-mem"></span>
+        </div>
+        <div class="pie-sub"><span id="trendRangeMem"></span></div>
+        <svg id="spark-mem"></svg>
       </div>
-      <div class="pie-sub"><span id="trendRangeMem"></span></div>
-      <svg id="spark-mem"></svg>
-    </div>
-    <div class="trend-card" id="trendConnCard" data-card-id="trendConn">
-      <div class="dns-head">
-        <span class="k" data-i18n="live.trendConn">连接趋势</span>
-        <span class="now" id="now-conn"></span>
+      <div class="pie-card dns-card" data-card-id="dns">
+        <div class="dns-head">
+          <span class="k" data-i18n="dns.title">DNS 缓存</span>
+          <span class="now" id="dnsNow"></span>
+        </div>
+        <div class="pie-sub"><span id="dnsRange"></span></div>
+        <svg id="spark-dns"></svg>
       </div>
-      <div class="pie-sub"><span id="trendRangeConn"></span></div>
-      <svg id="spark-conn"></svg>
-    </div>
-    <div class="trend-card" id="trendTrafficCard" data-card-id="trendTraffic">
-      <div class="dns-head">
-        <span class="k" data-i18n="live.trendTraffic">流量趋势</span>
-        <label class="log-inline" title="">
-          <input type="checkbox" id="logToggle">
-          <span data-i18n="chart.logScale">对数</span>
-        </label>
-        <span class="now" id="now-traffic"></span>
-      </div>
-      <div class="pie-sub"><span id="trendRangeTraffic"></span></div>
-      <svg id="spark-traffic"></svg>
-      <div class="trend-legend" id="legend-traffic"></div>
     </div>
 
-    <!-- 一行两张卡片: 出站流量分布 + DNS 缓存条数趋势 (共用下面的时间窗口) -->
     <div class="split">
+      <div class="trend-card" id="trendConnCard" data-card-id="trendConn">
+        <div class="dns-head">
+          <span class="k" data-i18n="live.trendConn">连接趋势</span>
+          <span class="now" id="now-conn"></span>
+        </div>
+        <div class="pie-sub"><span id="trendRangeConn"></span></div>
+        <svg id="spark-conn"></svg>
+      </div>
+      <div class="pie-card" id="connPieCard" data-card-id="connPie">
+        <div class="pie-head">
+          <span class="k" data-i18n="pie.connTitle">活动连接</span>
+          <span class="pie-group">outbound|subtag</span>
+        </div>
+        <div class="pie-sub"><span data-i18n="pie.connNow">当前</span></div>
+        <div class="pie-body">
+          <svg id="connPie" viewBox="0 0 140 140"></svg>
+          <div class="pie-legend" id="connPieLegend"><span class="empty" data-i18n="pie.connEmpty">还没有连接</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="trend-card" id="trendTrafficCard" data-card-id="trendTraffic">
+        <div class="dns-head">
+          <span class="k" data-i18n="live.trendTraffic">流量趋势</span>
+          <label class="log-inline" title="">
+            <input type="checkbox" id="logToggle">
+            <span data-i18n="chart.logScale">对数</span>
+          </label>
+          <span class="now" id="now-traffic"></span>
+        </div>
+        <div class="pie-sub"><span id="trendRangeTraffic"></span></div>
+        <svg id="spark-traffic"></svg>
+        <div class="trend-legend" id="legend-traffic"></div>
+      </div>
       <div class="pie-card" id="pieCard" data-card-id="pie">
         <div class="pie-head">
           <span class="k" data-i18n="pie.title">出站流量</span>
@@ -409,15 +433,6 @@
           <svg id="pie" viewBox="0 0 140 140"></svg>
           <div class="pie-legend" id="pieLegend"><span class="empty" data-i18n="pie.empty">还没有流量</span></div>
         </div>
-      </div>
-
-      <div class="pie-card dns-card" data-card-id="dns">
-        <div class="dns-head">
-          <span class="k" data-i18n="dns.title">DNS 缓存</span>
-          <span class="now" id="dnsNow"></span>
-        </div>
-        <div class="pie-sub"><span id="dnsRange"></span></div>
-        <svg id="spark-dns"></svg>
       </div>
     </div>
 
@@ -676,6 +691,38 @@
         total: total,
         empty: t('pie.empty'),
         fmt: v => CHART.fmtBytes(v),
+      });
+    }
+
+    // 连接分布饼图: 当前活动连接 (dae_active_connections) 按 outbound|subtag 汇总,
+    // 跟着每秒的实时轮询刷新 (不是时间窗口内的累计)。
+    let connPieSig = '';
+    function renderConnPie(groups) {
+      const legend = document.getElementById('connPieLegend');
+      const box = document.getElementById('connPie');
+      if (!legend || !box) return;
+      const rows = [...(groups || new Map()).entries()]
+        .map(([key, n]) => ({ key, n }))
+        .filter(g => g.n > 0)
+        .sort((a, b) => b.n - a.n);
+      const total = rows.reduce((s, g) => s + g.n, 0);
+      const sig = rows.map(g => g.key + ':' + g.n).join(',');
+      if (sig === connPieSig) return;
+      connPieSig = sig;
+
+      if (!total) {
+        box.innerHTML = '';
+        CHART.pieLegend(legend, [], { empty: t('pie.connEmpty') });
+        return;
+      }
+      const slices = rows.slice(0, 6).map((g, i) => ({ name: g.key, bytes: g.n, color: CHART.pieColor(i) }));
+      const rest = rows.slice(6).reduce((s, g) => s + g.n, 0);
+      if (rest > 0) slices.push({ name: t('pie.other'), bytes: rest, color: CHART.pieColor(slices.length) });
+      CHART.donut(box, slices, total, { fmt: v => CHART.fmtCount(v) });
+      CHART.pieLegend(legend, slices, {
+        total: total,
+        empty: t('pie.connEmpty'),
+        fmt: v => CHART.fmtCount(v),
       });
     }
 
@@ -939,10 +986,14 @@
     // /api/metrics 的 Prometheus 文本 -> 当前值。按行遍历用的是 chart.js 的
     // PROM.walk (dae_dns 面板也在用同一份)。
     function parseMetrics(text) {
-      const out = { connections: 0, totals: {} };
+      const out = { connections: 0, totals: {}, connByGroup: new Map() };
       PROM.walk(text, (name, labels, value) => {
         if (name === 'dae_active_connections') {
           out.connections += value;
+          // 当前活动连接按 outbound|subtag 汇总 (连接分布饼图)
+          const get = k => (labels.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
+          const key = get('outbound') + '|' + get('subtag');
+          out.connByGroup.set(key, (out.connByGroup.get(key) || 0) + value);
         } else if (name === 'dae_rss_kb') {
           out.rssKb = value;
         } else if (name === 'dae_heap_inuse_kb') {
@@ -978,6 +1029,7 @@
         const text = await apiText('/api/metrics?names=' + LIVE_NAMES);
         const m = parseMetrics(text);
         renderLive(m);
+        renderConnPie(m.connByGroup);
         // 延迟在 metrics 里, 每秒都是新的; 选中关系 (priorities) 变化慢, 另用 10s 的
         // 定时器取, 这里只拿缓存的那份重算一次。
         outboundLat = parseLatency(text);

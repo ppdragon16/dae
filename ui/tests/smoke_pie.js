@@ -52,11 +52,11 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
     win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
 }
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
-  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
-  return { renderPie, initPieBy, sig: () => pieSignature,
+  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
+  return { renderPie, initPieBy, sig: () => pieSignature, renderConnPie, parseMetrics,
     setPieBlocks: (b) => { lastPieBlocks = b; } };`);
 const mod = fn(document, win, win.t, win.I18N, async () => '', async () => ({}), () => 0, noop, console,
-  noop, noop, localStorage, win.HIST, win.CHART, win.RANGE);
+  noop, noop, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
 
 let fail = 0;
 const eq = (label, got, want) => {
@@ -144,6 +144,36 @@ eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
 
   bSub.onclick();
   eq('切回 出口·子标签', store['dae.trafficPieBy'], 'subtag');
+}
+
+// ---- 连接分布饼图: 当前活动连接按 outbound|subtag 汇总 (跟着每秒的实时轮询) ----
+{
+  const m = mod.parseMetrics([
+    'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp4"} 3',
+    'dae_active_connections{outbound="us",subtag="ddo",dialer="d2",network="tcp6"} 2',
+    'dae_active_connections{outbound="mix",subtag="evo",dialer="d1",network="tcp4"} 4',
+  ].join('\n'));
+  eq('连接总数', m.connections, 9);
+  eq('按 outbound|subtag 汇总连接数', [...m.connByGroup.entries()].sort(), [['mix|evo', 4], ['us|ddo', 5]]);
+  mod.renderConnPie(m.connByGroup);
+  const svg2 = gid['connPie'];
+  eq('连接饼图: 环底色 1 + 扇区 2', svg2.children.filter(c => c.tagName === 'circle').length, 3);
+  eq('连接饼图中心是总数', svg2.children.filter(c => c.tagName === 'text').pop().textContent, '9');
+  eq('连接图例 2 行', gid['connPieLegend'].children.length, 2);
+  const before2 = svg2.children.length;
+  mod.renderConnPie(m.connByGroup);
+  eq('连接饼图数据不变不重建', svg2.children.length, before2);
+  mod.renderConnPie(new Map());
+  eq('连接空态', [gid['connPieLegend'].children[0].textContent, gid['connPie'].children.length],
+     [win.t('pie.connEmpty'), 0]);
+
+  // 布局: 三行成对 —— 内存趋势+DNS, 连接趋势+连接饼图, 流量趋势+出站流量饼图
+  const html = fs.readFileSync(UI + '/index.html', 'utf8');
+  eq('卡片顺序 (三行成对)', [...html.matchAll(/data-card-id="(\w+)"/g)].map(x => x[1]),
+     ['live', 'trendMem', 'dns', 'trendConn', 'connPie', 'trendTraffic', 'pie']);
+  eq('三行 .split', (html.match(/<div class="split">/g) || []).length, 3);
+  eq('连接饼图用实时指标的分组', /renderConnPie\(m\.connByGroup\)/.test(html) &&
+     /out\.connByGroup\.set\(key,/.test(html), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
