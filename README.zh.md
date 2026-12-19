@@ -604,12 +604,12 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 
 ```bash
 # 列出所有优先级（含 effective priority、add-latency 偏移、时延、网络与选中项）
-curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/priorities
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/dialers
 
 # 修改特定节点的优先级
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"dialer":"香港","subtag":"sub3","priority":"0,3(,300ms)"}' \
-  http://192.168.1.1:1112/api/priorities/hk
+  -d '{"outbound":"hk","dialer":"香港","subtag":"sub3","priority":"0,3(,300ms)"}' \
+  http://192.168.1.1:1112/api/dialers
 ```
 
 返回里 `priority` 是配置里写的注解值（可编辑），`current_priority` 是按条件

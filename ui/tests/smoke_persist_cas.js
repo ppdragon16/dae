@@ -19,7 +19,7 @@ function loadPanel(file, opts) {
   const alerts = [];
   const apiJSON = async (url, o) => {
     calls.push({ url, body: o && o.body ? JSON.parse(o.body) : null, method: o && o.method });
-    if (opts.conflictPriority && String(url).includes('/api/priorities/')) {
+    if (opts.conflictPriority && o && o.method === 'PUT' && String(url).includes('/api/dialers')) {
       throw new Error('priority conflict: config says "1", request expected "9"');
     }
     if (opts.conflictStatic && String(url).includes('/api/static/')) {
@@ -70,7 +70,7 @@ function loadPanel(file, opts) {
   const inputPri = { value: '2' };
   const persistBox = { checked: true };
   await p.mod.savePriority('mix', unit, inputPri, persistBox, { textContent: '', disabled: false });
-  eq('priority 带 from', p.calls[0].body, { dialer: 'd1', subtag: 'x', priority: '2', persist: true, from: '1,2(,150ms)' });
+  eq('priority 带 from', p.calls[0].body, { outbound: 'mix', dialer: 'd1', subtag: 'x', priority: '2', persist: true, from: '1,2(,150ms)' });
 
   // 冲突时: 输入框退回 spec, 未设置的退回空白并重新禁用保存
   const pc = loadPanel('dae_dialer.html', { conflictPriority: true });

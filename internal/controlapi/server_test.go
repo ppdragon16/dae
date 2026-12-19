@@ -312,12 +312,12 @@ func TestRedirects(t *testing.T) {
 
 func TestPriorities(t *testing.T) {
 	s, _, _ := newTestServer(t, "k")
-	rec := do(t, s, "GET", "/api/priorities", "k", "")
+	rec := do(t, s, "GET", "/api/dialers", "k", "")
 	if rec.Code != 200 {
 		t.Fatalf("get: %d", rec.Code)
 	}
-	rec = do(t, s, "PUT", "/api/priorities/proxy", "k",
-		`{"dialer":"n1","priority":"7;domain(geosite:cn)"}`)
+	rec = do(t, s, "PUT", "/api/dialers", "k",
+		`{"outbound":"proxy","dialer":"n1","priority":"7;domain(geosite:cn)"}`)
 	if rec.Code != 200 {
 		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
 	}
@@ -330,7 +330,7 @@ func TestPriorities(t *testing.T) {
 	// dae_dialer.html reads the effective priority, the add_latency offset, the
 	// check latency, the supported-network mask and the per-network selection
 	// from the same payload.
-	rec = do(t, s, "GET", "/api/priorities", "k", "")
+	rec = do(t, s, "GET", "/api/dialers", "k", "")
 	var groups []map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &groups)
 	if len(groups) != 1 {
@@ -353,9 +353,9 @@ func TestPriorities(t *testing.T) {
 	}
 	// Latency deliberately lives in /api/metrics only.
 	if _, ok := d["latency_ms"]; ok {
-		t.Fatalf("latency_ms must not be in the priorities payload: %v", d)
+		t.Fatalf("latency_ms must not be in the dialers payload: %v", d)
 	}
-	rec = do(t, s, "PUT", "/api/priorities/proxy", "k", `{"dialer":"","subtag":"","priority":"1"}`)
+	rec = do(t, s, "PUT", "/api/dialers", "k", `{"outbound":"proxy","dialer":"","subtag":"","priority":"1"}`)
 	if rec.Code != 400 {
 		t.Fatalf("empty dialer+subtag: %d, want 400", rec.Code)
 	}
@@ -1288,8 +1288,8 @@ func TestPriorityPersistWritesOwningAnnotationLine(t *testing.T) {
 	// What the daemon parsed for line 0; the file must still say the same.
 	plane.filterLine = "subtag(sub1)"
 
-	rec := do(t, s, "PUT", "/api/priorities/hk", "k",
-		`{"dialer":"n1","subtag":"lxy","priority":"5,2(,300ms)","persist":true}`)
+	rec := do(t, s, "PUT", "/api/dialers", "k",
+		`{"outbound":"hk","dialer":"n1","subtag":"lxy","priority":"5,2(,300ms)","persist":true}`)
 	if rec.Code != 200 {
 		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1719,8 +1719,8 @@ func TestPriorityPersistRefusesMovedLine(t *testing.T) {
 	// The daemon still believes line 0 is "subtag(btf)".
 	plane.filterLine = "subtag(btf)"
 
-	rec := do(t, s, "PUT", "/api/priorities/us", "k",
-		`{"dialer":"btf","subtag":"","priority":"1","persist":true,"from":""}`)
+	rec := do(t, s, "PUT", "/api/dialers", "k",
+		`{"outbound":"us","dialer":"btf","subtag":"","priority":"1","persist":true,"from":""}`)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want 409 (%s)", rec.Code, rec.Body.String())
 	}
@@ -1735,8 +1735,8 @@ func TestPriorityPersistRefusesMovedLine(t *testing.T) {
 
 	// With the line intact the same request goes through.
 	_ = os.WriteFile(groupPath, []byte("group {\n  us {\n    filter: subtag(btf)\n  }\n}\n"), 0640)
-	rec = do(t, s, "PUT", "/api/priorities/us", "k",
-		`{"dialer":"btf","subtag":"","priority":"1","persist":true,"from":""}`)
+	rec = do(t, s, "PUT", "/api/dialers", "k",
+		`{"outbound":"us","dialer":"btf","subtag":"","priority":"1","persist":true,"from":""}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("matching line: %d %s", rec.Code, rec.Body.String())
 	}

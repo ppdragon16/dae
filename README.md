@@ -30,8 +30,8 @@ dae (daeuniverse/dae)          — Original project
 
 | Category | Additions |
 |---|---|
-| Control API | `api { listen / token }` fronts a token-checked HTTP API (connections, traffic, metrics, logs, config, redirects, priorities, static DNS) |
-| Dashboard | Static pages under `ui/` (no build step) served through `api.ui_dir`: live counters and trend charts, log tail with follow, connections, traffic, dialers, config editor, redirects, static DNS, priorities |
+| Control API | `api { listen / token }` fronts a token-checked HTTP API (connections, traffic, metrics, logs, config, redirects, dialers, static DNS) |
+| Dashboard | Static pages under `ui/` (no build step) served through `api.ui_dir`: live counters and trend charts, log tail with follow, connections, traffic, dialers, config editor, redirects, static DNS |
 | `udp_sniff_ports` | Configurable UDP port list for traffic sniffing (default: `443`) |
 | DNS `dns_cache_tag` | Dialer-level DNS cache domain annotation (`-l`), allowing dialers on the same VPS/region to share DNS cache |
 | DNS `ecs` | EDNS0 Client Subnet control: global `dns.ecs` default (`strip`) plus per-dialer `[ecs: ...]` annotation (`strip`/`<cidr>`/`pass`) — stops client-subnet leaks and CDN region mismatch through proxies |
@@ -659,12 +659,12 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 ```bash
 # List priorities (effective priority, add-latency offset, latency, networks,
 # and the dialer selected per network)
-curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/priorities
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/dialers
 
 # Change one dialer's priority
 curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"dialer":"hk-01","subtag":"sub3","priority":"0,3(,300ms)"}' \
-  http://192.168.1.1:1112/api/priorities/hk
+  -d '{"outbound":"hk","dialer":"hk-01","subtag":"sub3","priority":"0,3(,300ms)"}' \
+  http://192.168.1.1:1112/api/dialers
 ```
 
 `priority` is the annotation as written in the config (editable);

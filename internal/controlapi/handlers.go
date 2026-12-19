@@ -53,8 +53,8 @@ func (s *Server) apiRoutes() []route {
 		{"PUT", "/api/redirects/{outbound}", s.guardPlane, s.handleRedirectPut},
 
 		// Priorities (dae_pri.html)
-		{"GET", "/api/priorities", s.guardPlane, s.handlePrioritiesGet},
-		{"PUT", "/api/priorities/{outbound}", s.guardPlane, s.handlePriorityPut},
+		{"GET", "/api/dialers", s.guardPlane, s.handleDialersGet},
+		{"PUT", "/api/dialers", s.guardPlane, s.handleDialerPut},
 
 		// Logs (dae.log / dae_log.html); ?stream=1 follows in both cases
 		{"GET", "/api/log/raw", s.guardFiles, s.handleLogRaw},
@@ -453,17 +453,19 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// ---- priorities ----
+// ---- dialers ----
 
-func (s *Server) handlePrioritiesGet(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDialersGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.plane.PrioritiesSnapshot())
 }
 
-func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
-	outbound := r.PathValue("outbound")
+func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Dialer string `json:"dialer"` // substring match, as the text API
-		Subtag string `json:"subtag"` // exact match, as the text API
+		// Outbound is the dialer group to change (path segment in the old
+		// /api/priorities/{outbound} shape).
+		Outbound string `json:"outbound"`
+		Dialer   string `json:"dialer"` // substring match, as the text API
+		Subtag   string `json:"subtag"` // exact match, as the text API
 		// Priority is the config syntax ("5" or "0,2(,300ms)"); "" removes the
 		// annotation, i.e. the line goes back to the default (0).
 		Priority string `json:"priority"`
@@ -478,6 +480,10 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 		badJSON(w, err)
 		return
 	}
+	if body.Outbound == "" {
+		writeErr(w, http.StatusBadRequest, "bad_request", "outbound is required")
+		return
+	}
 	if body.Dialer == "" && body.Subtag == "" {
 		writeErr(w, http.StatusBadRequest, "bad_request", "dialer and subtag cannot be both empty")
 		return
@@ -487,13 +493,13 @@ func (s *Server) handlePriorityPut(w http.ResponseWriter, r *http.Request) {
 	var persisted *PersistResult
 	if body.Persist {
 		var err error
-		persisted, err = s.persistPriority(outbound, body.Dialer, body.Subtag, body.Priority, body.From)
+		persisted, err = s.persistPriority(body.Outbound, body.Dialer, body.Subtag, body.Priority, body.From)
 		if err != nil {
 			writePersistErr(w, err)
 			return
 		}
 	}
-	n, err := s.plane.SetPriority(outbound, body.Dialer, body.Subtag, body.Priority)
+	n, err := s.plane.SetPriority(body.Outbound, body.Dialer, body.Subtag, body.Priority)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "set_failed", err.Error())
 		return

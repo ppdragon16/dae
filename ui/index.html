@@ -812,7 +812,7 @@
       return null;
     }
 
-    let outboundGroups = [];   // 最近一次 /api/priorities (选中关系变得慢, 10s 取一次)
+    let outboundGroups = [];   // 最近一次 /api/dialers (选中关系变得慢, 10s 取一次)
     let outboundLat = null;    // 最近一次解析的延迟, 10s 的重画也要用它
     let outboundSig = '';      // 上一次渲染的内容, 没变就不动 DOM (这一段每秒刷新)
 
@@ -968,7 +968,7 @@
 
     async function pollOutbounds() {
       try {
-        outboundGroups = await apiJSON('/api/priorities');
+        outboundGroups = await apiJSON('/api/dialers');
         // 带上上一次的延迟重画: 这里传 null 会让整行先闪一下 "—", 等下一秒的
         // metrics 轮询才恢复。签名比较会判断出选中关系是否真的变了。
         renderOutbounds(outboundGroups, outboundLat);

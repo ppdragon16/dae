@@ -393,7 +393,7 @@
   </div>
 
   <script>
-    // 数据: /api/priorities (选中 / 当前优先级 / add_latency 偏移 / 支持掩码)
+    // 数据: /api/dialers (选中 / 当前优先级 / add_latency 偏移 / 支持掩码)
     //     + /api/metrics   (check_latency = current, check_moving_latency = moving)
     // connectivity check 稳态每个 dialer 只用一个 networkType, 且延迟指标把同一
     // 个值写在四个 network 标签下, 所以延迟不按 network 拆列; network 列是支持
@@ -1379,12 +1379,13 @@
         // 一个 unit 里的 dialer 共享同一条 filter 行: 配置那行只改一次
         // (写回带 CAS 的 from, 改完文件里就是新值, 再来一次会 409), 但运行时
         // 优先级是按 dialer 存的, 所以每个兄弟都要单独 PUT 一次。
-        const url = '/api/priorities/' + encodeURIComponent(outbound);
+        const url = '/api/dialers';
         const failed = [];
         let res = null;
         for (let i = 0; i < unit.dialers.length; i++) {
           const d = unit.dialers[i];
           const body = {
+            outbound: outbound,
             dialer: d.name,
             subtag: d.subtag || '',
             priority: next,
@@ -1434,7 +1435,7 @@
     async function load() {
       try {
         const [priorities, metrics, redirs] = await Promise.all([
-          apiJSON('/api/priorities'),
+          apiJSON('/api/dialers'),
           // 只要两个时延指标: 整份 exposition 约 16 KB, 这两个不到 2 KB
           apiText('/api/metrics?names=dae_check_latency,dae_check_moving_latency'),
           // 重定向: 原 Redirects 面板的数据源; 失败不影响主列表

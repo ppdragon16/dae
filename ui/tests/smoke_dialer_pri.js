@@ -104,10 +104,10 @@ function applyToServer(outbound, body) {
 }
 const apiJSON = async (url, o) => {
   calls.push({ url: String(url), body: o && o.body ? JSON.parse(o.body) : null, method: o && o.method });
-  if (conflict && String(url).includes('/api/priorities/')) throw new Error('priority conflict: config says "1", request expected "9"');
+  if (conflict && o && o.method === 'PUT') throw new Error('priority conflict: config says "1", request expected "9"');
   if (o && o.method === 'PUT') {
-    const outbound = decodeURIComponent(String(url).split('/').pop());
-    applyToServer(outbound, JSON.parse(o.body));
+    const body = JSON.parse(o.body);
+    applyToServer(body.outbound, body);
     return { persisted: { file: 'config.d/group.dae', dialers_on_line: 2, line: 1 } };
   }
   return serverState;
@@ -183,15 +183,15 @@ const flush = () => new Promise(r => setTimeout(r, 0));
   await flush();
   const puts = calls.filter(c => c.method === 'PUT');
   eq('同 unit 的每个 dialer 都 PUT 一次', puts.map(c => c.body.dialer), ['b1', 'b2']);
-  eq('PUT 路径', puts[0].url, '/api/priorities/us');
+  eq('PUT 路径', puts[0].url, '/api/dialers');
   eq('只有第一个带写回和 from', [puts[0].body, puts[1].body], [
-    { dialer: 'b1', subtag: 'btf', priority: '2', persist: true, from: '1,2(,150ms)' },
-    { dialer: 'b2', subtag: 'btf2', priority: '2', persist: false },
+    { outbound: 'us', dialer: 'b1', subtag: 'btf', priority: '2', persist: true, from: '1,2(,150ms)' },
+    { outbound: 'us', dialer: 'b2', subtag: 'btf2', priority: '2', persist: false },
   ]);
   eq('成功后关闭弹窗', mod.modal(), null);
   eq('成功后 unit 记录新值', [u12.spec, u12.set], ['2', true]);
   eq('成功后有提示', alerts.length > 0, true);
-  eq('保存后重新拉数据', calls.some(c => c.method === undefined && /\/api\/priorities$/.test(c.url)), true);
+  eq('保存后重新拉数据', calls.some(c => c.method === undefined && /\/api\/dialers$/.test(c.url)), true);
 
   // ---- 未设置的 unit: 输入框留空, from 是空串 ----
   const m3 = mod.openPriEditor(u3);
@@ -203,7 +203,7 @@ const flush = () => new Promise(r => setTimeout(r, 0));
   calls.length = 0;
   m3.save.onclick();
   await flush();
-  eq('未设置时 from=""', calls[0].body, { dialer: 'c1', subtag: 'ddo', priority: '5', persist: true, from: '' });
+  eq('未设置时 from=""', calls[0].body, { outbound: 'us', dialer: 'c1', subtag: 'ddo', priority: '5', persist: true, from: '' });
 
   // ---- 冲突: 输入框回滚, 弹窗不关, 错误写在弹窗里 ----
   conflict = true;
