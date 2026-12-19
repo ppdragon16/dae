@@ -2028,6 +2028,13 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	routing_result->ifindex = ifindex;
 	__builtin_memcpy(routing_result->mac, ethh.h_source,
 			 sizeof(routing_result->mac));
+	if (pid_pname) {
+		// Preserve the local process identity for userspace re-routing
+		// (pname rules) and logging. LAN ingress has no process context.
+		__builtin_memcpy(routing_result->pname, pid_pname->pname,
+				 TASK_COMM_LEN);
+		routing_result->pid = pid_pname->pid;
+	}
 	if (l4proto == IPPROTO_TCP) {
 		// Record the SYN sequence number so a later pure SYN can tell a
 		// retransmit/duplicate of this connection (same ISN) from a new

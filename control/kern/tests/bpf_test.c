@@ -1168,3 +1168,53 @@ int testcheck_direct_syn_keeps_active_new_isn(struct __sk_buff *skb)
 	}
 	return TC_ACT_OK;
 }
+
+SEC("tc/pktgen/process_metadata_is_stored")
+int testpktgen_process_metadata_is_stored(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192,168,0,1), IPV4(1,1,1,1), 40005, 443);
+}
+
+SEC("tc/setup/process_metadata_is_stored")
+int testsetup_process_metadata_is_stored(struct __sk_buff *skb)
+{
+	// An unsocketed test-run skb reports cookie 0; seed that mapping so the
+	// WAN-egress path sees a local process and stores its identity.
+	__u64 cookie = 0;
+	struct pid_pname pp = {};
+	__builtin_memcpy(pp.pname, "curl", 5);
+	pp.pid = 12345;
+	bpf_map_update_elem(&cookie_pid_map, &cookie, &pp, BPF_ANY);
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &one_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/process_metadata_is_stored")
+int testcheck_process_metadata_is_stored(struct __sk_buff *skb)
+{
+	if (check_routing_ipv4_tcp(skb, TC_ACT_REDIRECT,
+				   IPV4(192,168,0,1), IPV4(1,1,1,1),
+				   40005, 443))
+		return TC_ACT_SHOT;
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40005);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	struct routing_result *r =
+		bpf_map_lookup_elem(&routing_tuples_map, &key);
+	if (!r || r->pid != 12345 || r->pname[0] != 'c' ||
+	    r->pname[1] != 'u' || r->pname[2] != 'r' ||
+	    r->pname[3] != 'l' || r->pname[4] != 0) {
+		bpf_printk("process metadata missing from routing_result\n");
+		return TC_ACT_SHOT;
+	}
+	__u64 cookie = 0;
+	bpf_map_delete_elem(&cookie_pid_map, &cookie);
+	return TC_ACT_OK;
+}
