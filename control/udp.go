@@ -66,6 +66,31 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 	return result, nil
 }
 
+// retrieveUdpEndpointRoutingResult reads the routing tuple for a brand-new UDP
+// flow. The dataplane keys UDP DNS tuples with sport=0 (all queries from one
+// IP share one entry), so DNS must probe that normalized key first; the real
+// source port is only a fallback for an entry recorded under it anyway. This
+// is the path taken by relayed DNS, e.g. traffic routed through must_rules,
+// which skips the DNS module.
+func retrieveUdpEndpointRoutingResult(
+	lookup dnsRoutingLookup,
+	src, dst netip.AddrPort,
+	out *bpfRoutingResult,
+) error {
+	if dst.Port() != 53 {
+		return lookup(src, dst, out)
+	}
+	if err := lookup(netip.AddrPortFrom(src.Addr(), 0), dst, out); err == nil {
+		return nil
+	}
+	*out = bpfRoutingResult{}
+	if err := lookup(src, dst, out); err != nil {
+		*out = bpfRoutingResult{}
+		return err
+	}
+	return nil
+}
+
 func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue *UdpEndpoint, err error) {
 	networkType := common.GetNetworkType(consts.L4ProtoStr_UDP, ueKey.Dst.Addr())
 	var sniffingResult *sniffingResult
@@ -79,12 +104,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	defer RecycleBpfRoutingResult(routingResult)
 
 	dst := ueKey.Dst
-	if err := c.core.RetrieveUDPRoutingResult(src, dst, routingResult); err != nil {
-		// The dataplane keys DNS tuples with sport=0 (all queries from one IP
-		// share the routing decision — see the fast-path in tproxy.c), so the
-		// full-5-tuple lookup misses for relayed DNS: must_rules clients skip
-		// the hijack above and reach exactly this path. Mirror the
-		// normalization instead of dropping the packet.
+	if err := retrieveUdpEndpointRoutingResult(c.core.RetrieveUDPRoutingResult, src, dst, routingResult); err != nil {
 		if dst.Port() != 53 {
 			// A non-DNS flow reaching here means the tuples entry the kernel
 			// just wrote for this brand-new flow was gone by the time the
@@ -103,7 +123,10 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 				"err":    err.Error(),
 			}).Warnln("no routing tuple for a new udp flow; routing it in the control plane")
 			routingResult.Outbound = uint8(consts.OutboundControlPlaneRouting)
-		} else if err = c.core.RetrieveUDPRoutingResult(netip.AddrPortFrom(src.Addr(), 0), dst, routingResult); err != nil {
+		} else {
+			// Relayed DNS reaches here only when the DNS module did not
+			// handle the packet (for example must_rules bypasses the
+			// hijack); both the normalized and real source-port keys missed.
 			return nil, common.Wrap(err, "No AddrPort presented")
 		}
 	}
