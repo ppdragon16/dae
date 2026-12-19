@@ -287,6 +287,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		networkType.String(),
 	}
 	if connEntry != nil {
+		connEntry.dialer.Store(dialOption.Dialer)
 		// Routing resolved: publish the enriched detail as a fresh immutable
 		// value. Concurrent snapshots keep reading the accept-time fields
 		// until this store, then flip to the complete set -- no torn strings.

@@ -6,6 +6,8 @@
 package control
 
 import (
+	"net"
+	"reflect"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/internal/controlapi"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	D "github.com/daeuniverse/outbound/dialer"
 )
@@ -190,5 +193,49 @@ group {
 	// The API normalizes both sides before comparing, so spacing is free.
 	if texts[0] != `subtag("x") && name(regex: "a b")` {
 		t.Fatalf("canonical text = %q", texts[0])
+	}
+}
+
+// TestRetiredSnapshot pins the read-only retired view: removed outbound ids are
+// listed in id order with their names, and only the retired wrappers still
+// carrying live connections appear in the dialer list.
+func TestRetiredSnapshot(t *testing.T) {
+	common.InitMetrics()
+	option := &dialer.GlobalOption{}
+	active := dialer.NewDialer(ttlTestDialer{}, option,
+		&dialer.Property{Property: D.Property{Name: "active"}, SubscriptionTag: "sub"}, false)
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+	active.RegisterConn(l, r)
+	active.Retire()
+
+	closed := dialer.NewDialer(ttlTestDialer{}, option,
+		&dialer.Property{Property: D.Property{Name: "closed"}, SubscriptionTag: "sub"}, false)
+	_ = closed.Close()
+
+	c := &ControlPlane{}
+	c.outbounds.Store(&outboundTable{retired: map[consts.OutboundIndex]*outbound.DialerGroup{
+		7: {Name: "old-proxy"},
+		3: {Name: "old-auto"},
+	}})
+	c.retiredDialers.Store(active, struct{}{})
+	c.retiredDialers.Store(closed, struct{}{})
+
+	snap := c.RetiredSnapshot()
+	wantOutbounds := []controlapi.RetiredOutbound{
+		{ID: 3, Name: "old-auto"},
+		{ID: 7, Name: "old-proxy"},
+	}
+	if !reflect.DeepEqual(snap.Outbounds, wantOutbounds) {
+		t.Fatalf("outbounds = %+v, want %+v", snap.Outbounds, wantOutbounds)
+	}
+	if len(snap.Dialers) != 1 || snap.Dialers[0].Name != "active" || snap.Dialers[0].ActiveConnections != 1 {
+		t.Fatalf("dialers = %+v, want only the active retired wrapper", snap.Dialers)
+	}
+
+	empty := (&ControlPlane{}).RetiredSnapshot()
+	if empty.Outbounds == nil || empty.Dialers == nil {
+		t.Fatalf("empty snapshot must carry empty slices: %+v", empty)
 	}
 }

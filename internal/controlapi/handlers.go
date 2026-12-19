@@ -55,6 +55,9 @@ func (s *Server) apiRoutes() []route {
 		// Priorities (dae_pri.html)
 		{"GET", "/api/dialers", s.guardPlane, s.handleDialersGet},
 		{"PUT", "/api/dialers", s.guardPlane, s.handleDialerPut},
+		// Retired outbounds/dialers (read-only): removed outbounds whose id is
+		// reserved and wrappers still draining established connections.
+		{"GET", "/api/retired", s.guardPlane, s.handleRetiredGet},
 
 		// Logs (dae.log / dae_log.html); ?stream=1 follows in both cases
 		{"GET", "/api/log/raw", s.guardFiles, s.handleLogRaw},
@@ -457,6 +460,10 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDialersGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.plane.PrioritiesSnapshot())
+}
+
+func (s *Server) handleRetiredGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.plane.RetiredSnapshot())
 }
 
 func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
@@ -1253,6 +1260,13 @@ func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
 				line = strconv.AppendInt(line, c.Up, 10)
 				line = append(line, `,"down":`...)
 				line = strconv.AppendInt(line, c.Down, 10)
+				if c.DialerRetired != nil {
+					if *c.DialerRetired {
+						line = append(line, `,"dialer_retired":true`...)
+					} else {
+						line = append(line, `,"dialer_retired":false`...)
+					}
+				}
 				line = append(line, '}')
 			}
 			line = append(line, ']')

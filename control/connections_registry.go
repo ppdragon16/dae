@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/internal/controlapi"
 )
 
@@ -20,6 +21,10 @@ import (
 // two atomic adds per relay read/write for the byte counters.
 type connectionEntry struct {
 	conn atomic.Pointer[ConnRef] // set after dial; Close targets this
+	// dialer is the wrapper this connection was dialed through, published once
+	// RouteDialOption resolves. The API reads its retired flag so a row can be
+	// marked while the wrapper is only draining.
+	dialer atomic.Pointer[dialer.Dialer]
 	// detail groups every string field the API reads. It is published through
 	// detailPtr as an immutable value: readers grab the pointer atomically and
 	// never touch the struct's string fields directly, which keeps concurrent
@@ -145,15 +150,20 @@ func closeConnection(id uint64) (controlapi.CloseStatus, error) {
 //
 // One differ belongs to one stream: the state is per client, so two dashboards
 // polling at the same time each see every change.
+type connectionDifferRow struct {
+	up, down      int64
+	dialerRetired bool
+}
+
 type connectionDiffer struct {
-	prev map[uint64][2]int64 // id -> last reported (up, down)
-	seen map[uint64]struct{} // ids present in the current scan
+	prev map[uint64]connectionDifferRow // id -> last reported state
+	seen map[uint64]struct{}            // ids present in the current scan
 }
 
 // NewConnectionDiffer starts a stream view over the live connection table.
 func NewConnectionDiffer() controlapi.ConnectionDiffer {
 	return &connectionDiffer{
-		prev: make(map[uint64][2]int64),
+		prev: make(map[uint64]connectionDifferRow),
 		seen: make(map[uint64]struct{}),
 	}
 }
@@ -161,10 +171,16 @@ func NewConnectionDiffer() controlapi.ConnectionDiffer {
 // Snapshot returns every live connection and seeds the delta baseline, so the
 // first delta after a snapshot never repeats rows the client already has.
 func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
-	out := connectionEntries(connectionsSnapshot())
-	// Seed the baseline from the exported rows, so the counters are read once.
-	for _, e := range out {
-		d.prev[e.ID] = [2]int64{e.Up, e.Down}
+	entries := connectionsSnapshot()
+	out := make([]controlapi.ConnectionEntry, 0, len(entries))
+	for _, e := range entries {
+		row := apiConnectionEntry(e)
+		out = append(out, row)
+		d.prev[e.ID] = connectionDifferRow{
+			up:            row.Up,
+			down:          row.Down,
+			dialerRetired: row.DialerRetired,
+		}
 	}
 	return out
 }
@@ -172,18 +188,23 @@ func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
 // apiConnectionEntry converts one registry entry to the API's row shape.
 func apiConnectionEntry(e *connectionEntry) controlapi.ConnectionEntry {
 	d := e.detail()
+	dialerRetired := false
+	if w := e.dialer.Load(); w != nil && w.Retired() {
+		dialerRetired = true
+	}
 	return controlapi.ConnectionEntry{
-		ID:       e.ID,
-		Network:  d.Network,
-		Src:      d.Src,
-		Mac:      d.Mac,
-		Dst:      d.Dst,
-		Outbound: d.Outbound,
-		Dialer:   d.Dialer,
-		Domain:   d.Domain,
-		Up:       e.Up.Load(),
-		Down:     e.Down.Load(),
-		Start:    e.Start,
+		ID:            e.ID,
+		Network:       d.Network,
+		Src:           d.Src,
+		Mac:           d.Mac,
+		Dst:           d.Dst,
+		Outbound:      d.Outbound,
+		Dialer:        d.Dialer,
+		Domain:        d.Domain,
+		DialerRetired: dialerRetired,
+		Up:            e.Up.Load(),
+		Down:          e.Down.Load(),
+		Start:         e.Start,
 	}
 }
 
@@ -199,28 +220,37 @@ func connectionEntries(entries []*connectionEntry) []controlapi.ConnectionEntry 
 }
 
 // Next reports the connections that are new since the previous call (as full
-// rows), the ones whose counters changed, and the ids that disappeared (ids
-// only: the client already holds their last counters and a closed row is shown
-// with those). clear() keeps the maps' capacity, so a tick allocates nothing
-// after the first one.
+// rows), the rows whose counters or dialer_retired state changed, and the ids
+// that disappeared (ids only: the client already holds their last counters and
+// a closed row is shown with those). clear() keeps the maps' capacity, so a
+// tick allocates nothing after the first one.
 func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []controlapi.ConnectionEntry, removed []uint64) ([]controlapi.ConnectionUpdate, []controlapi.ConnectionEntry, []uint64) {
 	entries := connectionsSnapshot()
 	clear(d.seen)
 	for _, e := range entries {
 		d.seen[e.ID] = struct{}{}
-		up, down := e.Up.Load(), e.Down.Load()
+		row := apiConnectionEntry(e)
 		prev, known := d.prev[e.ID]
 		if !known {
 			// 新连接: 客户端只凭 id 和计数没法把它插进表格, 给完整的一行
-			d.prev[e.ID] = [2]int64{up, down}
-			added = append(added, apiConnectionEntry(e))
+			d.prev[e.ID] = connectionDifferRow{up: row.Up, down: row.Down, dialerRetired: row.DialerRetired}
+			added = append(added, row)
 			continue
 		}
-		if prev[0] == up && prev[1] == down {
+		countersChanged := prev.up != row.Up || prev.down != row.Down
+		retiredChanged := prev.dialerRetired != row.DialerRetired
+		if !countersChanged && !retiredChanged {
 			continue
 		}
-		d.prev[e.ID] = [2]int64{up, down}
-		changes = append(changes, controlapi.ConnectionUpdate{ID: e.ID, Up: up, Down: down})
+		d.prev[e.ID] = connectionDifferRow{up: row.Up, down: row.Down, dialerRetired: row.DialerRetired}
+		change := controlapi.ConnectionUpdate{ID: e.ID, Up: row.Up, Down: row.Down}
+		if retiredChanged {
+			// Carry the flip explicitly: a wrapper can be retired while its
+			// connection is idle, so the counters never move on their own.
+			v := row.DialerRetired
+			change.DialerRetired = &v
+		}
+		changes = append(changes, change)
 	}
 	for id := range d.prev {
 		if _, ok := d.seen[id]; !ok {

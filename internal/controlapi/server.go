@@ -35,6 +35,7 @@ type Plane interface {
 	SetRedirect(from, to string) error // to == "" clears
 	// Priorities
 	PrioritiesSnapshot() []OutboundPriorities
+	RetiredSnapshot() RetiredSnapshot
 	SetPriority(outbound, dialerName, subtag, priority string) (int, error)
 	// FilterLineText returns the canonical text of a config filter line as the
 	// daemon parsed it, so a write-back can verify the line has not moved.
@@ -90,9 +91,13 @@ type ConnectionEntry struct {
 	Outbound string `json:"outbound"`
 	Dialer   string `json:"dialer,omitempty"`
 	Domain   string `json:"domain,omitempty"`
-	Up       int64  `json:"up"`
-	Down     int64  `json:"down"`
-	Start    int64  `json:"start_unix_ms"`
+	// DialerRetired marks a connection whose dialer wrapper has been retired
+	// (its outbound was removed, or the wrapper was replaced) while the
+	// connection is still draining. The connections panel marks the Dialer cell.
+	DialerRetired bool  `json:"dialer_retired,omitempty"`
+	Up            int64 `json:"up"`
+	Down          int64 `json:"down"`
+	Start         int64 `json:"start_unix_ms"`
 }
 
 // OutboundPriorities is one outbound group with its dialers' priorities.
@@ -140,6 +145,30 @@ type DialerPriority struct {
 	Networks string `json:"networks"`
 	// Alive is the dialer's overall liveness (same flag eBPF short-circuits on).
 	Alive bool `json:"alive"`
+}
+
+// RetiredSnapshot is the read-only view of outbounds and dialers that are
+// draining: an outbound whose config entry was removed (its id is still
+// reserved) and any wrapper whose last group stopped selecting it. Both lists
+// are always present (empty slices, not null) so a panel can render them only
+// when non-empty.
+type RetiredSnapshot struct {
+	Outbounds []RetiredOutbound `json:"outbounds"`
+	Dialers   []RetiredDialer   `json:"dialers"`
+}
+
+// RetiredOutbound is a removed outbound group whose id is still held for its
+// cached routing results and/or draining connections.
+type RetiredOutbound struct {
+	ID   uint8  `json:"id"`
+	Name string `json:"name"`
+}
+
+// RetiredDialer is a wrapper no group selects any more but which still serves
+// established connections or UDP endpoints. ActiveConnections counts those.
+type RetiredDialer struct {
+	Name              string `json:"name"`
+	ActiveConnections int    `json:"active_connections"`
 }
 
 // LookupResult mirrors control.IpDomainLookupResult for JSON.
@@ -252,12 +281,18 @@ func (f ConnectionCloseFilter) Empty() bool {
 }
 
 // ConnectionUpdate is one row of a connection delta: the current counters of a
-// connection whose up/down changed since the previous tick. Values are
-// absolute, not increments, so a dropped line cannot make the client drift.
+// connection whose up/down changed since the previous tick, or whose
+// dialer_retired state flipped. Values are absolute, not increments, so a
+// dropped line cannot make the client drift.
 type ConnectionUpdate struct {
 	ID   uint64 `json:"id"`
 	Up   int64  `json:"up"`
 	Down int64  `json:"down"`
+	// DialerRetired is present only when the retired flag changed since the
+	// previous tick. That can happen while the counters stay put (a dialer
+	// retired while its connection was idle), so it travels in changes rather
+	// than waiting for an `added` row.
+	DialerRetired *bool `json:"dialer_retired,omitempty"`
 }
 
 // ConnectionDiffer produces the connection stream's lines: a full snapshot for

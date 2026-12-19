@@ -389,6 +389,13 @@ func (d *Dialer) ActiveConnCount() int {
 	return n
 }
 
+// Retired reports whether this wrapper has been retired: no group selects it
+// any more, but its established connections and UDP endpoints are still being
+// served until they end. It closes itself once the last one is gone.
+func (d *Dialer) Retired() bool {
+	return d != nil && d.retired.Load()
+}
+
 // Retire marks a wrapper as replaced by a clone (for example when a group
 // changes its check options). Existing connections keep running on it; it
 // closes itself when the last one exits. Callers must stop selecting it for

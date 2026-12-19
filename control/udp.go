@@ -169,6 +169,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// closable through the registry because UdpEndpoint.Close satisfies the
 	// ConnRef interface.
 	ue.connEntry = &connectionEntry{Start: time.Now().UnixMilli()}
+	ue.connEntry.dialer.Store(dialOption.Dialer)
 	ue.connEntry.detailPtr.Store(&connectionDetail{
 		Network:  "udp",
 		Src:      ueKey.Src.String(),

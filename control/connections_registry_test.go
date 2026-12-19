@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/internal/controlapi"
+	D "github.com/daeuniverse/outbound/dialer"
 )
 
 // connectionsSnapshotOf runs the production reader over one entry without
@@ -374,5 +376,81 @@ func TestConnectionEntryCarriesMac(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("entry missing from the snapshot")
+	}
+}
+
+// TestConnectionDifferReportsDialerRetire pins the stream's dialer_retired
+// transition: retiring a wrapper while its connection is idle moves no
+// counter, yet the delta must carry the flip so the panel can mark the row.
+func TestConnectionDifferReportsDialerRetire(t *testing.T) {
+	option := &dialer.GlobalOption{}
+	wrapper := dialer.NewDialer(ttlTestDialer{}, option,
+		&dialer.Property{Property: D.Property{Name: "n1"}, SubscriptionTag: "sub"}, false)
+	// Keep one connection registered so Retire() leaves the wrapper open; the
+	// test is about the API flag, not the idle-close path.
+	l, r := net.Pipe()
+	defer l.Close()
+	defer r.Close()
+	wrapper.RegisterConn(l, r)
+	defer wrapper.UnregisterConn(r)
+
+	entry := &connectionEntry{Start: time.Now().UnixMilli()}
+	entry.detailPtr.Store(&connectionDetail{
+		Network: "tcp", Src: "10.0.0.1:1", Dst: "example.com:443", Outbound: "proxy", Dialer: "n1",
+	})
+	entry.dialer.Store(wrapper)
+	id := registerConnection(entry)
+	defer unregisterConnection(id)
+
+	rows := connectionsSnapshotOf(entry)
+	if len(rows) != 1 || rows[0].DialerRetired {
+		t.Fatalf("row before retire: %+v", rows)
+	}
+
+	differ := NewConnectionDiffer()
+	var snapRow *controlapi.ConnectionEntry
+	for _, row := range differ.Snapshot() {
+		if row.ID == id {
+			row := row
+			snapRow = &row
+		}
+	}
+	if snapRow == nil || snapRow.DialerRetired {
+		t.Fatalf("snapshot row = %+v, want live dialer", snapRow)
+	}
+
+	wrapper.Retire()
+	if !wrapper.Retired() {
+		t.Fatal("wrapper did not report retired")
+	}
+	if rows := connectionsSnapshotOf(entry); len(rows) != 1 || !rows[0].DialerRetired {
+		t.Fatalf("row after retire: %+v", rows)
+	}
+
+	changes, added, removed := differ.Next(nil, nil, nil)
+	var got *controlapi.ConnectionUpdate
+	for i := range changes {
+		if changes[i].ID == id {
+			got = &changes[i]
+		}
+	}
+	if got == nil || got.DialerRetired == nil || !*got.DialerRetired {
+		t.Fatalf("retired flip not reported: changes=%+v added=%+v removed=%v", changes, added, removed)
+	}
+	for _, a := range added {
+		if a.ID == id {
+			t.Fatalf("retired row unexpectedly reported as added: %+v", a)
+		}
+	}
+	for _, gone := range removed {
+		if gone == id {
+			t.Fatalf("retired row unexpectedly reported as removed")
+		}
+	}
+	nextChanges, _, _ := differ.Next(nil, nil, nil)
+	for _, ch := range nextChanges {
+		if ch.ID == id {
+			t.Fatalf("retired flip reported twice: %+v", ch)
+		}
 	}
 }

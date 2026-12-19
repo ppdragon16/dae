@@ -44,6 +44,8 @@ type stubPlane struct {
 	explainResult ExplainResult
 	explainErr    error
 	explainSeen   ExplainRequest
+	// retired is what /api/retired serves.
+	retired RetiredSnapshot
 }
 
 // FilterLineText reports the canned filter line; "" means "do not check".
@@ -80,6 +82,7 @@ func (p *stubPlane) SetRedirect(from, to string) error {
 	return nil
 }
 func (p *stubPlane) PrioritiesSnapshot() []OutboundPriorities { return p.prios }
+func (p *stubPlane) RetiredSnapshot() RetiredSnapshot         { return p.retired }
 func (p *stubPlane) ResolvePriorityOwner(outbound, dialer, subtag string) (int, int, string, error) {
 	if p.prioOwnerErr != nil {
 		return 0, 0, "", p.prioOwnerErr
@@ -147,10 +150,12 @@ func (d *stubDiffer) Snapshot() []ConnectionEntry {
 func (d *stubDiffer) Next(changes []ConnectionUpdate, added []ConnectionEntry, removed []uint64) ([]ConnectionUpdate, []ConnectionEntry, []uint64) {
 	d.tick++
 	if d.tick == 1 {
-		changes = append(changes, ConnectionUpdate{ID: 1, Up: 200, Down: 1800})
+		retired := true
+		changes = append(changes, ConnectionUpdate{ID: 1, Up: 200, Down: 1800, DialerRetired: &retired})
 		added = append(added, ConnectionEntry{
 			ID: 9, Network: "udp", Src: "192.168.1.11:5353",
-			Dst: "dns.example:53", Outbound: "mix", Up: 0, Down: 60, Start: 1700000000000,
+			Dst: "dns.example:53", Outbound: "mix", DialerRetired: true,
+			Up: 0, Down: 60, Start: 1700000000000,
 		})
 		removed = append(removed, 7)
 	}
@@ -753,6 +758,28 @@ func TestTrafficTotalsOnly(t *testing.T) {
 	}
 }
 
+func TestRetiredEndpoint(t *testing.T) {
+	s, plane, _ := newTestServer(t, "k")
+	plane.retired = RetiredSnapshot{
+		Outbounds: []RetiredOutbound{{ID: 7, Name: "old-proxy"}},
+		Dialers:   []RetiredDialer{{Name: "n1", ActiveConnections: 2}},
+	}
+	rec := do(t, s, "GET", "/api/retired", "k", "")
+	if rec.Code != 200 {
+		t.Fatalf("retired: %d %s", rec.Code, rec.Body.String())
+	}
+	var got RetiredSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got.Outbounds) != 1 || got.Outbounds[0].ID != 7 || got.Outbounds[0].Name != "old-proxy" {
+		t.Fatalf("outbounds: %+v", got.Outbounds)
+	}
+	if len(got.Dialers) != 1 || got.Dialers[0].Name != "n1" || got.Dialers[0].ActiveConnections != 2 {
+		t.Fatalf("dialers: %+v", got.Dialers)
+	}
+}
+
 func TestConnectionsStream(t *testing.T) {
 	s, _, _ := newTestServer(t, "k")
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
@@ -795,10 +822,19 @@ func TestConnectionsStream(t *testing.T) {
 		delta.Changes[0].ID != 1 || delta.Changes[0].Up != 200 || delta.Changes[0].Down != 1800 {
 		t.Fatalf("delta changes: %+v", delta)
 	}
+	if d := delta.Changes[0].DialerRetired; d == nil || !*d {
+		t.Fatalf("delta change dialer_retired = %v, want true", delta.Changes[0].DialerRetired)
+	}
+	if !strings.Contains(lines[1], `"dialer_retired":true`) {
+		t.Fatalf("delta line does not serialize dialer_retired: %q", lines[1])
+	}
 	// 新连接在 delta 里有完整的一行 (id/up/down 之外还有 dst/outbound 等)
 	if len(delta.Added) != 1 || delta.Added[0].ID != 9 || delta.Added[0].Dst != "dns.example:53" ||
 		delta.Added[0].Outbound != "mix" || delta.Added[0].Down != 60 {
 		t.Fatalf("delta added: %+v", delta.Added)
+	}
+	if !delta.Added[0].DialerRetired {
+		t.Fatalf("delta added row lost dialer_retired: %+v", delta.Added[0])
 	}
 	if len(delta.Removed) != 1 || delta.Removed[0] != 7 {
 		t.Fatalf("delta removed: %+v", delta.Removed)
