@@ -84,9 +84,11 @@ const historyText = '#schema 2\ndae_check_moving_latency{outbound="us",subtag="d
 
 const calls = [];
 let redirectsData = [];
+let retiredData = { outbounds: [], dialers: [] };
 let apiFailNext = false;
 const apiJSON = async (url, opts) => {
   calls.push([String(url), opts && opts.method, opts && opts.body]);
+  if (String(url).includes('/api/retired')) return retiredData;
   if (String(url).includes('/api/redirects')) {
     if (!opts) return redirectsData;                 // GET
     if (apiFailNext) throw new Error('redirect conflict: config says "mix", request expected "us"');
@@ -101,6 +103,7 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
   'apiJSON','apiText','alert','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { render, ensureLayout, picked, pickedNames: () => [...picked].map(k => splitKey(k).name), RANGE, renderTrend, refreshTrend, load, initLogToggle,
     blocks: () => trendBlocks, started: () => trendStarted,
+    renderRetired,
     redirDirty, redirModel, renderRedirCard, syncRedirCard, saveRedirects, redirRowCounts, redirPerRow,
     setRedirects: (r) => { redirects = r; },
     isRedirOpen: () => redirOpen,
@@ -143,6 +146,26 @@ eq('选中状态保留', mod.pickedNames(), ['ddo_us_any_v6']);
 eq('高亮恢复', allRows.find(r => r.dataset.dialer === 'ddo_us_any_v6').classList.contains('picked'), true);
 eq('RANGE 仍在', win.RANGE.current, '1h');
 eq('趋势图仍有内容', gid['trend-chart'] !== undefined, true);
+
+// ---- 底部 retired 列表 (只读): 两类列表各自非空才显示 ----
+{
+  mod.renderRetired({
+    outbounds: [{ id: 3, name: 'old-auto' }, { id: 7, name: 'old-proxy' }],
+    dialers: [{ name: 'ddo_us_any_v6', active_connections: 2 }, { name: 'b_us_any_v6', active_connections: 1 }],
+  });
+  const html = gid['retired'].innerHTML;
+  eq('retired 标题走 i18n', html.includes(win.I18N.t('dialer.retiredTitle')), true);
+  eq('retired outbound: id+name', /#3/.test(html) && /old-auto/.test(html) && /#7/.test(html) && /old-proxy/.test(html), true);
+  eq('retired dialer: name+连接数', /ddo_us_any_v6/.test(html) && html.includes(win.I18N.t('dialer.retiredConnections', {n: 2})), true);
+  eq('retired dialer 标题', html.includes(win.I18N.t('dialer.retiredDialers')), true);
+  // 只有 outbounds 非空时只显示那一段
+  mod.renderRetired({ outbounds: [{ id: 9, name: 'gone' }], dialers: [] });
+  const h2 = gid['retired'].innerHTML;
+  eq('只有 outbounds 时不显示 dialers 段', h2.includes('gone') && !h2.includes(win.I18N.t('dialer.retiredDialers')), true);
+  // 两个列表都空 -> 整个区块清空
+  mod.renderRetired({ outbounds: [], dialers: [] });
+  eq('retired 为空时不显示区块', gid['retired'].innerHTML, '');
+}
 
 // 趋势数据是异步取的: 等一轮事件循环再断言
 setTimeout(async () => {
@@ -314,6 +337,12 @@ setTimeout(async () => {
   eq('图例: 活着显示当前时延', valOf(aliveIdx) && valOf(aliveIdx).textContent, '120ms');
   eq('图例: 掉线的不显示时延', deadIdx >= 0 && (valOf(deadIdx).textContent === '' || valOf(deadIdx).style.display === 'none'), true);
 }
+
+  // 加载时同时拉取 /api/retired 并渲染到页面底部
+  retiredData = { outbounds: [{ id: 3, name: 'old-auto' }], dialers: [{ name: 'b_us_any_v6', active_connections: 1 }] };
+  await mod.load();
+  eq('load 请求 /api/retired', calls.some(c => c[0] === '/api/retired'), true);
+  eq('load 后底部显示 retired', /old-auto/.test(gid['retired'].innerHTML) && /b_us_any_v6/.test(gid['retired'].innerHTML), true);
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

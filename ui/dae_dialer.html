@@ -376,6 +376,22 @@
     tr.picked td { cursor: pointer; }
     tbody tr { cursor: pointer; }
 
+    /* 底部 retired 列表 (只读): 已退休出口 (id+name) 与仍在排空的 dialer */
+    .retired-card { margin-top: 12px; }
+    .retired-title { font-size: 12.5px; font-weight: 700; color: var(--grey); margin-bottom: 6px; }
+    .retired-block + .retired-block { margin-top: 10px; }
+    .retired-sub { font-size: 11.5px; color: var(--grey); margin-bottom: 4px; }
+    .retired-list { list-style: none; margin: 0; padding: 0; }
+    .retired-item {
+      display: flex; align-items: baseline; gap: 8px;
+      padding: 4px 0; font-size: 12px;
+      border-bottom: 1px solid var(--divider-color);
+    }
+    .retired-item:last-child { border-bottom: none; }
+    .retired-id { color: var(--grey); font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+    .retired-name { color: var(--text-color); min-width: 0; overflow-wrap: anywhere; }
+    .retired-num { margin-left: auto; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
     /* 窄屏: 表头/工具行折行; 5 列表格保持可读宽度横向滚动 */
     @media (max-width: 620px) {
       body { padding: 12px; }
@@ -383,6 +399,7 @@
       .group-head { flex-wrap: wrap; }
       .range-bar { flex-wrap: wrap; justify-content: flex-end; }
       .selected-row { gap: 4px 10px; }
+      .retired-item { flex-wrap: wrap; }
       .scroll table { min-width: 560px; }
     }
   </style>
@@ -395,6 +412,7 @@
   <script>
     // 数据: /api/dialers (选中 / 当前优先级 / add_latency 偏移 / 支持掩码)
     //     + /api/metrics   (check_latency = current, check_moving_latency = moving)
+    //     + /api/retired   (底部只读: 已退休出口 + 仍在排空的 retired dialer)
     // connectivity check 稳态每个 dialer 只用一个 networkType, 且延迟指标把同一
     // 个值写在四个 network 标签下, 所以延迟不按 network 拆列; network 列是支持
     // 能力掩码 (t64u64, 顺序同 createCheckOptions), 不是延迟维度。
@@ -999,6 +1017,9 @@
       const body = document.createElement('div');
       body.id = 'groups';
       main.appendChild(body);
+      const retired = document.createElement('div');
+      retired.id = 'retired';
+      main.appendChild(retired);
     }
 
     function applyPickedClasses() {
@@ -1219,6 +1240,47 @@
       startTrend();
     }
 
+    // ---- 底部 retired 只读列表 (/api/retired) ----
+    // outbounds: 配置里已删除、id 仍被保留的 outbound (按 id 排序; id 防止名字被复用后混淆)
+    // dialers:   已不被任何 live 组选中、仍在排空旧连接的 wrapper (按 name 排序)
+    // 两个列表各自非空才显示; 整个区块为空时隐藏。内容不变就不重建, 避免 5s 轮询闪烁。
+    let lastRetiredSig = null;
+    function renderRetired(retired) {
+      ensureLayout();
+      const box = document.getElementById('retired');
+      if (!box) return;
+      const outbounds = (retired && Array.isArray(retired.outbounds)) ? retired.outbounds : [];
+      const dialers = (retired && Array.isArray(retired.dialers)) ? retired.dialers : [];
+      const sig = JSON.stringify([outbounds, dialers]);
+      if (sig === lastRetiredSig) return;
+      lastRetiredSig = sig;
+      if (!outbounds.length && !dialers.length) {
+        box.innerHTML = '';
+        return;
+      }
+      const parts = [];
+      parts.push(`<div class="retired-title">${escHtml(t('dialer.retiredTitle'))}</div>`);
+      if (outbounds.length) {
+        parts.push(`<div class="retired-block"><div class="retired-sub">${escHtml(t('dialer.retiredOutbounds'))}</div><ul class="retired-list">`);
+        outbounds.forEach(o => {
+          const id = (o && o.id !== undefined && o.id !== null) ? o.id : '';
+          const name = (o && o.name) ? o.name : '';
+          parts.push(`<li class="retired-item"><span class="retired-id">#${escHtml(String(id))}</span><span class="retired-name">${escHtml(String(name))}</span></li>`);
+        });
+        parts.push('</ul></div>');
+      }
+      if (dialers.length) {
+        parts.push(`<div class="retired-block"><div class="retired-sub">${escHtml(t('dialer.retiredDialers'))}</div><ul class="retired-list">`);
+        dialers.forEach(d => {
+          const name = (d && d.name) ? d.name : '';
+          const n = Number(d && d.active_connections) || 0;
+          parts.push(`<li class="retired-item"><span class="retired-name">${escHtml(String(name))}</span><span class="retired-num">${escHtml(t('dialer.retiredConnections', {n}))}</span></li>`);
+        });
+        parts.push('</ul></div>');
+      }
+      box.innerHTML = `<div class="card retired-card">${parts.join('')}</div>`;
+    }
+
     // ---- priority 编辑 (原 dae_pri 面板并入这里) ----
 
     // 按 owner 归并: 配置里共享同一条 filter 行注释的 dialer 属于同一个 unit,
@@ -1434,16 +1496,19 @@
 
     async function load() {
       try {
-        const [priorities, metrics, redirs] = await Promise.all([
+        const [priorities, metrics, redirs, retired] = await Promise.all([
           apiJSON('/api/dialers'),
           // 只要两个时延指标: 整份 exposition 约 16 KB, 这两个不到 2 KB
           apiText('/api/metrics?names=dae_check_latency,dae_check_moving_latency'),
           // 重定向: 原 Redirects 面板的数据源; 失败不影响主列表
           apiJSON('/api/redirects').catch(() => null),
+          // 底部只读的退休列表; 老服务端/失败时保留上一份, 不影响主列表
+          apiJSON('/api/retired').catch(() => null),
         ]);
         if (Array.isArray(redirs)) redirects = redirs;
         render(priorities, metrics);
         syncRedirCard();
+        if (retired) renderRetired(retired);
       } catch (err) {
         // 出错时保留趋势卡片, 只把错误写进表格区
         ensureLayout();

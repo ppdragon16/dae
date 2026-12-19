@@ -220,6 +220,19 @@
     td { overflow: hidden; text-overflow: ellipsis; }
     td.num, td.dst { text-overflow: clip; }
     td.out { color: var(--primary-color); font-weight: 600; }
+    /* 该连接所用 dialer 已退休、但连接仍在排空: 拨号器列前的标记 */
+    .retired-tag {
+      display: inline-block;
+      margin-right: 4px;
+      padding: 0 5px;
+      border-radius: 5px;
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 16px;
+      vertical-align: 1px;
+    }
     /* 最近关闭的连接: 数据是关闭时的终值, 置灰表示"不再更新" */
     tr.closed-row td { opacity: .55; }
     tr.closed-row td.closed-age { color: var(--grey); font-style: italic; }
@@ -516,6 +529,10 @@
       }
     }
 
+    function escHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
     // 一行 8 个单元格只建一次, 之后只改文本
     function buildRow() {
       const tr = document.createElement('tr');
@@ -588,7 +605,11 @@
       out._conn = c;
       out.textContent = c.outbound || '';
       out.classList.toggle('explain-mark', !!c.outbound);
-      dialer.textContent = c.dialer || '';
+      const dialerRetired = !!c.dialer_retired;
+      dialer.title = dialerRetired ? t('conn.dialerRetiredTitle') : '';
+      dialer.innerHTML = (dialerRetired
+        ? `<span class="retired-tag">${escHtml(t('conn.dialerRetiredTag'))}</span>`
+        : '') + escHtml(c.dialer || '');
       up.textContent = CHART.fmtBytes(c.up);
       down.textContent = CHART.fmtBytes(c.down);
       if (closedAt) {
@@ -964,7 +985,7 @@
     // ---- 实时连接流 (/api/connections?stream=1) ----
     // 打开后服务端先发一条 snapshot (整表), 之后每秒一条 delta:
     //   added   新出现的连接 (完整的一行, 直接插入即可, 不用再拉详情)
-    //   changes 保留着的连接里 up/down 动了的行 (绝对值)
+    //   changes 保留着的连接里 up/down 动了的行 (绝对值); dialer 变为 retired 时也走这里 (带 dialer_retired)
     //   removed 消失的连接 id (只有 id: 关闭前的终值用客户端自己存的那份)
     // 断线 3s 后重连; 重连会先收到新的一份 snapshot.
     let connStream = null;
@@ -996,6 +1017,8 @@
         if (!c) continue;   // 没见过的 id: 等下一份 snapshot (不该发生)
         c.up = ch.up;
         c.down = ch.down;
+        // dialer_retired 只在翻转时随 changes 下发; 没有该字段表示未变
+        if (ch.dialer_retired !== undefined) c.dialer_retired = !!ch.dialer_retired;
         dirty = true;
       }
       const gone = new Set(msg.removed || []);
