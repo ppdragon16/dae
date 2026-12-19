@@ -14,6 +14,7 @@
   <script src="api.js"></script>
   <script src="chart.js"></script>
   <script src="nav.js"></script>
+  <script src="cards.js"></script>
   <style>
 
     /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
@@ -158,7 +159,7 @@
     .range-bar .k { font-size: 11.5px; color: var(--grey); }
 
     .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
-    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; }
+    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; flex: 1 1 auto; }
     /* 上游延迟的"对数"开关 (与拨号器页共用偏好) */
     .log-switch {
       display: inline-flex; align-items: center; gap: 4px;
@@ -170,7 +171,8 @@
     .hd .now .sub { margin-left: 6px; font-size: 10.5px; color: var(--muted); }
 
     .chart { display: block; width: 100%; height: 130px; overflow: visible; }
-    .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+    /* auto-fill: 组里只剩一张卡时它也保持半宽 (空出另一半格), 不会自己撑满整行 */
+    .split { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
 
     /* 顶部当前值: 与其它面板的"实时卡片"同一套观感 */
     .live-card {
@@ -321,7 +323,7 @@
     .persist { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--grey); white-space: nowrap; cursor: pointer; }
     .persist input { margin: 0; }
     .hint { font-size: 11.5px; color: var(--grey); line-height: 1.6; }
-    .static-card button:not(.entry-summary) {
+    .static-card button:not(.entry-summary):not(.card-grip) {
       font-size: 12.5px;
       font-weight: 600;
       padding: 7px 14px;
@@ -332,8 +334,8 @@
       cursor: pointer;
       white-space: nowrap;
     }
-    .static-card button:not(.entry-summary):hover { opacity: .88; }
-    .static-card button:not(.entry-summary):disabled { opacity: .5; cursor: not-allowed; }
+    .static-card button:not(.entry-summary):not(.card-grip):hover { opacity: .88; }
+    .static-card button:not(.entry-summary):not(.card-grip):disabled { opacity: .5; cursor: not-allowed; }
     .static-card button.ghost { background: transparent; color: var(--grey); border: 1px solid var(--divider-color); }
     .static-card button.ghost:hover { color: var(--text-color); background: var(--row-hover); }
   </style>
@@ -346,7 +348,7 @@
     </div>
 
     <!-- 当前值: 直接来自 /api/metrics 的瞬时 gauge -->
-    <div class="live-card">
+    <div class="live-card" data-card-id="live">
       <div class="live-row">
         <div class="live-item">
           <span class="k" data-i18n="dns.cacheSize">缓存条目</span>
@@ -366,7 +368,7 @@
     <!-- 两列布局: 速率/命中率 一行, 类型/拒绝 一行, 缓存/上游错误 一行;
          上游延迟单独占一行 (它的图例里有多个上游, 需要整行宽度)。 -->
     <div class="split">
-      <div class="card">
+      <div class="card" data-card-id="rate">
         <div class="hd">
           <span class="k" data-i18n="dns.queryRate">查询速率</span>
           <span class="now" id="rate-now"></span>
@@ -374,7 +376,7 @@
         <svg class="chart" id="rate-chart"></svg>
         <div class="legend" id="rate-legend"></div>
       </div>
-      <div class="card">
+      <div class="card" data-card-id="hit">
         <div class="hd">
           <span class="k" data-i18n="dns.hitRate">缓存命中率</span>
           <span class="now" id="hit-now"></span>
@@ -386,7 +388,7 @@
     </div>
 
     <div class="split">
-      <div class="card">
+      <div class="card" data-card-id="qtype">
         <div class="hd">
           <span class="k" data-i18n="dns.qtype">查询类型</span>
           <span class="now" id="qtype-now"></span>
@@ -396,7 +398,7 @@
           <div class="pie-legend" id="qtype-legend"></div>
         </div>
       </div>
-      <div class="card">
+      <div class="card" data-card-id="rejects">
         <div class="hd">
           <span class="k" data-i18n="dns.rejects">拒绝的查询</span>
           <span class="now"><span id="reject-now"></span><span class="sub" id="reject-ratio"></span></span>
@@ -407,14 +409,14 @@
     </div>
 
     <div class="split">
-      <div class="card">
+      <div class="card" data-card-id="cache">
         <div class="hd">
           <span class="k" data-i18n="dns.cacheTrend">缓存条目</span>
           <span class="now" id="cache-now"></span>
         </div>
         <svg class="chart" id="cache-chart"></svg>
       </div>
-      <div class="card">
+      <div class="card" data-card-id="upstreams">
         <div class="hd">
           <span class="k" data-i18n="dns.upstreamsTitle">上游</span>
           <span class="now" id="upq-now"></span>
@@ -426,7 +428,7 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" data-card-id="latency">
       <div class="hd">
         <span class="hd-left">
           <span class="k" data-i18n="dns.upstreamLatency">上游延迟</span>
@@ -444,7 +446,7 @@
 
     <!-- 域名排行: 唯一不是来自 /api/metrics 的卡片, 数据源是 /api/dns
          (daemon 里按可注册域合并、1 小时一档), 所以窗口只有整小时可选。 -->
-    <div class="card top-card" id="topCard">
+    <div class="card top-card" id="topCard" data-card-id="top">
       <div class="hd top-head" id="topHead">
         <span class="hd-left">
           <span class="k" data-i18n="dns.topDomains">域名排行</span>
@@ -473,7 +475,7 @@
     </div>
 
     <!-- 静态 DNS 记录: 原 Static DNS 面板并入 (行 + 按需展开) -->
-    <div class="card static-card" id="staticCard">
+    <div class="card static-card" id="staticCard" data-card-id="static">
       <div class="hd static-head" id="staticHead">
         <span class="hd-left">
           <span class="k" data-i18n="tile.static.name">静态 DNS</span>
@@ -1417,6 +1419,8 @@
 
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
+      // 卡片可拖动排序 (按住抓手拖, 经过另一张卡就交换); 顺序记在 dae.cardOrder.dns
+      if (window.CARDS) CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.dns', title: t('card.dragTitle') });
       initLogToggle();
       initStaticCard();
       loadStatic();

@@ -1,0 +1,562 @@
+// cards.js: 卡片拖动排序 —— 抓手注入 / 交换位置 (跨容器) / 顺序记住与恢复
+const path = require('path');
+const fs = require('fs');
+const UI = path.join(__dirname, '..');
+
+let fail = 0;
+function eq(name, got, want) {
+  const ok = JSON.stringify(got) === JSON.stringify(want);
+  if (!ok) fail++;
+  console.log((ok ? 'ok   ' : 'FAIL ') + name + (ok ? '' : ': ' + JSON.stringify(got) + ' want ' + JSON.stringify(want)));
+}
+
+// ---- 一个够用的最小 DOM: 只实现 cards.js 用到的部分, 但子节点顺序是真的 ----
+function makeNode(tag) {
+  const cls = new Set();
+  const n = {
+    tagName: tag, parentNode: null, children: [], attrs: {}, style: {}, textContent: '', title: '',
+    setAttribute(k, v) { this.attrs[k] = v; },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    appendChild(c) { return this.insertBefore(c, null); },
+    insertBefore(c, ref) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      const i = ref ? this.children.indexOf(ref) : -1;
+      if (ref && i < 0) throw new Error('ref node is not a child');
+      if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+      c.parentNode = this;
+      return c;
+    },
+    removeChild(c) {
+      const i = this.children.indexOf(c);
+      if (i >= 0) this.children.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    },
+    querySelector(sel) { return queryAll(this, sel)[0] || null; },
+    querySelectorAll(sel) { return queryAll(this, sel); },
+    closest(sel) {
+      for (let p = this; p; p = p.parentNode) if (match(p, sel)) return p;
+      return null;
+    },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.children.indexOf(this);
+      return i < 0 ? null : (this.parentNode.children[i + 1] || null);
+    },
+    getBoundingClientRect() {
+      const r = this._rect || { left: 0, top: 0, width: 0, height: 0 };
+      let dx = 0, dy = 0;
+      const m = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)/.exec(this.style.transform || '');
+      if (m) { dx = parseFloat(m[1]); dy = parseFloat(m[2]); }
+      return {
+        left: r.left + dx, top: r.top + dy, width: r.width, height: r.height,
+        right: r.left + r.width + dx, bottom: r.top + r.height + dy,
+      };
+    },
+    addEventListener(ev, fn) { (this._ev = this._ev || {})[ev] = (this._ev[ev] || []).concat(fn); },
+    removeEventListener(ev, fn) { this._ev = this._ev || {}; this._ev[ev] = (this._ev[ev] || []).filter(f => f !== fn); },
+    fire(ev, payload) { for (const fn of ((this._ev || {})[ev] || []).slice()) fn(Object.assign({ preventDefault() {}, stopPropagation() {} }, payload)); },
+    setPointerCapture() {}, releasePointerCapture() {},
+    classList: {
+      _s: cls,
+      add(c) { cls.add(c); }, remove(c) { cls.delete(c); },
+      toggle(c, on) { on ? cls.add(c) : cls.delete(c); }, contains(c) { return cls.has(c); },
+    },
+  };
+  // className 与 classList 同步 (真实 DOM 里是同一份)
+  Object.defineProperty(n, 'className', {
+    get() { return [...cls].join(' '); },
+    set(v) { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(c => cls.add(c)); },
+  });
+  return n;
+}
+
+function match(el, sel) {
+  if (!el || !el.tagName) return false;
+  if (sel === '[data-card-id]') return 'data-card-id' in el.attrs;
+  if (sel === '[data-card-grip]') return 'data-card-grip' in el.attrs;
+  if (sel[0] === '.') return String(el.className).split(/\s+/).includes(sel.slice(1));
+  if (sel[0] === '#') return el.attrs.id === sel.slice(1);
+  return el.tagName === sel;
+}
+function queryAll(root, sel) {
+  const out = [];
+  (function walk(n) { for (const c of n.children) { if (match(c, sel)) out.push(c); walk(c); } })(root);
+  return out;
+}
+function makeComment() { const n = makeNode('#comment'); n.isComment = true; return n; }
+
+const main = makeNode('div');
+const mkCard = (id, parent) => {
+  const card = makeNode('div');
+  card.className = 'card';
+  card.setAttribute('data-card-id', id);
+  const hd = makeNode('div');
+  hd.className = 'hd';
+  const left = makeNode('span');
+  left.className = 'hd-left';
+  hd.appendChild(left);
+  card.appendChild(hd);
+  parent.appendChild(card);
+  return card;
+};
+const mkSplit = (parent) => { const d = makeNode('div'); d.className = 'split'; parent.appendChild(d); return d; };
+const splitA = mkSplit(main), splitB = mkSplit(main);
+const liveCard = makeNode('div');
+liveCard.className = 'live-card';
+liveCard.setAttribute('data-card-id', 'live');
+liveCard.appendChild((() => { const r = makeNode('div'); r.className = 'live-row'; return r; })());
+main.appendChild(liveCard);
+const rate = mkCard('rate', splitA), hit = mkCard('hit', splitA);
+const qtype = mkCard('qtype', splitB), rejects = mkCard('rejects', splitB);
+const latency = mkCard('latency', main), top = mkCard('top', main), stat = mkCard('static', main);
+const cardById = { live: liveCard, rate, hit, qtype, rejects, latency, top, static: stat };
+
+const store = {};
+const localStorage = {
+  getItem: k => (k in store ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: k => { delete store[k]; },
+};
+let hitCard = null;
+const document = {
+  head: makeNode('head'), body: makeNode('body'),
+  querySelector(sel) { return sel === '#main' ? main : null; },
+  createElement: makeNode, createComment: makeComment,
+  elementFromPoint: () => hitCard,
+  getElementById: (id) => (id === 'cards-style' ? styleNode : null),
+};
+let styleNode = null;
+const win = {
+  document, localStorage, innerHeight: 900, scrollBy() {},
+  addEventListener(ev, fn) { (this._ev = this._ev || {})[ev] = (this._ev[ev] || []).concat(fn); },
+  removeEventListener(ev, fn) { this._ev = this._ev || {}; this._ev[ev] = (this._ev[ev] || []).filter(f => f !== fn); },
+  fire(ev, payload) { for (const fn of ((this._ev || {})[ev] || []).slice()) fn(Object.assign({ preventDefault() {}, stopPropagation() {} }, payload)); },
+};
+win.window = win;
+
+const src = fs.readFileSync(UI + '/cards.js', 'utf8');
+new Function('window', 'document', 'localStorage', src)(win, document, localStorage);
+const CARDS = win.CARDS;
+
+const ids = () => queryAll(main, '[data-card-id]').map(c => c.getAttribute('data-card-id'));
+
+// ---- init: 加抓手, 放在 .hd 行尾 (无 .hd 放 .live-row) ----
+const api = CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.test', title: '拖动' });
+eq('抓手插到每张卡的 .hd 行尾', [rate.querySelector('[data-card-grip]') !== null, hit.querySelector('[data-card-grip]') !== null], [true, true]);
+eq('抓手是 .hd 的最后一个子节点', rate.querySelector('.hd').children[rate.querySelector('.hd').children.length - 1].getAttribute('data-card-grip'), '');
+eq('实时卡 (无 .hd) 的抓手进 .live-row', liveCard.querySelector('.live-row').querySelector('[data-card-grip]') !== null, true);
+eq('实时卡的抓手靠右 (margin-left:auto)', /\.live-row > \.card-grip\s*\{[^}]*margin-left:\s*auto/.test(src), true);
+eq('抓手文案是 ⋮⋮', rate.querySelector('[data-card-grip]').textContent, '⋮⋮');
+eq('抓手带 tooltip', rate.querySelector('[data-card-grip]').title, '拖动');
+eq('每张卡一个抓手', queryAll(main, '[data-card-grip]').length, 8);
+eq('顺序还没动', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+
+// 重复 init 不重复插抓手
+CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.test', title: '拖动' });
+eq('重复 init 不重复插', queryAll(main, '[data-card-grip]').length, 8);
+
+// ---- 交换: 同一容器内 / 跨容器 (网格分组 ↔ 主列) ----
+eq('同容器交换返回值', api.swap(rate, hit), true);
+eq('同容器交换', splitA.children.map(c => c.getAttribute('data-card-id')), ['hit', 'rate']);
+eq('同容器交换后的整体顺序', ids(), ['hit', 'rate', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+api.swap(rate, hit);
+eq('同容器换回', splitA.children.map(c => c.getAttribute('data-card-id')), ['rate', 'hit']);
+
+eq('跨容器交换返回值', api.swap(rate, latency), true);
+eq('跨容器: rate 进主列、latency 进 split', [splitA.children.map(c => c.getAttribute('data-card-id')), main.children.map(c => c.getAttribute('data-card-id'))],
+  [['latency', 'hit'], [null, null, 'live', 'rate', 'top', 'static']]);
+eq('跨容器交换后的整体顺序', ids(), ['latency', 'hit', 'qtype', 'rejects', 'live', 'rate', 'top', 'static']);
+api.swap(rate, latency);
+eq('跨容器换回', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+
+// ---- 保存 / 恢复 ----
+api.swap(rate, top);
+eq('换个顺序', ids(), ['top', 'hit', 'qtype', 'rejects', 'live', 'latency', 'rate', 'static']);
+api.swap(hit, qtype);
+eq('再换一个', ids(), ['top', 'qtype', 'hit', 'rejects', 'live', 'latency', 'rate', 'static']);
+const saved = ids();
+api.save();
+eq('save() 写 localStorage (按行)', JSON.parse(store['dae.cardOrder.test']), api.rows());
+
+// 打乱 DOM, 再 restore 应该回到保存的顺序 (标记按原槽位放, 跨 split 也回得去)
+api.swap(hit, latency);
+api.swap(top, liveCard);
+eq('打乱', ids()[0], 'live');
+eq('restore 返回值', api.restore(), true);
+eq('restore 恢复保存的顺序', ids(), saved);
+eq('restore 后各容器的槽位数不变', [splitA.children.length, splitB.children.length, main.children.length], [2, 2, 6]);
+eq('恢复后 top 回到 splitA', splitA.children[0].getAttribute('data-card-id'), 'top');
+
+// 坏/不匹配的偏好: 忽略, 顺序不变
+store['dae.cardOrder.test'] = JSON.stringify(['rate', 'nope']);
+const before = ids();
+eq('未知 id 的偏好被忽略', api.restore(), false);
+eq('忽略后顺序不变', ids(), before);
+store['dae.cardOrder.test'] = '{oops';
+eq('坏 JSON 被忽略', api.restore(), false);
+eq('坏 JSON 后顺序不变', ids(), before);
+delete store['dae.cardOrder.test'];
+
+// ---- 拖动: 卡片跟着指针走, 原位虚线占位, 目标虚线高亮, 松手交换 ----
+{
+  // 回到初始顺序 (保存的顺序恢复)
+  store['dae.cardOrder.test'] = JSON.stringify(['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+  api.restore();
+  eq('拖动前复位到初始顺序', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+
+  // 视口坐标: rate 在左上, hit 在右边同一行, 其余卡片离得远
+  rate._rect = { left: 0, top: 100, width: 300, height: 120 };
+  hit._rect = { left: 320, top: 100, width: 300, height: 120 };
+  for (const c of [qtype, rejects, latency, top, liveCard, stat]) {
+    c._rect = { left: 0, top: 600, width: 300, height: 120 };
+  }
+
+  const grip = rate.querySelector('[data-card-grip]');
+  const pd = (g, id, x, y) => g.fire('pointerdown', { pointerId: id, button: 0, clientX: x, clientY: y });
+  const pm = (id, x, y) => win.fire('pointermove', { pointerId: id, clientX: x, clientY: y });
+  const pu = (id) => win.fire('pointerup', { pointerId: id, type: 'pointerup' });
+
+  const orderBefore = ids();
+  pd(grip, 1, 10, 110);
+  // 原位留虚线占位框 (同样大小)
+  const ph = splitA.children.find(c => c.classList.contains('card-placeholder'));
+  eq('拖动开始: 原位留下占位框', !!ph, true);
+  eq('占位框尺寸跟卡片一样', [ph.style.width, ph.style.height], ['300px', '120px']);
+  eq('占位框在原卡片前', splitA.children.indexOf(ph) < splitA.children.indexOf(rate), true);
+  eq('被抓卡片跟随 (fixed + 原位置)', [rate.style.position, rate.style.left, rate.style.top, rate.style.width], ['fixed', '0px', '100px', '300px']);
+  eq('被抓卡片带 class', [rate.classList.contains('card-dragging'), document.body.classList.contains('card-dragging')], [true, true]);
+  eq('还没挪: 没有目标', hit.classList.contains('card-drop-target'), false);
+
+  // 挪 100px: 还没到 hit 的允许交换范围
+  pm(1, 110, 110);
+  eq('卡片位置跟着指针 (transform)', rate.style.transform, 'translate(100px,0px)');
+  eq('只挪一点: 没高亮目标', hit.classList.contains('card-drop-target'), false);
+
+  // 挪 320px: 完全盖到 hit 上 -> 目标虚线高亮
+  pm(1, 330, 110);
+  eq('盖住目标 -> 目标虚线高亮', hit.classList.contains('card-drop-target'), true);
+  eq('每次只有一个目标', queryAll(main, '.card-drop-target').length, 1);
+  eq('松手前不交换', ids(), orderBefore);
+
+  // 松手: 交换位置并清掉虚线
+  pu(1);
+  eq('松手后交换 (rate <-> hit)', [splitA.children[0].getAttribute('data-card-id'), splitA.children[1].getAttribute('data-card-id')], ['hit', 'rate']);
+  eq('松手后清占位框', queryAll(main, '.card-placeholder').length, 0);
+  eq('松手后清目标高亮', hit.classList.contains('card-drop-target'), false);
+  eq('松手后卡片恢复内联样式', [rate.style.position, rate.style.left, rate.style.transform, rate.classList.contains('card-dragging')], ['', '', '', false]);
+  eq('松手后写顺序 (按行)', JSON.parse(store['dae.cardOrder.test']), api.rows());
+  eq('松手后 window 监听已清掉', [((win._ev || {}).pointermove || []).length, ((win._ev || {}).pointerup || []).length], [0, 0]);
+
+  // 交换后 rect 也换边
+  rate._rect = { left: 320, top: 100, width: 300, height: 120 };
+  hit._rect = { left: 0, top: 100, width: 300, height: 120 };
+
+  // 抓手还能用 (DOM 移动后捕获丢失导致状态卡住的问题): hit 仍在左边, 抓手照常开始拖动
+  const gHit = hit.querySelector('[data-card-grip]');
+  pd(gHit, 2, 10, 110);
+  eq('换位后抓手仍可用 (新拖动开始了)', document.body.classList.contains('card-dragging'), true);
+  pm(2, 330, 110);
+  eq('第二张卡也能盖住目标并高亮', rate.classList.contains('card-drop-target'), true);
+  pm(2, 10, 110);
+  eq('移开就取消高亮', rate.classList.contains('card-drop-target'), false);
+  const savedBefore = store['dae.cardOrder.test'];
+  pu(2);
+  eq('没有目标的松手: 不交换', ids().slice(0, 2), ['hit', 'rate']);
+  eq('没有目标的松手: 不写偏好', store['dae.cardOrder.test'], savedBefore);
+  eq('没有目标的松手: 清掉占位框', queryAll(main, '.card-placeholder').length, 0);
+
+  // pointercancel / blur: 放回原位, 不交换
+  for (const evName of ['pointercancel', 'blur']) {
+    pd(hit.querySelector('[data-card-grip]'), 3, 10, 110);
+    pm(3, 330, 110);
+    eq(evName + ': 高亮目标', rate.classList.contains('card-drop-target'), true);
+    win.fire(evName, { pointerId: 3, type: evName });
+    eq(evName + ': 不交换', ids().slice(0, 2), ['hit', 'rate']);
+    eq(evName + ': 清掉高亮与占位框', [rate.classList.contains('card-drop-target'), queryAll(main, '.card-placeholder').length], [false, 0]);
+  }
+}
+
+// 尺寸不同也能交换: 矮卡 (live) 盖住高卡的一部分 (重叠 >= 较小卡片的 40%)
+{
+  store['dae.cardOrder.test'] = JSON.stringify(['hit', 'rate', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+  api.restore();
+  liveCard._rect = { left: 0, top: 200, width: 820, height: 60 };
+  latency._rect = { left: 0, top: 200, width: 820, height: 300 };
+  latency.classList.remove('card-drop-target');
+  const g = liveCard.querySelector('[data-card-grip]');
+  const before = ids();
+  const iLive = before.indexOf('live'), iLat = before.indexOf('latency');
+  g.fire('pointerdown', { pointerId: 4, button: 0, clientX: 10, clientY: 210 });
+  // 往下挪 100px: 中心离开原位, 矮卡整个压在 300px 高的 latency 上 (重叠 = 矮卡面积)
+  win.fire('pointermove', { pointerId: 4, clientX: 10, clientY: 310 });
+  eq('矮卡压住高卡 40% 以上 -> 高亮', latency.classList.contains('card-drop-target'), true);
+  eq('松手前未交换', ids(), before);
+  win.fire('pointerup', { pointerId: 4, type: 'pointerup' });
+  const after = ids();
+  eq('不同尺寸也能交换', [after[iLive], after[iLat]], ['latency', 'live']);
+  eq('交换后仍在原容器 (live 是 #main 直接子元素)', [main.children.indexOf(liveCard) >= 0, main.children.indexOf(latency) >= 0], [true, true]);
+  eq('不同尺寸交换后写顺序 (按行)', JSON.parse(store['dae.cardOrder.test']), api.rows());
+}
+
+// 自动滚动: 贴近视口上下边缘时按距离给滚动速度
+{
+  eq('中间不滚', CARDS.edgeScrollDelta(400, 900), 0);
+  eq('贴顶往上滚', CARDS.edgeScrollDelta(0, 900) < 0, true);
+  eq('贴底往下滚', CARDS.edgeScrollDelta(899, 900) > 0, true);
+  eq('越靠边越快', Math.abs(CARDS.edgeScrollDelta(2, 900)) >= Math.abs(CARDS.edgeScrollDelta(50, 900)), true);
+  eq('边缘外 (指针出窗) 仍夹住速度', CARDS.edgeScrollDelta(-20, 900), CARDS.edgeScrollDelta(0, 900));
+}
+
+// 空白也算目标: 拖到最后一张下方 -> 换到最后; 拖到第一张上方 -> 换到最前; 点一下/没挪够不算拖
+{
+  const reset = () => {
+    store['dae.cardOrder.test'] = JSON.stringify(['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+    api.restore();
+    rate._rect = { left: 0, top: 0, width: 390, height: 180 };
+    hit._rect = { left: 410, top: 0, width: 390, height: 180 };
+    qtype._rect = { left: 0, top: 200, width: 390, height: 180 };
+    rejects._rect = { left: 410, top: 200, width: 390, height: 180 };
+    liveCard._rect = { left: 0, top: 400, width: 800, height: 60 };
+    latency._rect = { left: 0, top: 480, width: 800, height: 200 };
+    top._rect = { left: 0, top: 700, width: 800, height: 48 };
+    stat._rect = { left: 0, top: 760, width: 800, height: 48 };
+    for (const c of [rate, hit, qtype, rejects, liveCard, latency, top, stat]) c.classList.remove('card-drop-target');
+  };
+  reset();
+  eq('复位后顺序', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+
+  // 点一下 (没挪): 没有目标, 不换位
+  rate.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 5, button: 0, clientX: 10, clientY: 10 });
+  eq('点一下 (没动): 无高亮目标', queryAll(main, '.card-drop-target').length, 0);
+  win.fire('pointerup', { pointerId: 5, type: 'pointerup' });
+  eq('点一下: 不换位', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+
+  // 挪不到 12px: 也不算拖
+  rate.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 6, button: 0, clientX: 10, clientY: 10 });
+  win.fire('pointermove', { pointerId: 6, clientX: 14, clientY: 13 });   // 4²+3²=25 < 144
+  eq('挪不到 12px: 无高亮目标', queryAll(main, '.card-drop-target').length, 0);
+  win.fire('pointerup', { pointerId: 6, type: 'pointerup' });
+  eq('挪不到 12px: 不换位', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+
+  // 拖到最后一张下方 (空白): 出现绿色虚线空框 (同高) 插在最后一行后, 松手是"插入到末尾"
+  latency.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 7, button: 0, clientX: 10, clientY: 490 });
+  win.fire('pointermove', { pointerId: 7, clientX: 10, clientY: 1300 });  // 卡片落到所有卡片下方
+  const slot = queryAll(main, '.card-insert-slot')[0];
+  eq('底部空白: 显示插入虚线空框', [!!slot, queryAll(main, '.card-drop-target').length], [true, 0]);
+  eq('插入空框高度跟被拖卡片一样', slot.style.height, '200px');
+  eq('插入空框在最后一行之后', main.children.indexOf(slot) === main.children.indexOf(stat) + 1, true);
+  win.fire('pointerup', { pointerId: 7, type: 'pointerup' });
+  eq('插入空框在松手后消失', queryAll(main, '.card-insert-slot').length, 0);
+  eq('拖到末尾: latency 插到最后 (其余顺序不变)', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'top', 'static', 'latency']);
+  eq('拖到末尾后写顺序 (按行)', JSON.parse(store['dae.cardOrder.test']), api.rows());
+
+  // 拖到第一张上方 (空白): 虚线空框插到第一行前 + 松手插到最前 (其余顺序不变)
+  reset();
+  top.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 8, button: 0, clientX: 10, clientY: 710 });
+  win.fire('pointermove', { pointerId: 8, clientX: 10, clientY: -290 });  // 卡片拖到所有卡片上方
+  eq('顶部空白: 显示插入空框, 不高亮卡片',
+     [queryAll(main, '.card-insert-slot').length, queryAll(main, '.card-drop-target').length], [1, 0]);
+  eq('插入空框在第一行之前', main.children.indexOf(queryAll(main, '.card-insert-slot')[0]) === main.children.indexOf(splitA) - 1, true);
+  eq('顶部插入空框高度', queryAll(main, '.card-insert-slot')[0].style.height, '48px');
+  win.fire('pointerup', { pointerId: 8, type: 'pointerup' });
+  eq('拖到开头: top 插到最前 (其余顺序不变)', ids(), ['top', 'rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'static']);
+
+  // 卡片重叠仍然是"交换" (不是插入)
+  reset();
+  rate.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 10, button: 0, clientX: 10, clientY: 10 });
+  win.fire('pointermove', { pointerId: 10, clientX: 420, clientY: 10 });   // 完全盖住 hit
+  eq('盖住卡片: 高亮目标 + 无插入空框', [hit.classList.contains('card-drop-target'), queryAll(main, '.card-insert-slot').length], [true, 0]);
+  win.fire('pointerup', { pointerId: 10, type: 'pointerup' });
+  eq('盖住卡片松手: 交换', ids().slice(0, 2), ['hit', 'rate']);
+
+  // 回到自己的槽位 (中心落在原位里): 没有目标, 松手放回
+  reset();
+  const gHit = hit.querySelector('[data-card-grip]');
+  gHit.fire('pointerdown', { pointerId: 9, button: 0, clientX: 420, clientY: 10 });
+  win.fire('pointermove', { pointerId: 9, clientX: 470, clientY: 40 });   // 还在原位里 (虽已算拖)
+  eq('回到原位无目标', queryAll(main, '.card-drop-target').length, 0);
+  win.fire('pointerup', { pointerId: 9, type: 'pointerup' });
+  eq('原位松手不换位', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+
+  // 源码: 空白是插入点 (不再找最近卡片), 且要求真的移动过
+  const cardsSrc = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('空白时计算插入点 (中心点不在任何卡上)', /zoneAt\(rect, drag\.cards, drag\.card\)/.test(cardsSrc) &&
+     /ins = insertionPoint\(drag\.container, drag\.cards, drag\.card, rect\)/.test(cardsSrc), true);
+  eq('中段才交换, 上/下段插入', /z\.zone === 'mid'/.test(cardsSrc) && /z\.zone === 'top' \? \{ before: row, after: null \}/.test(cardsSrc) &&
+     /\{ before: null, after: row \}/.test(cardsSrc), true);
+  eq('不再按面积重叠判交换', /SWAP_OVERLAP/.test(cardsSrc), false);
+  eq('插入点按"行"算', /function rowOf\(card, container\)/.test(cardsSrc) && /function insertionPoint\(/.test(cardsSrc), true);
+  eq('松手插入 (不交换)', /else if \(commit && d\.ins\)/.test(cardsSrc) && /ins\.before\.parentNode\.insertBefore\(d\.card, ins\.before\)/.test(cardsSrc), true);
+  eq('插入提示是流里的虚线空框', /function paintInsertSlot\(/.test(cardsSrc) && /\.card-insert-slot/.test(cardsSrc), true);
+  eq('移动阈值 12px', /dx \* dx \+ dy \* dy >= 144/.test(cardsSrc), true);
+  eq('原位内不算目标', /function inHome\(home, rect\)/.test(cardsSrc), true);
+}
+
+// split 里的第二张卡 (hit) 拖到末尾空白 -> 插入到末尾 (列内卡片一样能插入)
+{
+  store['dae.cardOrder.test'] = JSON.stringify(['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+  api.restore();
+  rate._rect = { left: 0, top: 0, width: 390, height: 180 };
+  hit._rect = { left: 410, top: 0, width: 390, height: 180 };
+  qtype._rect = { left: 0, top: 200, width: 390, height: 180 };
+  rejects._rect = { left: 410, top: 200, width: 390, height: 180 };
+  liveCard._rect = { left: 0, top: 400, width: 800, height: 60 };
+  latency._rect = { left: 0, top: 480, width: 800, height: 200 };
+  top._rect = { left: 0, top: 700, width: 800, height: 48 };
+  stat._rect = { left: 0, top: 760, width: 800, height: 48 };
+  hit.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 11, button: 0, clientX: 420, clientY: 10 });
+  win.fire('pointermove', { pointerId: 11, clientX: 420, clientY: 2000 });
+  eq('hit 拖到最后空白: 有插入空框', queryAll(main, '.card-insert-slot').length, 1);
+  win.fire('pointerup', { pointerId: 11, type: 'pointerup' });
+  eq('hit 插到最后', ids(), ['rate', 'qtype', 'rejects', 'live', 'latency', 'top', 'static', 'hit']);
+}
+
+// 分组空位: 拖到 .split 的空格子里插回分组 -> 还是半宽的窄卡 (形状可还原)
+{
+  const reset2 = () => {
+    store['dae.cardOrder.test'] = JSON.stringify(['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+    api.restore();
+    splitA._rect = { left: 0, top: 0, width: 800, height: 180 };
+    splitB._rect = { left: 0, top: 200, width: 800, height: 180 };
+    rate._rect = { left: 0, top: 0, width: 390, height: 180 };
+    hit._rect = { left: 410, top: 0, width: 390, height: 180 };
+    qtype._rect = { left: 0, top: 200, width: 390, height: 180 };
+    rejects._rect = { left: 410, top: 200, width: 390, height: 180 };
+    liveCard._rect = { left: 0, top: 400, width: 800, height: 60 };
+    latency._rect = { left: 0, top: 480, width: 800, height: 200 };
+    top._rect = { left: 0, top: 700, width: 800, height: 48 };
+    stat._rect = { left: 0, top: 760, width: 800, height: 48 };
+  };
+  // 前面的用例把卡片在各容器间搬过了: 这里手动摆回初始结构
+  splitA.appendChild(rate); splitA.appendChild(hit);
+  splitB.appendChild(qtype); splitB.appendChild(rejects);
+  for (const c of [splitA, splitB, liveCard, latency, top, stat]) main.appendChild(c);
+  eq('结构复位后的行', api.rows(), [['rate', 'hit'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static']]);
+  reset2();
+
+  // 把 hit 拖到末尾空白 -> 插成整行, splitA 只剩 rate
+  hit.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 20, button: 0, clientX: 420, clientY: 10 });
+  win.fire('pointermove', { pointerId: 20, clientX: 420, clientY: 2000 });
+  win.fire('pointerup', { pointerId: 20, type: 'pointerup' });
+  eq('hit 移到末尾', ids(), ['rate', 'qtype', 'rejects', 'live', 'latency', 'top', 'static', 'hit']);
+  eq('splitA 只剩 rate', splitA.children.map(c => c.getAttribute('data-card-id')), ['rate']);
+
+  // 再把 hit 拖回 splitA 的空格子 (指针在 splitA 右半, 不在 rate 上)
+  hit.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 21, button: 0, clientX: 800, clientY: 10 });
+  win.fire('pointermove', { pointerId: 21, clientX: 600, clientY: 90 });
+  const spSlot = splitA.children.find(c => c.classList.contains('card-insert-slot'));
+  eq('分组空位: 虚线框插进分组里', [!!spSlot, spSlot && spSlot.style.height], [true, '180px']);
+  eq('分组空位: 不高亮卡片目标', queryAll(main, '.card-drop-target').length, 0);
+  win.fire('pointerup', { pointerId: 21, type: 'pointerup' });
+  eq('hit 插回 splitA', splitA.children.map(c => c.getAttribute('data-card-id')), ['rate', 'hit']);
+  eq('形状还原 (回到原来的半宽顺序)', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+  eq('分组里不再留空框', queryAll(main, '.card-insert-slot').length, 0);
+
+  // 两张卡都搬走: 分组留一个空位行 (.split-empty), 还能把卡插回去
+  hit.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 22, button: 0, clientX: 420, clientY: 10 });
+  win.fire('pointermove', { pointerId: 22, clientX: 420, clientY: 2000 });
+  win.fire('pointerup', { pointerId: 22, type: 'pointerup' });
+  rate.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 23, button: 0, clientX: 10, clientY: 10 });
+  win.fire('pointermove', { pointerId: 23, clientX: 10, clientY: 2000 });
+  win.fire('pointerup', { pointerId: 23, type: 'pointerup' });
+  eq('splitA 空了', splitA.children.map(c => c.getAttribute('data-card-id')), []);
+  eq('空分组标记 .split-empty', splitA.classList.contains('split-empty'), true);
+
+  // 指针落在空分组上 -> 插入空框放进分组 -> 松手插回一张
+  hit.querySelector('[data-card-grip]').fire('pointerdown', { pointerId: 24, button: 0, clientX: 800, clientY: 10 });
+  win.fire('pointermove', { pointerId: 24, clientX: 400, clientY: 90 });
+  eq('空分组: 虚线框放进分组', splitA.children.filter(c => c.classList.contains('card-insert-slot')).length, 1);
+  win.fire('pointerup', { pointerId: 24, type: 'pointerup' });
+  eq('空分组: 插回一张 (又是窄卡)', splitA.children.map(c => c.getAttribute('data-card-id')), ['hit']);
+  eq('空分组标记消失', splitA.classList.contains('split-empty'), false);
+
+  // 源码: 分组用 auto-fill (只剩一张卡时保持半宽), 锚定插入空分组
+  const dnsSrc = fs.readFileSync(UI + '/dae_dns.html', 'utf8');
+  eq('DNS 分组用 auto-fill 保持半宽', /\.split\s*\{[^}]*repeat\(auto-fill,\s*minmax\(300px, 1fr\)\)/.test(dnsSrc), true);
+  const c2 = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('空分组留一行 + 空分组可插入', /\.split-empty\s*\{[^}]*min-height/.test(c2) &&
+     /function emptySplitAt\(/.test(c2) && /ins\.split\.appendChild\(d\.card\)/.test(c2), true);
+}
+
+// 保存/恢复布局结构: 并排的分组和整行的卡刷新后保持不变 (不只是卡片顺序)
+{
+  // 摆一个混合布局: 第一行只有 rate, 第二行 qtype+rejects 并排, 后面是整行的卡
+  for (const c of [rate, hit, qtype, rejects]) main.appendChild(c);
+  splitA.appendChild(rate);
+  splitB.appendChild(qtype); splitB.appendChild(rejects);
+  for (const c of [splitA, splitB, liveCard, latency, top, stat, hit]) main.appendChild(c);
+  eq('混合布局的行', api.rows(), [['rate'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
+
+  api.save();
+  eq('save 写行结构', JSON.parse(store['dae.cardOrder.test']), [['rate'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
+
+  // 直接改 DOM 打乱结构 (不经过拖动)
+  splitB.appendChild(rate);              // rate 变成并排
+  hit.parentNode.appendChild(qtype);     // qtype 变成整行, 还塞到别的容器
+  eq('打乱后结构变了', JSON.stringify(api.rows()) !== JSON.stringify([['rate'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]), true);
+
+  eq('restore 结构', api.restore(), true);
+  eq('结构恢复原样', api.rows(), [['rate'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
+  eq('恢复后 rate 是整行 (不在分组里)', rate.parentNode === main, true);
+  eq('恢复后 qtype/rejects 并排 (同一分组)', qtype.parentNode === rejects.parentNode && qtype.parentNode !== main, true);
+
+  // 旧格式 (只有一个顺序数组) 仍然认: 按现有槽位排
+  store['dae.cardOrder.test'] = JSON.stringify(['hit', 'rate', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
+  eq('旧格式仍可恢复', api.restore(), true);
+  eq('旧格式恢复后的顺序', ids().slice(0, 4), ['hit', 'rate', 'qtype', 'rejects']);
+}
+
+// 中心点判定: 中段 = 交换, 顶部/底部 30% = 插入 (窄卡从上往下拖过整行卡也能插入)
+{
+  for (const c of [rate, hit, qtype, rejects]) main.appendChild(c);
+  splitA.appendChild(rate); splitA.appendChild(hit);
+  splitB.appendChild(qtype); splitB.appendChild(rejects);
+  for (const c of [splitA, splitB, latency, liveCard, top, stat]) main.appendChild(c);
+  splitA._rect = { left: 0, top: 0, width: 800, height: 180 };
+  rate._rect = { left: 0, top: 0, width: 390, height: 180 };
+  hit._rect = { left: 410, top: 0, width: 390, height: 180 };
+  latency._rect = { left: 0, top: 200, width: 800, height: 200 };
+  splitB._rect = { left: 0, top: 420, width: 800, height: 120 };
+  qtype._rect = { left: 0, top: 420, width: 390, height: 120 };
+  rejects._rect = { left: 410, top: 420, width: 390, height: 120 };
+  liveCard._rect = { left: 0, top: 600, width: 800, height: 60 };
+  top._rect = { left: 0, top: 800, width: 800, height: 48 };
+  stat._rect = { left: 0, top: 860, width: 800, height: 48 };
+  for (const c of [rate, hit, qtype, rejects, liveCard, latency, top, stat]) {
+    c.classList.remove('card-drop-target');
+  }
+
+  const g = hit.querySelector('[data-card-grip]');
+  g.fire('pointerdown', { pointerId: 30, button: 0, clientX: 420, clientY: 10 });
+  // hit 中心 y = 90 + dy; latency 是 200..400 (高 200)
+  // dy=140 -> 中心 230 = latency 顶部 15% -> 插入到 latency 行前
+  win.fire('pointermove', { pointerId: 30, clientX: 420, clientY: 150 });
+  eq('中心在顶部 30%: 插入区 (不高亮交换)', [latency.classList.contains('card-drop-target'), queryAll(main, '.card-insert-slot').length], [false, 1]);
+  eq('顶部区: 虚线框在 latency 行前', main.children.indexOf(queryAll(main, '.card-insert-slot')[0]) === main.children.indexOf(latency) - 1, true);
+  // dy=210 -> 中心 300 = latency 中段 -> 交换区
+  win.fire('pointermove', { pointerId: 30, clientX: 420, clientY: 220 });
+  eq('中心在中段: 交换目标高亮', [latency.classList.contains('card-drop-target'), queryAll(main, '.card-insert-slot').length], [true, 0]);
+  // dy=280 -> 中心 370 = latency 底部 15% -> 插入区 (latency 行后)
+  win.fire('pointermove', { pointerId: 30, clientX: 420, clientY: 290 });
+  eq('中心在底部 30%: 插入区', [latency.classList.contains('card-drop-target'), queryAll(main, '.card-insert-slot').length], [false, 1]);
+  const slots = queryAll(main, '.card-insert-slot');
+  eq('底部区: 虚线框在 latency 行后', main.children.indexOf(slots[0]) === main.children.indexOf(latency) + 1, true);
+  win.fire('pointerup', { pointerId: 30, type: 'pointerup' });
+  eq('底部区松手: 插到 latency 后 (splitA 只剩 rate)', [ids(), splitA.children.map(c => c.getAttribute('data-card-id'))],
+     [['rate', 'qtype', 'rejects', 'latency', 'hit', 'live', 'top', 'static'], ['rate']]);
+}
+
+// 抓手上的 click 不冒泡 (折叠卡的标题行可点)
+let bubbled = 0;
+const hdOfTop = top.querySelector('.hd');
+hdOfTop.addEventListener('click', () => bubbled++);
+top.querySelector('[data-card-grip]').fire('click', {});
+eq('点抓手不触发卡片点击', bubbled, 0);
+
+// 源码: 样式是注入的, 不依赖页面另外写 CSS
+eq('cards.js 注入样式 (#cards-style)', /STYLE_ID = 'cards-style'/.test(src) && /\.card-grip/.test(src), true);
+eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true);
+
+console.log(fail ? 'FAIL' : 'ok   全部通过');
+process.exit(fail ? 1 : 0);

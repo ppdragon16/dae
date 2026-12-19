@@ -391,6 +391,17 @@ const eq = (label, got, want) => {
        /\.top-body\[hidden\]\s*\{[^}]*display:\s*none/.test(src), true);
   }
 
+  // 卡片可拖动排序: 每张卡有稳定 id, 页面引入 cards.js 并初始化
+  {
+    const html = fs.readFileSync(path.join(__dirname, '..', 'dae_dns.html'), 'utf8');
+    eq('卡片都带 data-card-id (10 张)', (html.match(/data-card-id="/g) || []).length, 10);
+    eq('卡片 id 集合', ['live','rate','hit','qtype','rejects','cache','upstreams','latency','top','static']
+      .filter(id => !html.includes('data-card-id="' + id + '"')), []);
+    eq('引入 cards.js', html.includes('<script src="cards.js"></script>'), true);
+    eq('初始化拖动排序', /CARDS\.init\(\{ container: '#main', orderKey: 'dae\.cardOrder\.dns'/.test(html), true);
+    eq('.hd-left 撑开让抓手靠在行尾', /\.hd-left\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
+  }
+
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 })();
