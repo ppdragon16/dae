@@ -210,24 +210,30 @@ setTimeout(async () => {
 
   const svg = byId['trend-chart'];
   const paths = () => svg.children.filter(c => c.tagName === 'path').length;
+  const legendVal = (name) => {
+    const rows = byId['trend-legend'].children;
+    const row = rows.find(c => c.querySelector('.name') && c.querySelector('.name').textContent === name);
+    const v = row && row.querySelector('.val');
+    return v ? v.textContent : null;
+  };
   // 默认只显示 all: 一条线 = 面积 + 描边
   eq('默认只有 all 一条线', paths(), 2);
   eq('图例 = all + 2 个分组', byId['trend-legend'].children.length, 3);
   eq('分组默认隐藏', mod.hidden().sort(), ['mix|evo', 'us|ddo']);
   // all = 每个时间点所有组的和: 末值 (6+8) + 11 = 25
-  eq('右上角 = 连接总数', byId['trend-now'].textContent, '25');
+  eq('图例"全部" = 连接总数', legendVal('全部'), '25');
 
   // 打开 us|ddo: 两条线, all 仍可见, 右上角仍是总数(不重复计算)
   byId['trend-legend'].children[2]._click();
   eq('打开一个分组后两条线', paths(), 4);
-  eq('all 可见时右上角仍是总数', byId['trend-now'].textContent, '25');
+  eq('all 可见时图例"全部"仍是总数', legendVal('全部'), '25');
   eq('隐藏集合只剩 mix|evo', mod.hidden().sort(), ['mix|evo']);
   eq('选择写入 localStorage', JSON.parse(store['dae.connHidden']).sort(), mod.hidden().sort());
 
   // 关掉 all: 只剩 us|ddo, 右上角 = 该组末值
   byId['trend-legend'].children[0]._click();
   eq('关掉 all 后只剩一条线', paths(), 2);
-  eq('关掉 all 后右上角是该组末值', byId['trend-now'].textContent, '14');
+  eq('关掉 all 后该组图例 = 末值', legendVal('us|ddo'), '14');
   eq('all 的图例项带 off', /\boff\b/.test(byId['trend-legend'].children[0].className), true);
 
   // ---- 每秒的列表刷新不该重建趋势图/图例 (否则点图例会"点不动") ----
@@ -263,7 +269,7 @@ setTimeout(async () => {
   };
   eq('消失的组读数归零 (不是 14)', valueOf('us|ddo'), '0');
   eq('仍在的组照常', valueOf('mix|evo'), '12');
-  eq('右上角仍是总数 (12 + 0)', byId['trend-now'].textContent, '12');
+  eq('图例"全部" = 总数 (12 + 0)', legendVal('全部'), '12');
 
   // src 列: 有名字就显示名字, title 仍是完整地址
 clientStub = (h) => (String(h).includes('2408:') ? 'Pixel-9-Pro-XL' : '');
@@ -458,11 +464,11 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   const drawnWhileOpen = svg.children[0];
   mod.renderTrend();
   eq('收起时不画图', svg.children[0] === drawnWhileOpen, true);
-  eq('收起时窄条仍显示总连接数', /^\d+$/.test(byId['trend-now'].textContent), true);
-  // 收起期间数据变了, 数字也必须跟着更新 (只是不画线)
+  // 收起期间图例仍跟着数据更新 (总连接数在图例"全部"里, 标题行不再单列)
   mod.setBlocks(win.HIST.blocks('#schema 1\ndae_active_connections{outbound="us",subtag="q"}\n#samples\n2000 99\n'));
   mod.renderTrend();
-  eq('收起时数字更新', byId['trend-now'].textContent, '99');
+  const allRow = byId['trend-legend'].children.find(c => c.querySelector('.name') && c.querySelector('.name').textContent === '全部');
+  eq('收起时图例更新 (全部 = 99)', allRow && allRow.querySelector('.val').textContent, '99');
   mod.setFold(false);
   eq('展开后立刻重画', svg.children[0] !== drawnWhileOpen, true);
   eq('再点展开', card.classList.contains('folded'), false);
@@ -669,6 +675,20 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   eq('新实例 render 两次只初始化一次', calls.length, 1);
   eq('初始化参数', calls[0], { container: '#main', orderKey: 'dae.cardOrder.conn', title: win.I18N.t('card.dragTitle') });
   delete win.CARDS;
+}
+
+// ---- 趋势卡: 时间范围在右上角, 不再重复写"最近 1 小时" ----
+{
+  const html = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
+  eq('趋势卡: 没有重复的时间范围文字', !/id="trend-range"/.test(html) && !/trend-range/.test(html), true);
+  eq('趋势卡: 标题/时间范围/折叠同一行 (.range-bar 已并入 .hd, 无 trend-now)', !/class="range-bar"/.test(html) && !/id="trend-now"/.test(html) &&
+     /<div class="hd">\s*<span class="k" data-i18n="conn\.trendTitle">连接数趋势<\/span>\s*<span class="range-k"[^>]*>时间范围<\/span>\s*<div class="range-dd" id="rangeWindow">/.test(html), true);
+  eq('趋势卡: 正文从折线图开始', /<div class="trend-body" id="trend-body">\s*<svg id="trend-chart"/.test(html), true);
+  eq('趋势卡: 收起只隐藏正文, 时间范围行保留 (折叠后抓手还在)', /#trend-card\.folded #trend-body\s*\{[^}]*display:\s*none/.test(html) &&
+     !/#trend-card\.folded \.range-bar/.test(html), true);
+  eq('趋势卡: 抓手进时间范围行 (cards.js 候选顺序)', /querySelector\('\.range-bar'\) \|\| card\.querySelector\('\.hd'\)/.test(fs.readFileSync(UI + '/cards.js', 'utf8')), true);
+  eq('趋势卡: 折叠按钮方向同其它卡 (展开 ▴ / 折叠 ▾)', /btn\.textContent = trendFolded \? '▾' : '▴'/.test(html) &&
+     !/'▸'/.test(html), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

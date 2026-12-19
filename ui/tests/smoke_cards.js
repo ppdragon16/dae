@@ -676,5 +676,18 @@ eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true
      /halfSplit = null;\s*\n\s*moved = true/.test(src2), true);
 }
 
+// 抓手优先放进 .range-bar (conns/dialers 折线图卡: 显示在时间范围选择器右边)
+{
+  const box = makeNode('div');
+  const c = makeNode('div'); c.className = 'card'; c.setAttribute('data-card-id', 'rc');
+  const rb = makeNode('div'); rb.className = 'range-bar'; c.appendChild(rb);
+  const hd = makeNode('div'); hd.className = 'hd'; c.appendChild(hd);
+  box.appendChild(c);
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rangebar', title: '拖动' });
+  eq('抓手在 .range-bar 里 (不在 .hd 里)', [!!rb.querySelector('[data-card-grip]'), hd.querySelector('[data-card-grip]') === null],
+     [true, true]);
+  delete store['dae.cardOrder.rangebar'];
+}
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

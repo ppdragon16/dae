@@ -353,9 +353,8 @@
     .loading { color: var(--muted); }
     .error { color: var(--red); }
 
-    /* 页面级时间范围 */
-    .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-    .range-bar .k { font-size: 11.5px; color: var(--grey); }
+    /* 时延趋势卡: 标题 + 时间范围 + 折叠 + 抓手 同一行 */
+    .range-k { font-size: 11.5px; color: var(--grey); }
 
     /* 时延趋势卡片 */
     .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 2px; }
@@ -367,6 +366,22 @@
     }
     .log-switch input { margin: 0; }
     .hd .k { font-size: 12.5px; font-weight: 700; }
+    /* 时延趋势卡折叠: 标题行的 ▴/▾ 切换 (同其它可折叠卡片: 展开向上, 折叠向下),
+       收起时只留标题行 (列表/组卡片占满屏幕) */
+    .trend-fold {
+      flex: 0 0 auto;
+      border: 0;
+      background: none;
+      color: var(--grey);
+      font-size: 13px;
+      line-height: 1;
+      padding: 4px 6px;
+      cursor: pointer;
+      border-radius: 6px;
+    }
+    .trend-fold:hover { background: var(--row-hover); color: var(--text-color); }
+    /* 收起只隐藏图表正文: 时间范围行 (连同抓手) 保留, 折叠后卡片还能拖 */
+    .card.folded .trend-body { display: none; }
     .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .meta { font-size: 11px; color: var(--grey); }
     .chart { display: block; width: 100%; height: 150px; overflow: visible; }
@@ -404,7 +419,7 @@
       body { padding: 12px; }
       .card { padding: 13px; }
       .group-head { flex-wrap: wrap; }
-      .range-bar { flex-wrap: wrap; justify-content: flex-end; }
+      .range-k { display: none; }
       .selected-row { gap: 4px 10px; }
       .retired-item { flex-wrap: wrap; }
       .scroll table { min-width: 560px; }
@@ -601,7 +616,7 @@
         hint.textContent = t('dialer.trendHint');
         return;
       }
-      hint.textContent = t('dialer.trendNote');
+      hint.textContent = '';
 
       const blocks = trendBlocks || [];
       const seriesList = [];
@@ -812,12 +827,36 @@
       listTimer = setInterval(() => { if (!document.hidden) load(); }, 5000);
     }
 
+    // 时延趋势卡折叠: 状态记在 localStorage, 刷新后保持; 展开时按可见宽度重画
+    const TREND_FOLD_KEY = 'dae.dialerTrendFolded';
+    let trendFolded = false;
+    function applyTrendFold() {
+      const card = document.getElementById('trendCard');
+      const btn = document.getElementById('trend-fold');
+      if (card && card.classList) card.classList.toggle('folded', trendFolded);
+      if (btn) {
+        btn.textContent = trendFolded ? '▾' : '▴';
+        btn.setAttribute('aria-expanded', trendFolded ? 'false' : 'true');
+        btn.title = trendFolded ? t('conn.trendExpand') : t('conn.trendFold');
+      }
+    }
+    function initTrendFold() {
+      try { trendFolded = localStorage.getItem(TREND_FOLD_KEY) === '1'; } catch (_) {}
+      const btn = document.getElementById('trend-fold');
+      if (btn) btn.onclick = () => {
+        const was = trendFolded;
+        trendFolded = !trendFolded;
+        try { localStorage.setItem(TREND_FOLD_KEY, trendFolded ? '1' : '0'); } catch (_) {}
+        applyTrendFold();
+        if (was && !trendFolded && trendBlocks) renderTrend();
+      };
+      applyTrendFold();
+    }
+
     function startTrend() {
       if (trendStarted) return;
       trendStarted = true;
       RANGE.init('rangeWindow', () => { renderTrend(); refreshTrend(); });
-      const el = document.getElementById('range-label');
-      if (el) el.textContent = RANGE.label();
       refreshTrend();
     }
 
@@ -1051,12 +1090,9 @@
       main.innerHTML = '';
       const trendCard = document.createElement('div');
       trendCard.className = 'card';
+      trendCard.id = 'trendCard';
       trendCard.setAttribute('data-card-id', 'trend');
       trendCard.innerHTML = `
-        <div class="range-bar">
-          <span class="k" data-i18n="range.title">时间范围</span>
-          <div class="range-dd" id="rangeWindow"></div>
-        </div>
         <div class="hd">
           <span class="hd-left">
             <span class="k" data-i18n="dialer.trendTitle">时延趋势</span>
@@ -1065,14 +1101,19 @@
               <span data-i18n="chart.logScale">对数</span>
             </label>
           </span>
-          <span class="now" id="range-label"></span>
+          <span class="range-k" data-i18n="range.title">时间范围</span>
+          <div class="range-dd" id="rangeWindow"></div>
+          <button class="trend-fold" id="trend-fold" type="button"></button>
         </div>
-        <div class="meta" id="trend-hint"></div>
-        <svg id="trend-chart" class="chart"></svg>
-        <div class="trend-legend" id="trend-legend"></div>`;
+        <div class="trend-body" id="trend-body">
+          <div class="meta" id="trend-hint"></div>
+          <svg id="trend-chart" class="chart"></svg>
+          <div class="trend-legend" id="trend-legend"></div>
+        </div>`;
       main.appendChild(trendCard);
       // 卡片是脚本里生成的, 插入后要再翻译一次 (DOMContentLoaded 时的 apply 早于它)
       I18N.apply(trendCard);
+      initTrendFold();
       initLogToggle();
       initLegendDetail(document.getElementById('trend-legend'));
       const retired = document.createElement('div');

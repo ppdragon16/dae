@@ -108,7 +108,7 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
     setRedirects: (r) => { redirects = r; },
     isRedirOpen: () => redirOpen,
     setRedirOpen: (v) => { redirOpen = !!v; },
-    initTopCardDrag };`);
+    initTopCardDrag, initTrendFold, trendFolded: () => trendFolded };`);
 const apiText = async url => (String(url).includes('/api/metrics/history') ? historyText : metricsText);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
   apiJSON, apiText, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
@@ -435,6 +435,36 @@ setTimeout(async () => {
   eq('折叠样式 (隐藏选中行和表格)', /\.card\.group-folded \.selected-row, \.card\.group-folded \.scroll\s*\{[^}]*display:\s*none/.test(html), true);
   eq('摘要 helper 与总览同源逻辑', /function firstSelected\(sel\)/.test(html) && /function coverageOf\(sel\)/.test(html) &&
      /function groupSummary\(group, curLat\)/.test(html), true);
+}
+
+// ---- 时延趋势卡: 折叠按钮在标题行 + 抓手上移到时间范围行 + 删掉说明文字 ----
+{
+  delete store['dae.dialerTrendFolded'];
+  const html = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
+  const hdStart = html.indexOf('<div class="hd">');
+  const bodyStart = html.indexOf('<div class="trend-body"', hdStart);
+  const hdBlock = html.slice(hdStart, bodyStart > hdStart ? bodyStart : hdStart + 2000);
+  eq('趋势卡: 折叠按钮在 .hd (标题行)', hdBlock.indexOf('id="trend-fold"') > 0, true);
+  eq('趋势卡: 删掉重复的时间范围文字 (#range-label)', !/id="range-label"/.test(html), true);
+  eq('趋势卡: 标题/时间范围/折叠同一行 (无 .range-bar)', !/class="range-bar"/.test(html) &&
+     /时延趋势/.test(hdBlock) && /class="range-k"[^>]*>时间范围</.test(hdBlock) &&
+     /id="rangeWindow"/.test(hdBlock) && /id="trend-fold"/.test(hdBlock), true);
+  eq('趋势卡: 删掉"当前时延随时间变化"文字', !/dialer\.trendNote/.test(html) && !/dialer\.trendNote/.test(fs.readFileSync(UI + '/i18n.js', 'utf8')), true);
+  eq('趋势卡: 收起只隐藏正文, 时间范围行保留 (抓着不丢)', /\.card\.folded \.trend-body\s*\{[^}]*display:\s*none/.test(html) &&
+     !/\.card\.folded \.range-bar/.test(html), true);
+
+  const card = gid['trendCard'] || (gid['trendCard'] = el('div'));
+  const btn = gid['trend-fold'] || (gid['trend-fold'] = el('button'));
+  mod.initTrendFold();
+  eq('趋势卡默认展开, 收起按钮向上 (▴, 同其它可折叠卡)', [mod.trendFolded(), card.classList.contains('folded'), btn.textContent], [false, false, '▴']);
+  btn.onclick();
+  eq('点折叠: 收起 + 记住, 展开按钮向下 (▾)', [mod.trendFolded(), card.classList.contains('folded'), store['dae.dialerTrendFolded'], btn.textContent],
+     [true, true, '1', '▾']);
+  btn.onclick();
+  eq('再点: 展开 + 记住 (▴)', [mod.trendFolded(), card.classList.contains('folded'), store['dae.dialerTrendFolded'], btn.textContent],
+     [false, false, '0', '▴']);
+  delete store['dae.dialerTrendFolded'];
+  eq('抓手上移到时间范围行 (cards.js 候选顺序)', /querySelector\('\.range-bar'\) \|\| card\.querySelector\('\.hd'\)/.test(fs.readFileSync(UI + '/cards.js', 'utf8')), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

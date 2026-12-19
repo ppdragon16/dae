@@ -240,11 +240,10 @@
        到顶之后只有列表自己滚 —— 手机上等于"手指往上拖 = 给列表腾地方"。 */
     .scroll { max-height: calc(var(--shell-h, 100vh) - 16px); overflow: auto; }
 
-    /* 顶部连接数趋势: 与其它页面一致的时间范围控件 + 图例 */
-    .range-bar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
-    .range-bar .k { font-size: 11.5px; color: var(--grey); }
+    /* 顶部连接数趋势: 标题 + 时间范围 + 折叠 + 抓手 同一行 */
     .hd { display: flex; align-items: baseline; gap: 10px; }
     .hd .k { flex: 1 1 auto; }
+    .range-k { font-size: 11.5px; color: var(--grey); }
     /* 折叠按钮: 点一下/手机上滑 = 把折线图推上去, 列表占满屏幕 */
     .trend-fold {
       flex: 0 0 auto;
@@ -259,9 +258,7 @@
     }
     .trend-fold:hover { background: var(--row-hover); color: var(--text-color); }
     #trend-card.folded #trend-body { display: none; }
-    #trend-card.folded .range-bar { display: none; }
     .hd .k { font-size: 12.5px; font-weight: 700; }
-    .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .meta { font-size: 11px; color: var(--grey); }
     .chart { display: block; width: 100%; height: 150px; overflow: visible; }
     .trend-legend {
@@ -289,8 +286,8 @@
       .card { padding: 13px; }
       .toolbar { flex-wrap: wrap; }
       input[type="search"] { flex: 1 1 140px; min-width: 0; }
-      .range-bar { flex-wrap: wrap; justify-content: flex-end; }
       .hd { flex-wrap: wrap; }
+      .range-k { display: none; }
       .scroll { -webkit-overflow-scrolling: touch; }
       .scroll table { min-width: 720px; }
     }
@@ -356,17 +353,13 @@
       trend.id = 'trend-card';
       trend.setAttribute('data-card-id', 'trend');
       trend.innerHTML = `
-        <div class="range-bar">
-          <span class="k" data-i18n="range.title">时间范围</span>
-          <div class="range-dd" id="rangeWindow"></div>
-        </div>
         <div class="hd">
           <span class="k" data-i18n="conn.trendTitle">连接数趋势</span>
-          <span class="now" id="trend-now"></span>
+          <span class="range-k" data-i18n="range.title">时间范围</span>
+          <div class="range-dd" id="rangeWindow"></div>
           <button class="trend-fold" id="trend-fold" type="button"></button>
         </div>
         <div class="trend-body" id="trend-body">
-          <div class="meta" id="trend-range"></div>
           <svg id="trend-chart" class="chart"></svg>
           <div class="trend-legend" id="trend-legend"></div>
         </div>`;
@@ -464,7 +457,8 @@
     }
 
     // ---- 趋势卡折叠: 手机上把折线图收起来, 列表就能占满整屏 ----
-    // 标题右侧的 ▾/▸ 按钮负责切换, 状态记在 localStorage, 刷新后保持。
+    // 标题右侧的 ▴/▾ 按钮负责切换 (和其它可折叠卡片一致: 展开时向上, 折叠后向下),
+    // 状态记在 localStorage, 刷新后保持。
     const FOLD_KEY = 'dae.connTrendFolded';
     let trendFolded = false;
     let foldReady = false;   // 只挂一次事件 (render 每秒都会跑)
@@ -475,7 +469,7 @@
       if (!card) return;
       card.classList.toggle('folded', trendFolded);
       if (btn) {
-        btn.textContent = trendFolded ? '▸' : '▾';
+        btn.textContent = trendFolded ? '▾' : '▴';
         btn.setAttribute('aria-expanded', trendFolded ? 'false' : 'true');
         btn.title = trendFolded ? t('conn.trendExpand') : t('conn.trendFold');
       }
@@ -810,10 +804,7 @@
     function renderTrend() {
       const svg = document.getElementById('trend-chart');
       const legend = document.getElementById('trend-legend');
-      const now = document.getElementById('trend-now');
-      const rangeEl = document.getElementById('trend-range');
       if (!svg || !legend) return;
-      if (rangeEl) rangeEl.textContent = RANGE.label();
 
       const blocks = trendBlocks || [];
       const per = HIST.groupedSeries(blocks, 'dae_active_connections', id => HIST.groupKey(id));
@@ -829,7 +820,6 @@
       if (!names.length && !allPoints.length) {
         svg.innerHTML = '';
         legend.innerHTML = '';
-        if (now) now.textContent = '';
         return;
       }
 
@@ -875,10 +865,7 @@
         },
       });
 
-      // 右上角: all 可见时它就是总数; 否则统计可见分组之和 (避免重复计算)
-      if (now) now.textContent = allVisible ? String(Math.round(lastOf(allPoints))) : String(Math.round(visibleGroupTotal));
-
-      // 收起时只更新数字和图例 (窄条上还要显示总连接数), SVG 等展开再画:
+      // 收起时只更新图例 (总连接数在图例"全部"里), SVG 等展开再画:
       // 那时宽度是 0, 画出来的坐标系是错的。
       if (!trendFolded) {
         const drawn = CHART.line(svg, seriesList, { fmtY: CHART.fmtCount, zeroBased: true, height: 150 });

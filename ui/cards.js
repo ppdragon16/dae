@@ -475,7 +475,7 @@
         ev.stopPropagation();
         startDrag(ev, card, grip, container, orderKey, direct);
       });
-      const hd = card.querySelector('.hd') || card.querySelector('.card-head') || card.querySelector('.toolbar') ||
+      const hd = card.querySelector('.range-bar') || card.querySelector('.hd') || card.querySelector('.card-head') || card.querySelector('.toolbar') ||
         card.querySelector('.group-head') || card.querySelector('.redir-head') ||
         card.querySelector('.dns-head') || card.querySelector('.pie-head') ||
         card.querySelector('.live-row') || card.querySelector('.metric-row') ||
