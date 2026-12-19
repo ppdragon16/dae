@@ -47,6 +47,9 @@ const win = {
   history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
 };
 win.window = win;
+// CARDS 桩: 记录每次 render 后的初始化调用 (页面用它注入抓手 + 恢复顺序)
+const cardCalls = [];
+win.CARDS = { init: (o) => { cardCalls.push(o); } };
 for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
   new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
     fs.readFileSync(UI + '/' + f, 'utf8'))(
@@ -205,6 +208,24 @@ eq('QUIC alloc / 降级 分两列', [quicRows[0][5], quicRows[0][6]], ['1,992', 
     eq('再展开恢复 16B', rowsNow(), ['4096B', '16B', t('buffer.total')]);
     eq('展开状态写入偏好', store['dae.bufferShowTiny'], '1');
   }
+
+// ---- 卡片可拖动排序: 三张卡有稳定 id, 每次重画都会重新注入抓手并恢复顺序 ----
+{
+  eq('三张卡有稳定 id', cards.map(c => c.getAttribute('data-card-id')), ['summary', 'transit', 'quic']);
+  eq('render 后初始化拖动 (挂到 #main, 记在 dae.cardOrder.buffer)',
+     cardCalls.length > 0 ? cardCalls[cardCalls.length - 1] : null,
+     { container: '#main', orderKey: 'dae.cardOrder.buffer', title: t('card.dragTitle') });
+  // QUIC 卡也有标题行, 抓手才能落在标题行尾 (原来只有裸 <h3>)
+  eq('QUIC 卡标题行是 .card-head', /^\s*<div class="card-head"><h3>/.test(cards[2].innerHTML), true);
+  // 再次 render (刷新/折叠小档位) 会重新调用 init
+  const n0 = cardCalls.length;
+  mod.render(DATA);
+  eq('重画后再初始化一次', cardCalls.length, n0 + 1);
+
+  const html = fs.readFileSync(path.join(__dirname, '..', 'dae_buffer.html'), 'utf8');
+  eq('页面引入 cards.js', html.includes('<script src="cards.js"></script>'), true);
+  eq('.card-head h3 撑开让抓手靠右', /\.card-head h3\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
+}
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);

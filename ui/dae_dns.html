@@ -1420,7 +1420,7 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
       // 卡片可拖动排序 (按住抓手拖, 经过另一张卡就交换); 顺序记在 dae.cardOrder.dns
-      if (window.CARDS) CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.dns', title: t('card.dragTitle') });
+      if (window.CARDS) window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.dns', title: t('card.dragTitle') });
       initLogToggle();
       initStaticCard();
       loadStatic();

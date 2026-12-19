@@ -547,6 +547,40 @@ delete store['dae.cardOrder.test'];
      [['rate', 'qtype', 'rejects', 'latency', 'hit', 'live', 'top', 'static'], ['rate']]);
 }
 
+// 高目标卡 (buffer 的表格卡): 还在卡中间 (下面的 20%) 应算"交换"而不是"插入" ——
+// 插入带按两张卡里较小的高度算, 不只看目标卡的比例
+{
+  for (const c of [rate, hit, qtype, rejects]) main.appendChild(c);
+  splitA.appendChild(rate); splitA.appendChild(hit);
+  splitB.appendChild(qtype); splitB.appendChild(rejects);
+  for (const c of [splitA, splitB, latency, liveCard, top, stat]) main.appendChild(c);
+  splitA._rect = { left: 0, top: 0, width: 800, height: 180 };
+  splitB._rect = { left: 0, top: 1000, width: 800, height: 120 };
+  rate._rect = { left: 0, top: 0, width: 390, height: 180 };
+  hit._rect = { left: 410, top: 0, width: 390, height: 180 };
+  qtype._rect = { left: 0, top: 1000, width: 390, height: 120 };
+  rejects._rect = { left: 410, top: 1000, width: 390, height: 120 };
+  latency._rect = { left: 0, top: 200, width: 800, height: 500 };
+  liveCard._rect = { left: 0, top: 800, width: 800, height: 60 };
+  top._rect = { left: 0, top: 1200, width: 800, height: 48 };
+  stat._rect = { left: 0, top: 1260, width: 800, height: 48 };
+  for (const c of [rate, hit, qtype, rejects, liveCard, latency, top, stat]) c.classList.remove('card-drop-target');
+
+  const g = hit.querySelector('[data-card-grip]');
+  g.fire('pointerdown', { pointerId: 40, button: 0, clientX: 420, clientY: 10 });
+  // hit 高 180 (band = min(150, 54) = 54px); latency 200..700 高 500
+  // 中心 y=600 = 距 latency 顶 400 (80% 处) 但离底还有 100 -> 还在卡中间 -> 交换
+  win.fire('pointermove', { pointerId: 40, clientX: 420, clientY: 520 });
+  eq('高卡中间(离底 100px)仍算交换', [latency.classList.contains('card-drop-target'), queryAll(main, '.card-insert-slot').length], [true, 0]);
+  // 中心 y=670 = 离底 30px -> 进入底部边缘带 -> 插入
+  win.fire('pointermove', { pointerId: 40, clientX: 420, clientY: 590 });
+  eq('真正靠近底边(30px)才是插入', [latency.classList.contains('card-drop-target'), queryAll(main, '.card-insert-slot').length], [false, 1]);
+  win.fire('pointerup', { pointerId: 40, type: 'pointerup' });
+
+  const c2 = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('插入带 = min(目标30%, 被抓30%)', /const band = Math\.min\(ZONE_EDGE \* r\.height, ZONE_EDGE \* rect\.height\)/.test(c2), true);
+}
+
 // 抓手上的 click 不冒泡 (折叠卡的标题行可点)
 let bubbled = 0;
 const hdOfTop = top.querySelector('.hd');

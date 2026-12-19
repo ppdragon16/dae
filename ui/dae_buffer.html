@@ -14,6 +14,7 @@
   <script src="api.js"></script>
   <script src="chart.js"></script>
   <script src="nav.js"></script>
+  <script src="cards.js"></script>
   <style>
 
     /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
@@ -163,7 +164,7 @@
       gap: 10px;
       margin-bottom: 10px;
     }
-    .card-head h3 { margin: 0; }
+    .card-head h3 { margin: 0; flex: 1 1 auto; }
 
     /* 表宽可能超过卡片 (11 列 + nowrap 表头), 让它在卡片里横向滚动,
        而不是溢出到卡片外面 (macOS 的字体更宽, 更容易触发)。 */
@@ -385,6 +386,7 @@
       inUse.bytes = inUse.userspace_bytes + inUse.quic_bytes;
       const summaryCard = document.createElement('div');
       summaryCard.className = 'card';
+      summaryCard.setAttribute('data-card-id', 'summary');
       summaryCard.innerHTML = `
         <div class="card-head">
           <h3>${t('buffer.summary')}</h3>
@@ -419,6 +421,7 @@
       if (pools.length) {
         const card = document.createElement('div');
         card.className = 'card';
+        card.setAttribute('data-card-id', 'transit');
         const tiny = pools.filter(p => classSize(p.class) <= TINY_MAX);
         const visible = showTiny ? pools : pools.filter(p => classSize(p.class) > TINY_MAX);
         card.innerHTML = `
@@ -501,8 +504,9 @@
       if (quic.length) {
         const card = document.createElement('div');
         card.className = 'card';
+        card.setAttribute('data-card-id', 'quic');
         card.innerHTML = `
-          <h3>${t('buffer.quic')}</h3>
+          <div class="card-head"><h3>${t('buffer.quic')}</h3></div>
           <div class="table-wrap">
           <table>
             <thead><tr>
@@ -534,6 +538,9 @@
         attachPairPopup(tbody);
         main.appendChild(card);
       }
+      // 卡片可拖动排序 (抓手按住拖, 松手交换/插入); 顺序记在 dae.cardOrder.buffer.
+      // 卡片每次 render 都是新建的, 所以每次重画后都要重新注入抓手并恢复顺序.
+      if (window.CARDS) window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.buffer', title: t('card.dragTitle') });
     }
 
     let lastBuffer = null;

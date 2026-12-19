@@ -4,7 +4,7 @@
 //
 // 交互: 按住抓手 -> 卡片跟着指针走, 原位置留下一个虚线占位框. 落点按被抓
 // 卡片的中心点判定: 落在另一张卡的中间段 = 交换 (卡片虚线框); 落在它的顶部/
-// 底部 30% 或空白处 = 插入 (虚线空框, 其他卡让位); 指针在 .split 的空格子里
+// 底部边缘带或空白处 = 插入 (虚线空框, 其他卡让位); 指针在 .split 的空格子里
 // = 插回该分组 (半宽). 松手才生效, 没目标就放回原位. 拖动时指针靠近视口上下
 // 边缘会自动滚动页面. 布局 (行 + 分组) 记在 localStorage 里, 下次打开页面按
 // 同样的结构恢复.
@@ -207,7 +207,10 @@
   }
 
   // 被抓卡片的中心点落在哪张卡的哪一段:
-  // 顶部 30% / 底部 30% 是插入区 (插到这张卡所在行的前/后), 中间段才是交换区.
+  // 顶部/底部边缘带是插入区 (插到这张卡所在行的前/后), 中间段才是交换区.
+  // 边缘带高度取 min(目标卡 30%, 被抓卡 30%): 目标卡很高 (buffer 的表格卡) 时,
+  // 只看目标卡比例会把"还在卡中间"的卡片误判成插入; 目标卡很矮时也不能让
+  // 插入带大到永远交换不了.
   function zoneAt(rect, cards, exclude) {
     const cx = (rect.left + rect.right) / 2, cy = (rect.top + rect.bottom) / 2;
     for (const c of cards) {
@@ -215,9 +218,10 @@
       const r = rectOf(c);
       if (!r.width || !r.height) continue;
       if (cx < r.left || cx > r.right || cy < r.top || cy > r.bottom) continue;
-      const rel = (cy - r.top) / r.height;
-      if (rel < ZONE_EDGE) return { card: c, zone: 'top' };
-      if (rel > 1 - ZONE_EDGE) return { card: c, zone: 'bottom' };
+      const band = Math.min(ZONE_EDGE * r.height, ZONE_EDGE * rect.height);
+      const rel = cy - r.top;
+      if (rel < band) return { card: c, zone: 'top' };
+      if (rel > r.height - band) return { card: c, zone: 'bottom' };
       return { card: c, zone: 'mid' };
     }
     return null;
@@ -398,7 +402,7 @@
         ev.stopPropagation();
         startDrag(ev, card, grip, container, orderKey);
       });
-      const hd = card.querySelector('.hd');
+      const hd = card.querySelector('.hd') || card.querySelector('.card-head');
       const row = card.querySelector('.live-row');
       (hd || row || card).appendChild(grip);
     }
