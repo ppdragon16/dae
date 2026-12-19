@@ -20,9 +20,10 @@ type dnsRoutingLookup func(src, dst netip.AddrPort, out *bpfRoutingResult) error
 
 // resolveUdpDnsRoutingResult fetches the routing result of a UDP DNS flow.
 //
-// The dataplane keys UDP DNS tuples with sport=0, so all queries from one IP
-// share a single routing decision: that key is tried first. The flow's real
-// source port is tried second, in case an entry was recorded under it anyway.
+// LAN clients are keyed by the shared sport=0 tuple, so that key is tried
+// first. WAN-egress local processes keep their real source port (so their
+// pname/must_direct verdicts cannot collide); the real source port is the
+// fallback for them.
 //
 // When neither key exists — the dataplane failed to record the flow, e.g. a
 // transient map update failure under a flow storm — the DNS query is NOT failed:

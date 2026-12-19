@@ -1218,3 +1218,60 @@ int testcheck_process_metadata_is_stored(struct __sk_buff *skb)
 	bpf_map_delete_elem(&cookie_pid_map, &cookie);
 	return TC_ACT_OK;
 }
+
+SEC("tc/pktgen/wan_dns_key_keeps_source_port")
+int testpktgen_wan_dns_key_keeps_source_port(struct __sk_buff *skb)
+{
+	return set_ipv4_udp(skb, IPV4(192,168,0,1), IPV4(8,8,8,8),
+			    40006, 53);
+}
+
+SEC("tc/setup/wan_dns_key_keeps_source_port")
+int testsetup_wan_dns_key_keeps_source_port(struct __sk_buff *skb)
+{
+	// No process identity needed: all WAN-egress DNS keeps the real source
+	// port, so a local process cannot poison another via a shared key.
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &one_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/wan_dns_key_keeps_source_port")
+int testcheck_wan_dns_key_keeps_source_port(struct __sk_buff *skb)
+{
+	__u32 *status_code;
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	if (data + sizeof(*status_code) > data_end)
+		return TC_ACT_SHOT;
+	status_code = data;
+	if (*status_code != TC_ACT_REDIRECT) {
+		bpf_printk("WAN DNS query status=%u, want redirect\n",
+			   *status_code);
+		return TC_ACT_SHOT;
+	}
+
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(8,8,8,8));
+	key.dport = bpf_htons(53);
+	key.l4proto = IPPROTO_UDP;
+
+	key.sport = bpf_htons(40006);
+	struct routing_result *r =
+		bpf_map_lookup_elem(&routing_tuples_map, &key);
+	if (!r || r->outbound != OUTBOUND_CONTROL_PLANE_ROUTING) {
+		bpf_printk("WAN DNS tuple missing or wrong outbound\n");
+		return TC_ACT_SHOT;
+	}
+	key.sport = 0;
+	if (bpf_map_lookup_elem(&routing_tuples_map, &key)) {
+		bpf_printk("WAN local DNS leaked into shared sport=0 key\n");
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}

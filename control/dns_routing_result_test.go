@@ -12,8 +12,8 @@ import (
 )
 
 // TestResolveUdpDnsRoutingResultTriesNormalizedKeyFirst pins the lookup order:
-// the dataplane keys UDP DNS tuples with sport=0, so that must be the first
-// probe; the flow's real source port is only a fallback.
+// LAN clients share the sport=0 DNS tuple, so that key is probed first; WAN
+// local processes keep their real source port as the fallback.
 func TestResolveUdpDnsRoutingResultTriesNormalizedKeyFirst(t *testing.T) {
 	src := netip.MustParseAddrPort("192.168.16.129:44081")
 	dst := netip.MustParseAddrPort("8.8.8.8:53")
@@ -36,19 +36,19 @@ func TestResolveUdpDnsRoutingResultTriesNormalizedKeyFirst(t *testing.T) {
 	}
 }
 
-// TestResolveUdpDnsRoutingResultFallsBackToRealPort covers a dataplane that
-// recorded the flow under its real source port.
+// TestResolveUdpDnsRoutingResultFallsBackToRealPort covers WAN-egress local
+// processes, whose DNS tuples keep the real source port.
 func TestResolveUdpDnsRoutingResultFallsBackToRealPort(t *testing.T) {
 	src := netip.MustParseAddrPort("192.168.16.129:44081")
 	dst := netip.MustParseAddrPort("8.8.8.8:53")
 	var asked []string
 	lookup := func(s, d netip.AddrPort, out *bpfRoutingResult) error {
 		asked = append(asked, s.String())
-		if s.Port() == 0 {
-			return errors.New("key does not exist")
+		if s.Port() != 0 {
+			out.Mark = 9
+			return nil
 		}
-		out.Mark = 9
-		return nil
+		return errors.New("key does not exist")
 	}
 
 	result, cacheable := resolveUdpDnsRoutingResult(lookup, src, dst)

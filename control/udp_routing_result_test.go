@@ -12,9 +12,9 @@ import (
 )
 
 // TestRetrieveUdpEndpointRoutingResultProbesNormalizedDNSKeyFirst pins the
-// lookup order for relayed DNS: the dataplane keys UDP 53 tuples with
-// sport=0, so that key must be tried before the full 5-tuple. Otherwise
-// must_rules-bypassed DNS would always pay a guaranteed miss first.
+// lookup order for relayed DNS: LAN clients use the shared sport=0 key, so it
+// is probed first; WAN-egress local processes use their real source port as
+// the fallback.
 func TestRetrieveUdpEndpointRoutingResultProbesNormalizedDNSKeyFirst(t *testing.T) {
 	src := netip.MustParseAddrPort("192.168.16.129:44081")
 	dst := netip.MustParseAddrPort("8.8.8.8:53")
@@ -22,6 +22,9 @@ func TestRetrieveUdpEndpointRoutingResultProbesNormalizedDNSKeyFirst(t *testing.
 	out := &bpfRoutingResult{}
 	lookup := func(s, d netip.AddrPort, got *bpfRoutingResult) error {
 		asked = append(asked, s.String())
+		if s.Port() != 0 {
+			return errors.New("key does not exist")
+		}
 		got.Mark = 7
 		return nil
 	}
@@ -37,8 +40,8 @@ func TestRetrieveUdpEndpointRoutingResultProbesNormalizedDNSKeyFirst(t *testing.
 	}
 }
 
-// TestRetrieveUdpEndpointRoutingResultFallsBackToRealPort covers a dataplane
-// that recorded the DNS flow under its real source port.
+// TestRetrieveUdpEndpointRoutingResultFallsBackToRealPort covers WAN-egress
+// local processes, whose DNS tuples keep the real source port.
 func TestRetrieveUdpEndpointRoutingResultFallsBackToRealPort(t *testing.T) {
 	src := netip.MustParseAddrPort("192.168.16.129:44081")
 	dst := netip.MustParseAddrPort("8.8.8.8:53")

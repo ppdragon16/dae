@@ -67,11 +67,11 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 }
 
 // retrieveUdpEndpointRoutingResult reads the routing tuple for a brand-new UDP
-// flow. The dataplane keys UDP DNS tuples with sport=0 (all queries from one
-// IP share one entry), so DNS must probe that normalized key first; the real
-// source port is only a fallback for an entry recorded under it anyway. This
-// is the path taken by relayed DNS, e.g. traffic routed through must_rules,
-// which skips the DNS module.
+// flow. LAN clients use the shared sport=0 key, so that is probed first;
+// WAN-egress local processes keep their real source port (so pname/must_direct
+// verdicts do not collide) and use the fallback. This is the path taken by
+// relayed DNS, e.g. traffic routed through must_rules, which skips the DNS
+// module.
 func retrieveUdpEndpointRoutingResult(
 	lookup dnsRoutingLookup,
 	src, dst netip.AddrPort,

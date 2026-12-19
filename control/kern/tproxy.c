@@ -1935,11 +1935,15 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	struct tuples_key udp_tuples_key;
 	if (l4proto == IPPROTO_UDP) {
 		udp_tuples_key = tuples.five;
-		// Fast-path: per-flow full-5-tuple lookup. For DNS, zero
-		// sport so all queries from the same IP share one entry.
-		// Note: this assumes the rules configuration never uses
-		// sport to differentiate routing for UDP 53.
-		if (isdns)
+		// Fast-path: per-flow full-5-tuple lookup. LAN clients share one
+		// entry per client IP for DNS (sport=0), so all queries from the
+		// same client get one verdict. WAN-egress traffic keeps its real
+		// source port: local process verdicts can depend on pname and
+		// must_direct rules, and a shared sport=0 entry under the WAN source
+		// IP would let one process's verdict hijack other local processes'
+		// DNS queries. Note that this assumes the rules configuration never
+		// uses sport to differentiate LAN DNS routing.
+		if (isdns && !is_wan)
 			udp_tuples_key.sport = 0;
 		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &udp_tuples_key);
 		if (routing_result) {

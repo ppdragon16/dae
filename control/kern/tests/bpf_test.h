@@ -71,6 +71,60 @@ set_ipv4_tcp(struct __sk_buff *skb,
 	return TC_ACT_OK;
 }
 
+// set_ipv4_udp generates a minimal IPv4 UDP packet.
+static __always_inline int
+set_ipv4_udp(struct __sk_buff *skb,
+	     __u32 saddr, __u32 daddr,
+	     __u16 sport, __u16 dport)
+{
+	bpf_skb_change_tail(skb, ETH_HLEN + IP4_HLEN + sizeof(struct udphdr), 0);
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end) {
+		bpf_printk("data + sizeof(*eth) > data_end\n");
+		return TC_ACT_SHOT;
+	}
+	eth->h_dest[0] = 0x0;
+	eth->h_dest[1] = 0x1;
+	eth->h_dest[2] = 0x2;
+	eth->h_dest[3] = 0x3;
+	eth->h_dest[4] = 0x4;
+	eth->h_dest[5] = 0x5;
+	eth->h_source[0] = 0x6;
+	eth->h_source[1] = 0x7;
+	eth->h_source[2] = 0x8;
+	eth->h_source[3] = 0x9;
+	eth->h_source[4] = 0xa;
+	eth->h_source[5] = 0xb;
+	eth->h_proto = bpf_htons(ETH_P_IP);
+
+	struct iphdr *ip = data + ETH_HLEN;
+	if ((void *)(ip + 1) > data_end) {
+		bpf_printk("data + sizeof(*ip) > data_end\n");
+		return TC_ACT_SHOT;
+	}
+	ip->ihl = 5;
+	ip->version = 4;
+	ip->protocol = IPPROTO_UDP;
+	ip->saddr = bpf_htonl(saddr);
+	ip->daddr = bpf_htonl(daddr);
+	ip->tos = 4 << 2;
+
+	struct udphdr *udp = data + ETH_HLEN + IP4_HLEN;
+	if ((void *)(udp + 1) > data_end) {
+		bpf_printk("data + sizeof(*udp) > data_end\n");
+		return TC_ACT_SHOT;
+	}
+	udp->source = bpf_htons(sport);
+	udp->dest = bpf_htons(dport);
+	udp->len = bpf_htons(sizeof(*udp));
+
+	return TC_ACT_OK;
+}
+
 // set_ipv4_tcp_established generates a mid-stream TCP packet (no SYN): the
 // datapath takes the established-flow branch and looks the flow up in
 // routing_tuples_map instead of routing it.
