@@ -14,6 +14,7 @@
   <script src="api.js"></script>
   <script src="chart.js"></script>
   <script src="nav.js"></script>
+  <script src="cards.js"></script>
   <style>
 
     /* i18n 首屏: 语言解析完之前先不显示, 避免英文用户看到一闪而过的中文 */
@@ -153,9 +154,6 @@
       box-shadow: var(--shadow);
     }
 
-    /* 组卡片之间留出间距 (原来它们贴在一起, 看不出是两张卡) */
-    #groups { display: flex; flex-direction: column; gap: 12px; }
-
     /* 折线图下的 Redirects 卡片: 收起一行 / 展开成 flow 列表 */
     .redir-card { padding: 10px 14px; }
     .redir-head {
@@ -178,7 +176,7 @@
       gap: 4px;
       white-space: nowrap;
     }
-    .redir-head button {
+    .redir-head button:not(.card-grip) {
       background: var(--primary-color);
       color: var(--card-bg);
       border: none;
@@ -188,7 +186,7 @@
       font-weight: 600;
       cursor: pointer;
     }
-    .redir-head button:disabled { opacity: 0.6; }
+    .redir-head button:not(.card-grip):disabled { opacity: 0.6; }
     .chevron { display: inline-block; color: var(--grey); transition: transform 0.15s; font-size: 12px; }
     .chevron.open { transform: rotate(180deg); }
     .redir-body {
@@ -232,9 +230,18 @@
       justify-content: space-between;
       gap: 8px;
       margin-bottom: 10px;
+      cursor: pointer;
+      user-select: none;
     }
-    .group-name { font-size: 16px; font-weight: 700; }
+    .group-name { font-size: 16px; font-weight: 700; flex: 1 1 auto; }
     .group-meta { font-size: 11px; color: var(--grey); }
+    /* 组头摘要 (和总览页"出口"行同一套口径): 当前选中的 dialer 的时延 + 网络覆盖 */
+    .group-lat { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .group-lat.none { color: var(--muted); font-weight: 400; }
+    .group-cover { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    /* 折叠的组卡片: 只留标题行 */
+    .card.group-folded .selected-row, .card.group-folded .scroll { display: none; }
+    .card.group-folded .group-head { margin-bottom: 0; }
 
     /* 当前选中: 每个 networkType 一枚徽标 */
     .selected-row {
@@ -352,7 +359,7 @@
 
     /* 时延趋势卡片 */
     .hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 2px; }
-    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; }
+    .hd-left { display: inline-flex; align-items: baseline; gap: 10px; min-width: 0; flex: 1 1 auto; }
     /* 时延趋势的"对数"开关 (与 DNS 页共用偏好) */
     .log-switch {
       display: inline-flex; align-items: center; gap: 4px;
@@ -421,6 +428,47 @@
 
     const fmtMs = ms => (ms === undefined || ms === null) ? '—' : ms + 'ms';
     const latClass = ms => CHART.latClass(ms);   // 阈值与总览的出口行一致
+
+    // 组头摘要: 与总览页"出口"行同一套逻辑 —— 按 NET_ORDER 取第一个被选中的 dialer,
+    // 它的当前时延 (不在线/没样本 = —) + 已选中网络的掩码 (如 t64u64)。
+    function firstSelected(sel) {
+      for (const net of NET_ORDER) if (sel[net]) return { net: net, name: sel[net] };
+      return null;
+    }
+    function coverageOf(sel) {
+      let tcp = '', udp = '';
+      if (sel.tcp6) tcp += '6';
+      if (sel.tcp4) tcp += '4';
+      if (sel.udp6) udp += '6';
+      if (sel.udp4) udp += '4';
+      return (tcp ? 't' + tcp : '') + (udp ? 'u' + udp : '');
+    }
+    function groupSummary(group, curLat) {
+      const sel = group.selected || {};
+      const first = firstSelected(sel);
+      const cover = coverageOf(sel);
+      if (!first) return { latText: '—', latCls: 'none', cover: cover, title: '' };
+      const d = (group.dialers || []).find(x => x.name === first.name) || {};
+      const v = curLat ? curLat.get(first.name) : undefined;
+      const ok = d.alive !== false && v > 0;
+      return {
+        latText: ok ? Math.round(v) + 'ms' : '—',
+        latCls: ok ? latClass(v) : 'none',
+        cover: cover,
+        title: t('live.outboundTitle', { dialer: first.name, net: first.net }),
+      };
+    }
+
+    // 组卡片折叠状态: 默认展开, 记住用户收起的组
+    const GROUP_FOLD_KEY = 'dae.dialerGroupsFolded';
+    let foldedGroups = new Set();
+    try {
+      const list = JSON.parse(localStorage.getItem(GROUP_FOLD_KEY) || 'null');
+      if (Array.isArray(list)) list.forEach(n => { if (typeof n === 'string' && n) foldedGroups.add(n); });
+    } catch (_) {}
+    function saveFoldedGroups() {
+      try { localStorage.setItem(GROUP_FOLD_KEY, JSON.stringify([...foldedGroups])); } catch (_) {}
+    }
     // 偏移在 moving 列里以 [..] 形式出现, 所以只显示带符号的毫秒值
     const fmtOffset = ms => (ms > 0 ? '+' : '') + ms + 'ms';
 
@@ -887,8 +935,9 @@
         card = document.createElement('div');
         card.className = 'card redir-card';
         card.id = 'redirCard';
-        const groupsEl = document.getElementById('groups');
-        if (groupsEl && groupsEl.parentNode === main) main.insertBefore(card, groupsEl);
+        card.setAttribute('data-card-id', 'redir');
+        const before = groupCards.find(c => c.parentNode === main) || document.getElementById('retired');
+        if (before && before.parentNode === main) main.insertBefore(card, before);
         else main.appendChild(card);
       }
       const rm = redirModel();
@@ -936,6 +985,9 @@
           renderRedirCard();
         };
       }
+      // 映射卡每次重绘都会重写 innerHTML (抓手/标题行节点被换掉): 重绘完重新初始化,
+      // 注入抓手并按记下的顺序排好
+      initTopCardDrag();
     }
 
     // 展开后的 flow 折行: 按可用宽度决定每行最多放几个 (k), 再把它均分成
@@ -981,16 +1033,25 @@
     function syncRedirCard() {
       const sig = JSON.stringify((redirects || []).map(e => [e.outbound, e.redirect || '']));
       if (sig === redirDataSig && document.getElementById('redirCard')) return;
+      // 拖动中先不重绘 (重绘会把被拖卡片的节点/抓手换掉), 下一轮轮询再来
+      if (window.CARDS && window.CARDS.dragging && window.CARDS.dragging()) return;
       redirDataSig = sig;
       renderRedirCard();
     }
 
+    // 卡片拖动排序: #main 的直接子卡片 (时延趋势 / 映射 / 各 group 卡片) 一起排.
+    function initTopCardDrag() {
+      if (!window.CARDS) return;
+      window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.dialer', title: t('card.dragTitle'), direct: true });
+    }
+
     function ensureLayout() {
       const main = document.getElementById('main');
-      if (document.getElementById('groups')) return;
+      if (document.getElementById('retired')) return;
       main.innerHTML = '';
       const trendCard = document.createElement('div');
       trendCard.className = 'card';
+      trendCard.setAttribute('data-card-id', 'trend');
       trendCard.innerHTML = `
         <div class="range-bar">
           <span class="k" data-i18n="range.title">时间范围</span>
@@ -1014,12 +1075,10 @@
       I18N.apply(trendCard);
       initLogToggle();
       initLegendDetail(document.getElementById('trend-legend'));
-      const body = document.createElement('div');
-      body.id = 'groups';
-      main.appendChild(body);
       const retired = document.createElement('div');
       retired.id = 'retired';
       main.appendChild(retired);
+      initTopCardDrag();
     }
 
     function applyPickedClasses() {
@@ -1028,9 +1087,39 @@
       });
     }
 
+    // 组卡片现在直接挂在 #main 下 (和时延趋势/映射同级, 才能互相交换); 重建前摘掉旧的
+    let groupCards = [];
+    let groupsErrorEl = null;
+
+    function clearGroupCards() {
+      for (const c of groupCards) if (c.parentNode) c.parentNode.removeChild(c);
+      groupCards = [];
+    }
+
+    function mountGroupCard(card) {
+      const main = document.getElementById('main');
+      const retired = document.getElementById('retired');
+      if (retired && retired.parentNode === main) main.insertBefore(card, retired);
+      else main.appendChild(card);
+      groupCards.push(card);
+    }
+
+    function setGroupsError(msg) {
+      if (groupsErrorEl && groupsErrorEl.parentNode) groupsErrorEl.parentNode.removeChild(groupsErrorEl);
+      groupsErrorEl = null;
+      if (!msg) return;
+      const main = document.getElementById('main');
+      const retired = document.getElementById('retired');
+      const el = document.createElement('div');
+      el.className = 'error';
+      el.textContent = msg;
+      if (retired && retired.parentNode === main) main.insertBefore(el, retired);
+      else main.appendChild(el);
+      groupsErrorEl = el;
+    }
+
     function render(data, latencyText) {
       ensureLayout();
-      const body = document.getElementById('groups');
       const { current: curLat, moving: movLat } = parseLatencies(latencyText || '');
       curLatByName = curLat;
       aliveByKey = new Map();
@@ -1040,7 +1129,8 @@
       const groups = (data || []).filter(isRealGroup);
 
       if (!groups.length) {
-        body.innerHTML = '<div class="error">' + t('dialer.noData') + '</div>';
+        clearGroupCards();
+        setGroupsError(t('dialer.noData'));
         return;
       }
 
@@ -1052,12 +1142,16 @@
                             // 配置里的 priority 变了也要重建 (小字显示的是它)
                             d.priority_spec, d.priority_set, d.owner]),
       ]));
-      if (sig !== lastSig) {
+      // 拖动中先别重建 (重建会换掉被拖的节点), 下一轮轮询再补
+      const cardsBusy = !!(window.CARDS && window.CARDS.dragging && window.CARDS.dragging());
+      if (sig !== lastSig && !cardsBusy) {
         lastSig = sig;
-        body.innerHTML = '';
+        clearGroupCards();
+        setGroupsError('');
       groups.forEach(group => {
         const card = document.createElement('div');
         card.className = 'card';
+        card.setAttribute('data-card-id', group.outbound);
 
         // ---- 组头 + 当前选中 ----
         const sel = group.selected || {};
@@ -1077,14 +1171,30 @@
           selectedBy.get(name).push(net);
         }
 
+        const open = !foldedGroups.has(group.outbound);
+        if (!open) card.classList.add('group-folded');
+        const sum = groupSummary(group, curLat);
         const head = document.createElement('div');
         head.innerHTML = `
           <div class="group-head">
             <span class="group-name">${group.outbound.toUpperCase()}</span>
+            <span class="group-lat ${sum.latCls}"${sum.title ? ` title="${escAttr(sum.title)}"` : ''}>${sum.latText}</span>
+            <span class="group-cover">${escHtml(sum.cover)}</span>
             <span class="group-meta">${group.dialers.length} dialers</span>
+            <span class="chevron${open ? ' open' : ''}" aria-hidden="true">▾</span>
           </div>
           <div class="selected-row">${selItems}</div>`;
         card.appendChild(head);
+        // 点组头折叠/展开 (抓手在组头里, 它自己的 click 已 stopPropagation)
+        const groupHead = head.querySelector('.group-head');
+        if (groupHead) groupHead.onclick = () => {
+          const nowFold = !foldedGroups.has(group.outbound);
+          if (nowFold) foldedGroups.add(group.outbound); else foldedGroups.delete(group.outbound);
+          saveFoldedGroups();
+          card.classList.toggle('group-folded', nowFold);
+          const chev = groupHead.querySelector('.chevron');
+          if (chev) chev.classList.toggle('open', !nowFold);
+        };
 
         // ---- 表格 ----
         const scroll = document.createElement('div');
@@ -1192,8 +1302,10 @@
 
         scroll.appendChild(table);
         card.appendChild(scroll);
-        body.appendChild(card);
+        mountGroupCard(card);
       });
+        // 组卡片和顶层卡片一起可拖动 (同一个 #main 列表), 重建后重新注入抓手/按记的顺序排
+        initTopCardDrag();
 
 
         if (!pickedDefaulted) {
@@ -1224,7 +1336,7 @@
           // 从没存过 (第一次打开) 才默认选中第一条; 存过空数组 = 用户主动全取消,
           // 保持空着, 不要再自作主张加回来。
           if (!picked.size && !pickedRestored) {
-            const first = body.querySelector('tr[data-dialer]');
+            const first = document.getElementById('main').querySelector('tr[data-dialer]');
             if (first) { picked.add(pickKey(first.dataset.outbound, first.dataset.dialer)); pruned = true; }
           }
           if (pruned) savePicked();
@@ -1496,10 +1608,10 @@
         syncRedirCard();
         if (retired) renderRetired(retired);
       } catch (err) {
-        // 出错时保留趋势卡片, 只把错误写进表格区
+        // 出错时保留趋势卡片, 只把错误写进列表区
         ensureLayout();
-        document.getElementById('groups').innerHTML =
-          '<div class="error">' + t('dialer.loadFailed', {msg: err.message}) + '</div>';
+        clearGroupCards();
+        setGroupsError(t('dialer.loadFailed', {msg: err.message}));
       }
     }
 

@@ -219,7 +219,9 @@ delete store['dae.cardOrder.test'];
   const pu = (id) => win.fire('pointerup', { pointerId: id, type: 'pointerup' });
 
   const orderBefore = ids();
+  eq('没拖时 dragging()=false', CARDS.dragging(), false);
   pd(grip, 1, 10, 110);
+  eq('拖动中 dragging()=true', CARDS.dragging(), true);
   // 原位留虚线占位框 (同样大小)
   const ph = splitA.children.find(c => c.classList.contains('card-placeholder'));
   eq('拖动开始: 原位留下占位框', !!ph, true);
@@ -248,6 +250,7 @@ delete store['dae.cardOrder.test'];
   eq('松手后卡片恢复内联样式', [rate.style.position, rate.style.left, rate.style.transform, rate.classList.contains('card-dragging')], ['', '', '', false]);
   eq('松手后写顺序 (按行)', JSON.parse(store['dae.cardOrder.test']), api.rows());
   eq('松手后 window 监听已清掉', [((win._ev || {}).pointermove || []).length, ((win._ev || {}).pointerup || []).length], [0, 0]);
+  eq('松手后 dragging()=false', CARDS.dragging(), false);
 
   // 交换后 rect 也换边
   rate._rect = { left: 320, top: 100, width: 300, height: 120 };
@@ -580,6 +583,37 @@ delete store['dae.cardOrder.test'];
 
   const c2 = fs.readFileSync(UI + '/cards.js', 'utf8');
   eq('插入带 = min(目标30%, 被抓30%)', /const band = Math\.min\(ZONE_EDGE \* r\.height, ZONE_EDGE \* rect\.height\)/.test(c2), true);
+}
+
+// direct 模式: 容器的直接子卡片 (容器里还混着别的卡片容器, 比如 dialers 的 #groups)
+{
+  const box = makeNode('div');
+  const a = mkCard('a', box), b = mkCard('b', box);
+  const wrap = makeNode('div');
+  box.appendChild(wrap);
+  const inner = mkCard('inner', wrap);
+  const api3 = CARDS.init({ container: box, orderKey: 'dae.cardOrder.direct', title: '拖动', direct: true });
+  eq('direct: 只认直接子卡片', api3.ids(), ['a', 'b']);
+  api3.swap(a, b);
+  eq('direct: 换位后', api3.ids(), ['b', 'a']);
+  api3.save();
+  eq('direct: 保存不含嵌套卡', JSON.parse(store['dae.cardOrder.direct']), [['b'], ['a']]);
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.direct', title: '拖动', direct: true });
+  eq('direct: 恢复顺序', api3.ids(), ['b', 'a']);
+  eq('direct: 嵌套卡片留在原容器', [wrap.children.length, inner.parentNode === wrap], [1, true]);
+  eq('direct: 恢复时不动别的包裹容器', box.children.indexOf(wrap) >= 0, true);
+  delete store['dae.cardOrder.direct'];
+
+  // 集合变了 (加了一张卡): 记住的顺序整份作废, 回到当前顺序 (不再保留不在场的 id)
+  const c3 = mkCard('c3', box);
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.direct', title: '拖动', direct: true });
+  eq('direct: 集合变了就按当前顺序', api3.ids(), ['b', 'a', 'c3']);
+  store['dae.cardOrder.direct'] = JSON.stringify([['b'], ['a'], ['c3']]);
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.direct', title: '拖动', direct: true });
+  eq('direct: 集合一致时恢复顺序', api3.ids(), ['b', 'a', 'c3']);
+  delete store['dae.cardOrder.direct'];
+  const src3 = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('没有 dynamic 模式了', /dynamic/.test(src3), false);
 }
 
 // 抓手上的 click 不冒泡 (折叠卡的标题行可点)

@@ -137,13 +137,12 @@ const flush = () => new Promise(r => setTimeout(r, 0));
   mod.render(priorities, '');
   const rows = {};
   document.body.children; // noop
-  const tbody = gid['groups'];
-  // 行的 HTML 存在 _html 里 (桩不解析 innerHTML)
+  // 组卡片现在直接挂在 #main 下; 行的 HTML 存在 _html 里 (桩不解析 innerHTML)
   const allRows = [];
   (function walk(n) {
     if (n.tagName === 'tr') allRows.push(n);
     for (const c of n.children || []) walk(c);
-  })(gid['groups']);
+  })(gid['main']);
   allRows.forEach(r => { if (r.dataset && r.dataset.dialer) rows[r.dataset.dialer] = r; });
   eq('四行都渲染了', Object.keys(rows).sort(), ['b1', 'b2', 'c1', 'direct']);
   eq('b1 显示配置值 (含条件部分)', /priority: 1,2\(,150ms\)/.test(rows['b1']._html), true);

@@ -107,7 +107,8 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
     redirDirty, redirModel, renderRedirCard, syncRedirCard, saveRedirects, redirRowCounts, redirPerRow,
     setRedirects: (r) => { redirects = r; },
     isRedirOpen: () => redirOpen,
-    setRedirOpen: (v) => { redirOpen = !!v; } };`);
+    setRedirOpen: (v) => { redirOpen = !!v; },
+    initTopCardDrag };`);
 const apiText = async url => (String(url).includes('/api/metrics/history') ? historyText : metricsText);
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
   apiJSON, apiText, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
@@ -125,8 +126,8 @@ gid['main'] = el('div');
 mod.render(priorities, metricsText);
 const names = allRows.map(r => r.dataset.dialer);
 eq('表格行顺序', names, ['ddo_us_any_v6', 'b_us_any_v6']);
-// 组卡片之间要留间距 (原来 #groups 没有 gap, 两张卡贴在一起)
-eq('组卡片间距', /#groups\s*\{[^}]*display:\s*flex[^}]*gap:\s*12px/.test(src), true);
+// 组卡片和顶层卡片同处 #main 的 flex 列, 间距用 #main 的 gap
+eq('组卡片间距 (同 #main 列)', /#main\s*\{[^}]*gap:\s*12px/.test(src), true);
 eq('默认选中第一条', mod.pickedNames(), ['ddo_us_any_v6']);
 eq('第一行高亮', allRows[0].classList.contains('picked'), true);
 eq('趋势卡片存在', !!gid['trend-card'] || true, true);   // trend card 无 id, 用下面两个元素判断
@@ -344,6 +345,97 @@ setTimeout(async () => {
   await mod.load();
   eq('load 请求 /api/dialers/retired', calls.some(c => c[0] === '/api/dialers/retired'), true);
   eq('load 后底部显示 retired dialer', /b_us_any_v6/.test(gid['retired'].innerHTML), true);
+
+// ---- 组卡片拖动 (组成员变了就回到当前顺序) ----
+{
+  const cardCalls = [];
+  let dragging = false;
+  win.CARDS = { init: (o) => cardCalls.push(o), dragging: () => dragging };
+  const metricsText2 = metricsText.replace(' 120', ' 121');   // 数据变了才会重建组卡片
+  gid['main'] = el('div');   // 组的卡片现在挂在 #main 下
+  mod.render(priorities, metricsText2);
+  eq('组卡片带 data-card-id (outbound 名)', gid['main'].children.map(c => c.getAttribute('data-card-id')), ['us']);
+  eq('render 后初始化拖动 (#main / dae.cardOrder.dialer / direct)', cardCalls.length ? cardCalls[cardCalls.length - 1] : null,
+     { container: '#main', orderKey: 'dae.cardOrder.dialer', title: win.I18N.t('card.dragTitle'), direct: true });
+
+  // 拖动中不重建组卡片 (重建会把被拖的节点换掉)
+  const first = gid['main'].children[0];
+  dragging = true;
+  const metricsText3 = metricsText.replace(' 120', ' 122');
+  mod.render(priorities, metricsText3);
+  eq('拖动中不重建组卡片', gid['main'].children[0] === first, true);
+  dragging = false;
+  mod.render(priorities, metricsText3);
+  eq('松手后下一轮再重建', gid['main'].children[gid['main'].children.length - 1] !== first, true);
+
+  const html = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
+  eq('页面引入 cards.js', html.includes('<script src="cards.js"></script>'), true);
+  eq('组名撑开让抓手靠右', /\.group-name\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
+  eq('拖动态判断 + 重建后初始化', /const cardsBusy = !!\(window\.CARDS && window\.CARDS\.dragging && window\.CARDS\.dragging\(\)\)/.test(html) &&
+     /CARDS\.init\(\{ container: '#main', orderKey: 'dae\.cardOrder\.dialer', title: t\('card\.dragTitle'\), direct: true \}\)/.test(html) &&
+     /mountGroupCard\(card\);\s*\n\s*\}\);\s*\n[\s\S]{0,200}?initTopCardDrag\(\);/.test(html) &&
+     !/dynamic/.test(html) &&
+     !/dae\.cardOrder\.dialerGroups/.test(html), true);
+  delete win.CARDS;
+}
+
+// ---- 顶层卡片拖动: 时延趋势 + 映射 (只认 #main 的直接子卡片) ----
+{
+  const topCalls = [];
+  win.CARDS = { init: (o) => topCalls.push(o), dragging: () => false };
+  // 测试桩的 getElementById 总会造一个 #groups, ensureLayout 会提前返回 —— 直接调 helper
+  mod.initTopCardDrag();
+  eq('顶层拖动初始化 (#main / dae.cardOrder.dialer / direct)', topCalls[0] || null,
+     { container: '#main', orderKey: 'dae.cardOrder.dialer', title: win.I18N.t('card.dragTitle'), direct: true });
+  const html = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
+  eq('趋势卡带 data-card-id', /trendCard\.setAttribute\('data-card-id', 'trend'\)/.test(html), true);
+  eq('ensureLayout 末尾初始化顶层拖动', /main\.appendChild\(retired\);\s*\n\s*initTopCardDrag\(\);/.test(html), true);
+  eq('映射卡带 data-card-id', /card\.setAttribute\('data-card-id', 'redir'\)/.test(html), true);
+  // 映射卡每次重绘 innerHTML 都会把抓手冲掉, 所以初始化要在 renderRedirCard 末尾
+  const redirFn = (html.match(/function renderRedirCard\(\)[\s\S]*?\n    }/) || [''])[0];
+  eq('映射卡重绘后重新注入抓手/恢复顺序', /initTopCardDrag\(\);\s*\n    }/.test(redirFn) && /card\.innerHTML = `/.test(redirFn), true);
+  eq('拖动中先不重绘映射卡', /CARDS\.dragging && window\.CARDS\.dragging\(\)\) return;/.test(html), true);
+  eq('趋势标题行撑开, 抓手靠右', /\.hd-left\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
+  eq('cards.js 认得 .redir-head 标题行', /querySelector\('\.redir-head'\)/.test(fs.readFileSync(UI + '/cards.js', 'utf8')), true);
+  eq('抓手不吃映射卡的蓝色按钮样式', /\.redir-head button:not\(\.card-grip\)\s*\{/.test(html) &&
+     /\.redir-head button:not\(\.card-grip\):disabled/.test(html) && !/\.redir-head button \{/.test(html), true);
+  eq('cards.js 有 direct 模式', /function cardsOf\(container, direct\)/.test(fs.readFileSync(UI + '/cards.js', 'utf8')), true);
+  delete win.CARDS;
+}
+
+// ---- 组卡片可折叠 + 组头摘要 (时延/网络, 同总览"出口"行) ----
+{
+  delete store['dae.dialerGroupsFolded'];
+  gid['main'] = el('div');
+  mod.render(priorities, metricsText);
+  const card = gid['main'].children[0];
+  const head = card.children[0];
+  eq('组卡片默认展开', card.classList.contains('group-folded'), false);
+  eq('组头: 名字 + 时延 + 覆盖 + 箭头', /class="group-head"/.test(head._html) &&
+     /class="group-name">US</.test(head._html) && /class="group-lat lat-mid"[^>]*>120ms</.test(head._html) &&
+     /class="group-cover">t4</.test(head._html) && /class="chevron open"/.test(head._html), true);
+  const gh = head._q['.group-head'];
+  gh.onclick();
+  eq('点组头收起 + 记住', [card.classList.contains('group-folded'), JSON.parse(store['dae.dialerGroupsFolded'])], [true, ['us']]);
+  eq('收起后箭头不旋转', gh._q['.chevron'].classList.contains('open'), false);
+  // 重建后收起状态还在
+  gid['main'] = el('div');
+  mod.render(priorities, metricsText.replace(' 120', ' 121'));
+  const card2 = gid['main'].children[0];
+  eq('重建后仍收起', [card2.classList.contains('group-folded'), /class="chevron open"/.test(card2.children[0]._html)], [true, false]);
+  card2.children[0]._q['.group-head'].onclick();
+  eq('再点展开 + 记住', [card2.classList.contains('group-folded'), JSON.parse(store['dae.dialerGroupsFolded'])], [false, []]);
+  // 折叠时组头摘要仍随轮询更新
+  gid['main'] = el('div');
+  mod.render(priorities, metricsText.replace(' 120', ' 250'));
+  eq('组头时延随数据更新', /class="group-lat lat-bad"[^>]*>250ms</.test(gid['main'].children[0].children[0]._html), true);
+  delete store['dae.dialerGroupsFolded'];
+
+  const html = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
+  eq('折叠样式 (隐藏选中行和表格)', /\.card\.group-folded \.selected-row, \.card\.group-folded \.scroll\s*\{[^}]*display:\s*none/.test(html), true);
+  eq('摘要 helper 与总览同源逻辑', /function firstSelected\(sel\)/.test(html) && /function coverageOf\(sel\)/.test(html) &&
+     /function groupSummary\(group, curLat\)/.test(html), true);
+}
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

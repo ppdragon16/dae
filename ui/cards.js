@@ -14,6 +14,8 @@
 //   CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.dns', title: t('card.dragTitle') });
 // 抓手插在卡片自己的 .hd 行尾 (没有 .hd 就插到 .live-row, 再没有就插到卡片末尾).
 // 卡片需要自己带 data-card-id (稳定 id; 动态重建的卡片要保证 id 不变).
+// 容器里还混着别的卡片容器时 (dialers 的 #main), 传 direct: true 只认容器的
+// 直接子卡片. 卡片集合变了 (group 增删) 就按当前顺序, 不保留不在场的 id.
 (function (global) {
   'use strict';
 
@@ -73,7 +75,12 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  function cardsOf(container) {
+  // direct: 只认容器的直接子卡片 (容器里还有别的动态容器时, 不把里面的卡片算进来)
+  function cardsOf(container, direct) {
+    if (direct) {
+      const kids = container.children ? Array.from(container.children) : [];
+      return kids.filter(c => c && c.getAttribute && c.getAttribute('data-card-id'));
+    }
     return Array.from(container.querySelectorAll('[data-card-id]'));
   }
 
@@ -351,10 +358,10 @@
     removeNode(d.placeholder);
     paintInsertSlot(null);
     markEmptySplits(d.container);
-    if (moved) save(d.container, d.orderKey);
+    if (moved) save(d.container, d.orderKey, d.direct);
   }
 
-  function startDrag(ev, card, grip, container, orderKey) {
+  function startDrag(ev, card, grip, container, orderKey, direct) {
     if (drag) return;
     if (ev.button !== undefined && ev.button !== 0) return;
     const rect = rectOf(card);
@@ -375,7 +382,7 @@
     drag = {
       card, grip, container, orderKey, id: ev.pointerId,
       startX: ev.clientX, startY: ev.clientY, px: ev.clientX, py: ev.clientY, moved: false, home: rect,
-      target: null, ins: null, placeholder, cards: cardsOf(container), raf: 0,
+      target: null, ins: null, placeholder, cards: cardsOf(container, direct), direct: !!direct, raf: 0,
     };
     // 监听挂在 window 上: 卡片在 DOM 里被移动时 pointer capture 会丢, 挂卡片上
     // 就会收不到 pointerup, 状态卡住后所有抓手都失效 (之前踩过的坑).
@@ -386,9 +393,9 @@
     if (global.requestAnimationFrame) drag.raf = global.requestAnimationFrame(dragFrame);
   }
 
-  function injectHandles(container, orderKey, title) {
+  function injectHandles(container, orderKey, title, direct) {
     ensureStyle();
-    for (const card of cardsOf(container)) {
+    for (const card of cardsOf(container, direct)) {
       if (card.querySelector('[data-card-grip]')) continue;
       const grip = document.createElement('button');
       grip.type = 'button';
@@ -401,18 +408,31 @@
       grip.addEventListener('pointerdown', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        startDrag(ev, card, grip, container, orderKey);
+        startDrag(ev, card, grip, container, orderKey, direct);
       });
       const hd = card.querySelector('.hd') || card.querySelector('.card-head') || card.querySelector('.toolbar') ||
+        card.querySelector('.group-head') || card.querySelector('.redir-head') ||
         card.querySelector('.live-row') || card.querySelector('.metric-row');
       (hd || card).appendChild(grip);
     }
   }
 
+  function readSaved(orderKey) {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(orderKey) || 'null'); } catch (_) {}
+    if (!Array.isArray(saved) || !saved.length) return null;
+    const structured = saved.every(r => Array.isArray(r));
+    return { structured, saved, flat: structured ? saved.flat() : saved };
+  }
+
   // 当前布局: 一行一个数组 —— 整行的卡片是 [id], 分组 (.split) 里并排的卡是 [id, id].
   // 保存它 (而不只是卡片顺序), 刷新后分组/宽度才不会错位.
-  function layoutOf(container) {
+  function layoutOf(container, direct) {
     const rows = [];
+    if (direct) {
+      for (const c of cardsOf(container, true)) rows.push([c.getAttribute('data-card-id')]);
+      return rows;
+    }
     const kids = container.children ? Array.from(container.children) : [];
     for (const child of kids) {
       if (!child || !child.getAttribute) continue;
@@ -425,18 +445,20 @@
     return rows;
   }
 
-  function save(container, orderKey) {
+  function save(container, orderKey, direct) {
     if (!orderKey) return;
-    try { localStorage.setItem(orderKey, JSON.stringify(layoutOf(container))); } catch (_) {}
+    try { localStorage.setItem(orderKey, JSON.stringify(layoutOf(container, direct))); } catch (_) {}
   }
 
   // 按保存的"行"重建: 分组行放回 .split (复用现有分组, 不够就新建), 单张卡直接进容器;
-  // 不再用的分组清掉.
-  function restoreRows(container, rows, byId) {
+  // 不再用的分组清掉. direct 模式 (只认直接子卡) 不碰别的包裹容器 (dialers 的 #groups).
+  function restoreRows(container, rows, byId, direct) {
     const kids = container.children ? Array.from(container.children) : [];
-    const oldRows = kids.filter(ch => ch && ch.getAttribute &&
-      (ch.getAttribute('data-card-id') || (ch.querySelector && ch.querySelector('[data-card-id]'))));
-    const splits = oldRows.filter(ch => !ch.getAttribute('data-card-id'));
+    const oldRows = direct
+      ? cardsOf(container, true)
+      : kids.filter(ch => ch && ch.getAttribute &&
+        (ch.getAttribute('data-card-id') || (ch.querySelector && ch.querySelector('[data-card-id]'))));
+    const splits = direct ? [] : oldRows.filter(ch => !ch.getAttribute('data-card-id'));
     const mark = document.createComment('cards-rows');
     if (oldRows.length) container.insertBefore(mark, oldRows[0]);
     else container.appendChild(mark);
@@ -470,18 +492,17 @@
   }
 
   // 按保存的布局恢复. 兼容旧格式 (只有一个卡片顺序数组): 按现有槽位排.
-  function restore(container, orderKey) {
+  // 卡片集合对不上 (增删过) 就整份作废, 回到当前顺序.
+  function restore(container, orderKey, direct) {
     if (!orderKey) return false;
-    let saved = null;
-    try { saved = JSON.parse(localStorage.getItem(orderKey) || 'null'); } catch (_) {}
-    if (!Array.isArray(saved) || !saved.length) return false;
-    const cur = cardsOf(container);
+    const got = readSaved(orderKey);
+    if (!got) return false;
+    const { structured, saved, flat } = got;
+    const cur = cardsOf(container, direct);
     const byId = new Map(cur.map(c => [c.getAttribute('data-card-id'), c]));
-    const structured = saved.every(r => Array.isArray(r));
-    const flat = structured ? saved.flat() : saved;
     if (flat.length !== cur.length || new Set(flat).size !== flat.length || !flat.every(id => byId.has(id))) return false;
     if (structured) {
-      restoreRows(container, saved, byId);
+      restoreRows(container, saved, byId, direct);
       markEmptySplits(container);
       return true;
     }
@@ -505,17 +526,18 @@
     const container = typeof o.container === 'string' ? document.querySelector(o.container) : o.container;
     if (!container) return null;
     const orderKey = o.orderKey || '';
-    injectHandles(container, orderKey, o.title);
-    restore(container, orderKey);
+    const direct = !!o.direct;
+    injectHandles(container, orderKey, o.title, direct);
+    restore(container, orderKey, direct);
     markEmptySplits(container);
     return {
-      ids: () => cardsOf(container).map(c => c.getAttribute('data-card-id')),
-      rows: () => layoutOf(container),
+      ids: () => cardsOf(container, direct).map(c => c.getAttribute('data-card-id')),
+      rows: () => layoutOf(container, direct),
       swap,
-      save: () => save(container, orderKey),
-      restore: () => restore(container, orderKey),
+      save: () => save(container, orderKey, direct),
+      restore: () => restore(container, orderKey, direct),
     };
   }
 
-  global.CARDS = { init, swap, edgeScrollDelta };
+  global.CARDS = { init, swap, edgeScrollDelta, dragging: () => !!drag };
 })(window);
