@@ -68,15 +68,34 @@ func TestConnectionDifferReportsOnlyChanges(t *testing.T) {
 		t.Fatalf("snapshot did not include the registered connection")
 	}
 
-	if changes, removed := differ.Next(nil, nil); len(changes) != 0 || len(removed) != 0 {
-		t.Fatalf("tick right after the snapshot changed something: %v %v", changes, removed)
+	if changes, added, removed := differ.Next(nil, nil, nil); len(changes) != 0 || len(added) != 0 || len(removed) != 0 {
+		t.Fatalf("tick right after the snapshot changed something: %v %v %v", changes, added, removed)
+	}
+
+	// 快照之后新出现的连接要给完整的一行 (客户端只凭 id+计数插不进表格)
+	fresh := &connectionEntry{Start: time.Now().UnixMilli()}
+	fresh.detailPtr.Store(&connectionDetail{Network: "tcp", Src: "192.168.1.20:5555", Dst: "new.example:443", Domain: "new.example"})
+	freshID := registerConnection(fresh)
+	changes, added, removed := differ.Next(nil, nil, nil)
+	if len(added) != 1 || added[0].ID != freshID || added[0].Dst != "new.example:443" {
+		t.Fatalf("new row not reported in full: %+v", added)
+	}
+	if len(changes) != 0 || len(removed) != 0 {
+		t.Fatalf("new row should not also be a change/removal: %v %v", changes, removed)
+	}
+	if _, added, _ = differ.Next(nil, nil, nil); len(added) != 0 {
+		t.Fatalf("new row reported twice: %+v", added)
+	}
+	unregisterConnection(freshID)
+	if _, _, gone := differ.Next(nil, nil, nil); len(gone) != 1 || gone[0] != freshID {
+		t.Fatalf("removal of the new row not reported once: %v", gone)
 	}
 
 	entry.Up.Add(10)
 	entry.Down.Add(20)
-	changes, removed := differ.Next(nil, nil)
-	if len(removed) != 0 {
-		t.Fatalf("unexpected removals: %v", removed)
+	changes, added, removed = differ.Next(nil, nil, nil)
+	if len(removed) != 0 || len(added) != 0 {
+		t.Fatalf("unexpected removals/additions: %v %v", removed, added)
 	}
 	var got *controlapi.ConnectionUpdate
 	for i := range changes {
@@ -90,16 +109,16 @@ func TestConnectionDifferReportsOnlyChanges(t *testing.T) {
 
 	// An unchanged tick must be empty: the handler turns that into a bare
 	// heartbeat line instead of re-sending every row.
-	if changes, _ := differ.Next(nil, nil); len(changes) != 0 {
-		t.Fatalf("unchanged tick reported %d rows", len(changes))
+	if changes, added, _ := differ.Next(nil, nil, nil); len(changes) != 0 || len(added) != 0 {
+		t.Fatalf("unchanged tick reported rows: %v %v", changes, added)
 	}
 
 	unregisterConnection(id)
-	_, removed = differ.Next(nil, nil)
+	_, _, removed = differ.Next(nil, nil, nil)
 	if len(removed) != 1 || removed[0] != id {
 		t.Fatalf("removal not reported: %v", removed)
 	}
-	if _, removed = differ.Next(nil, nil); len(removed) != 0 {
+	if _, _, removed = differ.Next(nil, nil, nil); len(removed) != 0 {
 		t.Fatalf("removal reported twice: %v", removed)
 	}
 }

@@ -47,7 +47,7 @@ const doc = {
   querySelector: () => null, querySelectorAll: () => [],
 };
 const store = {};
-const localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+const localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; }, removeItem: k => { delete store[k]; } };
 const win = {
   document: doc, localStorage,
   location: { pathname: '/ui/dae_conn.html', search: '', href: '', reload() {} },
@@ -111,6 +111,12 @@ const apiJSON = async (url, opts) => {
   return { closed: 0 };
 };
 const apiText = async () => historyText;
+const streams = [];
+const apiStream = (url, handlers) => {
+  streams.push({ url: String(url), handlers: handlers || {}, closed: false });
+  const rec = streams[streams.length - 1];
+  return { close() { rec.closed = true; } };
+};
 let clientStub =() => '';
 let clientStub2 = () => ({ addr: '', mac: '', name: '' });
 let clientsLoaded = 0;
@@ -122,11 +128,17 @@ const apiMod = new Function('window','document','fetch','localStorage','location
   win.I18N);
 
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
-  'apiJSON','apiText','clientLabel','describeClient','loadClients','clientPopup','lookupIPOf','onPageVisible',
+  'apiJSON','apiText','apiStream','clientLabel','describeClient','loadClients','clientPopup','lookupIPOf','onPageVisible',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','EXPLAIN','midEllipsis','textPopup','dstPopup','splitHostPort',
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
     setConns: v => { allConnections = v; },
+    toggleSort, sortConns,
+    sortState: () => ({ key: sortKey, dir: sortDir }),
+    visibleOrder: () => sortConns(allConnections.filter(matches)).map(c => c.id),
+    conns: () => allConnections,
+    applyDelta, startConnStream, restartConnStream,
+    closedAt: id => { const v = closedConns.get(id); return v ? { at: v.at, up: v.c.up, down: v.c.down } : null; },
     setFold, trendFolded: () => trendFolded,
     trackClosed, closedCount: () => closedConns.size,
     closedVisibleCount: () => closedVisible().length,
@@ -140,7 +152,7 @@ const EXPLAIN = {
   close() {},
 };
 const pageArgs = [win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
-  apiJSON, apiText, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
+  apiJSON, apiText, apiStream, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
   () => { clientsLoaded++; return Promise.resolve({}); },
   (el, cell, mac) => { popups.push([cell, mac]); },
   (txt) => (/^\[?[0-9a-f:.]+\]?:?\d*$/.test(String(txt)) && String(txt).indexOf(':') > 0 ? String(txt).replace(/^\[/, '').split(']')[0].split(':')[0] : ''),
@@ -331,13 +343,14 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   dst2._click({ stopPropagation() {} });
 }
 
-// 切回页面: 立刻取一次连接列表 (后台标签页的定时器会被节流, 不能等它醒)
+// 切回页面: 重开连接流 (拿一份新 snapshot), 不再整表轮询
 {
-  const before = connCalls.length;
+  const before = streams.length;
   doc.hidden = false;
   await doc._ev.visibilitychange();
   await new Promise(r => setTimeout(r, 10));
-  eq('回到页面立刻刷新', connCalls.length > before, true);
+  eq('回到页面重开连接流', streams.length > before, true);
+  eq('流地址', streams[streams.length - 1].url, '/api/connections?stream=1');
 }
 
 // 目标列: 中间省略但保留端口; 流量两列不被省略 (CSS 层)
@@ -408,6 +421,7 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   mod.setShowClosed(true);
   mod.setPrev(new Map());
   Date.now = realNow;
+  mod.trackClosed([]);   // 生产里由每秒的 delta/重连快照做过期清理
 }
 
 // 连接列表: 最多一屏高 —— 页面上滚时折线图被推走, 列表顶端到顶后自己滚
@@ -509,6 +523,113 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   });
   eq('副标题带协议/目标/来源', String(explainOpens[0].sub).indexOf('tcp') === 0, true);
   eq('出口单元格带 explain-mark', outCell.classList.contains('explain-mark'), true);
+}
+
+// ---- 实时连接流: snapshot + delta (added 完整新行 / changes 只改计数 / removed 只有 id) ----
+{
+  const c0 = connCalls.length;
+  await mod.load();
+  eq('load() 不再轮询 /api/connections', connCalls.length, c0);
+  const s0 = streams.length;
+  mod.restartConnStream();
+  eq('重开一条连接流', streams.length > s0 && streams[streams.length - 1].url === '/api/connections?stream=1', true);
+
+  const h = streams[streams.length - 1].handlers;
+  h.onMessage({ type: 'snapshot', connections: [
+    { id: 101, network: 'tcp', src: '1.1.1.1:1', dst: '2.2.2.2:2', outbound: 'o', up: 10, down: 20, start_unix_ms: 0, mac: '' },
+  ] });
+  eq('snapshot 填表', mod.conns().map(c => c.id), [101]);
+
+  h.onMessage({ type: 'delta', added: [
+    { id: 102, network: 'udp', src: '1.1.1.1:2', dst: '3.3.3.3:3', outbound: 'o', up: 0, down: 5, start_unix_ms: 0, mac: '' },
+  ], changes: [{ id: 101, up: 90, down: 200 }] });
+  eq('added 插入完整新行 (不用再取详情)', mod.conns().map(c => c.id), [101, 102]);
+  eq('新行字段齐全', mod.conns().find(c => c.id === 102).dst, '3.3.3.3:3');
+  eq('changes 更新计数', [mod.conns().find(c => c.id === 101).up, mod.conns().find(c => c.id === 101).down], [90, 200]);
+  eq('新行进了表格', !!mod.els().rows.get(102), true);
+
+  const upBefore = mod.conns().find(c => c.id === 102).up;
+  h.onMessage({ type: 'delta', removed: [102] });
+  eq('removed 把行移出活表', mod.conns().map(c => c.id), [101]);
+  eq('已关闭行留用 UI 自己存的终值', mod.closedAt(102) && [mod.closedAt(102).up, mod.closedAt(102).down], [upBefore, 5]);
+  eq('关闭计数', mod.closedCount(), 1);
+
+  // 重连: 新 snapshot 覆盖全表 (旧 id 消失也记入已关闭)
+  h.onMessage({ type: 'snapshot', connections: [
+    { id: 103, network: 'tcp', src: '1.1.1.1:3', dst: '4.4.4.4:4', outbound: 'o', up: 1, down: 2, start_unix_ms: 0, mac: '' },
+  ] });
+  eq('新 snapshot 覆盖表', mod.conns().map(c => c.id), [103]);
+  eq('snapshot 丢失的行记为已关闭', mod.closedCount() >= 2, true);
+}
+
+// ---- 列头点击排序: 升序 -> 降序 -> 取消 (默认顺序 = 服务端顺序) ----
+{
+  mod.setShowClosed(false);
+  mod.setConns([
+    { id: 1, network: 'tcp', src: '192.168.16.20:1', mac: '', dst: 'b.example:80', domain: 'b.example', outbound: 'us', dialer: 'd2', up: 50, down: 70, start_unix_ms: 1000 },
+    { id: 2, network: 'udp', src: '192.168.16.10:2', mac: '', dst: 'a.example:53', domain: 'a.example', outbound: 'mix', dialer: 'd1', up: 90, down: 20, start_unix_ms: 3000 },
+    { id: 3, network: 'tcp', src: '192.168.16.30:3', mac: '', dst: 'c.example:443', domain: 'c.example', outbound: 'direct', dialer: 'd3', up: 10, down: 90, start_unix_ms: 2000 },
+  ]);
+  mod.render();
+  const order0 = mod.visibleOrder();
+  eq('默认保持服务端顺序', order0, [1, 2, 3]);
+
+  // 点"出口"表头 (经 thead 的点击处理): 升序
+  const thead = mod.els().thead;
+  const fireSort = (key) => thead._click({ target: { closest: (sel) => (sel === 'th[data-sort]' ? { getAttribute: () => key } : null) } });
+  fireSort('out');
+  eq('点列头 -> 升序', [mod.sortState().key, mod.sortState().dir], ['out', 'asc']);
+  eq('按出口升序', mod.visibleOrder(), [3, 2, 1]);   // direct < mix < us
+  fireSort('out');
+  eq('再点 -> 降序', [mod.sortState().key, mod.sortState().dir], ['out', 'desc']);
+  eq('按出口降序', mod.visibleOrder(), [1, 2, 3]);
+  fireSort('out');
+  eq('第三次 -> 取消排序', mod.sortState().key, null);
+  eq('回到默认顺序', mod.visibleOrder(), order0);
+
+  // 数字列 (↑): 升序/降序
+  mod.toggleSort('up');
+  eq('按上传升序', mod.visibleOrder(), [3, 1, 2]);   // 10, 50, 90
+  mod.toggleSort('up');
+  eq('按上传降序', mod.visibleOrder(), [2, 1, 3]);
+
+  // 时长 (age): 升序 = 时长最短 (最新 start) 在前
+  mod.toggleSort('age');
+  eq('按时长升序 (最新在前)', mod.visibleOrder(), [2, 3, 1]);  // start 3000, 2000, 1000
+  mod.toggleSort('age');
+  eq('按时长降序 (最旧在前)', mod.visibleOrder(), [1, 3, 2]);
+  mod.toggleSort('age');   // 取消
+
+  // 表头带 data-sort 且 CSS 可点
+  const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'dae_conn.html'), 'utf8');
+  eq('表头有 data-sort', (src.match(/data-sort="/g) || []).length >= 8, true);
+  eq('表头可点样式', /thead th\[data-sort\]\s*\{[^}]*cursor:\s*pointer/.test(src), true);
+  eq('排序箭头 (paintSort)', /function paintSort\(\)/.test(src) && /' ▲' : ' ▼'/.test(src), true);
+}
+
+// ---- 排序选择记住: 刷新/换页回来还是同一列、同一方向 ----
+{
+  eq('取消排序后清掉偏好', store['dae.connSort'] === undefined || store['dae.connSort'] === '', true);
+  mod.toggleSort('up');
+  eq('排序写入偏好', JSON.parse(store['dae.connSort']), { key: 'up', dir: 'asc' });
+  mod.toggleSort('up');
+  eq('方向变化也写回', JSON.parse(store['dae.connSort']), { key: 'up', dir: 'desc' });
+
+  // 新实例 = 刷新页面: 恢复同列同方向
+  const mod2 = fn(...pageArgs);
+  mod2.setConns([
+    { id: 1, network: 'tcp', src: '192.168.16.20:1', mac: '', dst: 'b.example:80', domain: 'b.example', outbound: 'us', dialer: 'd2', up: 50, down: 70, start_unix_ms: 1000 },
+    { id: 2, network: 'udp', src: '192.168.16.10:2', mac: '', dst: 'a.example:53', domain: 'a.example', outbound: 'mix', dialer: 'd1', up: 90, down: 20, start_unix_ms: 3000 },
+    { id: 3, network: 'tcp', src: '192.168.16.30:3', mac: '', dst: 'c.example:443', domain: 'c.example', outbound: 'direct', dialer: 'd3', up: 10, down: 90, start_unix_ms: 2000 },
+  ]);
+  eq('刷新后恢复排序', mod2.sortState(), { key: 'up', dir: 'desc' });
+  eq('刷新后仍按该列排序', mod2.visibleOrder(), [2, 1, 3]);
+
+  // 坏偏好忽略 (别把页面搞坏)
+  store['dae.connSort'] = '{oops';
+  const mod3 = fn(...pageArgs);
+  eq('坏偏好按默认排序', mod3.sortState(), { key: null, dir: 'asc' });
+  delete store['dae.connSort'];
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

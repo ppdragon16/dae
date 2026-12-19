@@ -1194,7 +1194,10 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 
 // streamConnections writes the connection table as NDJSON: one snapshot line
 // for the initial render, then one delta line per second carrying only the rows
-// whose counters moved. clash's /connections over WebSocket re-sends the whole
+// that changed ("changes" -- counters only), the rows that appeared ("added" --
+// full entries, so a client can insert them without refetching) and the ids
+// that vanished ("removed" -- ids only; the client keeps its own last counters
+// for a closed row). clash's /connections over WebSocket re-sends the whole
 // table every interval (724 bytes per connection, measured); a dashboard only
 // needs the rows that changed, so the steady state here is a few dozen bytes.
 func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
@@ -1214,6 +1217,7 @@ func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
 	// strconv.AppendInt and allocates nothing.
 	var (
 		changes []ConnectionUpdate
+		added   []ConnectionEntry
 		removed []uint64
 		line    = make([]byte, 0, 256)
 	)
@@ -1225,9 +1229,18 @@ func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ticker.C:
 		}
-		changes, removed = changes[:0], removed[:0]
-		changes, removed = differ.Next(changes, removed)
+		changes, added, removed = changes[:0], added[:0], removed[:0]
+		changes, added, removed = differ.Next(changes, added, removed)
 		line = append(line[:0], `{"type":"delta"`...)
+		if len(added) > 0 {
+			// 新连接给完整的一行 (别的分支仍是手写, 稳态零分配)
+			enc, err := json.Marshal(added)
+			if err != nil {
+				return
+			}
+			line = append(line, `,"added":`...)
+			line = append(line, enc...)
+		}
 		if len(changes) > 0 {
 			line = append(line, `,"changes":[`...)
 			for i, c := range changes {

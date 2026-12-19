@@ -144,13 +144,17 @@ func (d *stubDiffer) Snapshot() []ConnectionEntry {
 	}}
 }
 
-func (d *stubDiffer) Next(changes []ConnectionUpdate, removed []uint64) ([]ConnectionUpdate, []uint64) {
+func (d *stubDiffer) Next(changes []ConnectionUpdate, added []ConnectionEntry, removed []uint64) ([]ConnectionUpdate, []ConnectionEntry, []uint64) {
 	d.tick++
 	if d.tick == 1 {
 		changes = append(changes, ConnectionUpdate{ID: 1, Up: 200, Down: 1800})
+		added = append(added, ConnectionEntry{
+			ID: 9, Network: "udp", Src: "192.168.1.11:5353",
+			Dst: "dns.example:53", Outbound: "mix", Up: 0, Down: 60, Start: 1700000000000,
+		})
 		removed = append(removed, 7)
 	}
-	return changes, removed
+	return changes, added, removed
 }
 
 func (p *stubPlane) NewConnectionDiffer() ConnectionDiffer { return &stubDiffer{} }
@@ -780,6 +784,7 @@ func TestConnectionsStream(t *testing.T) {
 
 	var delta struct {
 		Type    string             `json:"type"`
+		Added   []ConnectionEntry  `json:"added"`
 		Changes []ConnectionUpdate `json:"changes"`
 		Removed []uint64           `json:"removed"`
 	}
@@ -789,6 +794,11 @@ func TestConnectionsStream(t *testing.T) {
 	if delta.Type != "delta" || len(delta.Changes) != 1 ||
 		delta.Changes[0].ID != 1 || delta.Changes[0].Up != 200 || delta.Changes[0].Down != 1800 {
 		t.Fatalf("delta changes: %+v", delta)
+	}
+	// 新连接在 delta 里有完整的一行 (id/up/down 之外还有 dst/outbound 等)
+	if len(delta.Added) != 1 || delta.Added[0].ID != 9 || delta.Added[0].Dst != "dns.example:53" ||
+		delta.Added[0].Outbound != "mix" || delta.Added[0].Down != 60 {
+		t.Fatalf("delta added: %+v", delta.Added)
 	}
 	if len(delta.Removed) != 1 || delta.Removed[0] != 7 {
 		t.Fatalf("delta removed: %+v", delta.Removed)

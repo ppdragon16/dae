@@ -261,14 +261,19 @@ type ConnectionUpdate struct {
 }
 
 // ConnectionDiffer produces the connection stream's lines: a full snapshot for
-// the client's first render, then only the rows that changed.
+// the client's first render, then the rows that changed, the rows that appeared
+// and the ids that vanished.
 type ConnectionDiffer interface {
 	// Snapshot returns every live connection (the first stream line).
 	Snapshot() []ConnectionEntry
-	// Next appends the changed rows and vanished ids to the caller's slices and
-	// returns them. Both slices are reused across ticks, so a steady-state tick
-	// allocates nothing; the caller must not keep them past the next call.
-	Next(changes []ConnectionUpdate, removed []uint64) ([]ConnectionUpdate, []uint64)
+	// Next appends the changed counters, the newly appeared rows and the vanished
+	// ids to the caller's slices and returns them. New rows are full entries so
+	// the client can insert them without a refetch; removed only carries ids --
+	// the client keeps whatever last values it stored for those rows (the final
+	// counters are not needed to show a closed row). All slices are reused across
+	// ticks, so a steady-state tick allocates nothing; the caller must not keep
+	// them past the next call.
+	Next(changes []ConnectionUpdate, added []ConnectionEntry, removed []uint64) ([]ConnectionUpdate, []ConnectionEntry, []uint64)
 }
 
 // TrafficSample is one traffic reading: cumulative bytes per direction since

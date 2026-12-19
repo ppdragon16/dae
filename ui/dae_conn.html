@@ -209,6 +209,9 @@
       box-shadow: inset 0 -1px 0 var(--divider-color);
     }
     td.num { text-align: right; }
+    /* 可排序的表头: 点击升序/降序/取消 (顺序变了加 ▲/▼) */
+    thead th[data-sort] { cursor: pointer; user-select: none; }
+    thead th[data-sort]:hover { color: var(--text-color); }
     .lookup-cell { background: var(--lookup-cell-bg, transparent); }
     /* 固定列宽下, 超长内容截断成省略号而不是撑开列。
        但流量两列 (↑/↓) 是数字: 省略号会让人以为"流量被截断了", 所以只裁不省略,
@@ -418,20 +421,36 @@
             <col style="width:9%">   <!-- 时长 -->
           </colgroup>
           <thead><tr>
-            <th>${t('conn.col.network')}</th><th>${t('conn.col.src')}</th><th>${t('conn.col.dst')}</th>
-            <th>${t('conn.col.outbound')}</th><th>${t('conn.col.dialer')}</th><th style="text-align:right">↑</th><th style="text-align:right">↓</th><th>${t('conn.col.age')}</th>
+            <th data-sort="net">${t('conn.col.network')}</th>
+            <th data-sort="src">${t('conn.col.src')}</th>
+            <th data-sort="dst">${t('conn.col.dst')}</th>
+            <th data-sort="out">${t('conn.col.outbound')}</th>
+            <th data-sort="dialer">${t('conn.col.dialer')}</th>
+            <th data-sort="up" style="text-align:right">↑</th>
+            <th data-sort="down" style="text-align:right">↓</th>
+            <th data-sort="age">${t('conn.col.age')}</th>
           </tr></thead>
           <tbody></tbody>
         </table></div>`;
       const meta = card.querySelector('#connMeta');
       const tbody = card.querySelector('tbody');
+      const thead = card.querySelector('thead');
+      if (thead && thead.addEventListener) {
+        // 点列头: 升序 -> 降序 -> 取消 (回到默认的服务端顺序)
+        thead.addEventListener('click', (ev) => {
+          const th = ev && ev.target && ev.target.closest ? ev.target.closest('th[data-sort]') : null;
+          if (!th) return;
+          toggleSort(th.getAttribute('data-sort'));
+        });
+      }
       body.appendChild(bar);
       body.appendChild(card);
 
       connEls = {
         meta: meta, btn: btn, search: search, tbody: tbody, rows: new Map(),
-        scroll: card.querySelector('.scroll'),
+        scroll: card.querySelector('.scroll'), thead: thead,
       };
+      paintSort();
       return connEls;
     }
 
@@ -611,6 +630,93 @@
       });
     }
 
+    // ---- 列头点击排序 ----
+    // 流式更新下新行是追加到表尾的, 行的到达顺序不再保证按时间 (age) 排;
+    // 所以每列都可点: 点一次升序, 再点降序, 第三次回到默认顺序 (服务端顺序).
+    // 只排活着的连接; "最近关闭"的行仍按关闭时间倒序附在后面.
+    // 排序选择记在 localStorage 里 (刷新/换页回来还是同一列、同一方向)
+    const SORT_PREF_KEY = 'dae.connSort';
+    const SORT_KEYS = ['net', 'src', 'dst', 'out', 'dialer', 'up', 'down', 'age'];
+    let sortKey = null;     // net/src/dst/out/dialer/up/down/age
+    let sortDir = 'asc';
+
+    function restoreSort() {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      try {
+        const v = JSON.parse(localStorage.getItem(SORT_PREF_KEY) || 'null');
+        if (v && SORT_KEYS.indexOf(v.key) >= 0 && (v.dir === 'asc' || v.dir === 'desc')) {
+          sortKey = v.key;
+          sortDir = v.dir;
+        }
+      } catch (_) {}
+    }
+
+    function saveSort() {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      try {
+        if (sortKey) localStorage.setItem(SORT_PREF_KEY, JSON.stringify({ key: sortKey, dir: sortDir }));
+        else if (localStorage.removeItem) localStorage.removeItem(SORT_PREF_KEY);
+        else localStorage.setItem(SORT_PREF_KEY, '');
+      } catch (_) {}
+    }
+
+    restoreSort();   // 在 let 声明之后 (函数里会写 sortKey/sortDir)
+
+    // 排序键: 与列里显示的内容同源 (设备名/域名/数字/连接时长)
+    function sortValue(key, c) {
+      switch (key) {
+        case 'net': return c.network || '';
+        case 'src': return clientLabel(c.src, c.mac) || c.src || '';
+        case 'dst': {
+          const host = splitHostPort(c.dst).host;
+          return (c.domain || host || '') + ':' + (splitHostPort(c.dst).port || '');
+        }
+        case 'out': return c.outbound || '';
+        case 'dialer': return c.dialer || '';
+        case 'up': return Number(c.up) || 0;
+        case 'down': return Number(c.down) || 0;
+        // 时长 = now - start; 升序 = 时长最短 (最新) 在前
+        case 'age': return -(Number(c.start_unix_ms) || 0);
+        default: return '';
+      }
+    }
+
+    function sortConns(list) {
+      if (!sortKey) return list;
+      const dir = sortDir === 'desc' ? -1 : 1;
+      const k = sortKey;
+      return list.slice().sort((a, b) => {
+        const x = sortValue(k, a), y = sortValue(k, b);
+        if (typeof x === 'number' && typeof y === 'number') return (x - y) * dir;
+        return String(x).localeCompare(String(y)) * dir;
+      });
+    }
+
+    function toggleSort(key) {
+      if (!key) return;
+      if (sortKey !== key) { sortKey = key; sortDir = 'asc'; }
+      else if (sortDir === 'asc') sortDir = 'desc';
+      else { sortKey = null; sortDir = 'asc'; }
+      saveSort();
+      connOrder = '';      // 强制重排
+      paintSort();
+      render();
+    }
+
+    // 当前排序列的箭头 (▲升序 / ▼降序); 表头文案的原文缓存一次
+    function paintSort() {
+      if (!connEls || !connEls.thead || !connEls.thead.children) return;
+      const headRow = connEls.thead.children[0];
+      if (!headRow || !headRow.children) return;
+      for (const th of headRow.children) {
+        if (!th || !th.getAttribute) continue;
+        const k = th.getAttribute('data-sort');
+        if (!k) continue;
+        if (th._baseLabel === undefined) th._baseLabel = th.textContent;
+        th.textContent = th._baseLabel + (k === sortKey ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '');
+      }
+    }
+
     function syncRows(visible, closed) {
       const { tbody, rows } = connEls;
       // 活着的在前, 最近关闭的按关闭时间倒序排在后面
@@ -784,12 +890,18 @@
 
     // 定时器集中在这里, 回到页面时重建: 后台标签页的 timer 会被节流, 不重建就得
     // 等节流后的下一次 (最长一分钟), 用户会以为面板卡住了。
+    // 连接表不再定时拉: 它走 /api/connections?stream=1 的推送 (见 startConnStream);
+    // 1s 定时器只负责刷新"已关闭 X 前"的相对时间与客户端名字表的 TTL。
     let trendTimer = null, listTimer = null;
     function startTimers() {
       if (trendTimer) clearInterval(trendTimer);
       if (listTimer) clearInterval(listTimer);
       trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
-      listTimer = setInterval(load, 1000);
+      listTimer = setInterval(() => {
+        if (document.hidden) return;
+        loadClients().catch(() => {});
+        render();
+      }, 1000);
     }
 
     function startTrend() {
@@ -829,7 +941,7 @@
     function render() {
       ensureLayout();
       const els = ensureTable(document.getElementById('body'));
-      const visible = allConnections.filter(matches);
+      const visible = sortConns(allConnections.filter(matches));
       const closed = closedVisible();
 
       initFold();
@@ -849,16 +961,101 @@
       startTrend();
     }
 
+    // ---- 实时连接流 (/api/connections?stream=1) ----
+    // 打开后服务端先发一条 snapshot (整表), 之后每秒一条 delta:
+    //   added   新出现的连接 (完整的一行, 直接插入即可, 不用再拉详情)
+    //   changes 保留着的连接里 up/down 动了的行 (绝对值)
+    //   removed 消失的连接 id (只有 id: 关闭前的终值用客户端自己存的那份)
+    // 断线 3s 后重连; 重连会先收到新的一份 snapshot.
+    let connStream = null;
+    let streamRetry = null;
+    let streamReady = false;
+
+    function stopConnStream() {
+      if (connStream) {
+        try { connStream.close(); } catch (_) {}
+        connStream = null;
+      }
+    }
+
+    // 把一条 delta 应用到当前表上; 只有真的变了才重画
+    function applyDelta(msg) {
+      const now = Date.now();
+      let dirty = false;
+      const byId = new Map(allConnections.map(c => [c.id, c]));
+      for (const a of msg.added || []) {
+        // 新行 (或 id 复用): 从"最近关闭"里拿出, 整行按服务端给的更新
+        if (closedConns.has(a.id)) closedConns.delete(a.id);
+        const cur = byId.get(a.id);
+        if (cur) Object.assign(cur, a);
+        else { allConnections.push(a); byId.set(a.id, a); }
+        dirty = true;
+      }
+      for (const ch of msg.changes || []) {
+        const c = byId.get(ch.id);
+        if (!c) continue;   // 没见过的 id: 等下一份 snapshot (不该发生)
+        c.up = ch.up;
+        c.down = ch.down;
+        dirty = true;
+      }
+      const gone = new Set(msg.removed || []);
+      if (gone.size) {
+        const keep = [];
+        for (const c of allConnections) {
+          if (!gone.has(c.id)) { keep.push(c); continue; }
+          // 关闭前最后一份数据用我们存的 (服务端 removed 不带终值)
+          const known = closedConns.get(c.id);
+          closedConns.set(c.id, { c, at: known ? known.at : now, expireAt: known ? known.expireAt : now + CLOSED_TTL });
+          dirty = true;
+        }
+        allConnections = keep;
+      }
+      for (const [id, v] of closedConns) {
+        if (now >= v.expireAt) { closedConns.delete(id); dirty = true; }
+      }
+      prevConns = new Map(allConnections.map(c => [c.id, c]));
+      if (dirty) render();
+    }
+
+    function startConnStream() {
+      if (connStream || document.hidden) return;
+      connStream = apiStream('/api/connections?stream=1', {
+        onMessage: (msg) => {
+          if (!msg) return;
+          if (msg.type === 'snapshot') {
+            const next = msg.connections || [];
+            streamReady = true;
+            trackClosed(next);
+            allConnections = next;
+            render();
+            return;
+          }
+          if (msg.type === 'delta') applyDelta(msg);
+        },
+        onError: (err) => {
+          stopConnStream();
+          if (!streamReady) {
+            ensureLayout();
+            document.getElementById('body').innerHTML =
+              `<div class="error">${t('conn.loadFailed', {msg: (err && err.message) || ''})}</div>`;
+          }
+          if (streamRetry) clearTimeout(streamRetry);
+          streamRetry = setTimeout(() => { streamRetry = null; startConnStream(); }, 3000);
+        },
+      });
+    }
+
+    function restartConnStream() {
+      stopConnStream();
+      startConnStream();
+    }
+
     async function load() {
       try {
         // 客户端名字表 (名字/MAC): 一次取回后缓存, 5 分钟内不重复请求。
         // 不加载的话 clientLabel() 永远是空, src 就只能显示地址。
         await loadClients().catch(() => {});
-        const data = await apiJSON('/api/connections');
-        const next = data.connections || [];
-        trackClosed(next);
-        allConnections = next;
-        render();
+        startConnStream();
       } catch (err) {
         ensureLayout();
         document.getElementById('body').innerHTML =
@@ -873,7 +1070,9 @@
       startTimers();
       // 视口变化 (转屏、地址栏收起、窗口缩放) 要重算列表高度
       window.addEventListener('resize', fitScroll);
-      onPageVisible(() => { load(); refreshTrend(); startTimers(); });
+      // 切回页面: 重开流拿一份新 snapshot (后台期间流可能被挂起/断开),
+      // 并立刻刷趋势与定时器
+      onPageVisible(() => { restartConnStream(); refreshTrend(); startTimers(); });
     });
   </script>
 </body>

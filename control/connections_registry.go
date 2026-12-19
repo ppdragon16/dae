@@ -169,41 +169,54 @@ func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
 	return out
 }
 
-// connectionEntries converts registry entries to the API's row shape. Both the
-// plain listing and the streaming snapshot go through it, so the two paths
-// cannot drift apart.
+// apiConnectionEntry converts one registry entry to the API's row shape.
+func apiConnectionEntry(e *connectionEntry) controlapi.ConnectionEntry {
+	d := e.detail()
+	return controlapi.ConnectionEntry{
+		ID:       e.ID,
+		Network:  d.Network,
+		Src:      d.Src,
+		Mac:      d.Mac,
+		Dst:      d.Dst,
+		Outbound: d.Outbound,
+		Dialer:   d.Dialer,
+		Domain:   d.Domain,
+		Up:       e.Up.Load(),
+		Down:     e.Down.Load(),
+		Start:    e.Start,
+	}
+}
+
+// connectionEntries converts registry entries to the API's row shape. The plain
+// listing, the streaming snapshot and the delta's new rows all go through it, so
+// the paths cannot drift apart.
 func connectionEntries(entries []*connectionEntry) []controlapi.ConnectionEntry {
 	out := make([]controlapi.ConnectionEntry, 0, len(entries))
 	for _, e := range entries {
-		d := e.detail()
-		out = append(out, controlapi.ConnectionEntry{
-			ID:       e.ID,
-			Network:  d.Network,
-			Src:      d.Src,
-			Mac:      d.Mac,
-			Dst:      d.Dst,
-			Outbound: d.Outbound,
-			Dialer:   d.Dialer,
-			Domain:   d.Domain,
-			Up:       e.Up.Load(),
-			Down:     e.Down.Load(),
-			Start:    e.Start,
-		})
+		out = append(out, apiConnectionEntry(e))
 	}
 	return out
 }
 
-// Next reports the connections whose counters changed since the previous call,
-// plus the ids that disappeared. clear() keeps the maps' capacity, so a tick
-// allocates nothing after the first one.
-func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, removed []uint64) ([]controlapi.ConnectionUpdate, []uint64) {
+// Next reports the connections that are new since the previous call (as full
+// rows), the ones whose counters changed, and the ids that disappeared (ids
+// only: the client already holds their last counters and a closed row is shown
+// with those). clear() keeps the maps' capacity, so a tick allocates nothing
+// after the first one.
+func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []controlapi.ConnectionEntry, removed []uint64) ([]controlapi.ConnectionUpdate, []controlapi.ConnectionEntry, []uint64) {
 	entries := connectionsSnapshot()
 	clear(d.seen)
 	for _, e := range entries {
 		d.seen[e.ID] = struct{}{}
 		up, down := e.Up.Load(), e.Down.Load()
 		prev, known := d.prev[e.ID]
-		if known && prev[0] == up && prev[1] == down {
+		if !known {
+			// 新连接: 客户端只凭 id 和计数没法把它插进表格, 给完整的一行
+			d.prev[e.ID] = [2]int64{up, down}
+			added = append(added, apiConnectionEntry(e))
+			continue
+		}
+		if prev[0] == up && prev[1] == down {
 			continue
 		}
 		d.prev[e.ID] = [2]int64{up, down}
@@ -215,7 +228,7 @@ func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, removed [
 			removed = append(removed, id)
 		}
 	}
-	return changes, removed
+	return changes, added, removed
 }
 
 // closeConnections closes every connection matching the filter. A connection
