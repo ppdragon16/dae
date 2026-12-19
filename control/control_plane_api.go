@@ -122,42 +122,24 @@ func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
 	return out
 }
 
-// RetiredSnapshot returns the removed outbounds whose ids are still reserved
-// and the retired dialer wrappers that still serve established connections or
-// UDP endpoints. It is read-only and deliberately separate from
-// PrioritiesSnapshot, which stays live-only so the editable dialers view does
-// not have to filter it.
-func (c *ControlPlane) RetiredSnapshot() controlapi.RetiredSnapshot {
-	t := c.outboundTable()
-	out := controlapi.RetiredSnapshot{
-		Outbounds: make([]controlapi.RetiredOutbound, 0, len(t.retired)),
-		Dialers:   make([]controlapi.RetiredDialer, 0),
-	}
-	ids := make([]consts.OutboundIndex, 0, len(t.retired))
-	for id, dg := range t.retired {
-		if dg != nil {
-			ids = append(ids, id)
-		}
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		out.Outbounds = append(out.Outbounds, controlapi.RetiredOutbound{
-			ID:   uint8(id),
-			Name: t.retired[id].Name,
-		})
-	}
+// RetiredDialers returns the wrappers no group selects any more but which
+// still serve established connections or UDP endpoints. It is read-only and
+// deliberately separate from PrioritiesSnapshot, which stays live-only so the
+// editable dialers view does not have to filter it.
+func (c *ControlPlane) RetiredDialers() []controlapi.RetiredDialer {
+	out := make([]controlapi.RetiredDialer, 0)
 	c.retiredDialers.Range(func(key, _ any) bool {
 		d, ok := key.(*dialer.Dialer)
 		if !ok || d == nil || d.Closed() {
 			return true
 		}
-		out.Dialers = append(out.Dialers, controlapi.RetiredDialer{
+		out = append(out, controlapi.RetiredDialer{
 			Name:              d.Name,
 			ActiveConnections: d.ActiveConnCount(),
 		})
 		return true
 	})
-	slices.SortFunc(out.Dialers, func(a, b controlapi.RetiredDialer) int {
+	slices.SortFunc(out, func(a, b controlapi.RetiredDialer) int {
 		if n := strings.Compare(a.Name, b.Name); n != 0 {
 			return n
 		}

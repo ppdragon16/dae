@@ -44,8 +44,8 @@ type stubPlane struct {
 	explainResult ExplainResult
 	explainErr    error
 	explainSeen   ExplainRequest
-	// retired is what /api/retired serves.
-	retired RetiredSnapshot
+	// retired is what /api/dialers/retired serves.
+	retired []RetiredDialer
 }
 
 // FilterLineText reports the canned filter line; "" means "do not check".
@@ -82,7 +82,7 @@ func (p *stubPlane) SetRedirect(from, to string) error {
 	return nil
 }
 func (p *stubPlane) PrioritiesSnapshot() []OutboundPriorities { return p.prios }
-func (p *stubPlane) RetiredSnapshot() RetiredSnapshot         { return p.retired }
+func (p *stubPlane) RetiredDialers() []RetiredDialer          { return p.retired }
 func (p *stubPlane) ResolvePriorityOwner(outbound, dialer, subtag string) (int, int, string, error) {
 	if p.prioOwnerErr != nil {
 		return 0, 0, "", p.prioOwnerErr
@@ -758,25 +758,22 @@ func TestTrafficTotalsOnly(t *testing.T) {
 	}
 }
 
-func TestRetiredEndpoint(t *testing.T) {
+func TestRetiredDialersEndpoint(t *testing.T) {
 	s, plane, _ := newTestServer(t, "k")
-	plane.retired = RetiredSnapshot{
-		Outbounds: []RetiredOutbound{{ID: 7, Name: "old-proxy"}},
-		Dialers:   []RetiredDialer{{Name: "n1", ActiveConnections: 2}},
-	}
-	rec := do(t, s, "GET", "/api/retired", "k", "")
+	plane.retired = []RetiredDialer{{Name: "n1", ActiveConnections: 2}}
+	rec := do(t, s, "GET", "/api/dialers/retired", "k", "")
 	if rec.Code != 200 {
-		t.Fatalf("retired: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("retired dialers: %d %s", rec.Code, rec.Body.String())
 	}
-	var got RetiredSnapshot
+	var got []RetiredDialer
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if len(got.Outbounds) != 1 || got.Outbounds[0].ID != 7 || got.Outbounds[0].Name != "old-proxy" {
-		t.Fatalf("outbounds: %+v", got.Outbounds)
+	if len(got) != 1 || got[0].Name != "n1" || got[0].ActiveConnections != 2 {
+		t.Fatalf("dialers: %+v", got)
 	}
-	if len(got.Dialers) != 1 || got.Dialers[0].Name != "n1" || got.Dialers[0].ActiveConnections != 2 {
-		t.Fatalf("dialers: %+v", got.Dialers)
+	if rec := do(t, s, "GET", "/api/retired", "k", ""); rec.Code != 404 {
+		t.Fatalf("old /api/retired = %d, want 404", rec.Code)
 	}
 }
 

@@ -2,6 +2,7 @@ package control
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -66,27 +67,14 @@ func isReservedOutboundName(name string) bool {
 	return name == consts.OutboundDirect.String() || name == consts.OutboundBlock.String()
 }
 
-// describeOutbounds renders outbound ids with their group names for logs.
-// Retired ids are no longer in the live group slice, so both tables are
-// consulted.
-func (t *outboundTable) describeOutbounds(ids []consts.OutboundIndex) []string {
-	out := make([]string, 0, len(ids))
-	for _, id := range ids {
-		name := ""
-		if t != nil {
-			if int(id) < len(t.groups) && t.groups[id] != nil {
-				name = t.groups[id].Name
-			}
-			if name == "" && t.retired[id] != nil {
-				name = t.retired[id].Name
-			}
-		}
-		if name == "" {
-			out = append(out, fmt.Sprintf("id=%d", id))
-			continue
-		}
-		out = append(out, fmt.Sprintf("%s(id=%d)", name, id))
+// outboundIDs renders outbound ids for log fields. Retired outbounds no longer
+// carry a name, so the id is the only stable identifier left.
+func outboundIDs(ids []consts.OutboundIndex) []uint8 {
+	out := make([]uint8, len(ids))
+	for i, id := range ids {
+		out[i] = uint8(id)
 	}
+	slices.Sort(out)
 	return out
 }
 
@@ -97,7 +85,7 @@ func (t *outboundTable) describeOutbounds(ids []consts.OutboundIndex) []string {
 // does not touch any outbound id.
 func planOutboundLayout(
 	oldOutbounds []*outbound.DialerGroup,
-	oldRetired map[consts.OutboundIndex]*outbound.DialerGroup,
+	oldRetired map[consts.OutboundIndex]struct{},
 	oldDefHashes map[string]uint64,
 	groups []config.Group,
 ) (*outboundLayout, error) {
@@ -665,14 +653,12 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 		}
 	}
 
-	retiredIDs := make(map[consts.OutboundIndex]*outbound.DialerGroup, len(oldTable.retired)+len(layout.removed))
-	for id, g := range oldTable.retired {
-		retiredIDs[id] = g
+	retiredIDs := make(map[consts.OutboundIndex]struct{}, len(oldTable.retired)+len(layout.removed))
+	for id := range oldTable.retired {
+		retiredIDs[id] = struct{}{}
 	}
 	for _, id := range layout.removed {
-		if g := oldTable.groups[id]; g != nil {
-			retiredIDs[id] = g
-		}
+		retiredIDs[id] = struct{}{}
 	}
 	c.outbounds.Store(&outboundTable{
 		groups:  newGroups,
@@ -806,33 +792,12 @@ func (c *ControlPlane) deleteOutboundConnectivity(ids []consts.OutboundIndex) {
 	}
 }
 
-// retiredOutboundDialerBusy reports whether a retired outbound still has a
-// connection that only it can be serving: a dialer not referenced by any live
-// group that still carries an active connection or UDP endpoint. Dialers that
-// a live group also uses do not hold the id back: the live group keeps the
-// dialer alive, and an old flow on a shared dialer does not resolve the
-// retired id again.
-func retiredOutboundDialerBusy(g *outbound.DialerGroup, liveDialers map[*dialer.Dialer]struct{}) bool {
-	if g == nil {
-		return false
-	}
-	for _, d := range g.Dialers {
-		if _, live := liveDialers[d]; live {
-			continue
-		}
-		if d.ActiveConnCount() > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// reclaimRetiredOutbounds releases retired outbound ids that have no remaining
-// references. A retired id stays reserved while a cached routing result still
-// names it or an exclusive dialer of the retired group still has a live
-// connection/endpoint; once both are gone no new flow can resolve the id, so
-// the next update may safely give it to a new group. The retired outbound's
-// connectivity entries are deleted at the same point.
+// reclaimRetiredOutbounds releases retired outbound ids that no cached routing
+// result references any more. Old dialers do not hold an id back: an
+// established flow keeps its own wrapper and never resolves the outbound id
+// again, so reusing the id for a new group is safe once the kernel cache no
+// longer names it. The retired outbound's connectivity entries are deleted at
+// the same point.
 func (c *ControlPlane) reclaimRetiredOutbounds() {
 	table := c.outboundTable()
 	if len(table.retired) == 0 {
@@ -854,33 +819,21 @@ func (c *ControlPlane) reclaimRetiredOutbounds() {
 		log.Warnf("reclaim retired outbounds: iterate routing tuples: %v", err)
 		return
 	}
-	liveDialers := make(map[*dialer.Dialer]struct{})
-	for _, d := range table.liveDialers() {
-		liveDialers[d] = struct{}{}
-	}
-	kept := make(map[consts.OutboundIndex]*outbound.DialerGroup, len(table.retired))
+	kept := make(map[consts.OutboundIndex]struct{}, len(table.retired))
 	var reclaimed []consts.OutboundIndex
-	for id, g := range table.retired {
+	for id := range table.retired {
 		if _, ok := referenced[uint8(id)]; ok {
-			kept[id] = g
-			continue
-		}
-		if retiredOutboundDialerBusy(g, liveDialers) {
-			kept[id] = g
+			kept[id] = struct{}{}
 			continue
 		}
 		reclaimed = append(reclaimed, id)
 	}
 	if log.IsLevelEnabled(log.DebugLevel) && len(kept) > 0 {
-		reasons := make([]string, 0, len(kept))
-		for id, g := range kept {
-			reason := "active connections"
-			if _, ok := referenced[uint8(id)]; ok {
-				reason = "cached routing results"
-			}
-			reasons = append(reasons, fmt.Sprintf("%s(%s)", g.Name, reason))
+		keptIDs := make([]consts.OutboundIndex, 0, len(kept))
+		for id := range kept {
+			keptIDs = append(keptIDs, id)
 		}
-		log.WithField("retired", reasons).Debugln("Retired outbound ids still reserved")
+		log.WithField("ids", outboundIDs(keptIDs)).Debugln("Retired outbound ids still reserved")
 	}
 	if len(reclaimed) == 0 {
 		return
@@ -895,5 +848,5 @@ func (c *ControlPlane) reclaimRetiredOutbounds() {
 		name2ID: table.name2ID,
 		retired: kept,
 	})
-	log.WithField("outbounds", table.describeOutbounds(reclaimed)).Infoln("Reclaimed retired outbound ids")
+	log.WithField("ids", outboundIDs(reclaimed)).Infoln("Reclaimed retired outbound ids")
 }

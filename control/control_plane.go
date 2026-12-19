@@ -67,14 +67,15 @@ type outboundTable struct {
 	groups  []*outbound.DialerGroup // indexed by stable OutboundIndex; nil = free slot
 	order   []consts.OutboundIndex  // live outbounds in config declaration order
 	name2ID map[string]uint8
-	// retired holds removed user outbounds whose id is still referenced by
-	// cached routing results or draining connections. Their ids stay reserved
-	// and no live rule selects them; reclaimRetiredOutbounds releases them
-	// once those references are gone.
-	retired map[consts.OutboundIndex]*outbound.DialerGroup
+	// retired holds the ids of removed user outbounds whose cached routing
+	// results may still name them. The set alone reserves those ids (no group
+	// object or name is retained); reclaimRetiredOutbounds releases an id once
+	// no routing tuple references it.
+	retired map[consts.OutboundIndex]struct{}
 }
 
-// isRetired reports whether id names a removed outbound that is still draining.
+// isRetired reports whether id was removed and is still reserved for cached
+// routing results.
 func (t *outboundTable) isRetired(id consts.OutboundIndex) bool {
 	if t == nil {
 		return false
@@ -1856,7 +1857,7 @@ func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, fo
 	// the connectivity shortcut on the control plane so an existing UDP flow
 	// is not short-circuited to direct/block now that the rule is gone.
 	if len(layout.removed) > 0 {
-		log.WithField("retired", oldTable.describeOutbounds(layout.removed)).Infoln(
+		log.WithField("ids", outboundIDs(layout.removed)).Infoln(
 			"[update-sub] outbounds retired; cached routing results and draining connections keep their verdict until they end")
 	}
 	c.retireOutboundConnectivity(layout.removed)

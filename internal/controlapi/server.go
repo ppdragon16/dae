@@ -35,7 +35,7 @@ type Plane interface {
 	SetRedirect(from, to string) error // to == "" clears
 	// Priorities
 	PrioritiesSnapshot() []OutboundPriorities
-	RetiredSnapshot() RetiredSnapshot
+	RetiredDialers() []RetiredDialer
 	SetPriority(outbound, dialerName, subtag, priority string) (int, error)
 	// FilterLineText returns the canonical text of a config filter line as the
 	// daemon parsed it, so a write-back can verify the line has not moved.
@@ -145,23 +145,6 @@ type DialerPriority struct {
 	Networks string `json:"networks"`
 	// Alive is the dialer's overall liveness (same flag eBPF short-circuits on).
 	Alive bool `json:"alive"`
-}
-
-// RetiredSnapshot is the read-only view of outbounds and dialers that are
-// draining: an outbound whose config entry was removed (its id is still
-// reserved) and any wrapper whose last group stopped selecting it. Both lists
-// are always present (empty slices, not null) so a panel can render them only
-// when non-empty.
-type RetiredSnapshot struct {
-	Outbounds []RetiredOutbound `json:"outbounds"`
-	Dialers   []RetiredDialer   `json:"dialers"`
-}
-
-// RetiredOutbound is a removed outbound group whose id is still held for its
-// cached routing results and/or draining connections.
-type RetiredOutbound struct {
-	ID   uint8  `json:"id"`
-	Name string `json:"name"`
 }
 
 // RetiredDialer is a wrapper no group selects any more but which still serves

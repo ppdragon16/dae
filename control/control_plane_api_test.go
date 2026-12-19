@@ -7,7 +7,6 @@ package control
 
 import (
 	"net"
-	"reflect"
 	"testing"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
-	"github.com/daeuniverse/dae/internal/controlapi"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	D "github.com/daeuniverse/outbound/dialer"
 )
@@ -196,10 +194,9 @@ group {
 	}
 }
 
-// TestRetiredSnapshot pins the read-only retired view: removed outbound ids are
-// listed in id order with their names, and only the retired wrappers still
-// carrying live connections appear in the dialer list.
-func TestRetiredSnapshot(t *testing.T) {
+// TestRetiredDialers pins the read-only retired wrapper view: only retired
+// wrappers that are still open appear, with their active connection count.
+func TestRetiredDialers(t *testing.T) {
 	common.InitMetrics()
 	option := &dialer.GlobalOption{}
 	active := dialer.NewDialer(ttlTestDialer{}, option,
@@ -215,27 +212,16 @@ func TestRetiredSnapshot(t *testing.T) {
 	_ = closed.Close()
 
 	c := &ControlPlane{}
-	c.outbounds.Store(&outboundTable{retired: map[consts.OutboundIndex]*outbound.DialerGroup{
-		7: {Name: "old-proxy"},
-		3: {Name: "old-auto"},
-	}})
 	c.retiredDialers.Store(active, struct{}{})
 	c.retiredDialers.Store(closed, struct{}{})
 
-	snap := c.RetiredSnapshot()
-	wantOutbounds := []controlapi.RetiredOutbound{
-		{ID: 3, Name: "old-auto"},
-		{ID: 7, Name: "old-proxy"},
-	}
-	if !reflect.DeepEqual(snap.Outbounds, wantOutbounds) {
-		t.Fatalf("outbounds = %+v, want %+v", snap.Outbounds, wantOutbounds)
-	}
-	if len(snap.Dialers) != 1 || snap.Dialers[0].Name != "active" || snap.Dialers[0].ActiveConnections != 1 {
-		t.Fatalf("dialers = %+v, want only the active retired wrapper", snap.Dialers)
+	got := c.RetiredDialers()
+	if len(got) != 1 || got[0].Name != "active" || got[0].ActiveConnections != 1 {
+		t.Fatalf("dialers = %+v, want only the active retired wrapper", got)
 	}
 
-	empty := (&ControlPlane{}).RetiredSnapshot()
-	if empty.Outbounds == nil || empty.Dialers == nil {
-		t.Fatalf("empty snapshot must carry empty slices: %+v", empty)
+	empty := (&ControlPlane{}).RetiredDialers()
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("empty result must be a non-nil empty slice: %+v", empty)
 	}
 }

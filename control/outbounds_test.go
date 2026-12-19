@@ -2,7 +2,6 @@ package control
 
 import (
 	"context"
-	"net"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -382,10 +381,11 @@ func TestApplyTopologyAddsAndRemovesGroups(t *testing.T) {
 	if len(f.c.outboundGroups()) != 3 {
 		t.Fatalf("groups len = %d, want 3", len(f.c.outboundGroups()))
 	}
-	// The removed id stays reserved while the retired group is still there.
+	// The removed id stays reserved while its cached results may still name it;
+	// only the id is kept, not the removed group.
 	table := f.c.outboundTable()
-	if !table.isRetired(3) || table.retired[3] != retired2[0] {
-		t.Fatalf("retired state = %+v, want b held at id 3", table.retired)
+	if !table.isRetired(3) {
+		t.Fatalf("retired state = %+v, want id 3 reserved", table.retired)
 	}
 	// A later update must not reuse a retired id, and allocates past it.
 	newText2 := `group {
@@ -701,8 +701,8 @@ func TestPreparePureRenameKeepsIDAndDialer(t *testing.T) {
 
 func TestPlanOutboundLayoutReservesRetiredIDs(t *testing.T) {
 	old := layoutGroups("a", "b") // a=2, b=3
-	retired := map[consts.OutboundIndex]*outbound.DialerGroup{
-		4: {Name: "gone"},
+	retired := map[consts.OutboundIndex]struct{}{
+		4: {},
 	}
 	layout, err := planOutboundLayout(old, retired, nil, cfgGroups("a", "b", "d"))
 	if err != nil {
@@ -739,7 +739,7 @@ func TestRouteDialOptionReroutesRetiredOutbound(t *testing.T) {
 `)
 	// Retire proxy (id 2).
 	tbl := *f.c.outboundTable()
-	tbl.retired = map[consts.OutboundIndex]*outbound.DialerGroup{2: f.oldGrps[2]}
+	tbl.retired = map[consts.OutboundIndex]struct{}{2: {}}
 	f.c.outbounds.Store(&tbl)
 
 	networkType := common.GetNetworkType(consts.L4ProtoStr_TCP, netip.MustParseAddr("1.2.3.4"))
@@ -780,7 +780,7 @@ func TestRouteDialOptionRejectsRetiredFallback(t *testing.T) {
 }
 `)
 	tbl := *f.c.outboundTable()
-	tbl.retired = map[consts.OutboundIndex]*outbound.DialerGroup{2: f.oldGrps[2]}
+	tbl.retired = map[consts.OutboundIndex]struct{}{2: {}}
 	f.c.outbounds.Store(&tbl)
 
 	networkType := common.GetNetworkType(consts.L4ProtoStr_TCP, netip.MustParseAddr("5.6.7.8"))
@@ -793,48 +793,5 @@ func TestRouteDialOptionRejectsRetiredFallback(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "retired") {
 		t.Fatalf("err = %v, want a retired-outbound error", err)
-	}
-}
-
-func TestRetiredOutboundDialerBusy(t *testing.T) {
-	d := dialer.NewDialer(&raceStubProxy{}, &dialer.GlobalOption{}, &dialer.Property{}, false)
-	g := &outbound.DialerGroup{Dialers: []*dialer.Dialer{d}}
-
-	if retiredOutboundDialerBusy(g, nil) {
-		t.Fatal("idle dialer reported busy")
-	}
-	l, r := net.Pipe()
-	defer l.Close()
-	d.RegisterConn(l, r)
-	if !retiredOutboundDialerBusy(g, nil) {
-		t.Fatal("active exclusive dialer not reported busy")
-	}
-	// A dialer shared with a live group keeps that group's traffic alive, so
-	// it must not hold the retired id back.
-	live := map[*dialer.Dialer]struct{}{d: {}}
-	if retiredOutboundDialerBusy(g, live) {
-		t.Fatal("shared dialer reported busy")
-	}
-	d.UnregisterConn(r)
-	if retiredOutboundDialerBusy(g, nil) {
-		t.Fatal("dialer still reported busy after the connection ended")
-	}
-	_ = r.Close()
-}
-
-func TestOutboundTableDescribeOutbounds(t *testing.T) {
-	table := testOutboundTable([]*outbound.DialerGroup{
-		{Name: consts.OutboundDirect.String()},
-		{Name: consts.OutboundBlock.String()},
-		{Name: "a"},
-		nil, // live slot of the retired id
-	})
-	table.retired = map[consts.OutboundIndex]*outbound.DialerGroup{
-		3: {Name: "gone"},
-	}
-	got := table.describeOutbounds([]consts.OutboundIndex{2, 3, 7})
-	want := []string{"a(id=2)", "gone(id=3)", "id=7"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("describeOutbounds = %v, want %v", got, want)
 	}
 }

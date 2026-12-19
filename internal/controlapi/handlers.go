@@ -55,9 +55,9 @@ func (s *Server) apiRoutes() []route {
 		// Priorities (dae_pri.html)
 		{"GET", "/api/dialers", s.guardPlane, s.handleDialersGet},
 		{"PUT", "/api/dialers", s.guardPlane, s.handleDialerPut},
-		// Retired outbounds/dialers (read-only): removed outbounds whose id is
-		// reserved and wrappers still draining established connections.
-		{"GET", "/api/retired", s.guardPlane, s.handleRetiredGet},
+		// Retired dialers (read-only): wrappers no live group selects any more
+		// but which still drain established connections / UDP endpoints.
+		{"GET", "/api/dialers/retired", s.guardPlane, s.handleRetiredDialersGet},
 
 		// Logs (dae.log / dae_log.html); ?stream=1 follows in both cases
 		{"GET", "/api/log/raw", s.guardFiles, s.handleLogRaw},
@@ -462,8 +462,8 @@ func (s *Server) handleDialersGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.plane.PrioritiesSnapshot())
 }
 
-func (s *Server) handleRetiredGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.plane.RetiredSnapshot())
+func (s *Server) handleRetiredDialersGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.plane.RetiredDialers())
 }
 
 func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
