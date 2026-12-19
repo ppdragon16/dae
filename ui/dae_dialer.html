@@ -153,6 +153,9 @@
       box-shadow: var(--shadow);
     }
 
+    /* 组卡片之间留出间距 (原来它们贴在一起, 看不出是两张卡) */
+    #groups { display: flex; flex-direction: column; gap: 12px; }
+
     /* 折线图下的 Redirects 卡片: 收起一行 / 展开成 flow 列表 */
     .redir-card { padding: 10px 14px; }
     .redir-head {

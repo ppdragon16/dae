@@ -539,7 +539,7 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
     { id: 101, network: 'tcp', src: '1.1.1.1:1', dst: '2.2.2.2:2', outbound: 'o', dialer: 'n1', up: 10, down: 20, start_unix_ms: 0, mac: '' },
   ] });
   eq('snapshot 填表', mod.conns().map(c => c.id), [101]);
-  eq('普通行不带 retired 标记', /retired-tag/.test(mod.els().rows.get(101).cells[4].innerHTML), false);
+  eq('普通行不带 retired 标记', mod.els().rows.get(101).cells[4].classList.contains('retired-dialer'), false);
 
   h.onMessage({ type: 'delta', added: [
     { id: 102, network: 'udp', src: '1.1.1.1:2', dst: '3.3.3.3:3', outbound: 'o', dialer: 'n2', dialer_retired: true, up: 0, down: 5, start_unix_ms: 0, mac: '' },
@@ -550,8 +550,14 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   eq('changes 应用 dialer_retired', mod.conns().find(c => c.id === 101).dialer_retired, true);
   eq('新行进了表格', !!mod.els().rows.get(102), true);
   eq('added 的 dialer_retired 保留', mod.conns().find(c => c.id === 102).dialer_retired, true);
-  eq('新行的 dialer 列带 retired 标记', /retired-tag/.test(mod.els().rows.get(102).cells[4].innerHTML), true);
-  eq('changes 后的行 dialer 列带 retired 标记', /retired-tag/.test(mod.els().rows.get(101).cells[4].innerHTML), true);
+  eq('新行的 dialer 列带 retired 标记 (class)', mod.els().rows.get(102).cells[4].classList.contains('retired-dialer'), true);
+  eq('changes 后的行 dialer 列带 retired 标记 (class)', mod.els().rows.get(101).cells[4].classList.contains('retired-dialer'), true);
+  // 标记不增加字面长度: 文本仍然是纯 dialer 名, 没有 "retired" 徽标
+  eq('拨号器列文本仍是纯 dialer 名', mod.els().rows.get(102).cells[4].textContent, 'n2');
+  eq('普通行的拨号器列文本是纯 dialer 名', mod.els().rows.get(101).cells[4].textContent, 'n1');
+  eq('retired 标记只在拨号器格上 (橙字 + 点状下划线 + 淡底)',
+     /\.retired-dialer\s*\{[^}]*color:\s*var\(--orange\)/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'dae_conn.html'), 'utf8')) &&
+     /td\.retired-dialer/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'dae_conn.html'), 'utf8')), true);
 
   const upBefore = mod.conns().find(c => c.id === 102).up;
   h.onMessage({ type: 'delta', removed: [102] });

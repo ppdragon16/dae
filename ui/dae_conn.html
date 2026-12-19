@@ -220,18 +220,13 @@
     td { overflow: hidden; text-overflow: ellipsis; }
     td.num, td.dst { text-overflow: clip; }
     td.out { color: var(--primary-color); font-weight: 600; }
-    /* 该连接所用 dialer 已退休、但连接仍在排空: 拨号器列前的标记 */
-    .retired-tag {
-      display: inline-block;
-      margin-right: 4px;
-      padding: 0 5px;
-      border-radius: 5px;
-      background: var(--warn-bg);
-      color: var(--warn-fg);
-      font-size: 10px;
-      font-weight: 700;
-      line-height: 16px;
-      vertical-align: 1px;
+    /* 该连接所用 dialer 已退休、但连接仍在排空: 只标记拨号器这一格
+       (橙字 + 点状下划线), 不加任何字面字符 —— 那一列只有 12% 宽,
+       加个 "retired" 徽标会把 dialer 名挤掉. 完整说明在单元格的 title 里. */
+    td.retired-dialer {
+      color: var(--orange);
+      text-decoration: underline dotted;
+      text-underline-offset: 2px;
     }
     /* 最近关闭的连接: 数据是关闭时的终值, 置灰表示"不再更新" */
     tr.closed-row td { opacity: .55; }
@@ -529,10 +524,6 @@
       }
     }
 
-    function escHtml(s) {
-      return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-    }
-
     // 一行 8 个单元格只建一次, 之后只改文本
     function buildRow() {
       const tr = document.createElement('tr');
@@ -605,11 +596,11 @@
       out._conn = c;
       out.textContent = c.outbound || '';
       out.classList.toggle('explain-mark', !!c.outbound);
+      // retired 的 dialer: 只改这一格的样式 (不增加文字长度), 说明放 title
       const dialerRetired = !!c.dialer_retired;
       dialer.title = dialerRetired ? t('conn.dialerRetiredTitle') : '';
-      dialer.innerHTML = (dialerRetired
-        ? `<span class="retired-tag">${escHtml(t('conn.dialerRetiredTag'))}</span>`
-        : '') + escHtml(c.dialer || '');
+      dialer.classList.toggle('retired-dialer', dialerRetired);
+      dialer.textContent = c.dialer || '';
       up.textContent = CHART.fmtBytes(c.up);
       down.textContent = CHART.fmtBytes(c.down);
       if (closedAt) {

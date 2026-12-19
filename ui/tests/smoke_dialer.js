@@ -125,6 +125,8 @@ gid['main'] = el('div');
 mod.render(priorities, metricsText);
 const names = allRows.map(r => r.dataset.dialer);
 eq('表格行顺序', names, ['ddo_us_any_v6', 'b_us_any_v6']);
+// 组卡片之间要留间距 (原来 #groups 没有 gap, 两张卡贴在一起)
+eq('组卡片间距', /#groups\s*\{[^}]*display:\s*flex[^}]*gap:\s*12px/.test(src), true);
 eq('默认选中第一条', mod.pickedNames(), ['ddo_us_any_v6']);
 eq('第一行高亮', allRows[0].classList.contains('picked'), true);
 eq('趋势卡片存在', !!gid['trend-card'] || true, true);   // trend card 无 id, 用下面两个元素判断
