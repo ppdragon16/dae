@@ -1275,3 +1275,157 @@ int testcheck_wan_dns_key_keeps_source_port(struct __sk_buff *skb)
 	}
 	return TC_ACT_OK;
 }
+
+SEC("tc/pktgen/synack_skips_new_connection_routing")
+int testpktgen_synack_skips_new_connection_routing(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp_synack(skb, IPV4(192,168,0,1), IPV4(1,1,1,1),
+				   40007, 443);
+}
+
+SEC("tc/setup/synack_skips_new_connection_routing")
+int testsetup_synack_skips_new_connection_routing(struct __sk_buff *skb)
+{
+	// SYN-ACK must take the established-connection path (pass-through for
+	// an unknown flow), never entering route() as a new connection.
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &zero_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/synack_skips_new_connection_routing")
+int testcheck_synack_skips_new_connection_routing(struct __sk_buff *skb)
+{
+	if (check_routing_ipv4_tcp(skb, TC_ACT_PIPE,
+				   IPV4(192,168,0,1), IPV4(1,1,1,1),
+				   40007, 443))
+		return TC_ACT_SHOT;
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(1,1,1,1));
+	key.sport = bpf_htons(40007);
+	key.dport = bpf_htons(443);
+	key.l4proto = IPPROTO_TCP;
+	if (bpf_map_lookup_elem(&routing_tuples_map, &key)) {
+		bpf_printk("SYN-ACK was misrouted as a new connection\n");
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/wan_pname_matches_when_ifindex_zero")
+int testpktgen_wan_pname_matches_when_ifindex_zero(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192,168,0,1), IPV4(1,1,1,1), 40008, 443);
+}
+
+SEC("tc/setup/wan_pname_matches_when_ifindex_zero")
+int testsetup_wan_pname_matches_when_ifindex_zero(struct __sk_buff *skb)
+{
+	// On a WAN-egress skb with ifindex == 0 (or any multiple of 256),
+	// is_wan must still be true so pname() rules match.
+	__u64 cookie = 0;
+	struct pid_pname pp = {};
+	__builtin_memcpy(pp.pname, "curl", 5);
+	pp.pid = 12345;
+	bpf_map_update_elem(&cookie_pid_map, &cookie, &pp, BPF_ANY);
+
+	struct match_set ms = {
+		.type = MatchType_ProcessName,
+		.outbound = OUTBOUND_USER_DEFINED_MIN,
+	};
+	__builtin_memcpy(ms.pname, "curl", 5);
+	bpf_map_update_elem(&routing_map, &zero_key, &ms, BPF_ANY);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/wan_pname_matches_when_ifindex_zero")
+int testcheck_wan_pname_matches_when_ifindex_zero(struct __sk_buff *skb)
+{
+	__u64 cookie = 0;
+	bpf_map_delete_elem(&cookie_pid_map, &cookie);
+	return check_routing_ipv4_tcp(skb, TC_ACT_REDIRECT,
+				      IPV4(192,168,0,1), IPV4(1,1,1,1),
+				      40008, 443);
+}
+
+SEC("tc/pktgen/route_ifindex_32bit_and_is_wan")
+int testpktgen_route_ifindex_32bit_and_is_wan(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192,168,0,1), IPV4(1,1,1,1), 40009, 443);
+}
+
+SEC("tc/setup/route_ifindex_32bit_and_is_wan")
+int testsetup_route_ifindex_32bit_and_is_wan(struct __sk_buff *skb)
+{
+	// Verify LAN (is_wan=0) with non-zero ifindex=257 does not match
+	// pname(), does not match ifindex=1 via 8-bit truncation, and does
+	// match full 32-bit ifindex=257.
+	struct match_set ms_pname = {
+		.type = MatchType_ProcessName,
+		.outbound = OUTBOUND_BLOCK,
+	};
+	__builtin_memcpy(ms_pname.pname, "curl", 5);
+	bpf_map_update_elem(&routing_map, &zero_key, &ms_pname, BPF_ANY);
+
+	struct match_set ms_if1 = {
+		.ifindex = 1,
+		.type = MatchType_IfIndex,
+		.outbound = OUTBOUND_BLOCK,
+	};
+	bpf_map_update_elem(&routing_map, &one_key, &ms_if1, BPF_ANY);
+
+	struct match_set ms_if257 = {
+		.ifindex = 257,
+		.type = MatchType_IfIndex,
+		.outbound = OUTBOUND_USER_DEFINED_MIN,
+	};
+	bpf_map_update_elem(&routing_map, &two_key, &ms_if257, BPF_ANY);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &three_key);
+
+	__u32 route_flag[9] = {};
+	route_flag[0] = L4ProtoType_TCP;
+	route_flag[1] = IpVersionType_4;
+	__builtin_memcpy(&route_flag[2], "curl", 5);
+	route_flag[6] = 0;
+	route_flag[7] = 257;
+	route_flag[8] = 0; // LAN (is_wan = false)
+
+	struct tcphdr tcph = {};
+	tcph.source = bpf_htons(40009);
+	tcph.dest = bpf_htons(443);
+	__be32 saddr[4] = {0, 0, bpf_htonl(0xffff), bpf_htonl(IPV4(192,168,0,1))};
+	__be32 daddr[4] = {0, 0, bpf_htonl(0xffff), bpf_htonl(IPV4(1,1,1,1))};
+	__be32 mac_be[4] = {};
+
+	__s64 ret = route(route_flag, &tcph, saddr, daddr, mac_be);
+	if (ret < 0)
+		return 0xff;
+	return (__u8)ret;
+}
+
+SEC("tc/check/route_ifindex_32bit_and_is_wan")
+int testcheck_route_ifindex_32bit_and_is_wan(struct __sk_buff *skb)
+{
+	__u32 *status_code;
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	if (data + sizeof(*status_code) > data_end)
+		return TC_ACT_SHOT;
+	status_code = data;
+	if (*status_code != OUTBOUND_USER_DEFINED_MIN) {
+		bpf_printk("route returned %u, want %u\n",
+			   *status_code, OUTBOUND_USER_DEFINED_MIN);
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}

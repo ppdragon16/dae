@@ -149,6 +149,28 @@ set_ipv4_tcp_established(struct __sk_buff *skb,
 	return TC_ACT_OK;
 }
 
+// set_ipv4_tcp_synack generates an IPv4 TCP SYN-ACK packet.
+static __always_inline int
+set_ipv4_tcp_synack(struct __sk_buff *skb,
+		    __u32 saddr, __u32 daddr,
+		    __u16 sport, __u16 dport)
+{
+	int ret = set_ipv4_tcp(skb, saddr, daddr, sport, dport);
+	if (ret)
+		return ret;
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	struct tcphdr *tcp = data + ETH_HLEN + IP4_HLEN;
+	if ((void *)(tcp + 1) > data_end) {
+		bpf_printk("data + sizeof(*tcp) > data_end\n");
+		return TC_ACT_SHOT;
+	}
+	tcp->syn = 1;
+	tcp->ack = 1;
+	return TC_ACT_OK;
+}
+
 // set_crash_state marks the control plane gone (or back) and selects the
 // unexpected-exit behavior the data path should apply.
 static __always_inline void

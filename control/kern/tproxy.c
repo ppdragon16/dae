@@ -567,7 +567,7 @@ enum route_state_flags {
 };
 
 struct route_ctx {
-	__u32 flag[8];
+	__u32 flag[9];
 	__u8 is_wan;
 	__be32 mac[4];
 	__u16 h_dport;
@@ -812,6 +812,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tcph->rst = tcph_ptr->rst;
 			tcph->syn = tcph_ptr->syn;
 			tcph->fin = tcph_ptr->fin;
+			tcph->ack = tcph_ptr->ack;
 			tcph->window = pkt_load16(&tcph_ptr->window);
 			*listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
@@ -917,6 +918,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tcph->rst = tcph_ptr->rst;
 			tcph->syn = tcph_ptr->syn;
 			tcph->fin = tcph_ptr->fin;
+			tcph->ack = tcph_ptr->ack;
 			tcph->window = pkt_load16(&tcph_ptr->window);
 			*listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
@@ -1277,7 +1279,7 @@ static __always_inline int route_match_domain_set(struct route_ctx *ctx,
 static __always_inline int
 route_eval_match(struct route_ctx *ctx, const struct match_set *match_set,
 		 __u32 index, __u8 l4proto_type, __u8 ipversion_type,
-		 const __u32 *pname, __u8 is_wan, __u8 dscp)
+		 const __u32 *pname, __u8 is_wan, __u8 dscp, __u32 ifindex)
 {
 	__u8 match_type = match_set->type;
 
@@ -1360,7 +1362,7 @@ route_eval_match(struct route_ctx *ctx, const struct match_set *match_set,
 			ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
 		break;
 	case MatchType_IfIndex:
-		if (dscp == match_set->ifindex)
+		if (ifindex == match_set->ifindex)
 			ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
 		break;
 	case MatchType_Dscp:
@@ -1494,12 +1496,9 @@ static __noinline int route_loop_cb(__u32 index, void *data)
 
 	if (!(ctx->route_state &
 	      (ROUTE_STATE_BAD_RULE | ROUTE_STATE_GOOD_SUBRULE))) {
-		// Fix up dscp for IfIndex match type
-		__u8 effective_dscp = dscp;
-		if (match_set->type == MatchType_IfIndex)
-			effective_dscp = ifindex_val;
 		if (route_eval_match(ctx, match_set, k, l4proto_type,
-				     ipversion_type, pname, is_wan, effective_dscp))
+				     ipversion_type, pname, is_wan, dscp,
+				     ifindex_val))
 			return 1;
 	} else {
 #ifdef __DEBUG_ROUTING
@@ -1520,8 +1519,9 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 #define _l4proto_type flag[0]
 #define _ipversion_type flag[1]
 #define _pname (&flag[2])
-#define _is_wan flag[7]
 #define _dscp flag[6]
+#define _ifindex flag[7]
+#define _is_wan flag[8]
 
 	__u32 scratch_key = 0;
 	struct route_ctx *ctx =
@@ -1591,8 +1591,9 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 #undef _l4proto_type
 #undef _ipversion_type
 #undef _pname
-#undef _is_wan
 #undef _dscp
+#undef _ifindex
+#undef _is_wan
 }
 
 /* get_dae0_ifindex returns the current dae0 ifindex, preferring the
@@ -1976,7 +1977,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 
 	// New Connection.
 	// Fill route_params and call route().
-	__u32 route_flag[8] = {};
+	__u32 route_flag[9] = {};
 	__be32 mac_be[4] = {
 		0,
 		0,
@@ -2007,6 +2008,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	}
 	route_flag[6] = tuples.dscp;
 	route_flag[7] = ifindex;
+	route_flag[8] = is_wan ? 1 : 0;
 
 	// Route.
 	__s64 s64_ret = route(route_flag,
