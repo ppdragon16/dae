@@ -91,7 +91,7 @@ func (c *ControlPlane) handleTcpDns(
 	respData := dnsResponseDataPool.Get().(*dnsResponseData)
 	dc := c.dnsController.Load()
 	if dc == nil {
-		err = errors.New("dns controller not initialized")
+		log.Errorln("Failed to handle tcp dns request: dns controller not initialized")
 		dnsRcodeSet(respData.respData, dnsmessage.RcodeServerFailure)
 	} else if err = dc.handleDNSRequest(data, dq, queryInfo, respData); err != nil {
 		log.Errorf("Failed to handle tcp dns request: %v", err)

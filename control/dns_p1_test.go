@@ -58,11 +58,8 @@ func TestDoTLSImplementsCloserAndConcurrentPutClose(t *testing.T) {
 	up := &dns.Upstream{Scheme: dns.UpstreamScheme_TLS, Hostname: "dns.example"}
 	dot := NewDoTLS(up, dialArgument{})
 
-	// Compile-time and runtime io.Closer check (required by DnsController.Close).
-	var closer io.Closer = dot
-	if closer == nil {
-		t.Fatal("DoTLS does not implement io.Closer")
-	}
+	// Compile-time io.Closer check (required by DnsController.Close).
+	var _ io.Closer = dot
 
 	// Put a conn, close twice concurrently with more puts: must never panic.
 	c1, c2 := net.Pipe()
