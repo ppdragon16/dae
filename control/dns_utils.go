@@ -469,6 +469,13 @@ func dnsECHConfigLists(data []byte) (lists [][]byte) {
 }
 
 func dnsAnswers(data []byte) (ips []netip.Addr, minTTL uint32) {
+	return dnsAnswersInto(data, nil)
+}
+
+// dnsAnswersInto parses answer IP addresses and minimum TTL from a raw DNS
+// response, appending into dst so hot-path callers can pass a stack-backed
+// slice and avoid heap allocations.
+func dnsAnswersInto(data []byte, dst []netip.Addr) (ips []netip.Addr, minTTL uint32) {
 	it, ok := newDNSRRIterator(data)
 	if !ok {
 		return nil, 0
@@ -479,7 +486,11 @@ func dnsAnswers(data []byte) (ips []netip.Addr, minTTL uint32) {
 	}
 
 	minTTL = ^uint32(0)
-	ips = make([]netip.Addr, 0, lenRRs)
+	if cap(dst) >= lenRRs {
+		ips = dst[:0]
+	} else {
+		ips = make([]netip.Addr, 0, lenRRs)
+	}
 	for off, ok := it.Next(); ok; off, ok = it.Next() {
 		ttl := binary.BigEndian.Uint32(data[off+4 : off+8])
 		if ttl < minTTL {

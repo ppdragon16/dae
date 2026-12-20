@@ -341,6 +341,7 @@ type dnsResponseData struct {
 	rejected bool
 
 	upstreamFrom *dns.Upstream
+	cacheEntry   *dnsCache
 }
 
 var dnsResponseDataPool = sync.Pool{
@@ -448,27 +449,83 @@ func dnsQueryInfo(data []byte) (queryInfo queryInfo) {
 	return
 }
 
-// dnsQtypeLabels bounds the qtype series to the types a dashboard cares about:
+// Pre-cached lazy metric slots for bounded high-QPS DNS counters. Each slot
+// resolves its *common.Series via Gauge.With1 on first observation, preserving
+// lazy registration while eliminating per-query maphash + sync.Map lookups.
+var (
+	dnsCacheLookupHitSeries   common.SeriesSlot
+	dnsCacheLookupStaleSeries common.SeriesSlot
+	dnsCacheLookupMissSeries  common.SeriesSlot
+
+	dnsQuerySeriesA     common.SeriesSlot
+	dnsQuerySeriesAAAA  common.SeriesSlot
+	dnsQuerySeriesHTTPS common.SeriesSlot
+	dnsQuerySeriesPTR   common.SeriesSlot
+	dnsQuerySeriesTXT   common.SeriesSlot
+	dnsQuerySeriesSRV   common.SeriesSlot
+	dnsQuerySeriesCAA   common.SeriesSlot
+	dnsQuerySeriesMX    common.SeriesSlot
+	dnsQuerySeriesNS    common.SeriesSlot
+	dnsQuerySeriesSOA   common.SeriesSlot
+	dnsQuerySeriesOther common.SeriesSlot
+)
+
+// dnsQtypeLabel bounds the qtype series to the types a dashboard cares about:
 // every distinct label is a column in the metrics history, and an unknown type
 // from a spray of random qtypes must not add more.
-var dnsQtypeLabels = map[uint16]string{
-	dnsmessage.TypeA:     "A",
-	dnsmessage.TypeAAAA:  "AAAA",
-	dnsmessage.TypeHTTPS: "HTTPS",
-	dnsmessage.TypePTR:   "PTR",
-	dnsmessage.TypeTXT:   "TXT",
-	dnsmessage.TypeSRV:   "SRV",
-	dnsmessage.TypeCAA:   "CAA",
-	dnsmessage.TypeMX:    "MX",
-	dnsmessage.TypeNS:    "NS",
-	dnsmessage.TypeSOA:   "SOA",
+func dnsQtypeLabel(qtype uint16) string {
+	switch qtype {
+	case dnsmessage.TypeA:
+		return "A"
+	case dnsmessage.TypeAAAA:
+		return "AAAA"
+	case dnsmessage.TypeHTTPS:
+		return "HTTPS"
+	case dnsmessage.TypePTR:
+		return "PTR"
+	case dnsmessage.TypeTXT:
+		return "TXT"
+	case dnsmessage.TypeSRV:
+		return "SRV"
+	case dnsmessage.TypeCAA:
+		return "CAA"
+	case dnsmessage.TypeMX:
+		return "MX"
+	case dnsmessage.TypeNS:
+		return "NS"
+	case dnsmessage.TypeSOA:
+		return "SOA"
+	default:
+		return "OTHER"
+	}
 }
 
-func dnsQtypeLabel(qtype uint16) string {
-	if label, ok := dnsQtypeLabels[qtype]; ok {
-		return label
+func incDnsQueryMetric(qtype uint16) {
+	g := common.Metrics.DnsQueries
+	switch qtype {
+	case dnsmessage.TypeA:
+		dnsQuerySeriesA.Inc(g, "A")
+	case dnsmessage.TypeAAAA:
+		dnsQuerySeriesAAAA.Inc(g, "AAAA")
+	case dnsmessage.TypeHTTPS:
+		dnsQuerySeriesHTTPS.Inc(g, "HTTPS")
+	case dnsmessage.TypePTR:
+		dnsQuerySeriesPTR.Inc(g, "PTR")
+	case dnsmessage.TypeTXT:
+		dnsQuerySeriesTXT.Inc(g, "TXT")
+	case dnsmessage.TypeSRV:
+		dnsQuerySeriesSRV.Inc(g, "SRV")
+	case dnsmessage.TypeCAA:
+		dnsQuerySeriesCAA.Inc(g, "CAA")
+	case dnsmessage.TypeMX:
+		dnsQuerySeriesMX.Inc(g, "MX")
+	case dnsmessage.TypeNS:
+		dnsQuerySeriesNS.Inc(g, "NS")
+	case dnsmessage.TypeSOA:
+		dnsQuerySeriesSOA.Inc(g, "SOA")
+	default:
+		dnsQuerySeriesOther.Inc(g, "OTHER")
 	}
-	return "OTHER"
 }
 
 // dnsUpstreamLabel returns the metric label for an upstream. It is precomputed
@@ -486,14 +543,14 @@ func dnsUpstreamLabel(upstream *dns.Upstream) string {
 // refreshed in the background. Misses are counted by countCacheMiss.
 func countCacheLookup(expired bool) {
 	if expired {
-		common.Metrics.DnsCacheLookups.With1("stale").Inc()
+		dnsCacheLookupStaleSeries.Inc(common.Metrics.DnsCacheLookups, "stale")
 		return
 	}
-	common.Metrics.DnsCacheLookups.With1("hit").Inc()
+	dnsCacheLookupHitSeries.Inc(common.Metrics.DnsCacheLookups, "hit")
 }
 
 func countCacheMiss() {
-	common.Metrics.DnsCacheLookups.With1("miss").Inc()
+	dnsCacheLookupMissSeries.Inc(common.Metrics.DnsCacheLookups, "miss")
 }
 
 // allowOptimisticCache reports whether an expired answer for qname may be
@@ -547,8 +604,6 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	}
 
 	id := dnsId(data)
-	// Avoids duplicated id from clients, so make the id unique.
-	dnsIdSet(data, uint16(fastrand.Intn(math.MaxUint16)))
 
 	// Get pooled dnsResponseData and pass it as output parameter.
 	dnsResp := dnsResponseDataPool.Get().(*dnsResponseData)
@@ -706,7 +761,7 @@ func (c *DnsController) handleDNSRequest(
 ) error {
 	// Counted here rather than in Handle so the A/AAAA preference alternate lookup
 	// is counted with its own qtype.
-	common.Metrics.DnsQueries.With1(dnsQtypeLabel(queryInfo.qtype)).Inc()
+	incDnsQueryMetric(queryInfo.qtype)
 
 	// Route Request.
 	hashKey := c.hashKeyForDnsRequest(queryInfo.qname, queryInfo.qtype, req.routingResult.Mac, req.Src.Addr())
@@ -804,6 +859,9 @@ func (c *DnsController) handleDNSRequestByUpstream(
 	// harmlessly cheap, so nil doubles as the empty-answer sentinel.
 	var finalIps []netip.Addr
 	var finalTtl uint32
+	// Stack buffer for answer IPs; avoids a heap slice allocation per query
+	// whenever answers are parsed (up to 8 IPs, covering virtually all replies).
+	var ipBuf [8]netip.Addr
 	// learnedIdx is the response phase's re-resolution target for the current
 	// chain, remembered so the next query for this client+name can dial it
 	// straight away instead of probing the discarded intermediate answer.
@@ -837,20 +895,44 @@ Dial:
 				// applies after the loop, so the post-loop code never has to
 				// re-parse.
 				if isDnsResponseValid(dnsResp.respData) {
-					finalIps, finalTtl = dnsAnswers(dnsResp.respData)
+					finalIps, finalTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
 				}
 			}
 			break Dial
 		}
-		// Parse the answer once per round: ResponseSelect, the upgrade log
-		// and the post-loop cache update all work on this same respData.
-		ips, answerTtl := dnsAnswers(dnsResp.respData)
-		// Route response.
-		var ResponseIndex consts.DnsResponseOutboundIndex
-		var nextUpstream *dns.Upstream
-		ResponseIndex, nextUpstream, err = c.routing.ResponseSelect(queryInfo.qname, queryInfo.qtype, ips, uint16(dnsRcode(dnsResp.respData)), upstream, req.routingResult.Mac, req.Src.Addr())
-		if err != nil {
-			return err
+		var (
+			ResponseIndex consts.DnsResponseOutboundIndex
+			nextUpstream  *dns.Upstream
+			ips           []netip.Addr
+			answerTtl     uint32
+			parsedAnswers bool
+		)
+		canCacheVerdict := dnsResp.cacheEntry != nil && !upstream.IsAsIs && !c.routing.HasClientResponseRules()
+		verdictHit := false
+		if !dnsResp.isNew && canCacheVerdict {
+			if v := dnsResp.cacheEntry.respVerdict.Load(); v != nil && v.routing == c.routing && v.fromUpstream == upstream {
+				ResponseIndex, nextUpstream = v.index, v.nextUpstream
+				verdictHit = true
+			}
+		}
+		if !verdictHit {
+			// Parse the answer once per round: ResponseSelect, the upgrade log
+			// and the post-loop cache update all work on this same respData.
+			ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+			parsedAnswers = true
+			// Route response.
+			ResponseIndex, nextUpstream, err = c.routing.ResponseSelect(queryInfo.qname, queryInfo.qtype, ips, uint16(dnsRcode(dnsResp.respData)), upstream, req.routingResult.Mac, req.Src.Addr())
+			if err != nil {
+				return err
+			}
+			if canCacheVerdict {
+				dnsResp.cacheEntry.respVerdict.Store(&cachedRespVerdict{
+					routing:      c.routing,
+					fromUpstream: upstream,
+					index:        ResponseIndex,
+					nextUpstream: nextUpstream,
+				})
+			}
 		}
 		if ResponseIndex.IsReserved() {
 			if dnsResp.isNew {
@@ -865,6 +947,9 @@ Dial:
 				c.reject(dnsResp.respData)
 				break Dial
 			case consts.DnsResponseOutboundIndex_Accept:
+				if invokingDepth > 1 && !parsedAnswers {
+					ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+				}
 				finalIps, finalTtl = ips, answerTtl
 				// The answer was reached through at least one upgrade: the
 				// intermediate entry is never served as-is, so teach the request
@@ -892,6 +977,9 @@ Dial:
 		// e.g. cn_dns answering a geosite:cn domain with a foreign IP and the
 		// response rule sending it to race_dns.
 		if fastlog.Enabled() {
+			if !parsedAnswers {
+				ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+			}
 			fastlog.LogDnsUpgrade(req.Src, queryInfo.qname, queryInfo.qtype,
 				uint32(invokingDepth), dnsRcode(dnsResp.respData),
 				ips, answerTtl,
@@ -899,6 +987,7 @@ Dial:
 		}
 		learnedIdx = consts.DnsRequestOutboundIndex(ResponseIndex)
 		upstream = nextUpstream
+		dnsResp.cacheEntry = nil
 		if dnsResp.respData != nil && dnsResp.fromPool {
 			pool.PutBuffer(dnsResp.respData)
 			// Clear both: the next round overwrites respData only on success,
@@ -944,12 +1033,12 @@ Dial:
 }
 
 // probeCachedAnswer looks the pair up in the DNS cache.
-func (c *DnsController) probeCachedAnswer(queryInfo queryInfo, dialArg *dialArgument) (key HashKey, respData []byte, expired bool, isNew bool) {
+func (c *DnsController) probeCachedAnswer(queryInfo queryInfo, dialArg *dialArgument) (key HashKey, entry *dnsCache, respData []byte, expired bool, isNew bool) {
 	if !c.enableCache {
 		return
 	}
 	key = c.GetHashKey(queryInfo.qname, queryInfo.qtype, dialArg.Outbound, dialArg.Dialer)
-	respData, expired, isNew = c.dnsCache.Get(key)
+	entry, respData, expired, isNew = c.dnsCache.GetWithEntry(key)
 	return
 }
 
@@ -1013,7 +1102,7 @@ func (c *DnsController) forwardDNSSingle(
 		c.rejectAAAA(queryInfo, data, dnsResp)
 		return nil, nil
 	}
-	key, respData, expired, isNew := c.probeCachedAnswer(queryInfo, dialArg)
+	key, entry, respData, expired, isNew := c.probeCachedAnswer(queryInfo, dialArg)
 	if respData != nil {
 		if !expired || c.allowOptimisticCache(queryInfo.qname) {
 			countCacheLookup(expired)
@@ -1023,7 +1112,7 @@ func (c *DnsController) forwardDNSSingle(
 				// the expired entry would otherwise spawn one doomed dial.
 				c.refreshDNSInBackground(data, queryInfo, upstream, dialArg, key)
 			}
-			c.useCachedResponse(queryInfo, data, dnsResp, upstream, respData, isNew)
+			c.useCachedResponse(queryInfo, data, dnsResp, upstream, entry, respData, isNew)
 			return upstream, nil
 		}
 		// Strict: the entry is past its TTL and this name must not be served
@@ -1072,7 +1161,7 @@ type dnsForwardCandidate struct {
 
 // dnsForwardResult is what a member of a concurrent round reports back.
 type dnsForwardResult struct {
-	candidate *dnsForwardCandidate
+	candidate dnsForwardCandidate
 	win       bool
 	err       error
 	// demote is the forwarding-failure policy's verdict on marking this
@@ -1092,28 +1181,23 @@ func (c *DnsController) forwardDNSRaceGroup(
 	dnsResp *dnsResponseData,
 	out *dialArgument,
 ) (*dns.Upstream, error) {
-	// Choose a dialer per member up front: it decides both the cache key and
-	// the forwarding route, and keeping the choice out of the spawned
-	// goroutines means they never touch the caller's *dnsRequest, which Handle
-	// recycles as soon as the query is answered.
-	// One pass over the members builds usable directly: choose a dialer for
-	// each, keep the ones that can carry this query, and note whether any of
-	// them can proxy IPv6. A value slice, not a slice of pointers, keeps the
-	// whole fan-out in one backing array; the capacity is exact, so element
-	// pointers stay valid while building, and writing through a slot (rather
-	// than a local) keeps each dial argument inside the array instead of
-	// escaping into its own heap object. The array itself cannot stay on the
-	// stack: element addresses escape into bestDialerChooser, a func-typed
-	// field whose callee is unknown.
-	usable := make([]dnsForwardCandidate, len(members))
+	// Choose a dialer per member up front using the caller's pooled out struct
+	// as scratch space so usableBuf stays on the stack (zero heap allocations on
+	// cache hit for groups of up to 4 members).
+	var usableBuf [4]dnsForwardCandidate
+	var usable []dnsForwardCandidate
+	if len(members) <= len(usableBuf) {
+		usable = usableBuf[:len(members)]
+	} else {
+		usable = make([]dnsForwardCandidate, len(members))
+	}
 	n := 0
 	chosen := 0
 	canProxyIpv6 := false
 	var chooserErr error
 	for _, member := range members {
-		cand := &usable[n]
-		cand.upstream = member
-		if err := c.bestDialerChooser(req, member, &cand.dialArg); err != nil {
+		*out = dialArgument{}
+		if err := c.bestDialerChooser(req, member, out); err != nil {
 			chooserErr = err
 			continue
 		}
@@ -1121,12 +1205,15 @@ func (c *DnsController) forwardDNSRaceGroup(
 		// AAAA queries are rejected only when NO member can proxy IPv6: a group
 		// may well contain one that can (race(cf4_dns, cf6_dns)), and rejecting
 		// on the first member that cannot would answer an empty AAAA even
-		// though another member could have resolved it. The slot is reused by
-		// the next member when this one is dropped.
-		if rejectAAAAQuery(member, cand.dialArg.Dialer, queryInfo.qtype) {
+		// though another member could have resolved it.
+		if rejectAAAAQuery(member, out.Dialer, queryInfo.qtype) {
 			continue
 		}
 		canProxyIpv6 = true
+		usable[n] = dnsForwardCandidate{
+			upstream: member,
+			dialArg:  *out,
+		}
 		n++
 	}
 	usable = usable[:n]
@@ -1143,56 +1230,54 @@ func (c *DnsController) forwardDNSRaceGroup(
 		return nil, nil
 	}
 
-	// Probe every member in config order. The first fresh entry answers;
-	// failing that, the first expired entry is served stale. Expired entries
-	// are refreshed in the background as they are seen - one flight per member,
-	// and the flight key includes the upstream, so that refresh races the
-	// whole group. Probing on past a fresh hit keeps the others' caches warm.
-	var chosenUpstream *dns.Upstream
+	// Probe every member in config order without copying payloads. The first
+	// fresh entry answers; failing that, the first expired entry is served
+	// stale. Only the winning entry is copied out of the cache, eliminating
+	// wasted buffer copies and TTL rewrites for non-winning members. Expired
+	// entries are still refreshed in the background so sibling caches stay warm.
+	chosenIdx := -1
+	var chosenEntry *dnsCache
 	chosenFresh := false
-	for _, cand := range usable {
-		key, respData, expired, isNew := c.probeCachedAnswer(queryInfo, &cand.dialArg)
-		if respData == nil {
-			continue
+	if c.enableCache {
+		now := time.Now()
+		for i := range usable {
+			cand := &usable[i]
+			key := c.GetHashKey(queryInfo.qname, queryInfo.qtype, cand.dialArg.Outbound, cand.dialArg.Dialer)
+			entry, expired, ok := c.dnsCache.PeekEntry(key, now)
+			if !ok {
+				continue
+			}
+			if expired && !c.allowOptimisticCache(queryInfo.qname) {
+				// Strict: never serve stale for this name and do not refresh in
+				// the background; the member is only useful for the forward phase.
+				continue
+			}
+			if expired && !c.dnsCache.RefreshDelayed(key, now) {
+				// A failed refresh backs the next one off exponentially; without
+				// this gate a downed member is redialed once per query.
+				// Pass the pooled out pointer so usableBuf never escapes.
+				*out = cand.dialArg
+				c.refreshDNSInBackground(data, queryInfo, cand.upstream, out, key)
+			}
+			if chosenFresh {
+				continue
+			}
+			if expired && chosenEntry != nil {
+				// Keep the first stale entry in config order.
+				continue
+			}
+			chosenIdx = i
+			chosenEntry = entry
+			chosenFresh = !expired
 		}
-		if expired && !c.allowOptimisticCache(queryInfo.qname) {
-			// Strict: never serve stale for this name and do not refresh in
-			// the background; the member is only useful for the forward phase.
-			pool.PutBuffer(respData)
-			continue
-		}
-		if expired && !c.dnsCache.RefreshDelayed(key, time.Now()) {
-			// A failed refresh backs the next one off exponentially; without
-			// this gate a downed member is redialed once per query.
-			c.refreshDNSInBackground(data, queryInfo, cand.upstream, &cand.dialArg, key)
-		}
-		if chosenFresh {
-			// A fresh entry already answers; the remaining members are only
-			// probed so their expired entries get refreshed above. The probe
-			// copied a response out of the pool for every member, so the
-			// copies nobody answers with go back here: dropping them showed
-			// up as a per-query pool leak sized by the cached response.
-			pool.PutBuffer(respData)
-			continue
-		}
-		if expired && chosenUpstream != nil {
-			// Keep the first stale entry in config order.
-			pool.PutBuffer(respData)
-			continue
-		}
-		// Nothing chosen yet, or a fresh entry takes over from an earlier
-		// stale one. In the latter case the superseded stale copy is
-		// overwritten below, so it must be recycled first.
-		if chosenUpstream != nil {
-			pool.PutBuffer(dnsResp.respData)
-		}
-		*out = cand.dialArg
-		c.useCachedResponse(queryInfo, data, dnsResp, cand.upstream, respData, isNew)
-		chosenUpstream, chosenFresh = cand.upstream, !expired
 	}
-	if chosenUpstream != nil {
+	if chosenEntry != nil {
+		cand := &usable[chosenIdx]
+		respData, _ := copyResponseFromCache(chosenEntry)
+		*out = cand.dialArg
+		c.useCachedResponse(queryInfo, data, dnsResp, cand.upstream, chosenEntry, respData, chosenEntry.takeIsNew())
 		countCacheLookup(!chosenFresh)
-		return chosenUpstream, nil
+		return cand.upstream, nil
 	}
 
 	// Miss: forward. A single candidate sends directly; a race group's members
@@ -1201,18 +1286,17 @@ func (c *DnsController) forwardDNSRaceGroup(
 	if len(usable) == 1 {
 		// Filtering left exactly one member: same as a plain upstream, only
 		// its dialer was chosen as part of the group.
-		cand := &usable[0]
-		if err := c.forwardOne(data, cand.upstream, &cand.dialArg, queryInfo, dnsResp); err != nil {
+		*out = usable[0].dialArg
+		if err := c.forwardOne(data, usable[0].upstream, out, queryInfo, dnsResp); err != nil {
 			return nil, err
 		}
-		*out = cand.dialArg
-		return cand.upstream, nil
+		return usable[0].upstream, nil
 	}
 
 	var winnerFlag atomic.Bool
 	results := make(chan dnsForwardResult, len(usable))
 	for i := range usable {
-		cand := &usable[i]
+		cand := usable[i]
 		// Snapshot the query BEFORE spawning: this function returns as soon as a
 		// winner is known, but losing goroutines keep running, and Handle
 		// recycles the request buffer the moment it returns. Taking the copy in
@@ -1220,7 +1304,7 @@ func (c *DnsController) forwardDNSRaceGroup(
 		// copy inside the goroutine would not be safe.
 		dataCopy := pool.GetBuffer(len(data))
 		copy(dataCopy, data)
-		go func(cand *dnsForwardCandidate, dataCopy []byte) {
+		go func(cand dnsForwardCandidate, dataCopy []byte) {
 			defer pool.PutBuffer(dataCopy)
 			localResp := dnsResponseDataPool.Get().(*dnsResponseData)
 			err := c.dialSend(dataCopy, cand.upstream, &cand.dialArg, queryInfo, localResp)
@@ -1241,7 +1325,8 @@ func (c *DnsController) forwardDNSRaceGroup(
 		}(cand, dataCopy)
 	}
 	var firstErr error
-	var firstFailedDialArg *dialArgument
+	var firstFailedDialArg dialArgument
+	var hasFirstFailed bool
 	var firstFailedDemote bool
 	for range len(usable) {
 		res := <-results
@@ -1264,15 +1349,16 @@ func (c *DnsController) forwardDNSRaceGroup(
 			}
 			if firstErr == nil {
 				firstErr = res.err
-				firstFailedDialArg = &res.candidate.dialArg
+				firstFailedDialArg = res.candidate.dialArg
+				hasFirstFailed = true
 				firstFailedDemote = res.demote
 			}
 		}
 	}
 	// No winner means error. The switch above guarantees at least one usable
 	// member, so reaching here means every result failed.
-	if firstFailedDialArg != nil {
-		common.Metrics.ErrorCount.With4(dnsDialErrorLabels(firstFailedDialArg)).Inc()
+	if hasFirstFailed {
+		common.Metrics.ErrorCount.With4(dnsDialErrorLabels(&firstFailedDialArg)).Inc()
 		// Only the failure actually reported moves its dialer: a member a
 		// sibling covered is left alone, and the others keep their own chances
 		// (or the connectivity checker) to be found unavailable.
@@ -1290,6 +1376,7 @@ func (c *DnsController) useCachedResponse(
 	data []byte,
 	dnsResp *dnsResponseData,
 	upstream *dns.Upstream,
+	entry *dnsCache,
 	respData []byte,
 	isNew bool,
 ) {
@@ -1303,6 +1390,7 @@ func (c *DnsController) useCachedResponse(
 	dnsResp.fromPool = true
 	dnsResp.isNew = isNew
 	dnsResp.upstreamFrom = upstream
+	dnsResp.cacheEntry = entry
 	dnsIdSet(dnsResp.respData, dnsId(data))
 }
 
@@ -1316,6 +1404,8 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 	if release != nil {
 		release()
 	}
+	// Randomize the upstream transaction ID on the owned refresh buffer.
+	dnsIdSet(p.data, uint16(fastrand.Intn(math.MaxUint16)))
 	go func(c *DnsController, p *dnsRefreshParam, hashKey HashKey) {
 		defer recycleDnsRefreshParam(p)
 		// The refresh captured the dialer at request time; update-sub may have
@@ -1726,12 +1816,20 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 	// dnsUDPPayloadCap) and apply the effective EDNS0 Client Subnet policy
 	// (global dns.ecs default, overridden by the dialer's [ecs: ...]
 	// annotation) before forwarding. The input query may be shared across
-	// racing dialers, so a rewrite always produces a fresh buffer; the
-	// caller's bytes are never mutated.
+	// concurrent callers (e.g. qtypePrefer alternate goroutine), so never
+	// mutate the caller's slice in place; randomize the upstream transaction
+	// ID on an owned buffer here instead of eagerly on every cache hit.
+	origId := dnsId(data)
 	data, releaseQuery := rewriteUpstreamQuery(data, c.resolveEcsPolicy(dialArg.Outbound, dialArg.Dialer))
 	if releaseQuery != nil {
 		defer releaseQuery()
+	} else {
+		qCopy := pool.GetBuffer(len(data))
+		defer pool.PutBuffer(qCopy)
+		copy(qCopy, data)
+		data = qCopy
 	}
+	dnsIdSet(data, uint16(fastrand.Intn(math.MaxUint16)))
 	// Pending for the same lookup.
 	start := time.Now()
 	respData, leader, shared, err := c.singleFlightForwardDNS(queryInfo, data, upstream, dialArg, false)
@@ -1755,6 +1853,7 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 	}
 	dnsResp.isNew = leader
 	dnsResp.upstreamFrom = upstream
+	dnsResp.cacheEntry = nil
 	if respData != nil {
 		if !shared {
 			dnsResp.respData = respData
@@ -1765,7 +1864,7 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 			copy(dnsResp.respData, respData)
 			dnsResp.fromPool = true
 		}
-		dnsIdSet(dnsResp.respData, dnsId(data)) // keep the same id with request
+		dnsIdSet(dnsResp.respData, origId) // keep the same id with request
 	}
 	return err
 }

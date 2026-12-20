@@ -27,7 +27,7 @@ var ErrBadUpstreamFormat = fmt.Errorf("bad upstream format")
 
 type Dns struct {
 	upstream         []*UpstreamResolver
-	upstream2IndexMu sync.Mutex
+	upstream2IndexMu sync.RWMutex
 	upstream2Index   map[*Upstream]int
 	staticEntries    map[string]*config.DnsStaticEntry
 	staticEntriesMu  sync.RWMutex
@@ -646,13 +646,18 @@ func (s *Dns) HasClientRequestRules() bool {
 	return len(s.reqMatcher.macSet) > 0 || len(s.reqMatcher.sourceIpSet) > 0
 }
 
+// HasClientResponseRules returns whether response routing depends on client identity (mac or sip).
+func (s *Dns) HasClientResponseRules() bool {
+	return s != nil && s.respMatcher != nil && (len(s.respMatcher.macSet) > 0 || len(s.respMatcher.sourceIpSet) > 0)
+}
+
 func (s *Dns) ResponseSelect(qname string, qtype uint16, ips []netip.Addr, rcode uint16, fromUpstream *Upstream, srcMac [6]byte, srcIp netip.Addr) (upstreamIndex consts.DnsResponseOutboundIndex, upstream *Upstream, err error) {
 	// Prepare routing.
 	from := consts.DnsRequestOutboundIndex_AsIs
 	if fromUpstream != nil && !fromUpstream.IsAsIs {
-		s.upstream2IndexMu.Lock()
+		s.upstream2IndexMu.RLock()
 		idx, ok := s.upstream2Index[fromUpstream]
-		s.upstream2IndexMu.Unlock()
+		s.upstream2IndexMu.RUnlock()
 		if ok {
 			from = consts.DnsRequestOutboundIndex(idx)
 		}

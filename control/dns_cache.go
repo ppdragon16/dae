@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -38,11 +40,26 @@ const (
 // 64位哈希，理论冲突概率为 1/2^64，不绝对安全但是够用
 type HashKey uint64
 
+// cachedRespVerdict memoizes the ResponseSelect outcome for a cached DNS
+// response when response routing does not depend on client identity (mac/sip).
+// Tagging with (routing, fromUpstream) ensures hot-swapping DnsController or
+// transferring the cache across update-dns never reuses a stale verdict.
+type cachedRespVerdict struct {
+	routing      *dns.Dns
+	fromUpstream *dns.Upstream
+	index        consts.DnsResponseOutboundIndex
+	nextUpstream *dns.Upstream
+}
+
 type dnsCache struct {
 	Data       []byte
 	TTLOffsets []uint16
 	FetchedAt  time.Time
 	IsNew      int32
+
+	// respVerdict caches the last client-independent ResponseSelect decision
+	// for this immutable cached answer.
+	respVerdict atomic.Pointer[cachedRespVerdict]
 
 	// refreshDelay is the backoff delay applied after the most recent failed
 	// background refresh of this entry, and refreshNotBefore is the earliest
@@ -67,6 +84,27 @@ func NewCommonDnsCache() *commonDnsCache {
 	return c
 }
 
+func (e *dnsCache) isExpired(now time.Time) bool {
+	elapsed := uint32(max(int64(now.Sub(e.FetchedAt)/time.Second), 0))
+	for _, offset := range e.TTLOffsets {
+		rawTtl := binary.BigEndian.Uint32(e.Data[offset : offset+4])
+		clientTtl := uint32(0)
+		if rawTtl > elapsed {
+			clientTtl = rawTtl - elapsed
+		}
+		if clientTtl < minClientTtl {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *dnsCache) takeIsNew() bool {
+	// Read-only load first avoids issuing a LOCK CMPXCHG (MESI write-invalidation)
+	// on 99.99% of steady-state cache hits where IsNew is already 0.
+	return atomic.LoadInt32(&e.IsNew) == 1 && atomic.CompareAndSwapInt32(&e.IsNew, 1, 0)
+}
+
 // Fresh reports whether key holds an entry that is not expired yet, mirroring
 // the expiry rule of copyResponseFromCache (client ttl below minClientTtl
 // counts as expired) without copying the payload.
@@ -75,27 +113,30 @@ func (c *commonDnsCache) Fresh(key HashKey, now time.Time) bool {
 	if !ok {
 		return false
 	}
-	elapsed := uint32(uint32(time.Since(e.FetchedAt).Seconds()))
-	for _, offset := range e.TTLOffsets {
-		rawTtl := binary.BigEndian.Uint32(e.Data[offset : offset+4])
-		clientTtl := uint32(0)
-		if rawTtl > elapsed {
-			clientTtl = rawTtl - elapsed
-		}
-		if clientTtl < minClientTtl {
-			return false
-		}
-	}
-	return true
+	return !e.isExpired(now)
 }
 
-func (c *commonDnsCache) Get(key HashKey) (resp []byte, expired bool, isNew bool) {
-	cache, ok := c.cache.Get(key)
+// PeekEntry looks up key and checks expiry without copying the response payload.
+func (c *commonDnsCache) PeekEntry(key HashKey, now time.Time) (entry *dnsCache, expired bool, ok bool) {
+	e, ok := c.cache.Get(key)
 	if !ok {
 		return nil, false, false
 	}
+	return e, e.isExpired(now), true
+}
+
+func (c *commonDnsCache) Get(key HashKey) (resp []byte, expired bool, isNew bool) {
+	_, resp, expired, isNew = c.GetWithEntry(key)
+	return resp, expired, isNew
+}
+
+func (c *commonDnsCache) GetWithEntry(key HashKey) (entry *dnsCache, resp []byte, expired bool, isNew bool) {
+	cache, ok := c.cache.Get(key)
+	if !ok {
+		return nil, nil, false, false
+	}
 	resp, expired = copyResponseFromCache(cache)
-	return resp, expired, atomic.CompareAndSwapInt32(&cache.IsNew, 1, 0)
+	return cache, resp, expired, cache.takeIsNew()
 }
 
 // RefreshDelayed reports whether background refresh attempts for key are
@@ -136,7 +177,7 @@ func copyResponseFromCache(cache *dnsCache) ([]byte, bool) {
 	respData := pool.GetBuffer(len(cache.Data))
 	copy(respData, cache.Data)
 
-	elapsed := uint32(uint32(time.Since(cache.FetchedAt).Seconds()))
+	elapsed := uint32(max(int64(time.Since(cache.FetchedAt)/time.Second), 0))
 	expired := false
 	for _, offset := range cache.TTLOffsets {
 		rawTtl := binary.BigEndian.Uint32(respData[offset : offset+4])

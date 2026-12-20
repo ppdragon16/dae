@@ -43,6 +43,11 @@ const (
 	// sendmmsg.  Below this threshold, writes go directly to avoid
 	// the timer latency for sparse traffic like H3 page loads.
 	batchThreshold = sendBufSlots / 2 // 8
+
+	// anyfromRefClosed is stored in Anyfrom.refCount (via CAS from 0 on expiry
+	// or Store on pool shutdown) to permanently prevent fast-path Obtain from
+	// acquiring an entry that is being closed.
+	anyfromRefClosed int32 = -1 << 30
 )
 
 type sendReq struct {
@@ -107,6 +112,8 @@ type Anyfrom struct {
 	deadlineTimer *time.Timer
 	ttl           time.Duration
 	refCount      int32
+	lastUsedNano  atomic.Int64
+	timerArmed    atomic.Bool
 
 	// rawConn is resolved once from SyscallConn(). sendBatch executes
 	// sendmmsg(2) inside rawConn.Control so Go's internal/poll.FD holds an
@@ -132,6 +139,7 @@ type Anyfrom struct {
 // AnyfromPool is a full-cone udp listener pool
 type AnyfromPool struct {
 	pool     map[netip.AddrPort]*Anyfrom
+	fastPool sync.Map // lock-free read mirror of pool (netip.AddrPort -> *Anyfrom)
 	mu       sync.RWMutex
 	afReqCh  chan *afRequest
 	done     chan struct{}
@@ -182,9 +190,12 @@ func (p *AnyfromPool) Start(ctx context.Context) {
 			})
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			for _, af := range p.pool {
+			for k, af := range p.pool {
+				atomic.StoreInt32(&af.refCount, anyfromRefClosed)
+				p.fastPool.CompareAndDelete(k, af)
 				if af.deadlineTimer != nil {
 					af.deadlineTimer.Stop()
+					af.deadlineTimer = nil
 				}
 				af.Close()
 			}
@@ -239,30 +250,46 @@ func (p *AnyfromPool) createAnyfrom(lAddr netip.AddrPort, ttl time.Duration) (*A
 			ttl:      ttl,
 			refCount: initialRefCount,
 		}
+		af.lastUsedNano.Store(time.Now().UnixNano())
 
 		p.pool[lAddr] = af
+		p.fastPool.Store(lAddr, af)
 		return af, nil
 	case <-timer.C:
 		return nil, errors.New("timeout to create UDP conn for Anyfrom")
 	}
 }
 
-func (p *AnyfromPool) Obtain(lAddr netip.AddrPort, ttl time.Duration) (conn *Anyfrom, err error) {
-	p.mu.RLock()
-	af, ok := p.pool[lAddr]
-	if ok {
-		atomic.AddInt32(&af.refCount, 1)
-		p.mu.RUnlock()
-		return af, nil
+func (af *Anyfrom) tryAcquire() bool {
+	for {
+		rc := atomic.LoadInt32(&af.refCount)
+		if rc < 0 {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&af.refCount, rc, rc+1) {
+			return true
+		}
 	}
-	p.mu.RUnlock()
+}
+
+func (p *AnyfromPool) Obtain(lAddr netip.AddrPort, ttl time.Duration) (conn *Anyfrom, err error) {
+	if v, ok := p.fastPool.Load(lAddr); ok {
+		af := v.(*Anyfrom)
+		if af.tryAcquire() {
+			return af, nil
+		}
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if af, ok = p.pool[lAddr]; ok {
-		atomic.AddInt32(&af.refCount, 1)
-		return af, nil
+	if af, ok := p.pool[lAddr]; ok {
+		if af.tryAcquire() {
+			p.fastPool.Store(lAddr, af)
+			return af, nil
+		}
+		delete(p.pool, lAddr)
+		p.fastPool.CompareAndDelete(lAddr, af)
 	}
 
 	return p.createAnyfrom(lAddr, ttl)
@@ -610,33 +637,68 @@ func (af *Anyfrom) Close() error {
 	}
 	af.fastBuf.n = 0
 	af.fastBuf.mu.Unlock()
+	if af.UDPConn == nil {
+		return nil
+	}
 	return af.UDPConn.Close()
 }
 
 func (p *AnyfromPool) Recycle(lAddr netip.AddrPort, af *Anyfrom) {
+	// Record last-used time before releasing our ref so an expiry timer that
+	// observes refCount == 0 sees the fresh timestamp.
+	af.lastUsedNano.Store(time.Now().UnixNano())
 	if atomic.AddInt32(&af.refCount, -1) > 0 {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if af.closed.Load() {
+	// Fast path: the lazy expiry timer is already armed (or af is closing).
+	// The timer callback checks lastUsedNano when it fires and re-arms itself,
+	// avoiding p.mu.Lock() + Timer.Reset() on every zero-ref transition.
+	if af.timerArmed.Load() || af.closed.Load() {
 		return
 	}
-	if af.deadlineTimer != nil {
-		af.deadlineTimer.Reset(af.ttl)
-	} else {
-		af.deadlineTimer = time.AfterFunc(af.ttl, func() {
-			if atomic.LoadInt32(&af.refCount) > 0 {
-				return
-			}
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			if atomic.LoadInt32(&af.refCount) <= 0 {
-				if p.pool[lAddr] == af {
-					delete(p.pool, lAddr)
-				}
-				af.Close()
-			}
-		})
+	p.armExpiryTimer(lAddr, af)
+}
+
+func (p *AnyfromPool) armExpiryTimer(lAddr netip.AddrPort, af *Anyfrom) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if af.closed.Load() || af.deadlineTimer != nil {
+		return
 	}
+	af.deadlineTimer = time.AfterFunc(af.ttl, func() {
+		p.onAnyfromExpire(lAddr, af)
+	})
+	af.timerArmed.Store(true)
+}
+
+func (p *AnyfromPool) onAnyfromExpire(lAddr netip.AddrPort, af *Anyfrom) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if af.closed.Load() || af.deadlineTimer == nil {
+		return
+	}
+	if atomic.LoadInt32(&af.refCount) > 0 {
+		af.deadlineTimer.Reset(af.ttl)
+		return
+	}
+	idle := time.Duration(time.Now().UnixNano() - af.lastUsedNano.Load())
+	if idle < af.ttl {
+		remaining := af.ttl - idle
+		if remaining <= 0 {
+			remaining = time.Millisecond
+		}
+		af.deadlineTimer.Reset(remaining)
+		return
+	}
+	if !atomic.CompareAndSwapInt32(&af.refCount, 0, anyfromRefClosed) {
+		if !af.closed.Load() && atomic.LoadInt32(&af.refCount) >= 0 {
+			af.deadlineTimer.Reset(af.ttl)
+		}
+		return
+	}
+	if p.pool[lAddr] == af {
+		delete(p.pool, lAddr)
+	}
+	p.fastPool.CompareAndDelete(lAddr, af)
+	af.Close()
 }

@@ -1219,11 +1219,9 @@ var udpRoutineParamPool = sync.Pool{
 	New: func() any { return &udpRoutineParam{} },
 }
 
-func obtainUdpRoutineParam(udpConn *net.UDPConn) (param *udpRoutineParam, err error) {
+func obtainUdpRoutineParam(udpConn *net.UDPConn, oobBuf []byte) (param *udpRoutineParam, err error) {
 	param = udpRoutineParamPool.Get().(*udpRoutineParam)
 	param.buf = pool.GetBuffer(consts.EthernetMtu)
-	oobBuf := pool.GetBuffer(128)
-	defer pool.PutBuffer(oobBuf)
 	n, oobn, _, src, err := udpConn.ReadMsgUDPAddrPort(param.buf, oobBuf)
 	if err != nil {
 		pool.PutBuffer(param.buf)
@@ -1234,7 +1232,7 @@ func obtainUdpRoutineParam(udpConn *net.UDPConn) (param *udpRoutineParam, err er
 	param.buf = param.buf[:n]
 	// Resolve the original destination (tproxy) up front so the caller can
 	// decide whether this flow needs ordering before handing the packet off.
-	// oobBuf is only needed for this resolution, so release it here.
+	// oobBuf is owned by loopUdp and reused across packets.
 	param.dst = RetrieveOriginalDest(oobBuf[:oobn])
 	if param.dst.IsValid() {
 		param.src = common.ConvergeAddrPort(param.src)
@@ -1251,13 +1249,14 @@ func recycleUdpRoutineParam(param *udpRoutineParam) {
 }
 
 func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan chan *udpRoutineParam) {
+	var oobBuf [128]byte
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
 		default:
 		}
-		param, err := obtainUdpRoutineParam(udpConn)
+		param, err := obtainUdpRoutineParam(udpConn, oobBuf[:])
 		if err != nil {
 			if !strings.Contains(err.Error(), "use of closed network connection") {
 				if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {

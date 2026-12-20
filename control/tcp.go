@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 	"net"
 	"net/netip"
 	"strings"
@@ -22,7 +21,6 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/outbound/netproxy"
-	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
 	dnsmessage "github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
@@ -88,8 +86,6 @@ func (c *ControlPlane) handleTcpDns(
 		return nil
 	}
 	id := dnsId(data)
-	// Avoids duplicated id from clients, so make the id unique.
-	dnsIdSet(data, uint16(fastrand.Intn(math.MaxUint16)))
 	queryInfo := dnsQueryInfo(data)
 	dq := ObtainDnsRequest(src, dst, routingResult, true)
 	respData := dnsResponseDataPool.Get().(*dnsResponseData)

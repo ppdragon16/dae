@@ -186,6 +186,25 @@ func (s *Series) Load() int64 { return s.value.Load() }
 func (s *Series) Inc()        { s.value.Add(1) }
 func (s *Series) Dec()        { s.value.Add(-1) }
 
+// SeriesSlot lazily caches a single-label *Series for a Gauge so high-QPS hot
+// paths pay a single atomic pointer load instead of maphash + sync.Map lookup,
+// while preserving lazy registration (unused labels never appear in GatherAll
+// or Snapshot).
+type SeriesSlot struct {
+	s atomic.Pointer[Series]
+}
+
+// Inc increments (g, label), lazily resolving and caching *Series on first use.
+func (slot *SeriesSlot) Inc(g *Gauge, label string) {
+	if s := slot.s.Load(); s != nil {
+		s.Inc()
+		return
+	}
+	s := g.With1(label)
+	slot.s.Store(s)
+	s.Inc()
+}
+
 // --- 流式输出：彻底解决 Gather 时的内存积压 ---
 
 // GatherTo 将所有 Series 的数据直接写入 io.Writer
