@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/maphash"
 	"io"
+	"maps"
 	"math"
 	"net/netip"
 	"strings"
@@ -141,7 +142,7 @@ type DnsController struct {
 	// outlived the close handle-gate cannot repopulate a forwarder that
 	// nothing will ever sweep or close again.
 	dnsForwardersClosed atomic.Bool
-	dnsForwarderCache   sync.Map // map[dnsForwarderKey]*dnsForwarderEntry
+	dnsForwarderCache   dnsForwarderCache
 	requestSelectCache  *common.ShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex]
 	coreIpDomainCache   *common.TimeWheelCache[HashKey, coreIpDomainCacheValue] // Key: Hash by qname + ip
 	sniffDomainCache    *common.TimeWheelCache[HashKey, struct{}]               // Key: Loose mode hashes by qname; Strict mode hashes by qname+ip. Used by VerifySniff.
@@ -214,7 +215,6 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 		cacheStaleWindow:   option.CacheStaleWindow,
 		minSaveTtl:         option.MinSaveTtl,
 		ecsDefaultSpec:     ecsDefaultSpec,
-		dnsForwarderCache:  sync.Map{},
 		dnsCache:           NewCommonDnsCache(),
 		dnsCacheHashSeed:   maphash.MakeSeed(),
 		requestSelectCache: common.NewShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](1*time.Hour, 5*time.Second, hashKeyU64, nil),
@@ -251,15 +251,99 @@ func (c *DnsController) SetSniffVerifyMode(mode consts.SniffVerifyMode) {
 	c.sniffVerifyMode.Store(mode)
 }
 
+// dnsForwarderCache is a copy-on-write typed map for cached DNS forwarders.
+// The key set is tiny and write-rare (one entry per upstream+dialer pair),
+// while Load runs on every DNS cache miss; using atomic.Pointer eliminates
+// the 192-byte key boxing that sync.Map incurs on every lookup.
+type dnsForwarderCache struct {
+	mu   sync.Mutex
+	snap atomic.Pointer[map[dnsForwarderKey]*dnsForwarderEntry]
+}
+
+func (fc *dnsForwarderCache) Load(key dnsForwarderKey) (*dnsForwarderEntry, bool) {
+	if m := fc.snap.Load(); m != nil {
+		entry, ok := (*m)[key]
+		return entry, ok
+	}
+	return nil, false
+}
+
+func (fc *dnsForwarderCache) Store(key dnsForwarderKey, entry *dnsForwarderEntry) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	old := fc.snap.Load()
+	n := 1
+	if old != nil {
+		n += len(*old)
+	}
+	next := make(map[dnsForwarderKey]*dnsForwarderEntry, n)
+	if old != nil {
+		maps.Copy(next, *old)
+	}
+	next[key] = entry
+	fc.snap.Store(&next)
+}
+
+func (fc *dnsForwarderCache) LoadOrStore(key dnsForwarderKey, entry *dnsForwarderEntry) (actual *dnsForwarderEntry, loaded bool) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	old := fc.snap.Load()
+	if old != nil {
+		if cur, ok := (*old)[key]; ok {
+			return cur, true
+		}
+	}
+	n := 1
+	if old != nil {
+		n += len(*old)
+	}
+	next := make(map[dnsForwarderKey]*dnsForwarderEntry, n)
+	if old != nil {
+		maps.Copy(next, *old)
+	}
+	next[key] = entry
+	fc.snap.Store(&next)
+	return entry, false
+}
+
+func (fc *dnsForwarderCache) LoadAndDelete(key dnsForwarderKey) (*dnsForwarderEntry, bool) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	old := fc.snap.Load()
+	if old == nil {
+		return nil, false
+	}
+	entry, ok := (*old)[key]
+	if !ok {
+		return nil, false
+	}
+	next := make(map[dnsForwarderKey]*dnsForwarderEntry, len(*old)-1)
+	for k, v := range *old {
+		if k != key {
+			next[k] = v
+		}
+	}
+	fc.snap.Store(&next)
+	return entry, true
+}
+
+func (fc *dnsForwarderCache) TakeAll() map[dnsForwarderKey]*dnsForwarderEntry {
+	fc.mu.Lock()
+	old := fc.snap.Load()
+	empty := make(map[dnsForwarderKey]*dnsForwarderEntry)
+	fc.snap.Store(&empty)
+	fc.mu.Unlock()
+	if old == nil {
+		return nil
+	}
+	return *old
+}
+
 // evictForwarder removes and closes a cached forwarder. Called by the dialer's
 // close listener and by DnsController.Close.
 func (c *DnsController) evictForwarder(key dnsForwarderKey) {
-	value, ok := c.dnsForwarderCache.LoadAndDelete(key)
-	if !ok {
-		return
-	}
-	entry, ok := value.(*dnsForwarderEntry)
-	if !ok {
+	entry, ok := c.dnsForwarderCache.LoadAndDelete(key)
+	if !ok || entry == nil {
 		return
 	}
 	if entry.unregister != nil {
@@ -1422,10 +1506,10 @@ func (c *DnsController) useCachedResponse(
 // the forwarding path: the refresh must query with the same rewritten message
 // the entry was built from. The pooled dial argument stays with the caller.
 func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo, upstream *dns.Upstream, dialArg *dialArgument, key HashKey) {
-	rewritten, release := rewriteUpstreamQuery(data, c.resolveEcsPolicy(dialArg.Outbound, dialArg.Dialer))
+	rewritten, pooled := rewriteUpstreamQuery(data, c.resolveEcsPolicy(dialArg.Outbound, dialArg.Dialer))
 	p := obtainDnsRefreshParam(rewritten, queryInfo, upstream, dialArg)
-	if release != nil {
-		release()
+	if pooled {
+		pool.PutBuffer(rewritten)
 	}
 	// Randomize the upstream transaction ID on the owned refresh buffer.
 	dnsIdSet(p.data, uint16(fastrand.Intn(math.MaxUint16)))
@@ -1802,30 +1886,42 @@ func recycleDnsRefreshParam(p *dnsRefreshParam) {
 // rewriteUpstreamQuery applies the raw-byte rewrites dae performs on a client
 // query before forwarding it upstream: the EDNS0 UDP payload size clamp and
 // the effective ECS policy. The input query may be shared across racing
-// dialers, so a rewrite always produces a fresh buffer and the caller's bytes
-// are never mutated. release is nil when nothing was taken from the pool;
-// otherwise it returns those buffers and must be called once the query is no
-// longer needed.
-func rewriteUpstreamQuery(data []byte, ecsSpec *dialer.EcsSpec) (out []byte, release func()) {
+// dialers, so a rewrite always produces a fresh pooled buffer and the caller's
+// bytes are never mutated. When pooled is true, the caller owns out and must
+// return it via pool.PutBuffer(out) once the query is no longer needed.
+func rewriteUpstreamQuery(data []byte, ecsSpec *dialer.EcsSpec) (out []byte, pooled bool) {
 	out = data
-	var pooled [][]byte
 	if clamped, changed := dnsClampUDPSize(out, dnsUDPPayloadCap); changed {
 		out = clamped
-		pooled = append(pooled, clamped)
+		pooled = true
 	}
 	if ecsSpec != nil {
 		if rewritten, changed := dnsRewriteEcs(out, ecsSpec); changed {
+			if pooled {
+				pool.PutBuffer(out)
+			}
 			out = rewritten
-			pooled = append(pooled, rewritten)
+			pooled = true
 		}
 	}
-	if len(pooled) == 0 {
-		return out, nil
-	}
-	return out, func() {
-		for _, b := range pooled {
-			pool.PutBuffer(b)
-		}
+	return out, pooled
+}
+
+// forwarderOverwritesDnsID reports whether the forwarder for scheme already
+// replaces (or ignores) the DNS transaction ID in its own wire copy, so
+// dialSend does not need to copy the query just to randomize the ID.
+func forwarderOverwritesDnsID(scheme dns.UpstreamScheme) bool {
+	switch scheme {
+	case dns.UpstreamScheme_UDP,
+		dns.UpstreamScheme_TCP,
+		dns.UpstreamScheme_TCP_UDP,
+		dns.UpstreamScheme_HTTPS,
+		dns.UpstreamScheme_H3,
+		dns.UpstreamScheme_QUIC,
+		dns.UpstreamScheme_Static:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1840,19 +1936,22 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 	// (global dns.ecs default, overridden by the dialer's [ecs: ...]
 	// annotation) before forwarding. The input query may be shared across
 	// concurrent callers (e.g. qtypePrefer alternate goroutine), so never
-	// mutate the caller's slice in place; randomize the upstream transaction
-	// ID on an owned buffer here instead of eagerly on every cache hit.
+	// mutate the caller's slice in place. Only copy to randomize the upstream
+	// transaction ID when the forwarder does not already overwrite it (e.g. DoTLS).
 	origId := dnsId(data)
-	data, releaseQuery := rewriteUpstreamQuery(data, c.resolveEcsPolicy(dialArg.Outbound, dialArg.Dialer))
-	if releaseQuery != nil {
-		defer releaseQuery()
-	} else {
-		qCopy := pool.GetBuffer(len(data))
-		defer pool.PutBuffer(qCopy)
-		copy(qCopy, data)
-		data = qCopy
+	data, pooled := rewriteUpstreamQuery(data, c.resolveEcsPolicy(dialArg.Outbound, dialArg.Dialer))
+	if pooled {
+		defer pool.PutBuffer(data)
 	}
-	dnsIdSet(data, uint16(fastrand.Intn(math.MaxUint16)))
+	if !forwarderOverwritesDnsID(upstream.Scheme) {
+		if !pooled {
+			qCopy := pool.GetBuffer(len(data))
+			defer pool.PutBuffer(qCopy)
+			copy(qCopy, data)
+			data = qCopy
+		}
+		dnsIdSet(data, uint16(fastrand.Intn(math.MaxUint16)))
+	}
 	// Pending for the same lookup.
 	start := time.Now()
 	respData, leader, shared, err := c.singleFlightForwardDNS(queryInfo, data, upstream, dialArg, false)
@@ -1931,7 +2030,7 @@ func (c *DnsController) singleFlightForwardDNS(
 
 		// get forwarder from cache
 		var forwarder DnsForwarder
-		value, ok := c.dnsForwarderCache.Load(forwarderKey)
+		cachedEntry, ok := c.dnsForwarderCache.Load(forwarderKey)
 		if ok {
 			if dialArgument.Dialer != nil && dialArgument.Dialer.Closed() {
 				// The close listener normally evicts this entry; if this
@@ -1939,7 +2038,7 @@ func (c *DnsController) singleFlightForwardDNS(
 				c.evictForwarder(forwarderKey)
 				return nil, ErrDnsDialerClosed
 			}
-			forwarder = value.(*dnsForwarderEntry).forwarder
+			forwarder = cachedEntry.forwarder
 		} else {
 			var err error
 			if upstream.Scheme == dns.UpstreamScheme_Static {
@@ -1979,14 +2078,14 @@ func (c *DnsController) singleFlightForwardDNS(
 			}
 			// Try to store the new forwarder, but use LoadOrStore to handle concurrent creation
 			entry := &dnsForwarderEntry{forwarder: forwarder, unregister: unregister}
-			actualValue, loaded := c.dnsForwarderCache.LoadOrStore(forwarderKey, entry)
+			actualEntry, loaded := c.dnsForwarderCache.LoadOrStore(forwarderKey, entry)
 			if loaded {
 				// Another goroutine won; retire our listener/forwarder.
 				unregister()
 				if closer, ok := forwarder.(io.Closer); ok {
 					_ = closer.Close()
 				}
-				forwarder = actualValue.(*dnsForwarderEntry).forwarder
+				forwarder = actualEntry.forwarder
 			} else {
 				forwarder = entry.forwarder
 			}
@@ -2295,11 +2394,9 @@ func (c *DnsController) Close() error {
 
 	// Close all DNS forwarders and unregister their dialer close listeners.
 	c.dnsForwardersClosed.Store(true)
-	c.dnsForwarderCache.Range(func(key, value any) bool {
-		c.dnsForwarderCache.Delete(key)
-		entry, ok := value.(*dnsForwarderEntry)
-		if !ok {
-			return true
+	for _, entry := range c.dnsForwarderCache.TakeAll() {
+		if entry == nil {
+			continue
 		}
 		if entry.unregister != nil {
 			entry.unregister()
@@ -2307,7 +2404,6 @@ func (c *DnsController) Close() error {
 		if closer, ok := entry.forwarder.(io.Closer); ok {
 			closer.Close()
 		}
-		return true
-	})
+	}
 	return nil
 }

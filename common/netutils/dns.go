@@ -64,31 +64,56 @@ func ResolveHttp(client *http.Client, serverURL *url.URL, data []byte) ([]byte, 
 
 	// According to https://datatracker.ietf.org/doc/html/rfc8484#section-4,
 	// msg id should be set to 0 when transported over HTTPS for cacheability.
-	// Copy into a pooled buffer so we never mutate caller-owned data (shared
-	// across racing upstreams).
-	msg := pool.GetBuffer(len(data))
-	copy(msg, data)
-	binary.BigEndian.PutUint16(msg[0:2], 0)
-	encoded := base64.RawURLEncoding.EncodeToString(msg)
-	pool.PutBuffer(msg)
-
+	// Stack-encode for queries <= 512 bytes (99.99% of DNS queries) so we
+	// avoid pool get/put and intermediate string allocations; fall back to
+	// pooled buffers for larger queries.
 	// Copy the shared *url.URL so concurrent queries cannot overwrite each
 	// other's RawQuery and cross-contaminate DNS answers.
 	reqURL := *serverURL
-	if reqURL.RawQuery == "" {
-		reqURL.RawQuery = "dns=" + encoded
+	const maxStackQuery = 512
+	if len(data) <= maxStackQuery {
+		var msgBuf [maxStackQuery]byte
+		msg := msgBuf[:len(data)]
+		copy(msg, data)
+		msg[0], msg[1] = 0, 0
+		encLen := base64.RawURLEncoding.EncodedLen(len(msg))
+		// 4 bytes for "dns=" + base64.RawURLEncoding.EncodedLen(512) == 683.
+		var qBuf [4 + 684]byte
+		if reqURL.RawQuery == "" {
+			copy(qBuf[:4], "dns=")
+			base64.RawURLEncoding.Encode(qBuf[4:], msg)
+			reqURL.RawQuery = string(qBuf[:4+encLen])
+		} else {
+			base64.RawURLEncoding.Encode(qBuf[:encLen], msg)
+			q := reqURL.Query()
+			q.Set("dns", string(qBuf[:encLen]))
+			reqURL.RawQuery = q.Encode()
+		}
 	} else {
-		q := reqURL.Query()
-		q.Set("dns", encoded)
-		reqURL.RawQuery = q.Encode()
+		msg := pool.GetBuffer(len(data))
+		copy(msg, data)
+		msg[0], msg[1] = 0, 0
+		encoded := base64.RawURLEncoding.EncodeToString(msg)
+		pool.PutBuffer(msg)
+		if reqURL.RawQuery == "" {
+			reqURL.RawQuery = "dns=" + encoded
+		} else {
+			q := reqURL.Query()
+			q.Set("dns", encoded)
+			reqURL.RawQuery = q.Encode()
+		}
 	}
 
-	req, err := http.NewRequest(http.MethodGet, reqURL.String(), nil)
-	if err != nil {
-		return nil, err
+	// Build *http.Request directly with &reqURL, avoiding reqURL.String() + url.Parse.
+	req := &http.Request{
+		Method:     http.MethodGet,
+		URL:        &reqURL,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     http.Header{"Accept": {"application/dns-message"}},
+		Host:       reqURL.Host,
 	}
-	req.Header.Set("Accept", "application/dns-message")
-	req.Host = reqURL.Host
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -152,21 +177,22 @@ func ResolveStreamWithTimeout(stream io.ReadWriter, data []byte, quic bool, resp
 func readResolveStream(stream io.ReadWriter, lenBuf []byte, respBuf []byte) (resp []byte, err error) {
 	// Read two byte length.
 	if _, err = io.ReadFull(stream, lenBuf[:2]); err != nil {
-		err = common.Wrap(err, "failed to read DNS resp payload length")
+		return nil, common.Wrap(err, "failed to read DNS resp payload length")
 	}
-	var n int
-	if err == nil {
-		respLen := binary.BigEndian.Uint16(lenBuf[:2])
-		if int(respLen) > len(respBuf) {
-			err = fmt.Errorf("DNS resp payload is too large")
-		} else if n, err = io.ReadFull(stream, respBuf[:respLen]); err != nil {
-			err = common.Wrap(err, "failed to read DNS resp payload")
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:2]))
+	if respBuf == nil {
+		if respLen > consts.DnsMaxMessageSize {
+			return nil, fmt.Errorf("DNS resp payload is too large")
 		}
+		respBuf = make([]byte, respLen)
+	} else if respLen > len(respBuf) {
+		return nil, fmt.Errorf("DNS resp payload is too large")
 	}
-	if err == nil {
-		return respBuf[:n], nil
+	n, err := io.ReadFull(stream, respBuf[:respLen])
+	if err != nil {
+		return nil, common.Wrap(err, "failed to read DNS resp payload")
 	}
-	return nil, err
+	return respBuf[:n], nil
 }
 
 func ResolveUDP(conn net.Conn, data []byte, respBuf []byte) (resp []byte, err error) {

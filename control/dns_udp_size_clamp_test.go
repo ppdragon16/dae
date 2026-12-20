@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/outbound/pool"
 	dnsmessage "github.com/miekg/dns"
 )
 
@@ -101,8 +102,10 @@ func TestRewriteUpstreamQueryComposesClampAndEcs(t *testing.T) {
 		data := queryWithUDPSize(t, 4096, nil)
 		original := append([]byte(nil), data...)
 
-		out, release := rewriteUpstreamQuery(data, nil)
-		defer release()
+		out, pooled := rewriteUpstreamQuery(data, nil)
+		if pooled {
+			defer pool.PutBuffer(out)
+		}
 		if got := findOptUDPSize(t, out); got != dnsUDPPayloadCap {
 			t.Fatalf("advertised size = %d, want %d", got, dnsUDPPayloadCap)
 		}
@@ -113,11 +116,13 @@ func TestRewriteUpstreamQueryComposesClampAndEcs(t *testing.T) {
 
 	t.Run("ecs injection uses the cap", func(t *testing.T) {
 		data := mustPackQuery(t, nil)
-		out, release := rewriteUpstreamQuery(data, &dialer.EcsSpec{
+		out, pooled := rewriteUpstreamQuery(data, &dialer.EcsSpec{
 			Prefix: netip.MustParsePrefix("203.0.113.0/24"),
 			Key:    "custom",
 		})
-		defer release()
+		if pooled {
+			defer pool.PutBuffer(out)
+		}
 		if got := findOptUDPSize(t, out); got != dnsUDPPayloadCap {
 			t.Fatalf("injected OPT advertises %d, want %d", got, dnsUDPPayloadCap)
 		}
@@ -131,8 +136,10 @@ func TestRewriteUpstreamQueryComposesClampAndEcs(t *testing.T) {
 			makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0)),
 			&dnsmessage.EDNS0_COOKIE{Code: dnsmessage.EDNS0COOKIE, Cookie: "0123456789abcdef"},
 		})
-		out, release := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
-		defer release()
+		out, pooled := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
+		if pooled {
+			defer pool.PutBuffer(out)
+		}
 		if got := findOptUDPSize(t, out); got != dnsUDPPayloadCap {
 			t.Fatalf("advertised size after strip = %d, want %d", got, dnsUDPPayloadCap)
 		}
@@ -142,24 +149,24 @@ func TestRewriteUpstreamQueryComposesClampAndEcs(t *testing.T) {
 		}
 	})
 
-	t.Run("release is nil when nothing was rewritten", func(t *testing.T) {
+	t.Run("pooled is false when nothing was rewritten", func(t *testing.T) {
 		data := queryWithUDPSize(t, dnsUDPPayloadCap, nil)
-		out, release := rewriteUpstreamQuery(data, nil)
-		if release != nil {
-			t.Fatal("release must be nil when no pooled buffer was taken")
+		out, pooled := rewriteUpstreamQuery(data, nil)
+		if pooled {
+			t.Fatal("pooled must be false when no pooled buffer was taken")
 		}
 		if !bytes.Equal(out, data) {
 			t.Fatal("a query at the cap must be forwarded unchanged")
 		}
 	})
 
-	t.Run("release is set when rewritten", func(t *testing.T) {
+	t.Run("pooled is true when rewritten", func(t *testing.T) {
 		data := queryWithUDPSize(t, 4096, nil)
-		_, release := rewriteUpstreamQuery(data, nil)
-		if release == nil {
-			t.Fatal("release must be set when a pooled buffer was taken")
+		out, pooled := rewriteUpstreamQuery(data, nil)
+		if !pooled {
+			t.Fatal("pooled must be true when a pooled buffer was taken")
 		}
-		release() // must be safe to call
+		pool.PutBuffer(out) // must be safe to return
 	})
 }
 

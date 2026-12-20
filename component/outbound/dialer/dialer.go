@@ -120,9 +120,10 @@ type Dialer struct {
 	// closed marks that Close started. closeListeners are one-shot callbacks
 	// run once, outside d.mu, after that mark: long-lived per-dialer caches
 	// (the DNS forwarder cache) register here so a dialer removed by
-	// `dae update sub` cannot be pinned alive by those caches. Both fields are
-	// guarded by mu.
-	closed            bool
+	// `dae update sub` cannot be pinned alive by those caches. Writes to
+	// closed and all closeListeners mutations are serialized by mu; Closed()
+	// reads closed lock-free via atomic.Bool.
+	closed            atomic.Bool
 	closeListeners    map[uint64]func()
 	nextCloseListener uint64
 
@@ -292,9 +293,7 @@ func (d *Dialer) stopCheck() {
 // re-check this after registering a close listener to close the
 // register-just-before-close window.
 func (d *Dialer) Closed() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.closed
+	return d.closed.Load()
 }
 
 func (d *Dialer) AddCloseListener(fn func()) (unregister func(), closed bool) {
@@ -303,7 +302,7 @@ func (d *Dialer) AddCloseListener(fn func()) (unregister func(), closed bool) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed {
+	if d.closed.Load() {
 		return func() {}, true
 	}
 	if d.closeListeners == nil {
@@ -321,11 +320,11 @@ func (d *Dialer) AddCloseListener(fn func()) (unregister func(), closed bool) {
 
 func (d *Dialer) Close() error {
 	d.mu.Lock()
-	if d.closed {
+	if d.closed.Load() {
 		d.mu.Unlock()
 		return nil
 	}
-	d.closed = true
+	d.closed.Store(true)
 	listeners := make([]func(), 0, len(d.closeListeners))
 	for _, fn := range d.closeListeners {
 		listeners = append(listeners, fn)

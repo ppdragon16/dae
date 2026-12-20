@@ -319,7 +319,7 @@ func (d *DoQ) ForwardDNS(data []byte) (resp []byte, err error) {
 	if timeout <= 0 {
 		return nil, context.DeadlineExceeded
 	}
-	resp, err = netutils.ResolveStreamWithTimeout(stream, data, true, make([]byte, consts.EthernetMtu), timeout)
+	resp, err = netutils.ResolveStreamWithTimeout(stream, data, true, nil, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -422,7 +422,7 @@ func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
 		conn.Close()
 		return nil, context.DeadlineExceeded
 	}
-	resp, err = netutils.ResolveStreamWithTimeout(conn, data, false, make([]byte, consts.EthernetMtu), timeout)
+	resp, err = netutils.ResolveStreamWithTimeout(conn, data, false, nil, timeout)
 	if err != nil {
 		conn.Close()
 		return nil, err
