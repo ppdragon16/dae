@@ -306,6 +306,13 @@
     const inUseOf = (gets, puts, abandoned) => Math.max(0, (gets || 0) - (puts || 0) - (abandoned || 0));
     const classSize = name => parseInt(name, 10) || 0;
 
+    // 档位列显示: "4096B" 这种字节数, >= 1024 时按项目的二进制单位显示
+    // (CHART.fmtBytes: "4.00 KiB" / "1.50 KiB"), 小于 1024 原样 ("16B").
+    const fmtClass = name => {
+      const n = classSize(name);
+      return n >= 1024 ? fmtBytesHuman(n) : String(name);
+    };
+
     // "个数 (字节数)": 个数放定宽右对齐的盒子里, 字节数紧跟其后 —— 每行的 "("
     // 都从同一个位置开始, 于是天然上下对齐 (不用给整列定宽, 也不怕字节数长短)。
     // tabular-nums 让数字本身等宽, 千分位不会把括号挤歪。
@@ -525,7 +532,7 @@
           const l1 = l1Of(p);
           const l2 = l2Of(p);
           tr.innerHTML = `
-            <td>${p.class}</td>
+            <td>${fmtClass(p.class)}</td>
             ${pairCell(inUse, inUse * size, { col: 'iu', tap: true, gets: p.gets, puts: p.puts, name: p.class })}
             ${capPairCell(l1, l1CapOf(p), l1 * size, { col: 'l1' })}
             ${capPairCell(l2, p.max || 0, l2 * size, { col: 'l2' })}

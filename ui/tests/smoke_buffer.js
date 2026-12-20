@@ -126,6 +126,7 @@ eq('列序: 在用 < L1 cache < L2 cache < 命中%', inUseAt > 0 && l1At > inUse
 eq('不再有 ring/pool 列', poolHtml.includes(t('buffer.col.ringHit')) || poolHtml.includes(t('buffer.col.poolHit')), false);
 const poolRows = cards[1].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
 eq('表头 7 列 -> 行 7 列 (含表尾 Total)', [poolRows[0].length, poolRows[1].length, poolRows[2].length], [7, 7, 7]);
+eq('档位列: >=1024 按 KiB 显示, 小于 1024 原样', [poolRows[0][0], poolRows[1][0]], ['4.00 KiB', '16B']);
 eq('4 KiB 在用 (个数+字节)', poolRows[0][1], '4,962(19.4 MiB)');
 eq('4 KiB L1 cache (count / cap (bytes))', poolRows[0][2], '1 / 128(4.00 KiB)');
 eq('4 KiB L2 cache (count / cap (bytes))', poolRows[0][3], '3 / 128(12.0 KiB)');
@@ -200,15 +201,15 @@ eq('QUIC alloc / 降级 分两列', [quicRows[0][4], quicRows[0][5]], ['1,992', 
        /let showTiny = false;/.test(src) &&
        /localStorage\.getItem\(TINY_KEY\) === '1'/.test(src) &&
        /localStorage\.setItem\(TINY_KEY, showTiny \? '1' : '0'\)/.test(src), true);
-    eq('展开时含 16B', rowsNow(), ['4096B', '16B', t('buffer.total')]);
+    eq('展开时含 16B', rowsNow(), ['4.00 KiB', '16B', t('buffer.total')]);
     const tbtn = main.children[1].querySelector('.tiny-toggle');
     eq('展开态按钮显示收起文案', gid['main'].children[1].innerHTML.includes(t('buffer.tinyHide', {n: 1})), true);
     tbtn.onclick();
-    eq('收起后只剩 4096B + Total', rowsNow(), ['4096B', t('buffer.total')]);
+    eq('收起后只剩 4 KiB + Total', rowsNow(), ['4.00 KiB', t('buffer.total')]);
     eq('收起状态写入偏好', store['dae.bufferShowTiny'], '0');
     eq('收起态按钮显示展开文案', gid['main'].children[1].innerHTML.includes(t('buffer.tinyShow', {n: 1})), true);
     gid['main'].children[1].querySelector('.tiny-toggle').onclick();
-    eq('再展开恢复 16B', rowsNow(), ['4096B', '16B', t('buffer.total')]);
+    eq('再展开恢复 16B', rowsNow(), ['4.00 KiB', '16B', t('buffer.total')]);
     eq('展开状态写入偏好', store['dae.bufferShowTiny'], '1');
   }
 
@@ -248,10 +249,21 @@ eq('QUIC alloc / 降级 分两列', [quicRows[0][4], quicRows[0][5]], ['1,992', 
   const tbody = c1.querySelector('tbody');
   const row0 = cellsOf(tbody.children[0].innerHTML);
   const totRow = cellsOf(tbody.children[1].innerHTML);
-  eq('半档位 6144B 精确展示', row0[0], '6144B');
+  eq('半档位 6144B 精确展示 (6.00 KiB)', row0[0], '6.00 KiB');
   eq('6144B L1 cache (count / cap (bytes))', row0[2], '4 / 128(24.0 KiB)');
   eq('6144B L2 cache (count / cap (bytes))', row0[3], '6 / 32(36.0 KiB)');
   eq('Total 行 L1 / L2 cache 合计', [totRow[2], totRow[3]], ['4(24.0 KiB)', '6(36.0 KiB)']);
+}
+
+// 档位列换算: 1024 -> 1KB, 1536 -> 1.5KB, 512 -> 512B
+{
+  const srcB = fs.readFileSync(UI + '/dae_buffer.html', 'utf8');
+  const csSrc = srcB.match(/const classSize = [^\n]*/)[0];
+  const fnB = new Function('fmtBytesHuman', csSrc + '\n' + srcB.match(/const fmtClass = [\s\S]*?\n    \};/)[0] + '\nreturn fmtClass;');
+  const fmtClass = fnB((n) => win.CHART.fmtBytes(n));
+  eq('fmtClass 换算 (>=1024 走 fmtBytes 二进制单位, 小的原样)',
+     [fmtClass('1024B'), fmtClass('1536B'), fmtClass('4096B'), fmtClass('512B'), fmtClass('16B')],
+     ['1.00 KiB', '1.50 KiB', '4.00 KiB', '512B', '16B']);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');
