@@ -625,13 +625,19 @@ func (s *Server) streamLogEvents(w http.ResponseWriter, r *http.Request, filter 
 			}
 			continue
 		}
-		carry = append(carry[:0], buf[idx+1:]...)
 		var lines []string
 		for _, line := range bytes.Split(buf[:idx], newlineBytes) {
 			if len(line) == 0 || !matcher.Match(line) {
 				continue
 			}
 			lines = append(lines, string(line))
+		}
+		// Copy the trailing partial line only AFTER reading buf[:idx]: buf and
+		// carry can share the same backing array when carry had spare capacity.
+		if rem := buf[idx+1:]; len(rem) > maxCarry {
+			carry = carry[:0]
+		} else {
+			carry = append(carry[:0], rem...)
 		}
 		if len(lines) > 0 {
 			if err := st.send(map[string]any{"type": "append", "lines": lines}); err != nil {

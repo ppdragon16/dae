@@ -41,6 +41,10 @@ type FilesImpl struct {
 	logPath  string
 	validate func(content []byte) error
 
+	// writeMu serializes config writes and fragment validation/rollback so
+	// concurrent PUTs cannot clobber each other or roll back the wrong version.
+	writeMu sync.Mutex
+
 	// includeCache caches the entry file's include patterns keyed by the
 	// entry's mtime+size: listing the editable files is a polled operation,
 	// and re-parsing the whole entry config for it is the expensive part.
@@ -92,22 +96,43 @@ func ValidateConfigContent(cfgFile string, content []byte, load func(path string
 	return load(f.Name())
 }
 
+// configFileMode preserves stricter permissions on an existing config file
+// (such as 0600) while clamping to at most 0640 so the loader never refuses
+// group-writable or world-readable files.
+func configFileMode(path string) os.FileMode {
+	const maxMode = os.FileMode(0640)
+	fi, err := os.Stat(path)
+	if err != nil {
+		return maxMode
+	}
+	perm := fi.Mode().Perm() & maxMode
+	if perm == 0 {
+		return maxMode
+	}
+	return perm
+}
+
 // WriteConfig validates, backs up and writes the entry config. The file is only
 // replaced after validation passes, so a bad edit can never leave the daemon
 // unable to start on next restart.
 func (f *FilesImpl) WriteConfig(content []byte) error {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	return f.writeConfigLocked(content)
+}
+
+func (f *FilesImpl) writeConfigLocked(content []byte) error {
 	if f.validate != nil {
 		if err := f.validate(content); err != nil {
 			return fmt.Errorf("config validation failed: %w", err)
 		}
 	}
+	mode := configFileMode(f.cfgPath)
 	old, err := os.ReadFile(f.cfgPath)
 	if err == nil && len(old) > 0 {
-		_ = os.WriteFile(f.cfgPath+".bak", old, 0640)
+		_ = f.installConfigFile(f.cfgPath+".bak", old, mode)
 	}
-	// The entry must stay 0640 (the loader refuses group-writable or
-	// world-readable files), even if the file on disk drifted.
-	return f.installConfigFile(f.cfgPath, content, 0640)
+	return f.installConfigFile(f.cfgPath, content, mode)
 }
 
 // Log scanning runs over the whole file per request (twice for the paginated
@@ -300,6 +325,65 @@ func completeTailLen(file *os.File, size, start int64) int64 {
 	return 0
 }
 
+// logEventsWindow finds the byte range [start, start+limit) covering the
+// newest at most maxLines complete lines within the last maxBytes of file.
+// When the byte budget starts mid-line (floor > 0 and byte floor-1 != '\n'),
+// the leading partial line is skipped so callers never see a truncated head.
+func logEventsWindow(file *os.File, size, maxBytes int64, maxLines int) (start, limit int64) {
+	if size <= 0 || maxLines <= 0 || maxBytes <= 0 {
+		return 0, 0
+	}
+	floor := int64(0)
+	if size > maxBytes {
+		floor = size - maxBytes
+	}
+	tailLen := completeTailLen(file, size, floor)
+	if tailLen <= 0 {
+		return floor, 0
+	}
+	endOffset := floor + tailLen // exclusive; byte at endOffset-1 is '\n'
+
+	const chunk = 32 << 10
+	buf := make([]byte, chunk)
+	newlines := 0
+	earliestNL := int64(-1)
+	pos := endOffset
+	for pos > floor {
+		from := pos - chunk
+		if from < floor {
+			from = floor
+		}
+		n := int(pos - from)
+		if _, err := file.ReadAt(buf[:n], from); err != nil {
+			return floor, 0
+		}
+		for i := n - 1; i >= 0; i-- {
+			if buf[i] == '\n' {
+				newlines++
+				nlOff := from + int64(i)
+				earliestNL = nlOff
+				if newlines > maxLines {
+					start = nlOff + 1
+					return start, endOffset - start
+				}
+			}
+		}
+		pos = from
+	}
+	start = floor
+	if floor > 0 {
+		var prev [1]byte
+		if _, err := file.ReadAt(prev[:], floor-1); err == nil && prev[0] != '\n' {
+			// floor landed inside a line; skip past its terminating newline.
+			if earliestNL < 0 || earliestNL+1 >= endOffset {
+				return endOffset, 0
+			}
+			start = earliestNL + 1
+		}
+	}
+	return start, endOffset - start
+}
+
 func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, out *[]LogEvent) (int, error) {
 	file, err := os.Open(f.logPath)
 	if err != nil {
@@ -307,20 +391,16 @@ func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, o
 	}
 	defer file.Close()
 
-	// The tail we scan: the last window, and never a half-written line. The
-	// writer appends one entry per Write, but a request that lands mid-Write (or
-	// a process killed mid-line) would otherwise hand the last line out cut in
-	// half -- the panel parses that line and shows a truncated record.
+	// Scan the newest bounded tail (at most logEventsMaxLines complete lines
+	// within the last logEventsMaxBytes), excluding any partial head or tail line.
 	var reader io.Reader = file
 	if st, err := file.Stat(); err == nil {
-		start := int64(0)
-		if st.Size() > logEventsMaxBytes {
-			start = st.Size() - logEventsMaxBytes
+		start, limit := logEventsWindow(file, st.Size(), logEventsMaxBytes, logEventsMaxLines)
+		if start > 0 {
 			if _, err := file.Seek(start, io.SeekStart); err != nil {
 				return 0, err
 			}
 		}
-		limit := completeTailLen(file, st.Size(), start)
 		reader = io.LimitReader(file, limit)
 	}
 	matcher, err := NewLineMatcher(filter)
@@ -811,39 +891,40 @@ func (f *FilesImpl) ReadConfigFile(name string) ([]byte, error) {
 // merger sees the new fragment and any error rolls the file back. The previous
 // content is also kept next to it as .bak.
 func (f *FilesImpl) WriteConfigFile(name string, content []byte) error {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+
 	path, cf, err := f.resolveConfigFile(name)
 	if err != nil {
 		return err
 	}
 	if cf.Kind == "entry" {
-		return f.WriteConfig(content) // validation + backup + atomic replace
+		return f.writeConfigLocked(content) // validation + backup + atomic replace
 	}
 
 	old, readErr := os.ReadFile(path)
-	// Keep the fragment's own permission bits; fall back to the loader's 0640.
-	mode := os.FileMode(0640)
-	if readErr == nil {
-		if fi, err := os.Stat(path); err == nil {
-			mode = fi.Mode().Perm()
-		}
-	}
+	mode := configFileMode(path)
 	if err := f.installConfigFile(path, content, mode); err != nil {
 		return err
 	}
 	if f.validate != nil {
 		entryContent, err := os.ReadFile(f.cfgPath)
-		if err == nil {
-			if verr := f.validate(entryContent); verr != nil {
-				// Roll back so a bad fragment cannot break the next reload.
-				if readErr == nil {
-					_ = f.installConfigFile(path, old, mode)
-				}
-				return fmt.Errorf("config validation failed: %w", verr)
+		if err != nil {
+			if readErr == nil {
+				_ = f.installConfigFile(path, old, mode)
 			}
+			return fmt.Errorf("read entry config for validation: %w", err)
+		}
+		if verr := f.validate(entryContent); verr != nil {
+			// Roll back so a bad fragment cannot break the next reload.
+			if readErr == nil {
+				_ = f.installConfigFile(path, old, mode)
+			}
+			return fmt.Errorf("config validation failed: %w", verr)
 		}
 	}
 	if readErr == nil && len(old) > 0 {
-		_ = os.WriteFile(path+".bak", old, 0640)
+		_ = f.installConfigFile(path+".bak", old, mode)
 	}
 	return nil
 }

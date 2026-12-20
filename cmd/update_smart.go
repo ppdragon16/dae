@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
@@ -106,9 +107,7 @@ func routingAlreadyApplied(c *control.ControlPlane, routingCfg config.Routing) b
 // signal: logger, API log level, pprof listener, and the applied-conf snapshot.
 func applyCommandGlobalUpdate(conf *config.Config, confMu *sync.RWMutex, newGlobal *config.Global) {
 	logger.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
-	if controlAPIServer != nil {
-		controlAPIServer.SetLogLevel(newGlobal.LogLevel)
-	}
+	setControlAPILogLevel(newGlobal.LogLevel)
 	confMu.Lock()
 	oldPprofPort := conf.Global.PprofPort
 	conf.Global = *newGlobal
@@ -123,6 +122,10 @@ func applyCommandGlobalUpdate(conf *config.Config, confMu *sync.RWMutex, newGlob
 // to the existing reload path; a partial hot-update failure is returned to the
 // caller and must be repaired with a full reload.
 func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile, subscriptionDir string) error {
+	return smartUpdateWithPostAction(c, conf, confMu, cfgFile, subscriptionDir, nil)
+}
+
+func smartUpdateWithPostAction(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile, subscriptionDir string, afterDone *func()) error {
 	if c == nil || conf == nil {
 		return errors.New("smart update is not initialized")
 	}
@@ -218,16 +221,45 @@ func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMu
 		}
 	}
 	if diff.Api {
-		confMu.RLock()
-		oldApi := conf.Api
-		logLevel := conf.Global.LogLevel
-		confMu.RUnlock()
-		if err := updateControlAPIServer(cfgFile, subscriptionDir, c, oldApi, newConf.Api, logLevel, logFile); err != nil {
-			return err
+		if afterDone != nil && hasRunningControlAPIServer() {
+			// Restarting an already-running Control API synchronously before
+			// UpdateSmartDone is written deadlocks against an HTTP caller of
+			// POST /api/config/update waiting for UpdateSmartDone. Defer the
+			// restart until after UpdateSmartDone is published.
+			newApi := newConf.Api
+			*afterDone = func() {
+				go func() {
+					time.Sleep(250 * time.Millisecond)
+					if !c.UpdatingApi.CompareAndSwap(false, true) {
+						log.Warnln("[update-smart] API update already in progress; skipping deferred API restart")
+						return
+					}
+					defer c.UpdatingApi.Store(false)
+					confMu.RLock()
+					oldApi := conf.Api
+					logLevel := conf.Global.LogLevel
+					confMu.RUnlock()
+					if err := updateControlAPIServer(cfgFile, subscriptionDir, c, oldApi, newApi, logLevel, logFile); err != nil {
+						log.WithError(err).Errorln("[update-smart] Failed to restart Control API")
+						return
+					}
+					confMu.Lock()
+					conf.Api = newApi
+					confMu.Unlock()
+				}()
+			}
+		} else {
+			confMu.RLock()
+			oldApi := conf.Api
+			logLevel := conf.Global.LogLevel
+			confMu.RUnlock()
+			if err := updateControlAPIServer(cfgFile, subscriptionDir, c, oldApi, newConf.Api, logLevel, logFile); err != nil {
+				return err
+			}
+			confMu.Lock()
+			conf.Api = newConf.Api
+			confMu.Unlock()
 		}
-		confMu.Lock()
-		conf.Api = newConf.Api
-		confMu.Unlock()
 	}
 	log.Warnln("[update-smart] Smart update completed successfully")
 	return nil

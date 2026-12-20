@@ -26,8 +26,27 @@ import (
 	"github.com/daeuniverse/dae/internal/metricshistory"
 )
 
-// controlAPIServer is the process-wide API server.
-var controlAPIServer *controlapi.Server
+// controlAPIServer is the process-wide API server, guarded by controlAPIMu.
+var (
+	controlAPIMu     sync.Mutex
+	controlAPIServer *controlapi.Server
+)
+
+func hasRunningControlAPIServer() bool {
+	controlAPIMu.Lock()
+	running := controlAPIServer != nil
+	controlAPIMu.Unlock()
+	return running
+}
+
+func setControlAPILogLevel(level string) {
+	controlAPIMu.Lock()
+	srv := controlAPIServer
+	controlAPIMu.Unlock()
+	if srv != nil {
+		srv.SetLogLevel(level)
+	}
+}
 
 // processStartedAt is set once at startup so /api/status can label cumulative
 // numbers ("since ...").
@@ -37,6 +56,8 @@ var processStartedAt = time.Now()
 // api section. No-op when api.listen is empty; token is required whenever listen
 // is set, and that is checked here too.
 func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, apiCfg config.Api, logLevel, logFile string) error {
+	controlAPIMu.Lock()
+	defer controlAPIMu.Unlock()
 	if controlAPIServer != nil {
 		controlAPIServer.Close()
 		controlAPIServer = nil
@@ -168,9 +189,12 @@ func signalUpdateApi(cfgFile string) func(context.Context) error {
 
 // stopControlAPIServer shuts the API server down (called on exit).
 func stopControlAPIServer() {
-	if controlAPIServer != nil {
-		controlAPIServer.Close()
-		controlAPIServer = nil
+	controlAPIMu.Lock()
+	srv := controlAPIServer
+	controlAPIServer = nil
+	controlAPIMu.Unlock()
+	if srv != nil {
+		srv.Close()
 	}
 	// The DNS top collector is process-wide and flushes on close.
 	dnstop.Stop()

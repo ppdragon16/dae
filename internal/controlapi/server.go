@@ -374,10 +374,11 @@ type Server struct {
 	// startup value (which tests may also set directly on cfg).
 	logLevel atomic.Pointer[string]
 
-	mu     sync.Mutex
-	srv    *http.Server
-	ln     net.Listener
-	closed bool
+	mu         sync.Mutex
+	srv        *http.Server
+	ln         net.Listener
+	baseCancel context.CancelFunc
+	closed     bool
 }
 
 // SetLogLevel updates the reported log level after a hot global update.
@@ -420,26 +421,39 @@ func (s *Server) Start() (string, error) {
 		return "", fmt.Errorf("controlapi: listen %s: %w", s.cfg.Listen, err)
 	}
 	s.ln = ln
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	s.baseCancel = baseCancel
 	s.srv = &http.Server{
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	go func() { _ = s.srv.Serve(ln) }()
 	return ln.Addr().String(), nil
 }
 
-// Close shuts the server down.
+// Close shuts the server down, cancelling any long-lived streaming request
+// contexts so Shutdown completes promptly instead of stalling or leaking them.
 func (s *Server) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return
 	}
 	s.closed = true
-	if s.srv != nil {
+	srv := s.srv
+	baseCancel := s.baseCancel
+	s.mu.Unlock()
+
+	if baseCancel != nil {
+		baseCancel()
+	}
+	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = s.srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			_ = srv.Close()
+		}
 	}
 }
 

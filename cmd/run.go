@@ -411,11 +411,15 @@ loop:
 							return nil
 						})
 				case consts.UpdateSmartSend:
+					var afterSmart func()
 					runUpdateSignal("update-smart", "smart",
 						consts.UpdateSmartProcessing, consts.UpdateSmartDone, consts.UpdateSmartError,
 						&c.UpdatingSmart, false, func() error {
-							return smartUpdate(c, conf, &confMu, cfgFile, subscriptionDir)
+							return smartUpdateWithPostAction(c, conf, &confMu, cfgFile, subscriptionDir, &afterSmart)
 						})
+					if afterSmart != nil {
+						afterSmart()
+					}
 				case consts.DieSend:
 					dieDaemon(c, conf, &confMu)
 				default:
