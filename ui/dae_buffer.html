@@ -304,9 +304,12 @@
     // tabular-nums 让数字本身等宽, 千分位不会把括号挤歪。
     function pairCell(count, bytes, opts) {
       const o = opts || {};
-      const attrs = o.tap
-        ? ` data-gets="${o.gets || 0}" data-puts="${o.puts || 0}" data-name="${o.name || ''}"`
-        : '';
+      let attrs = '';
+      if (o.tap) {
+        attrs = o.l1 != null
+          ? ` data-l1="${o.l1}" data-l2="${o.l2 || 0}" data-l1-bytes="${o.l1Bytes || 0}" data-l2-bytes="${o.l2Bytes || 0}" data-name="${o.name || ''}"`
+          : ` data-gets="${o.gets || 0}" data-puts="${o.puts || 0}" data-name="${o.name || ''}"`;
+      }
       return '<td class="pair fit ' + (o.col || '') + (o.tap ? ' tap' : '') + '"' + attrs + '>' +
         '<span class="n' + (count > 0 ? ' hot' : '') + '">' + fmt(count) + '</span>' +
         '<span class="u">(' + fmtBytesHuman(bytes) + ')</span></td>';
@@ -346,6 +349,20 @@
         const pair = e.target.closest('td.pair.tap');
         if (pair) {
           e.stopPropagation();
+          if (pair.getAttribute('data-l1') !== null) {
+            const l1 = Number(pair.getAttribute('data-l1')) || 0;
+            const l2 = Number(pair.getAttribute('data-l2')) || 0;
+            const l1b = Number(pair.getAttribute('data-l1-bytes')) || 0;
+            const l2b = Number(pair.getAttribute('data-l2-bytes')) || 0;
+            togglePopup(pair, () => ({
+              head: headOf(pair),
+              rows: [
+                ['L1', `${fmt(l1)} (${fmtBytesHuman(l1b)})`],
+                ['L2', `${fmt(l2)} (${fmtBytesHuman(l2b)})`],
+              ],
+            }));
+            return;
+          }
           togglePopup(pair, () => ({
             head: headOf(pair),
             rows: [['gets', num(pair, 'data-gets')], ['puts', num(pair, 'data-puts')]],
@@ -373,6 +390,10 @@
       //   in_use   = 借出去还没还的估算值（gets - puts，按档位钳到 0）
       // retained 的同一数值也出现在 /api/metrics 的 dae_buffer_retained_bytes。
       const retained = data.retained || {};
+      const budget = data.budget || {};
+      const budgetPart = budget.total_bytes > 0
+        ? `<span>·</span><span>${t('buffer.budgetPart', {v: fmtBytesHuman(budget.total_bytes)})}</span>`
+        : '';
       // 汇总"在用": 中转池每档 + QUIC 三个池, 都从各自的 gets/puts 求差
       const inUse = { buffers: 0, bytes: 0, userspace_bytes: 0, quic_bytes: 0 };
       (data.pools || []).forEach(p => {
@@ -402,7 +423,7 @@
               <span class="summary-count"><span class="value" style="color:var(--primary-color)">${fmt(retained.buffers)}</span><span class="label">buffers</span><span class="sep">·</span></span>
               <span class="value">${fmtBytesHuman(retained.bytes)}</span>
             </div>
-            <div class="meta summary-split"><span>${t('buffer.userspacePart', {v: fmtBytesHuman(retained.userspace_bytes)})}</span><span>·</span><span>${t('buffer.quicPart', {v: fmtBytesHuman(retained.quic_bytes)})}</span></div>
+            <div class="meta summary-split"><span>${t('buffer.userspacePart', {v: fmtBytesHuman(retained.userspace_bytes)})}</span><span>·</span><span>${t('buffer.quicPart', {v: fmtBytesHuman(retained.quic_bytes)})}</span>${budgetPart}</div>
           </div>
           <div class="metric-summary">
             <div class="summary-title">${t('buffer.inUse')}</div>
@@ -457,8 +478,15 @@
           a.inUseBytes += n * size;
           a.occ += p.occupancy || 0;
           a.bytes += p.bytes || 0;
+          if (p.l1_occupancy != null) {
+            a.hasL1 = true;
+            a.l1 += p.l1_occupancy || 0;
+            a.l2 += p.l2_occupancy || 0;
+            a.l1Bytes += (p.l1_occupancy || 0) * size;
+            a.l2Bytes += (p.l2_occupancy || 0) * size;
+          }
           return a;
-        }, { gets: 0, puts: 0, ring: 0, pool: 0, alloc: 0, demoted: 0, inUse: 0, inUseBytes: 0, occ: 0, bytes: 0 });
+        }, { gets: 0, puts: 0, ring: 0, pool: 0, alloc: 0, demoted: 0, inUse: 0, inUseBytes: 0, occ: 0, bytes: 0, hasL1: false, l1: 0, l2: 0, l1Bytes: 0, l2Bytes: 0 });
         const nwInUse = maxDigits([...visible.map(p => inUseOf(p.gets, p.puts, p.abandoned)), sum.inUse]);
         const nwCached = maxDigits([...visible.map(p => p.occupancy), sum.occ]);
         card.querySelector('table').setAttribute('style',
@@ -468,10 +496,13 @@
           const tr = document.createElement('tr');
           const inUse = inUseOf(p.gets, p.puts, p.abandoned);
           const size = classSize(p.class);
+          const ocOpts = p.l1_occupancy != null
+            ? { col: 'oc', tap: true, l1: p.l1_occupancy, l2: p.l2_occupancy || 0, l1Bytes: p.l1_occupancy * size, l2Bytes: (p.l2_occupancy || 0) * size, name: p.class }
+            : { col: 'oc' };
           tr.innerHTML = `
             <td>${p.class}</td>
             ${pairCell(inUse, inUse * size, { col: 'iu', tap: true, gets: p.gets, puts: p.puts, name: p.class })}
-            ${pairCell(p.occupancy, p.bytes, { col: 'oc' })}
+            ${pairCell(p.occupancy, p.bytes, ocOpts)}
             <td>${fmt(p.max)}</td>
             ${hitCell(p.ring_hit || 0, p.pool_hit || 0, p.gets, p.class)}
             <td>${fmt(p.alloc)}</td>
@@ -481,10 +512,13 @@
         // 表尾合计行 (原来单独一张 Total 卡, 挪进表里更好对照)
         const totalRow = document.createElement('tr');
         totalRow.className = 'total-row';
+        const sumOcOpts = sum.hasL1
+          ? { col: 'oc', tap: true, l1: sum.l1, l2: sum.l2, l1Bytes: sum.l1Bytes, l2Bytes: sum.l2Bytes, name: t('buffer.total') }
+          : { col: 'oc' };
         totalRow.innerHTML = `
           <td>${t('buffer.total')}</td>
           ${pairCell(sum.inUse, sum.inUseBytes, { col: 'iu', tap: true, gets: sum.gets, puts: sum.puts, name: t('buffer.total') })}
-          ${pairCell(sum.occ, sum.bytes, { col: 'oc' })}
+          ${pairCell(sum.occ, sum.bytes, sumOcOpts)}
           <td class="dim">—</td>
           ${hitCell(sum.ring, sum.pool, sum.gets, t('buffer.total'))}
           <td>${fmt(sum.alloc)}</td>

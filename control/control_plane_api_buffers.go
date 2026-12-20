@@ -10,25 +10,25 @@ import (
 	quic "github.com/daeuniverse/quic-go"
 )
 
-// BufferStatsJSON returns the buffer-pool statistics as a JSON document: the
-// pool classes the text server tabulates, plus the QUIC pools.
+// BufferStats returns the buffer-pool statistics as a JSON document: exact
+// userspace pool classes (including half-step classes above 4 KiB and L1/L2
+// occupancy), the global userspace byte budget, plus active QUIC pools.
 func (c *ControlPlane) BufferStats() json.RawMessage {
-	var stats pool.StatsSnapshot
-	pool.PoolStats(&stats)
-	// "Retained" is what the text command calls it: buffers alive in the ring
-	// right now, valued at their class size. That is the closest thing to a
-	// "how much memory do the pools hold" number, which is the interesting one
-	// on the memory-capped router.
-	rows := make([]map[string]any, 0, len(stats))
+	classStats, budget := pool.AllClassStats()
+	// "Retained" is the buffers alive in L1 + L2 right now, valued at their
+	// exact class size. That is the closest thing to a "how much memory do
+	// the pools hold" number on a memory-capped router.
+	rows := make([]map[string]any, 0, len(classStats))
 	var (
 		totalGets, totalPuts, totalRing, totalPool, totalAlloc, totalDemoted uint64
-		totalOcc, totalBytes                                                 int
+		totalOcc, totalL1Occ, totalL2Occ, totalBytes                         int
 	)
-	for i, s := range stats {
+	for _, s := range classStats {
 		if s.Gets == 0 && s.Occupancy == 0 {
 			continue
 		}
-		class := 1 << i
+		class := s.Size
+		bytes := s.Occupancy * class
 		totalGets += s.Gets
 		totalPuts += s.Puts
 		totalRing += s.RingHit
@@ -36,26 +36,44 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 		totalAlloc += s.Alloc
 		totalDemoted += s.Demoted
 		totalOcc += s.Occupancy
-		totalBytes += s.Occupancy * class
+		totalL1Occ += s.L1Occupancy
+		totalL2Occ += s.L2Occupancy
+		totalBytes += bytes
 		rows = append(rows, map[string]any{
-			"class":     fmt.Sprintf("%dB", class),
-			"gets":      s.Gets,
-			"puts":      s.Puts,
-			"ring_hit":  s.RingHit,
-			"pool_hit":  s.PoolHit,
-			"alloc":     s.Alloc,
-			"demoted":   s.Demoted,
-			"abandoned": s.Abandoned,
-			"occupancy": s.Occupancy,
-			"max":       s.Max,
-			"bytes":     s.Occupancy * class, // retained bytes of this class
+			"class":        fmt.Sprintf("%dB", class),
+			"gets":         s.Gets,
+			"puts":         s.Puts,
+			"ring_hit":     s.RingHit,
+			"pool_hit":     s.PoolHit,
+			"alloc":        s.Alloc,
+			"demoted":      s.Demoted,
+			"abandoned":    s.Abandoned,
+			"occupancy":    s.Occupancy,
+			"l1_occupancy": s.L1Occupancy,
+			"l2_occupancy": s.L2Occupancy,
+			"max":          s.Max,
+			"l1_cap":       s.L1Cap,
+			"bytes":        bytes, // exact retained bytes of this class (L1 + L2)
 		})
 	}
 	buffer, large, addr := quic.PacketBufferPoolStats()
-	quicPools := []map[string]any{
-		{"name": "quic_buffer", "stats": buffer},
-		{"name": "quic_large", "stats": large},
-		{"name": "quic_addr", "stats": addr},
+	quicPools := make([]map[string]any, 0, 3)
+	for _, qp := range []struct {
+		name  string
+		stats quic.PoolStats
+	}{
+		{"quic_buffer", buffer},
+		{"quic_large", large},
+		{"quic_addr", addr},
+	} {
+		// Skip retired/inactive pools (e.g. quic_addr after netip.AddrPort migration).
+		if qp.stats.ByteSize == 0 && qp.stats.Gets == 0 && qp.stats.Occupancy == 0 {
+			continue
+		}
+		quicPools = append(quicPools, map[string]any{
+			"name":  qp.name,
+			"stats": qp.stats,
+		})
 	}
 	quicBytes := buffer.ByteSize*buffer.Occupancy + large.ByteSize*large.Occupancy + addr.ByteSize*addr.Occupancy
 	out := map[string]any{
@@ -63,10 +81,15 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 		"total": map[string]any{
 			"gets": totalGets, "puts": totalPuts, "ring_hit": totalRing,
 			"pool_hit": totalPool, "alloc": totalAlloc, "demoted": totalDemoted,
-			"occupancy": totalOcc,
+			"occupancy": totalOcc, "l1_occupancy": totalL1Occ, "l2_occupancy": totalL2Occ,
+		},
+		"budget": map[string]any{
+			"total_bytes":    budget.TotalBytes,
+			"reserved_bytes": budget.ReservedBytes,
+			"actual_bytes":   budget.ActualBytes,
 		},
 		"quic": quicPools,
-		// retained: ring occupancy valued at buffer size, userspace + quic.
+		// retained: L1 + L2 occupancy valued at exact buffer size, userspace + quic.
 		"retained": map[string]any{
 			"buffers":         totalOcc + buffer.Occupancy + large.Occupancy + addr.Occupancy,
 			"bytes":           totalBytes + quicBytes,

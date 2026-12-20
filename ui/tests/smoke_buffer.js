@@ -227,5 +227,40 @@ eq('QUIC alloc / 降级 分两列', [quicRows[0][5], quicRows[0][6]], ['1,992', 
   eq('.card-head h3 撑开让抓手靠右', /\.card-head h3\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
 }
 
+// ---- 新字段: 半档位 (6144B)、L1/L2 缓存弹窗、总预算显示 ----
+{
+  const DATA2 = {
+    retained: { buffers: 10, bytes: 61440, userspace_bytes: 61440, quic_bytes: 0 },
+    budget: { total_bytes: 16 * 1024 * 1024, reserved_bytes: 65536, actual_bytes: 61440 },
+    total: { gets: 20, puts: 20, ring_hit: 18, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6 },
+    pools: [
+      { class: '6144B', gets: 20, puts: 20, ring_hit: 18, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6, max: 32, bytes: 61440 },
+    ],
+    quic: [],
+  };
+  mod.render(DATA2);
+  const c0 = gid['main'].children[0];
+  const c1 = gid['main'].children[1];
+  eq('汇总卡显示预算', c0.innerHTML.includes(t('buffer.budgetPart', { v: '16.0 MiB' })), true);
+  const tbody = c1.querySelector('tbody');
+  const row0Html = tbody.children[0].innerHTML;
+  eq('半档位 6144B 精确展示', cellsOf(row0Html)[0], '6144B');
+  eq('带 L1/L2 的缓存格子可点', /<td class="pair fit oc tap"[^>]*data-l1="4" data-l2="6"/.test(row0Html), true);
+  const popupText = () => {
+    const pop = (doc.body.children || []).filter(c => c.id === 'client-popup').pop();
+    const textOf = (el) => (el.textContent || '') + (el.children || []).map(textOf).join('');
+    return pop ? textOf(pop) : '';
+  };
+  const ocTd = {
+    getAttribute: (k) => ({
+      'data-name': '6144B', 'data-l1': '4', 'data-l2': '6',
+      'data-l1-bytes': String(4 * 6144), 'data-l2-bytes': String(6 * 6144),
+    }[k] ?? null),
+  };
+  tbody._handlers.click({ target: { closest: (sel) => (sel === 'td.pair.tap' ? ocTd : null) }, stopPropagation() {} });
+  const pop = popupText();
+  eq('缓存格子弹出 L1/L2 拆分', [pop.includes('L1'), pop.includes('24.0 KiB'), pop.includes('L2'), pop.includes('36.0 KiB')], [true, true, true, true]);
+}
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);
