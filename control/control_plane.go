@@ -115,7 +115,7 @@ type ControlPlane struct {
 	// themselves when idle; plane shutdown closes whatever is left.
 	retiredDialers sync.Map
 
-	dnsController *DnsController
+	dnsController atomic.Pointer[DnsController]
 	// appliedDnsConfig/appliedRoutingConfig are the last DNS/routing configs
 	// installed by a hot update. They let the cmd layer keep its diff snapshot
 	// in sync without re-reading the config file. Nil until the first hot
@@ -123,7 +123,7 @@ type ControlPlane struct {
 	appliedDnsConfig     *config.Dns
 	appliedRoutingConfig *config.Routing
 
-	routingMatcher *RoutingMatcher
+	routingMatcher atomic.Pointer[RoutingMatcher]
 	// The explain endpoint reports the rule that decided a flow. The matcher
 	// frees the rule AST after building, so the rendered rule texts, the
 	// fallback text and a generation counter are published alongside each
@@ -150,8 +150,8 @@ type ControlPlane struct {
 
 	outboundRedirects     map[consts.OutboundIndex]consts.OutboundIndex
 	muOutboundRedirects   sync.RWMutex
-	dnsRouteCache         *common.TimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex]
-	dnsRoutingResultCache *common.TimeWheelCache[netip.Addr, *bpfRoutingResult]
+	dnsRouteCache         atomic.Pointer[common.TimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex]]
+	dnsRoutingResultCache atomic.Pointer[common.TimeWheelCache[netip.Addr, *bpfRoutingResult]]
 
 	udpTaskPool *UdpTaskPool[AddrPortPair, emitParam]
 
@@ -551,7 +551,7 @@ func NewControlPlane(
 	if err != nil {
 		return nil, common.Errf("RoutingMatcherBuilder.BuildUserspace: %w", err)
 	}
-	core.domainBitLength = builder.DomainBitLength()
+	core.setDomainBitLength(builder.DomainBitLength())
 
 	// Release temporary allocations from rule processing to avoid memory spike.
 	runtime.GC()
@@ -572,20 +572,19 @@ func NewControlPlane(
 		listenIp:                    "::",
 		runtimeStore:                runtimeStore,
 		subscriptionIntervalChanged: make(chan struct{}, 1),
-		dnsController:               nil,
-		routingMatcher:              routingMatcher,
 		ctx:                         ctx,
 		cancel:                      cancel,
 		lanInterface:                global.LanInterface,
 		wanInterface:                global.WanInterface,
 		globalConfig:                globalSnapshot,
 
-		dnsRouteCache:         common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil),
-		dnsRoutingResultCache: common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil),
-		udpTaskPool:           NewUdpTaskPool[AddrPortPair, emitParam](AddrPortPairHash),
+		udpTaskPool: NewUdpTaskPool[AddrPortPair, emitParam](AddrPortPairHash),
 
 		bpfMapJanitor: newBpfMapJanitor(func() *bpfObjects { return core.bpf.bpfObjects }),
 	}
+	plane.routingMatcher.Store(routingMatcher)
+	plane.dnsRouteCache.Store(common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil))
+	plane.dnsRoutingResultCache.Store(common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil))
 	if trafficLogger != nil {
 		plane.trafficLogger.Store(trafficLogger)
 	}
@@ -630,13 +629,12 @@ func NewControlPlane(
 	if err != nil {
 		return nil, err
 	}
-	UdpPoolSize = dnsConfig.UdpPoolSize
-	UdpPoolTtl = dnsConfig.UdpPoolTtl
-	TcpPoolSize = dnsConfig.TcpPoolSize
-	TcpPoolTtl = dnsConfig.TcpPoolTtl
-	if plane.dnsController, err = NewDnsController(dnsUpstream, &DnsControllerOption{
+	setDnsPoolConfig(dnsConfig.UdpPoolSize, dnsConfig.UdpPoolTtl, dnsConfig.TcpPoolSize, dnsConfig.TcpPoolTtl)
+	initialDnsController, err := NewDnsController(dnsUpstream, &DnsControllerOption{
 		MatchBitmap: func(fqdn string, bitmap []uint32) {
-			plane.routingMatcher.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
+			if rm := plane.routingMatcher.Load(); rm != nil {
+				rm.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
+			}
 		},
 		NewLookupCache: func(ip netip.Addr, domainBitmap *[32]uint32) error {
 			// Write mappings into eBPF map:
@@ -665,14 +663,19 @@ func NewControlPlane(
 		MinSaveTtl:        dnsConfig.MinSaveTtl,
 		EcsDefault:        dnsConfig.Ecs,
 		SniffVerifyMode:   runtimeSnapshot.sniffVerifyMode,
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
+	plane.dnsController.Store(initialDnsController)
 	// Use an indirect closure so that when the DNS controller is
 	// hot-swapped (UpdateDns), the deferred Close targets the
 	// currently active controller rather than the initial one.
 	plane.deferFuncs = append(deferFuncs, func() error {
-		return plane.dnsController.Close()
+		if dc := plane.dnsController.Load(); dc != nil {
+			return dc.Close()
+		}
+		return nil
 	})
 	// 规则改变不会使得记录失效, 因为程序仍会访问那个域名, 但我们需要保留记录的条目以便 GC
 	if _bpf != nil {
@@ -919,7 +922,9 @@ func (c *ControlPlane) cacheDnsUpstream(dnsUpstream *dns.Upstream) {
 		ips = append(ips, dnsUpstream.Ip6)
 
 	}
-	c.dnsController.MaybeUpdateLookupCache(fqdn, ips, time.Hour*24*365*10) // Ten years later.
+	if dc := c.dnsController.Load(); dc != nil {
+		dc.MaybeUpdateLookupCache(fqdn, ips, time.Hour*24*365*10) // Ten years later.
+	}
 }
 
 // verified 返回 domain 是不是 dst 的域名
@@ -930,15 +935,19 @@ func (c *ControlPlane) VerifySniff(outbound consts.OutboundIndex, dst netip.Addr
 	if domain == "" {
 		return
 	}
+	dc := c.dnsController.Load()
+	if dc == nil {
+		return
+	}
 	fqdn := common.CanonicalName(domain)
-	qHash := c.dnsController.QnameHash(fqdn)
+	qHash := dc.QnameHash(fqdn)
 	ipHash := QnameIpHash(qHash, dst.Addr())
-	_, wentThroughKernelDomainRules := c.dnsController.coreIpDomainCache.Get(ipHash)
+	_, wentThroughKernelDomainRules := dc.coreIpDomainCache.Get(ipHash)
 	if wentThroughKernelDomainRules {
 		shouldRerouteFunc = func() bool { return false }
 	} else {
 		shouldRerouteFunc = func() bool {
-			return !c.dnsController.isDomainBitmapAllZero(fqdn, nil)
+			return !dc.isDomainBitmapAllZero(fqdn, nil)
 		}
 	}
 
@@ -948,14 +957,14 @@ func (c *ControlPlane) VerifySniff(outbound consts.OutboundIndex, dst netip.Addr
 	case consts.SniffVerifyMode_Strict:
 		verified = wentThroughKernelDomainRules
 		if !verified {
-			_, verified = c.dnsController.sniffDomainCache.Get(ipHash)
+			_, verified = dc.sniffDomainCache.Get(ipHash)
 		}
 	case consts.SniffVerifyMode_Loose:
 		verified = wentThroughKernelDomainRules
 		if !verified {
-			_, hasIpForDomain := c.dnsController.sniffDomainCache.Get(qHash)
+			_, hasIpForDomain := dc.sniffDomainCache.Get(qHash)
 			// Slow path: trigger real DNS query through DAE pipeline.
-			verified = hasIpForDomain || c.dnsController.ResolveForVerification(fqdn, src, routingResult)
+			verified = hasIpForDomain || dc.ResolveForVerification(fqdn, src, routingResult)
 		}
 	}
 	return
@@ -1084,8 +1093,9 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		go c.loopTcp(l)
 	}
 
-	DefaultAnyfromPool = NewAnyfromPool()
-	go DefaultAnyfromPool.Start(c.ctx)
+	afPool := NewAnyfromPool()
+	setDefaultAnyfromPool(afPool)
+	go afPool.Start(c.ctx)
 
 	// DNS gets its own workers so a slow proxied lookup (dial timeout, dead
 	// upstream) cannot starve static/domestic lookups and the rest of the UDP
@@ -1294,7 +1304,11 @@ func (c *ControlPlane) udpRoutine(param *udpRoutineParam) {
 	if dst.Port() == 53 {
 		var routingResult *bpfRoutingResult
 		var ok bool
-		if routingResult, ok = c.dnsRoutingResultCache.Get(src.Addr()); !ok {
+		resultCache := c.dnsRoutingResultCache.Load()
+		if resultCache != nil {
+			routingResult, ok = resultCache.Get(src.Addr())
+		}
+		if !ok {
 			// Don't use ObtainBpfRoutingResult() because it would be saved in cache.
 			// A missing routing result fails open for DNS: see
 			// resolveUdpDnsRoutingResult. Dropping here used to kill every DNS
@@ -1304,19 +1318,21 @@ func (c *ControlPlane) udpRoutine(param *udpRoutineParam) {
 			routingResult, cacheable = resolveUdpDnsRoutingResult(c.core.RetrieveUDPRoutingResult, src, dst)
 			if !cacheable {
 				logDnsRoutingMissThrottled(src, dst)
-			} else {
-				c.dnsRoutingResultCache.Save(src.Addr(), routingResult)
+			} else if resultCache != nil {
+				resultCache.Save(src.Addr(), routingResult)
 			}
 		}
 		if routingResult.Must == 0 {
-			dq := ObtainDnsRequest(src, dst, routingResult, false)
-			handled := c.dnsController.Handle(data, dq)
-			if handled {
+			if dc := c.dnsController.Load(); dc != nil {
+				dq := ObtainDnsRequest(src, dst, routingResult, false)
+				handled := dc.Handle(data, dq)
+				if handled {
+					RecycleDnsRequest(dq)
+					pool.PutBuffer(data)
+					return
+				}
 				RecycleDnsRequest(dq)
-				pool.PutBuffer(data)
-				return
 			}
-			RecycleDnsRequest(dq)
 		}
 	}
 
@@ -1528,8 +1544,9 @@ func (c *ControlPlane) chooseBestDnsDialer(
 		outboundIndex := dnsUpstream.Outbound
 		if outboundIndex < consts.OutboundUserDefinedMin || outboundIndex > consts.OutboundUserDefinedMax {
 			var ok bool
-			if routeKey.upstream != nil {
-				outboundIndex, ok = c.dnsRouteCache.Get(routeKey)
+			routeCache := c.dnsRouteCache.Load()
+			if routeKey.upstream != nil && routeCache != nil {
+				outboundIndex, ok = routeCache.Get(routeKey)
 			}
 			if !ok {
 				var err error
@@ -1541,8 +1558,8 @@ func (c *ControlPlane) chooseBestDnsDialer(
 				if int(outboundIndex) >= len(groups) {
 					return common.Errf("bad outbound index: %v", outboundIndex)
 				}
-				if routeKey.upstream != nil {
-					c.dnsRouteCache.Save(routeKey, outboundIndex)
+				if routeKey.upstream != nil && routeCache != nil {
+					routeCache.Save(routeKey, outboundIndex)
 				}
 			}
 		}
@@ -1876,10 +1893,9 @@ func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, fo
 			return fmt.Errorf("update dns after group topology change: %w", err)
 		}
 	}
-	if c.dnsRoutingResultCache != nil {
-		c.dnsRoutingResultCache.Close()
+	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
+		old.Close()
 	}
-	c.dnsRoutingResultCache = common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)
 
 	// Clear connectivity check metrics — orphaned stale entries from removed dialers.
 	// Fresh metrics will be set by the ReactivateCheck goroutines.
@@ -2177,17 +2193,16 @@ func (c *ControlPlane) buildDnsCandidate(dnsCfg *config.Dns, outboundName2Id map
 
 func (c *ControlPlane) applyDnsCandidate(cand *dnsUpdateCandidate) error {
 	dnsCfg := cand.cfg
-	// Update package-level pool globals.
-	UdpPoolSize = dnsCfg.UdpPoolSize
-	UdpPoolTtl = dnsCfg.UdpPoolTtl
-	TcpPoolSize = dnsCfg.TcpPoolSize
-	TcpPoolTtl = dnsCfg.TcpPoolTtl
+	// Update package-level pool globals atomically.
+	setDnsPoolConfig(dnsCfg.UdpPoolSize, dnsCfg.UdpPoolTtl, dnsCfg.TcpPoolSize, dnsCfg.TcpPoolTtl)
 
 	// Build new DnsController with callbacks wired to the ControlPlane's
 	// routing matcher and core — these do not change during a DNS-only update.
 	newController, err := NewDnsController(cand.upstream, &DnsControllerOption{
 		MatchBitmap: func(fqdn string, bitmap []uint32) {
-			c.routingMatcher.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
+			if rm := c.routingMatcher.Load(); rm != nil {
+				rm.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
+			}
 		},
 		NewLookupCache: func(ip netip.Addr, domainBitmap *[32]uint32) error {
 			if err := c.core.BatchNewDomain(ip, domainBitmap); err != nil {
@@ -2219,22 +2234,16 @@ func (c *ControlPlane) applyDnsCandidate(cand *dnsUpdateCandidate) error {
 		return fmt.Errorf("building new DnsController: %w", err)
 	}
 
-	// Hot-swap the DNS controller. Transfer domain cache state from the old
-	// controller to keep BPF domain maps in sync.
-	oldController := c.dnsController
-	c.dnsController = newController
-
-	// Transfer state, then close the old controller (forwarders, request cache).
-	// Both transfers matter:
-	//   - TransferDomainState keeps the ip->domain bitmap entries the BPF maps
-	//     still reference (they are keyed by ip, not by qname).
-	//   - TransferResponseCache keeps the answered queries: an update-dns changes
-	//     upstreams and routing rules, not the answers, so flushing here made the
-	//     next minutes pay for every name again. The cache keys are mixed with a
-	//     per-controller hash seed, which is why the seed moves along with it.
+	// Transfer domain and response cache state BEFORE publishing newController
+	// so concurrent DNS workers never observe a half-initialized controller
+	// whose dnsCache/dnsCacheHashSeed is still being swapped.
+	oldController := c.dnsController.Load()
 	if oldController != nil {
 		oldController.TransferDomainState(newController)
 		oldController.TransferResponseCache(newController)
+	}
+	c.dnsController.Store(newController)
+	if oldController != nil {
 		oldController.Close()
 		oldController = nil
 	}
@@ -2440,8 +2449,8 @@ func (c *ControlPlane) commitGlobalUpdate(plan *globalUpdatePlan, transport *tra
 		default:
 		}
 	}
-	if c.dnsController != nil && c.globalConfig.SniffVerifyMode != plan.global.SniffVerifyMode {
-		c.dnsController.SetSniffVerifyMode(plan.global.SniffVerifyMode)
+	if dc := c.dnsController.Load(); dc != nil && c.globalConfig.SniffVerifyMode != plan.global.SniffVerifyMode {
+		dc.SetSniffVerifyMode(plan.global.SniffVerifyMode)
 	}
 	if plan.newTraffic != nil {
 		c.trafficLogger.Store(plan.newTraffic)
@@ -2602,19 +2611,15 @@ func (c *ControlPlane) buildRoutingCandidate(routingCfg *config.Routing, outboun
 // client IP; its Must flag gates whether the DNS module handles a query, so a
 // routing update must not keep handing the old verdicts to new queries.
 func (c *ControlPlane) clearRoutingCaches() {
-	if c.dnsRouteCache != nil {
-		_ = c.dnsRouteCache.Close()
+	if old := c.dnsRouteCache.Swap(common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)); old != nil {
+		_ = old.Close()
 	}
-	c.dnsRouteCache = common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)
-	if c.dnsRoutingResultCache != nil {
-		_ = c.dnsRoutingResultCache.Close()
+	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
+		_ = old.Close()
 	}
-	c.dnsRoutingResultCache = common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)
 }
 
 func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error {
-	c.core.domainBitLength = cand.builder.DomainBitLength()
-
 	// Build kernel space — overwrites RoutingMap + LpmArrayMap + RoutingMetaMap
 	// in-place inside the shared BPF object. Existing routing_tuples_map entries
 	// are untouched so established flows continue with their cached decisions.
@@ -2623,10 +2628,14 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 		return fmt.Errorf("BuildKernspace: %w", err)
 	}
 
+	// Update domainBitLength under domainStateMu only after BuildKernspace
+	// succeeds so a failed build never corrupts the active rule set's sizing.
+	c.core.setDomainBitLength(cand.builder.DomainBitLength())
+
 	// Atomic swap of userspace routing matcher, together with the rule texts
 	// the explain endpoint reports for it.
-	oldRoutingMatcher := c.routingMatcher
-	c.routingMatcher = cand.matcher
+	newMatcher := cand.matcher
+	oldRoutingMatcher := c.routingMatcher.Swap(newMatcher)
 	cand.matcher = nil
 	c.publishRoutingSnapshot(cand.rules, cand.cfg.Fallback)
 	if oldRoutingMatcher != nil {
@@ -2634,11 +2643,11 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 	}
 
 	// Replay DNS domain bitmaps through the new matcher. The MatchBitmap
-	// callback reads c.routingMatcher dynamically, so after the swap above it
+	// callback reads c.routingMatcher atomically, so after the swap above it
 	// already uses the new domain matcher.
-	if c.dnsController != nil {
-		c.dnsController.ReplayDomainBitmaps(func(fqdn string, bitmap []uint32) {
-			c.routingMatcher.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
+	if dc := c.dnsController.Load(); dc != nil {
+		dc.ReplayDomainBitmaps(func(fqdn string, bitmap []uint32) {
+			newMatcher.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
 		})
 	}
 
@@ -2685,8 +2694,12 @@ func (c *ControlPlane) CloseUserspaceOnly() (err error) {
 }
 
 func (c *ControlPlane) close(keepDatapath bool) (err error) {
-	c.dnsRouteCache.Close()
-	c.dnsRoutingResultCache.Close()
+	if rc := c.dnsRouteCache.Swap(nil); rc != nil {
+		rc.Close()
+	}
+	if rc := c.dnsRoutingResultCache.Swap(nil); rc != nil {
+		rc.Close()
+	}
 	if tl := c.trafficLogger.Swap(nil); tl != nil {
 		tl.Close()
 	}

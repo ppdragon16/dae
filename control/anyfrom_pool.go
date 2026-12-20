@@ -135,7 +135,15 @@ type AnyfromPool struct {
 	afReqCh chan *afRequest
 }
 
-var DefaultAnyfromPool *AnyfromPool = nil
+var defaultAnyfromPool atomic.Pointer[AnyfromPool]
+
+func getDefaultAnyfromPool() *AnyfromPool {
+	return defaultAnyfromPool.Load()
+}
+
+func setDefaultAnyfromPool(p *AnyfromPool) {
+	defaultAnyfromPool.Store(p)
+}
 
 func NewAnyfromPool() *AnyfromPool {
 	return &AnyfromPool{

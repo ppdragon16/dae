@@ -48,11 +48,27 @@ func dnsDialerAlive(d *dialer.Dialer) bool {
 }
 
 var (
-	UdpPoolSize = 10
-	UdpPoolTtl  = 10 * time.Minute
-	TcpPoolSize = 3
-	TcpPoolTtl  = 60 * time.Second
+	udpPoolSizeVal atomic.Int64
+	udpPoolTtlVal  atomic.Int64
+	tcpPoolSizeVal atomic.Int64
+	tcpPoolTtlVal  atomic.Int64
 )
+
+func init() {
+	setDnsPoolConfig(10, 10*time.Minute, 3, 60*time.Second)
+}
+
+func setDnsPoolConfig(udpSize int, udpTtl time.Duration, tcpSize int, tcpTtl time.Duration) {
+	udpPoolSizeVal.Store(int64(max(udpSize, 1)))
+	udpPoolTtlVal.Store(int64(udpTtl))
+	tcpPoolSizeVal.Store(int64(max(tcpSize, 1)))
+	tcpPoolTtlVal.Store(int64(tcpTtl))
+}
+
+func getUdpPoolSize() int          { return int(max(udpPoolSizeVal.Load(), 1)) }
+func getUdpPoolTtl() time.Duration { return time.Duration(udpPoolTtlVal.Load()) }
+func getTcpPoolSize() int          { return int(max(tcpPoolSizeVal.Load(), 1)) }
+func getTcpPoolTtl() time.Duration { return time.Duration(tcpPoolTtlVal.Load()) }
 
 type DnsForwarder interface {
 	ForwardDNS(data []byte) ([]byte, error)
@@ -331,7 +347,7 @@ func NewDoTLS(upstream *dns.Upstream, dialArgument dialArgument) *DoTLS {
 	return &DoTLS{
 		Upstream:     *upstream,
 		dialArgument: dialArgument,
-		pool:         make(chan *utls.Conn, TcpPoolSize),
+		pool:         make(chan *utls.Conn, getTcpPoolSize()),
 	}
 }
 
@@ -414,22 +430,24 @@ type DoTcpOrUdp struct {
 }
 
 func NewTcpForwarder(dialArg dialArgument) *DoTcpOrUdp {
+	tcpSize := getTcpPoolSize()
 	return &DoTcpOrUdp{
 		dialArgument: dialArg,
 		network:      "tcp",
-		dnsManager:   make([]*DnsManager, TcpPoolSize),
-		mu:           make([]sync.Mutex, TcpPoolSize),
-		ttl:          TcpPoolTtl,
+		dnsManager:   make([]*DnsManager, tcpSize),
+		mu:           make([]sync.Mutex, tcpSize),
+		ttl:          getTcpPoolTtl(),
 	}
 }
 
 func NewUdpForwarder(dialArg dialArgument) *DoTcpOrUdp {
+	udpSize := getUdpPoolSize()
 	return &DoTcpOrUdp{
 		dialArgument: dialArg,
 		network:      "udp",
-		dnsManager:   make([]*DnsManager, UdpPoolSize),
-		mu:           make([]sync.Mutex, UdpPoolSize),
-		ttl:          UdpPoolTtl,
+		dnsManager:   make([]*DnsManager, udpSize),
+		mu:           make([]sync.Mutex, udpSize),
+		ttl:          getUdpPoolTtl(),
 	}
 }
 

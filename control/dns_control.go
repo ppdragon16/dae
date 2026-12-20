@@ -644,7 +644,13 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	if dnsResp.upstreamFrom != nil && dnsResp.upstreamFrom.IsAsIs {
 		ttl = AnyfromTimeoutDefault
 	}
-	af, err := DefaultAnyfromPool.Obtain(req.Dst, ttl)
+	afPool := getDefaultAnyfromPool()
+	var af *Anyfrom
+	if afPool == nil {
+		err = fmt.Errorf("anyfrom pool is not initialized")
+	} else {
+		af, err = afPool.Obtain(req.Dst, ttl)
+	}
 	if err == nil {
 		if fromResp && dnsResp.fromPool {
 			// Hand our answer buffer to the batch writer: it sends
@@ -658,7 +664,7 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 			// non-pooled answer belongs to someone else: both must stay sync.
 			_, err = af.WriteToUDPAddrPort(dataToWrite, req.Src)
 		}
-		DefaultAnyfromPool.Recycle(req.Dst, af)
+		afPool.Recycle(req.Dst, af)
 	}
 	if err != nil {
 		log.Warningf("failed to send dns message back: %v", err)
@@ -2037,6 +2043,9 @@ func (c *DnsController) TransferDomainState(dst *DnsController) {
 func (c *DnsController) TransferResponseCache(dst *DnsController) {
 	if c == nil || dst == nil || c.dnsCache == nil {
 		return
+	}
+	if dst.dnsCache != nil && dst.dnsCache != c.dnsCache {
+		dst.dnsCache.Close()
 	}
 	dst.dnsCache = c.dnsCache
 	dst.dnsCacheHashSeed = c.dnsCacheHashSeed

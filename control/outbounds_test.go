@@ -732,11 +732,11 @@ func TestRouteDialOptionReroutesRetiredOutbound(t *testing.T) {
   }
 }`
 	f := newTopoFixture(t, text, links)
-	f.c.routingMatcher = buildExplainMatcher(t, `routing {
+	f.c.routingMatcher.Store(buildExplainMatcher(t, `routing {
     ip(1.2.3.4) -> other
     fallback: proxy
 }
-`)
+`))
 	// Retire proxy (id 2).
 	tbl := *f.c.outboundTable()
 	tbl.retired = map[consts.OutboundIndex]struct{}{2: {}}
@@ -774,11 +774,11 @@ func TestRouteDialOptionRejectsRetiredFallback(t *testing.T) {
   }
 }`
 	f := newTopoFixture(t, text, links)
-	f.c.routingMatcher = buildExplainMatcher(t, `routing {
+	f.c.routingMatcher.Store(buildExplainMatcher(t, `routing {
     ip(1.2.3.4) -> other
     fallback: proxy
 }
-`)
+`))
 	tbl := *f.c.outboundTable()
 	tbl.retired = map[consts.OutboundIndex]struct{}{2: {}}
 	f.c.outbounds.Store(&tbl)

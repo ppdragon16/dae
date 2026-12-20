@@ -31,9 +31,8 @@ func explainPlane(t *testing.T, routingText string, ruleTexts []string, fallback
 	for _, name := range outboundNames {
 		groups = append(groups, &outbound.DialerGroup{Name: name})
 	}
-	c := &ControlPlane{
-		routingMatcher: buildExplainMatcher(t, routingText),
-	}
+	c := &ControlPlane{}
+	c.routingMatcher.Store(buildExplainMatcher(t, routingText))
 	c.outbounds.Store(testOutboundTable(groups))
 	c.publishRoutingTexts(ruleTexts, fallback)
 	return c
@@ -396,7 +395,9 @@ dns {
 
 func dnsExplainPlane(t *testing.T) *ControlPlane {
 	t.Helper()
-	return &ControlPlane{dnsController: &DnsController{routing: mustDNS(t, dnsExplainConfig)}}
+	c := &ControlPlane{}
+	c.dnsController.Store(&DnsController{routing: mustDNS(t, dnsExplainConfig)})
+	return c
 }
 
 // TestExplainDNSRequest pins the DNS request kind end to end through Explain:
@@ -636,7 +637,7 @@ routing {
 			t.Fatalf("GetUpstream(%d): %v", i, err)
 		}
 	}
-	c.dnsController = &DnsController{routing: d}
+	c.dnsController.Store(&DnsController{routing: d})
 	return c
 }
 
@@ -764,7 +765,7 @@ routing {
 			t.Fatalf("GetUpstream(%d): %v", i, err)
 		}
 	}
-	c.dnsController = &DnsController{routing: d}
+	c.dnsController.Store(&DnsController{routing: d})
 
 	base := controlapi.ExplainRequest{
 		Kind:    "dns-lookup",
@@ -821,7 +822,8 @@ dns {
   }
 }
 `)
-	c := &ControlPlane{dnsController: &DnsController{routing: d}}
+	c := &ControlPlane{}
+	c.dnsController.Store(&DnsController{routing: d})
 	res, err := c.Explain(controlapi.ExplainRequest{
 		Kind: "dns-lookup",
 		DNS:  &controlapi.ExplainDNS{QName: "x.nas.lan", QType: "A"},
@@ -871,7 +873,8 @@ dns {
 	if _, err := d.GetUpstream(consts.DnsRequestOutboundIndex(0)); err != nil { // cn_dns
 		t.Fatalf("GetUpstream: %v", err)
 	}
-	c := &ControlPlane{dnsController: &DnsController{routing: d}}
+	c := &ControlPlane{}
+	c.dnsController.Store(&DnsController{routing: d})
 	res, err := c.Explain(controlapi.ExplainRequest{
 		Kind: "dns-lookup",
 		DNS:  &controlapi.ExplainDNS{QName: "x.nas.lan", QType: "A", ObservedServer: "223.5.5.5:53"},

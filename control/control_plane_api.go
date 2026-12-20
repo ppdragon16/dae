@@ -263,7 +263,11 @@ func (c *ControlPlane) LookupDomainsByIP(ipStr string) ([]controlapi.LookupResul
 	if err != nil {
 		return nil, fmt.Errorf("invalid IP %q: %w", ipStr, err)
 	}
-	infos := c.dnsController.LookupDomainsByIP(addr)
+	dc := c.dnsController.Load()
+	if dc == nil {
+		return nil, nil
+	}
+	infos := dc.LookupDomainsByIP(addr)
 	out := make([]controlapi.LookupResult, 0, len(infos))
 	for _, info := range infos {
 		out = append(out, controlapi.LookupResult{
@@ -276,7 +280,11 @@ func (c *ControlPlane) LookupDomainsByIP(ipStr string) ([]controlapi.LookupResul
 
 // StaticEntries returns the DNS static entries.
 func (c *ControlPlane) StaticEntries() map[string]controlapi.StaticEntry {
-	entries := c.dnsController.GetStaticEntries()
+	dc := c.dnsController.Load()
+	if dc == nil {
+		return map[string]controlapi.StaticEntry{}
+	}
+	entries := dc.GetStaticEntries()
 	out := make(map[string]controlapi.StaticEntry, len(entries))
 	for name, e := range entries {
 		out[name] = staticEntryToAPI(e)
@@ -286,7 +294,11 @@ func (c *ControlPlane) StaticEntries() map[string]controlapi.StaticEntry {
 
 // StaticEntry returns one DNS static entry.
 func (c *ControlPlane) StaticEntry(name string) (controlapi.StaticEntry, bool) {
-	e, ok := c.dnsController.GetStaticEntry(name)
+	dc := c.dnsController.Load()
+	if dc == nil {
+		return controlapi.StaticEntry{}, false
+	}
+	e, ok := dc.GetStaticEntry(name)
 	if !ok {
 		return controlapi.StaticEntry{}, false
 	}
@@ -302,7 +314,11 @@ func (c *ControlPlane) PutStaticEntry(name string, entry controlapi.StaticEntry)
 		TXT:  entry.TXT,
 		TTL:  entry.TTL,
 	}
-	return c.dnsController.UpdateStaticEntry(name, e)
+	dc := c.dnsController.Load()
+	if dc == nil {
+		return fmt.Errorf("DNS controller is not initialized")
+	}
+	return dc.UpdateStaticEntry(name, e)
 }
 
 // Connections lists live proxied flows: TCP relays and UDP endpoints, both

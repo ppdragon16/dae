@@ -300,7 +300,11 @@ func (c *ControlPlane) Route(src, dst netip.AddrPort, domain string, l4proto con
 	bDst := dst.Addr().As16()
 	var bMac [16]byte
 	copy(bMac[10:], routingResult.Mac[:])
-	return c.routingMatcher.Match(
+	rm := c.routingMatcher.Load()
+	if rm == nil {
+		return 0, 0, false, errors.New("routing matcher not initialized")
+	}
+	return rm.Match(
 		bSrc,
 		bDst,
 		src.Port(),

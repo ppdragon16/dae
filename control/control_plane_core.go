@@ -830,6 +830,14 @@ func (c *controlPlaneCore) BatchNewDomain(ip netip.Addr, domainBitmap *[32]uint3
 	return c.flushDomainState(ip, s)
 }
 
+// setDomainBitLength updates the per-IP domainState slice length under
+// domainStateMu so concurrent BatchNewDomain calls never race on it.
+func (c *controlPlaneCore) setDomainBitLength(n int) {
+	c.domainStateMu.Lock()
+	c.domainBitLength = n
+	c.domainStateMu.Unlock()
+}
+
 // newDomainState allocates a domainState with its matched slice sized to the
 // current domainBitLength. domainState entries live as long as the IP stays
 // cached (min_sniffing_ttl), so no pooling is needed.

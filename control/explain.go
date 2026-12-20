@@ -458,10 +458,11 @@ type dnsExplainInput struct {
 }
 
 func (c *ControlPlane) dnsRouting() *dns.Dns {
-	if c.dnsController == nil {
+	dc := c.dnsController.Load()
+	if dc == nil {
 		return nil
 	}
-	return c.dnsController.routing
+	return dc.routing
 }
 
 func (c *ControlPlane) explainDNSRequest(req controlapi.ExplainRequest) (controlapi.ExplainResult, error) {
@@ -811,7 +812,7 @@ func dnsDecision(out *dns.DnsExplain) *controlapi.ExplainDNSDecision {
 func (c *ControlPlane) routingSnapshot() (*RoutingMatcher, []string, string, uint32) {
 	c.muUpdateRouting.Lock()
 	defer c.muUpdateRouting.Unlock()
-	matcher := c.routingMatcher
+	matcher := c.routingMatcher.Load()
 	var ruleTexts []string
 	if texts := c.routingRuleTexts.Load(); texts != nil {
 		ruleTexts = *texts

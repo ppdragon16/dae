@@ -29,7 +29,8 @@ type UdpEndpoint struct {
 	UdpEndpointKey
 	conn net.PacketConn
 
-	af *Anyfrom
+	af     *Anyfrom
+	afPool *AnyfromPool
 
 	natTimeout time.Duration
 	// lastTrafficNano is the monotonic instant (udpNatNowNano) of the last
@@ -215,7 +216,11 @@ func (ue *UdpEndpoint) run() {
 		ue.receivedReply = true
 	}
 	deadlineTimer.Stop()
-	DefaultAnyfromPool.Recycle(ue.Dst, ue.af)
+	// Recycle anyfrom back to the exact pool it was obtained from so a reload
+	// swapping defaultAnyfromPool never recycles into the wrong pool.
+	if ue.afPool != nil {
+		ue.afPool.Recycle(ue.Dst, ue.af)
+	}
 	DefaultUdpEndpointPool.Remove(ue.UdpEndpointKey)
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(readErr)
@@ -331,7 +336,11 @@ func (p *UdpEndpointPool) Create(
 	key UdpEndpointKey,
 	udpConn net.PacketConn,
 	initNatTimeout time.Duration) (ue *UdpEndpoint, err error) {
-	af, err := DefaultAnyfromPool.Obtain(key.Dst, AnyfromTimeoutDefault)
+	afPool := getDefaultAnyfromPool()
+	if afPool == nil {
+		return nil, errors.New("anyfrom pool is not initialized")
+	}
+	af, err := afPool.Obtain(key.Dst, AnyfromTimeoutDefault)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +352,7 @@ func (p *UdpEndpointPool) Create(
 		ctx:            ctx,
 		cancel:         cancel,
 		af:             af,
+		afPool:         afPool,
 	}
 	ue.lastTrafficNano.Store(udpNatNowNano())
 	p.pool.Store(key, ue)
