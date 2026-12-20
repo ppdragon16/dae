@@ -208,7 +208,7 @@
     /* 出站流量 + dialer 排行 并排 */
     .split {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
       gap: 12px;
     }
     .pie-body { display: flex; align-items: center; gap: 18px; }
@@ -265,9 +265,12 @@
       .split { grid-template-columns: 1fr; }
       .range-bar { flex-wrap: wrap; justify-content: flex-end; }
       .hd { flex-wrap: wrap; }
-      .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
-      .pie-body svg { width: 120px; height: 120px; }
-      .pie-legend { flex: 1 1 100%; width: 100%; }
+      /* 饼图: 窄屏也保持 饼在左、图例在右 (图例独占一行时卡片太高) */
+      .pie-body { flex-wrap: nowrap; align-items: center; gap: 10px; }
+      .pie-body svg { width: 104px; height: 104px; }
+      .pie-legend { flex: 1 1 auto; width: auto; gap: 4px; }
+      .pie-legend .row { font-size: 11px; gap: 6px; }
+      .pie-legend .pct { min-width: 30px; }
     }
   </style>
 </head>

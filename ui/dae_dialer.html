@@ -139,6 +139,9 @@
     /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
     button, input, select, textarea { font-family: var(--font-ui); }
 
+    /* 半宽插入提示 / 并排分组 (.split): 与 DNS / 总览 同一套 */
+    .split { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+
     #main {
       width: 100%;
       max-width: 860px;
@@ -1081,7 +1084,7 @@
     // 卡片拖动排序: #main 的直接子卡片 (时延趋势 / 映射 / 各 group 卡片) 一起排.
     function initTopCardDrag() {
       if (!window.CARDS) return;
-      window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.dialer', title: t('card.dragTitle'), direct: true });
+      window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.dialer', title: t('card.dragTitle') });
     }
 
     function ensureLayout() {

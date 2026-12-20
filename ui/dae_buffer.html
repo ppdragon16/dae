@@ -137,6 +137,9 @@
     /* 表单控件默认不继承正文字体; 统一到 --font-ui, 面板内所有文字同源 */
     button, input, select, textarea { font-family: var(--font-ui); }
 
+    /* 半宽插入提示 / 并排分组 (.split): 与 DNS / 总览 同一套 */
+    .split { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+
     #main {
       width: 100%;
       max-width: 860px;

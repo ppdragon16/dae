@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// 卡片拖动排序 (共用): 给容器里带 data-card-id 的卡片加一个抓手 (⋮⋮).
+// 卡片拖动排序 (共用): 给容器里带 data-card-id 的卡片加一个抓手 (⠿ U+283F,
+// 盲文点阵 2x3, 纯文本符号, 不是 emoji; 比两个 ⋮ 更紧凑也更好看).
 //
 // 交互: 按住抓手 -> 卡片跟着指针走, 原位置留下一个虚线占位框. 落点按被抓
 // 卡片的中心点判定: 落在另一张卡的中间段 = 交换 (卡片虚线框); 落在它的顶部/
@@ -33,8 +34,8 @@
     '  width: 22px; height: 22px; padding: 0; margin: 0;',
     '  border: none; border-radius: 6px;',
     '  background: transparent; color: var(--muted);',
-    '  font-size: 13px; line-height: 1; letter-spacing: -2px;',
-    '  cursor: grab; touch-action: none; user-select: none;',
+    '  font-size: 15px; line-height: 1;',
+    '  cursor: grab; touch-action: pan-y; user-select: none;',
     '}',
     // 没有 .hd 的卡片 (实时摘要的 .live-row / 指标条的 .metric-row): 抓手靠行尾,
     // 别跟在最后一项后面
@@ -381,6 +382,7 @@
     global.removeEventListener('pointerup', onDragEnd);
     global.removeEventListener('pointercancel', onDragEnd);
     global.removeEventListener('blur', onDragEnd);
+    global.removeEventListener('touchmove', blockTouchScroll);
     if (d.target && d.target.classList) d.target.classList.remove('card-drop-target');
     if (d.card.classList) d.card.classList.remove('card-dragging');
     if (document.body && document.body.classList) document.body.classList.remove('card-dragging');
@@ -425,6 +427,56 @@
     if (moved) save(d.container, d.orderKey, d.direct);
   }
 
+  // 触摸长按才起拖: 按住超过 HOLD_MS 且手指没挪动 (HOLD_MOVE 以内) 才开始
+  const HOLD_MS = 350;
+  const HOLD_MOVE = 8;
+  let hold = null;
+
+  function cancelHold() {
+    if (!hold) return;
+    const h = hold;
+    hold = null;
+    clearTimeout(h.timer);
+    global.removeEventListener('pointermove', onHoldMove);
+    global.removeEventListener('pointerup', onHoldEnd);
+    global.removeEventListener('pointercancel', onHoldEnd);
+    global.removeEventListener('blur', onHoldEnd);
+    if (!drag) global.removeEventListener('touchmove', blockTouchScroll);
+  }
+
+  function onHoldMove(ev) {
+    if (!hold || ev.pointerId !== hold.id) return;
+    const dx = ev.clientX - hold.x, dy = ev.clientY - hold.y;
+    if (dx * dx + dy * dy >= HOLD_MOVE * HOLD_MOVE) cancelHold();   // 挪了 = 想滚动, 不拖
+  }
+
+  function onHoldEnd(ev) {
+    if (!hold || (ev && ev.pointerId !== undefined && ev.pointerId !== hold.id)) return;
+    cancelHold();
+  }
+
+  function startHold(ev, card, grip, container, orderKey, direct) {
+    cancelHold();
+    const h = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, timer: 0 };
+    hold = h;
+    h.timer = setTimeout(() => {
+      if (hold !== h) return;
+      const id = h.id, x = h.x, y = h.y;
+      cancelHold();
+      startDrag({ pointerId: id, clientX: x, clientY: y, button: 0 }, card, grip, container, orderKey, direct);
+    }, HOLD_MS);
+    global.addEventListener('pointermove', onHoldMove);
+    global.addEventListener('pointerup', onHoldEnd);
+    global.addEventListener('pointercancel', onHoldEnd);
+    global.addEventListener('blur', onHoldEnd);
+  }
+
+  // 拖动期间 (长按之后) 挡住 touchmove 的默认滚动: touch-action 是 pan-y, 不挡的话
+  // 手指一动浏览器就把手势接管去滚页面 (pointercancel), 卡片拖一半就断.
+  function blockTouchScroll(ev) {
+    if (drag && ev.cancelable) ev.preventDefault();
+  }
+
   function startDrag(ev, card, grip, container, orderKey, direct) {
     if (drag) return;
     if (ev.button !== undefined && ev.button !== 0) return;
@@ -455,6 +507,7 @@
     global.addEventListener('pointerup', onDragEnd);
     global.addEventListener('pointercancel', onDragEnd);
     global.addEventListener('blur', onDragEnd);
+    global.addEventListener('touchmove', blockTouchScroll, { passive: false });
     if (global.requestAnimationFrame) drag.raf = global.requestAnimationFrame(dragFrame);
   }
 
@@ -466,13 +519,24 @@
       grip.type = 'button';
       grip.className = 'card-grip';
       grip.setAttribute('data-card-grip', '');
-      grip.textContent = '⋮⋮';
+      grip.textContent = '⠿';
       if (title) { grip.title = title; grip.setAttribute('aria-label', title); }
       // 点抓手不触发卡片自己的点击 (折叠卡的标题行整体可点)
       grip.addEventListener('click', (ev) => { ev.stopPropagation(); });
       grip.addEventListener('pointerdown', (ev) => {
-        ev.preventDefault();
         ev.stopPropagation();
+        // 触摸要按住一小会儿 (长按) 才开始拖: 手机上滚动页面时手指碰到抓手不该
+        // 把卡片拖走. 这期间不 preventDefault, 浏览器还能按 touch-action: pan-y
+        // 滚页面; 手指挪动超过阈值就取消 (当作滑动). 鼠标/笔直接开始.
+        if (ev.pointerType === 'touch') {
+          // 一开始就挂 touchmove 监听 (非 passive): 浏览器才会在滚动前等主线程的
+          // 决定 —— 长按期间不拦, 拖动开始后 preventDefault. 只到拖动开始才挂的话,
+          // 浏览器已经用 pan-y 接管了手势 (pointercancel), 拖一下就断.
+          global.addEventListener('touchmove', blockTouchScroll, { passive: false });
+          startHold(ev, card, grip, container, orderKey, direct);
+          return;
+        }
+        ev.preventDefault();
         startDrag(ev, card, grip, container, orderKey, direct);
       });
       const hd = card.querySelector('.range-bar') || card.querySelector('.hd') || card.querySelector('.card-head') || card.querySelector('.toolbar') ||
@@ -489,7 +553,8 @@
     try { saved = JSON.parse(localStorage.getItem(orderKey) || 'null'); } catch (_) {}
     if (!Array.isArray(saved) || !saved.length) return null;
     const structured = saved.every(r => Array.isArray(r));
-    return { structured, saved, flat: structured ? saved.flat() : saved };
+    const flat = structured ? saved.flat().filter(id => id != null && id !== '') : saved;
+    return { structured, saved, flat: flat };
   }
 
   // 当前布局: 一行一个数组 —— 整行的卡片是 [id], 分组 (.split) 里并排的卡是 [id, id].
@@ -507,7 +572,9 @@
       if (own) { rows.push([own]); continue; }
       if (!child.querySelectorAll) continue;
       const ids = Array.from(child.querySelectorAll('[data-card-id]')).map(c => c.getAttribute('data-card-id'));
-      if (ids.length) rows.push(ids);
+      // 组里只剩一张卡 (半宽, 右边留空): 记 [id, null], 刷新/重建后仍保持半宽
+      if (ids.length === 1) rows.push([ids[0], null]);
+      else if (ids.length) rows.push(ids);
     }
     return rows;
   }
@@ -532,9 +599,10 @@
     const used = new Set();
     let si = 0;
     for (const row of rows) {
-      const cards = row.map(id => byId.get(id)).filter(Boolean);
+      const cards = row.map(id => (id == null ? null : byId.get(id))).filter(Boolean);
       if (!cards.length) continue;
-      if (cards.length === 1) {
+      // 两个槽的行是并排组 (只有一张卡 = 半宽单卡, 右边空着); [id] 是整行卡
+      if (cards.length === 1 && row.length < 2) {
         container.insertBefore(cards[0], mark);
         used.add(cards[0]);
         continue;

@@ -148,7 +148,7 @@ eq('抓手是 .hd 的最后一个子节点', rate.querySelector('.hd').children[
 eq('实时卡 (无 .hd) 的抓手进 .live-row', liveCard.querySelector('.live-row').querySelector('[data-card-grip]') !== null, true);
 eq('实时卡的抓手靠右 (margin-left:auto)', /\.live-row > \.card-grip[^{]*\{[^}]*margin-left:\s*auto/.test(src), true);
 eq('指标条的抓手靠右 (margin-left:auto)', /\.metric-row > \.card-grip[^{]*\{[^}]*margin-left:\s*auto/.test(src), true);
-eq('抓手文案是 ⋮⋮', rate.querySelector('[data-card-grip]').textContent, '⋮⋮');
+eq('抓手文案是 ⠿ (U+283F, 不是 emoji)', rate.querySelector('[data-card-grip]').textContent, '\u283f');
 eq('抓手带 tooltip', rate.querySelector('[data-card-grip]').title, '拖动');
 eq('每张卡一个抓手', queryAll(main, '[data-card-grip]').length, 8);
 eq('顺序还没动', ids(), ['rate', 'hit', 'qtype', 'rejects', 'live', 'latency', 'top', 'static']);
@@ -479,24 +479,24 @@ delete store['dae.cardOrder.test'];
 
 // 保存/恢复布局结构: 并排的分组和整行的卡刷新后保持不变 (不只是卡片顺序)
 {
-  // 摆一个混合布局: 第一行只有 rate, 第二行 qtype+rejects 并排, 后面是整行的卡
+  // 摆一个混合布局: 第一行只有 rate (半宽单卡, 右边留空), 第二行 qtype+rejects 并排, 后面是整行的卡
   for (const c of [rate, hit, qtype, rejects]) main.appendChild(c);
   splitA.appendChild(rate);
   splitB.appendChild(qtype); splitB.appendChild(rejects);
   for (const c of [splitA, splitB, liveCard, latency, top, stat, hit]) main.appendChild(c);
-  eq('混合布局的行', api.rows(), [['rate'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
+  eq('混合布局的行 (半宽单卡记 [id, null])', api.rows(), [['rate', null], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
 
   api.save();
-  eq('save 写行结构', JSON.parse(store['dae.cardOrder.test']), [['rate'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
+  eq('save 写行结构', JSON.parse(store['dae.cardOrder.test']), [['rate', null], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
 
   // 直接改 DOM 打乱结构 (不经过拖动)
   splitB.appendChild(rate);              // rate 变成并排
   hit.parentNode.appendChild(qtype);     // qtype 变成整行, 还塞到别的容器
-  eq('打乱后结构变了', JSON.stringify(api.rows()) !== JSON.stringify([['rate'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]), true);
+  eq('打乱后结构变了', JSON.stringify(api.rows()) !== JSON.stringify([['rate', null], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]), true);
 
   eq('restore 结构', api.restore(), true);
-  eq('结构恢复原样', api.rows(), [['rate'], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
-  eq('恢复后 rate 是整行 (不在分组里)', rate.parentNode === main, true);
+  eq('结构恢复原样', api.rows(), [['rate', null], ['qtype', 'rejects'], ['live'], ['latency'], ['top'], ['static'], ['hit']]);
+  eq('恢复后 rate 仍是半宽单卡 (在 .split 里, 右侧留空)', rate.parentNode !== main && /^split\b/.test(rate.parentNode.className), true);
   eq('恢复后 qtype/rejects 并排 (同一分组)', qtype.parentNode === rejects.parentNode && qtype.parentNode !== main, true);
 
   // 旧格式 (只有一个顺序数组) 仍然认: 按现有槽位排
@@ -653,6 +653,12 @@ eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true
   eq('半宽: 松手后 a 单独占一行的左半 (.split 里 1 张卡, 右边空着)', [a.parentNode !== box, /^split\b/.test(a.parentNode.className),
     a.parentNode.children.length, api.ids()], [true, true, 1, ['a', 'b', 'c']]);
   eq('半宽: 临时标记已去掉', /card-insert-split/.test(a.parentNode.className), false);
+  // 保存/恢复: 半宽单卡记 [id, null], 刷新/重建后仍是半宽 (右边还空着)
+  api.save();
+  eq('半宽单卡保存为 [id, null]', JSON.parse(store['dae.cardOrder.half']), [['a', null], ['b'], ['c']]);
+  api.restore();
+  eq('恢复后半宽单卡仍在 .split 里 (右格空着)', [a.parentNode !== box, /^split\b/.test(a.parentNode.className),
+    a.parentNode.children.length], [true, true, 1]);
   // 之后可以把别的半宽卡拖到右边空格: 点空洞 -> emptySplitAt -> 插进这个 .split
   const sp2 = a.parentNode;
   sp2._rect = { left: 0, top: 0, width: 800, height: 100 };
@@ -687,6 +693,57 @@ eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true
   eq('抓手在 .range-bar 里 (不在 .hd 里)', [!!rb.querySelector('[data-card-grip]'), hd.querySelector('[data-card-grip]') === null],
      [true, true]);
   delete store['dae.cardOrder.rangebar'];
+}
+
+// 半宽提示是通用的: 每个用卡片拖动的页面都要有 .split 网格样式 (auto-fill), dialers 不再用 direct
+{
+  const pages = ['index.html', 'dae_dns.html', 'dae_traffic.html', 'dae_conn.html', 'dae_dialer.html', 'dae_buffer.html'];
+  const noSplit = pages.filter(f => !/\.split\s*\{[^}]*display:\s*grid[^}]*repeat\(auto-fill,\s*minmax\(/.test(fs.readFileSync(UI + '/' + f, 'utf8')));
+  eq('每个可拖动页面都有 auto-fill 的 .split 网格', noSplit, []);
+  const dialerSrc = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
+  eq('dialers: #main 实例去掉 direct (.split 里的卡也能拖)', !/orderKey: 'dae\.cardOrder\.dialer'[^}]*direct:\s*true/.test(dialerSrc), true);
+}
+
+// 触摸长按才开始拖 (手机上滚动页面碰到抓手不误拖); 手指挪动就取消; 鼠标直接开始
+{
+  const box = makeNode('div');
+  const a = mkCard('a', box), b = mkCard('b', box);
+  a._rect = { left: 0, top: 0, width: 400, height: 100 };
+  b._rect = { left: 0, top: 200, width: 400, height: 100 };
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.hold', title: '拖动' });
+  const g = a.querySelector('[data-card-grip]');
+  const hasPh = () => box.children.some(c => c.classList.contains('card-placeholder'));
+
+  const realSet = global.setTimeout, realClear = global.clearTimeout;
+  let holdCb = null;
+  global.setTimeout = (fn) => { holdCb = fn; return 1; };
+  global.clearTimeout = () => {};
+  g.fire('pointerdown', { pointerId: 70, pointerType: 'touch', button: 0, clientX: 20, clientY: 10 });
+  eq('触摸按下: 先不起拖 (没有占位框)', hasPh(), false);
+  eq('触摸按下就挂上 touchmove 拦截 (浏览器才会等主线程)', (win._ev.touchmove || []).length, 1);
+  win.fire('pointermove', { pointerId: 70, clientX: 20, clientY: 60 });   // 手指挪动 = 想滚动
+  if (holdCb) holdCb();
+  eq('手指挪动后取消长按 (不拖)', hasPh(), false);
+  eq('取消长按后摘掉 touchmove 拦截 (让浏览器滚)', (win._ev.touchmove || []).length, 0);
+  holdCb = null;
+  g.fire('pointerdown', { pointerId: 71, pointerType: 'touch', button: 0, clientX: 20, clientY: 10 });
+  if (holdCb) holdCb();
+  eq('长按到点后开始拖 (占位框出现)', hasPh(), true);
+  eq('拖动开始时 touchmove 拦截在 (拖的时候浏览器不接管)', (win._ev.touchmove || []).length, 1);
+  win.fire('pointerup', { pointerId: 71, type: 'pointerup' });
+  eq('松手收尾 (占位框移除)', hasPh(), false);
+  eq('松手后摘掉 touchmove 拦截', (win._ev.touchmove || []).length, 0);
+  global.setTimeout = realSet; global.clearTimeout = realClear;
+
+  g.fire('pointerdown', { pointerId: 72, pointerType: 'mouse', button: 0, clientX: 20, clientY: 10 });
+  eq('鼠标按下直接开始拖', hasPh(), true);
+  win.fire('pointerup', { pointerId: 72, type: 'pointerup' });
+
+  const holdSrc = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('长按 350ms / 挪 8px 取消 / 抓手 pan-y / 拖动时挡 touchmove 滚动',
+     /HOLD_MS = 350/.test(holdSrc) && /HOLD_MOVE = 8/.test(holdSrc) && /touch-action: pan-y/.test(holdSrc) &&
+     /blockTouchScroll/.test(holdSrc) && /addEventListener\('touchmove', blockTouchScroll, \{ passive: false \}\)/.test(holdSrc), true);
+  delete store['dae.cardOrder.hold'];
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

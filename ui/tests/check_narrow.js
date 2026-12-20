@@ -10,7 +10,7 @@ const bad = (msg) => { fail++; console.log('  FAIL ' + msg); };
 
 // 每页必需的窄屏规则
 const required = {
-  'index.html':        [/\.pie-body svg/],
+  'index.html':        [/\.pie-body svg/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 auto/],
   'dae_conn.html':     [/\.scroll table\s*\{[^}]*min-width/, /\.toolbar\s*\{[^}]*flex-wrap/],
   // 表格/工具栏: 表格列宽自适应, 工具栏行满宽; raw 模式把两行摊平重排 (find 仍在第一行)
   'dae_log.html':      [/\.table-wrap table\s*\{[^}]*min-width/, /\.toolbar-row\s*\{[^}]*width:\s*100%/, /\.toolbar\.mode-raw/],
@@ -19,8 +19,8 @@ const required = {
   // 突然被拉宽), 横向滚动交给 .table-wrap
   'dae_buffer.html':   [/\.table-wrap \{[^}]*overflow-x: auto/],
   'dae_conf.html':     [/\.conf-layout\s*\{[^}]*grid-template-columns/, /\.kbd-hint\s*\{[^}]*display:\s*none/],
-  'dae_traffic.html':  [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/],
-  'dae_dns.html':      [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 100%/,
+  'dae_traffic.html':  [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/, /\.pie-body svg[^}]*width:\s*104px/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 auto/],
+  'dae_dns.html':      [/\.split\s*\{[^}]*grid-template-columns:\s*1fr/, /\.pie-body svg[^}]*width:\s*104px/, /\.pie-legend\s*\{[^}]*flex:\s*1 1 auto/,
                         // 静态 DNS 摘要行在窄屏折行: 名称一行, 字段/值换到下一行
                         /\.entry-summary\s*\{[^}]*flex-wrap:\s*wrap/],
 };

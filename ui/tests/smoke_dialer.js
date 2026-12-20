@@ -355,8 +355,8 @@ setTimeout(async () => {
   gid['main'] = el('div');   // 组的卡片现在挂在 #main 下
   mod.render(priorities, metricsText2);
   eq('组卡片带 data-card-id (outbound 名)', gid['main'].children.map(c => c.getAttribute('data-card-id')), ['us']);
-  eq('render 后初始化拖动 (#main / dae.cardOrder.dialer / direct)', cardCalls.length ? cardCalls[cardCalls.length - 1] : null,
-     { container: '#main', orderKey: 'dae.cardOrder.dialer', title: win.I18N.t('card.dragTitle'), direct: true });
+  eq('render 后初始化拖动 (#main / dae.cardOrder.dialer)', cardCalls.length ? cardCalls[cardCalls.length - 1] : null,
+     { container: '#main', orderKey: 'dae.cardOrder.dialer', title: win.I18N.t('card.dragTitle') });
 
   // 拖动中不重建组卡片 (重建会把被拖的节点换掉)
   const first = gid['main'].children[0];
@@ -372,7 +372,7 @@ setTimeout(async () => {
   eq('页面引入 cards.js', html.includes('<script src="cards.js"></script>'), true);
   eq('组名撑开让抓手靠右', /\.group-name\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
   eq('拖动态判断 + 重建后初始化', /const cardsBusy = !!\(window\.CARDS && window\.CARDS\.dragging && window\.CARDS\.dragging\(\)\)/.test(html) &&
-     /CARDS\.init\(\{ container: '#main', orderKey: 'dae\.cardOrder\.dialer', title: t\('card\.dragTitle'\), direct: true \}\)/.test(html) &&
+     /CARDS\.init\(\{ container: '#main', orderKey: 'dae\.cardOrder\.dialer', title: t\('card\.dragTitle'\), direct: true \}\)/.test(html) === false &&
      /mountGroupCard\(card\);\s*\n\s*\}\);\s*\n[\s\S]{0,200}?initTopCardDrag\(\);/.test(html) &&
      !/dynamic/.test(html) &&
      !/dae\.cardOrder\.dialerGroups/.test(html), true);
@@ -385,8 +385,8 @@ setTimeout(async () => {
   win.CARDS = { init: (o) => topCalls.push(o), dragging: () => false };
   // 测试桩的 getElementById 总会造一个 #groups, ensureLayout 会提前返回 —— 直接调 helper
   mod.initTopCardDrag();
-  eq('顶层拖动初始化 (#main / dae.cardOrder.dialer / direct)', topCalls[0] || null,
-     { container: '#main', orderKey: 'dae.cardOrder.dialer', title: win.I18N.t('card.dragTitle'), direct: true });
+  eq('顶层拖动初始化 (#main / dae.cardOrder.dialer)', topCalls[0] || null,
+     { container: '#main', orderKey: 'dae.cardOrder.dialer', title: win.I18N.t('card.dragTitle') });
   const html = fs.readFileSync(UI + '/dae_dialer.html', 'utf8');
   eq('趋势卡带 data-card-id', /trendCard\.setAttribute\('data-card-id', 'trend'\)/.test(html), true);
   eq('ensureLayout 末尾初始化顶层拖动', /main\.appendChild\(retired\);\s*\n\s*initTopCardDrag\(\);/.test(html), true);

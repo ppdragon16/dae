@@ -238,9 +238,12 @@
       .split { grid-template-columns: 1fr; }
       .live-row { gap: 6px 16px; }
       .live-item .v { font-size: 15px; }
-      .pie-body { flex-wrap: wrap; justify-content: center; gap: 10px; }
-      .pie-body svg { width: 120px; height: 120px; }
-      .pie-legend { flex: 1 1 100%; width: 100%; }
+      /* 饼图: 窄屏也保持 饼在左、图例在右 (图例独占一行时卡片太高) */
+      .pie-body { flex-wrap: nowrap; align-items: center; gap: 10px; }
+      .pie-body svg { width: 104px; height: 104px; }
+      .pie-legend { flex: 1 1 auto; width: auto; gap: 4px; }
+      .pie-legend .row { font-size: 11px; gap: 6px; }
+      .pie-legend .pct { min-width: 30px; }
       /* 静态 DNS 摘要: 名称一行, 字段换到下一行 */
       .entry-summary { flex-wrap: wrap; }
       .entry-name { max-width: 100%; }
