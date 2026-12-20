@@ -43,12 +43,26 @@ func NewPacketSnifferPool() *PacketSnifferPool {
 }
 
 func (p *PacketSnifferPool) Remove(key PacketSnifferKey) (err error) {
+	l := p.snifferKeyLocker.Lock(key)
+	defer l.Unlock()
 	if ue, ok := p.pool.LoadAndDelete(key); ok {
 		sniffer := ue.(*PacketSniffer)
 		sniffer.deadlineTimer.Stop()
+		sniffer.Mu.Lock()
 		sniffer.Close()
+		sniffer.Mu.Unlock()
 	}
 	return nil
+}
+
+// removeLocked removes qs from the pool if it is still registered under key,
+// stops its TTL timer, and closes it. The caller must hold qs.Mu.
+func (p *PacketSnifferPool) removeLocked(key PacketSnifferKey, qs *PacketSniffer) {
+	if !p.pool.CompareAndDelete(key, qs) {
+		return
+	}
+	qs.deadlineTimer.Stop()
+	qs.Close()
 }
 
 func (p *PacketSnifferPool) Get(key PacketSnifferKey) *PacketSniffer {
@@ -107,10 +121,9 @@ func (p *PacketSnifferPool) GetOrCreate(key PacketSnifferKey, createOption *Pack
 func (p *PacketSnifferPool) expire(key PacketSnifferKey, qs *PacketSniffer) {
 	l := p.snifferKeyLocker.Lock(key)
 	defer l.Unlock()
-	_qs, ok := p.pool.LoadAndDelete(key)
-	if !ok || _qs.(*PacketSniffer) != qs {
-		// The sniffer was already removed (and closed) by Remove, or replaced
-		// after removal; nothing to expire.
+	if !p.pool.CompareAndDelete(key, qs) {
+		// The sniffer was already removed (and closed) by Remove/removeLocked,
+		// or replaced after removal; leave any replacement untouched.
 		return
 	}
 	qs.Mu.Lock()

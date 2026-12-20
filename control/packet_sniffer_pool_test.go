@@ -6,6 +6,7 @@
 package control
 
 import (
+	"bytes"
 	"encoding/hex"
 	"net/netip"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/component/sniffing"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 var testPacketSnifferData = []string{
@@ -144,5 +146,140 @@ func TestPacketSniffer_ExpireRaceStress(t *testing.T) {
 		}()
 		wg.Wait()
 		qs.deadlineTimer.Stop()
+	}
+}
+
+// TestPacketSniffer_DataSurvivesBufferGrowth pins Sniffer.AppendData + Data
+// across PooledBuffer growth: when the second datagram forces PooledBuffer to
+// reallocate and return its previous backing array to the shared pool, Data()
+// must still return the exact bytes of earlier datagrams rather than stale
+// slices aliasing recycled memory.
+func TestPacketSniffer_DataSurvivesBufferGrowth(t *testing.T) {
+	pkt1 := bytes.Repeat([]byte{0x11}, 1200)
+	pkt2 := bytes.Repeat([]byte{0x22}, 1200)
+
+	s := sniffing.NewPacketSniffer(nil)
+	defer s.Close()
+	s.AppendData(pkt1)
+	s.AppendData(pkt2)
+
+	// Poison recycled buffers in the 2 KiB / 4 KiB classes.
+	for _, sz := range []int{1024, 2048, 4096} {
+		var held [][]byte
+		for range 16 {
+			b := pool.GetBuffer(sz)
+			for i := range b {
+				b[i] = 0xAA
+			}
+			held = append(held, b)
+		}
+		for _, b := range held {
+			pool.PutBuffer(b)
+		}
+	}
+
+	got := s.Data()
+	if len(got) != 3 {
+		t.Fatalf("len(Data()) = %d, want 3", len(got))
+	}
+	if !bytes.Equal(got[1], pkt1) {
+		t.Fatalf("Data()[1] corrupted after PooledBuffer growth")
+	}
+	if !bytes.Equal(got[2], pkt2) {
+		t.Fatalf("Data()[2] corrupted after PooledBuffer growth")
+	}
+}
+
+// TestSniffPkt_PendingOwnedAfterReclaim verifies that sniffingResult.pending
+// does not alias sniffer.buf after sniffPkt reclaims the sniffer on completion.
+func TestSniffPkt_PendingOwnedAfterReclaim(t *testing.T) {
+	pkt1, err := hex.DecodeString(testPacketSnifferData[0])
+	if err != nil {
+		t.Fatalf("decode pkt1: %v", err)
+	}
+	pkt2, err := hex.DecodeString(testPacketSnifferData[1])
+	if err != nil {
+		t.Fatalf("decode pkt2: %v", err)
+	}
+
+	cp := &ControlPlane{runtimeStore: &runtimeConfigStore{}}
+	cp.runtimeStore.store(&globalRuntime{udpSniffPorts: []uint16{443}})
+
+	key := PacketSnifferKey{
+		Src: netip.MustParseAddrPort("10.2.0.1:50000"),
+		Dst: netip.MustParseAddrPort("10.2.0.2:443"),
+	}
+	t.Cleanup(func() { _ = DefaultPacketSnifferSessionMgr.Remove(key) })
+
+	res1, err := cp.sniffPkt(key, pkt1)
+	if err != nil {
+		t.Fatalf("sniffPkt(pkt1): %v", err)
+	}
+	if res1 != nil {
+		res1.release()
+		t.Fatalf("expected NeedMore after first QUIC Initial packet, got result %+v", res1)
+	}
+
+	res2, err := cp.sniffPkt(key, pkt2)
+	if err != nil {
+		t.Fatalf("sniffPkt(pkt2): %v", err)
+	}
+	if res2 == nil {
+		t.Fatal("expected sniffingResult after second QUIC Initial packet")
+	}
+	defer res2.release()
+
+	if DefaultPacketSnifferSessionMgr.Get(key) != nil {
+		t.Fatal("sniffer was not reclaimed immediately upon completion")
+	}
+	if len(res2.pending) != 1 {
+		t.Fatalf("len(pending) = %d, want 1", len(res2.pending))
+	}
+
+	// Aggressively reuse and overwrite buffers across all candidate pool
+	// classes; if pending aliased the reclaimed sniffer.buf, it will be clobbered.
+	for _, sz := range []int{1024, 2048, 4096, 8192} {
+		var held [][]byte
+		for range 16 {
+			b := pool.GetBuffer(sz)
+			for i := range b {
+				b[i] = 0xCC
+			}
+			held = append(held, b)
+		}
+		for _, b := range held {
+			pool.PutBuffer(b)
+		}
+	}
+
+	if !bytes.Equal(res2.pending[0], pkt1) {
+		t.Fatal("sniffingResult.pending[0] was corrupted after sniffer reclaim (use-after-free)")
+	}
+}
+
+// TestPacketSniffer_ExpireDoesNotDeleteReplacement verifies that a delayed
+// expire callback for an earlier sniffer leaves a replacement sniffer under the
+// same key registered and intact.
+func TestPacketSniffer_ExpireDoesNotDeleteReplacement(t *testing.T) {
+	mgr := NewPacketSnifferPool()
+	key := PacketSnifferKey{
+		Src: netip.MustParseAddrPort("10.3.0.1:1234"),
+		Dst: netip.MustParseAddrPort("10.3.0.2:443"),
+	}
+	qs1, _ := mgr.GetOrCreate(key, &PacketSnifferOptions{Ttl: time.Hour})
+	if err := mgr.Remove(key); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	qs2, isNew := mgr.GetOrCreate(key, &PacketSnifferOptions{Ttl: time.Hour})
+	if !isNew || qs2 == qs1 {
+		t.Fatal("expected a fresh replacement sniffer")
+	}
+	defer func() { _ = mgr.Remove(key) }()
+
+	// Late timer fire for qs1 must NOT delete qs2.
+	mgr.expire(key, qs1)
+
+	if got := mgr.Get(key); got != qs2 {
+		t.Fatalf("Get(key) = %p, want replacement sniffer %p", got, qs2)
 	}
 }

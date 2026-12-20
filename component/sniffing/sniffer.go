@@ -33,7 +33,7 @@ type Sniffer struct {
 	buf     *pool.PooledBuffer
 
 	// Packet
-	data         [][]byte
+	pktLens      []int
 	needMore     bool
 	quicNextRead int
 	quicCryptos  []*quicutils.CryptoFrameOffset
@@ -70,9 +70,9 @@ func NewPacketSniffer(data []byte) *Sniffer {
 	buffer := pool.NewPooledBuffer()
 	buffer.Write(data)
 	s := &Sniffer{
-		r:    nil,
-		buf:  buffer,
-		data: [][]byte{buffer.Bytes()},
+		r:       nil,
+		buf:     buffer,
+		pktLens: []int{len(data)},
 	}
 	return s
 }
@@ -207,13 +207,26 @@ func (s *Sniffer) AppendData(data []byte) {
 		return
 	}
 	s.needMore = false
-	ori := s.buf.Len()
 	s.buf.Write(data)
-	s.data = append(s.data, s.buf.Bytes()[ori:])
+	s.pktLens = append(s.pktLens, len(data))
 }
 
+// Data returns the accumulated datagrams sliced freshly from s.buf so growth of
+// the underlying PooledBuffer cannot leave stale references to a recycled
+// backing array. Callers must not retain the returned slices past the next
+// AppendData or Close.
 func (s *Sniffer) Data() [][]byte {
-	return s.data
+	if s.buf == nil || len(s.pktLens) == 0 {
+		return nil
+	}
+	raw := s.buf.Bytes()
+	out := make([][]byte, len(s.pktLens))
+	off := 0
+	for i, n := range s.pktLens {
+		out[i] = raw[off : off+n]
+		off += n
+	}
+	return out
 }
 
 func (s *Sniffer) NeedMore() bool {
@@ -261,6 +274,7 @@ func (s *Sniffer) Close() (err error) {
 		s.buf.Reset()
 		s.buf = nil
 	}
+	s.pktLens = nil
 	if s.quicKeys != nil {
 		s.quicKeys.Close()
 		s.quicKeys = nil

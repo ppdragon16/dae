@@ -17,6 +17,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -28,6 +29,18 @@ type sniffingResult struct {
 	domain  string
 	pending [][]byte
 	ignored bool
+}
+
+// release returns any copied pending datagram buffers to the shared pool.
+func (r *sniffingResult) release() {
+	if r == nil {
+		return
+	}
+	for i, b := range r.pending {
+		pool.PutBuffer(b)
+		r.pending[i] = nil
+	}
+	r.pending = nil
 }
 
 func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *sniffingResult, err error) {
@@ -54,14 +67,28 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 		log.Tracef("sniffUDP: %v (from=%v to=%v)", err, key.Src, key.Dst)
 	}
 	if !sniffer.NeedMore() {
+		var pending [][]byte
+		// Copy pending packets (skipping the first empty slot and the last
+		// slot, which is the current datagram written by handlePkt) into
+		// caller-owned pooled buffers before reclaiming the sniffer, so
+		// sniffer.Close() cannot return the backing buffer while pending still
+		// aliases it.
+		if all := sniffer.Data(); len(all) > 2 {
+			middle := all[1 : len(all)-1]
+			pending = make([][]byte, len(middle))
+			for i, pkt := range middle {
+				cp := pool.GetBuffer(len(pkt))
+				copy(cp, pkt)
+				pending[i] = cp
+			}
+		}
 		result = &sniffingResult{
-			domain: domain,
-			// Skip the first empty and the last (self).
-			pending: sniffer.Data()[1 : len(sniffer.Data())-1],
+			domain:  domain,
+			pending: pending,
 		}
 		// Sniffing is complete — reclaim the sniffer immediately instead
 		// of waiting for the TTL timer to expire.
-		DefaultPacketSnifferSessionMgr.Remove(key)
+		DefaultPacketSnifferSessionMgr.removeLocked(key, sniffer)
 	}
 	return result, nil
 }
@@ -98,6 +125,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	if sniffingResult == nil {
 		return nil, err
 	}
+	defer sniffingResult.release()
 	src := ueKey.Src
 	// Use an empty AddrPort for dst
 	routingResult := ObtainBpfRoutingResult()
@@ -180,6 +208,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// flow for its NAT window; see udpNatTimeoutFor.
 	ue, err = DefaultUdpEndpointPool.Create(ueKey, udpConn, udpNatTimeoutFor(dialOption.Dialer, sniffingResult.domain, data))
 	if err != nil {
+		_ = udpConn.Close()
 		return nil, err
 	}
 	ue.dialer = dialOption.Dialer
@@ -230,7 +259,6 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 				log.Warnf("write pending data: %v", err)
 			}
 		}
-		DefaultPacketSnifferSessionMgr.Remove(ueKey)
 	}
 	return ue, nil
 }
