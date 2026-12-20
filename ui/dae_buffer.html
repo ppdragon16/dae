@@ -344,7 +344,7 @@
       return values.reduce((n, v) => Math.max(n, fmt(v).length), 1);
     }
 
-    // 命中率单元格: 低了标黄; 点开看 ring/pool 两个来源的原始计数
+    // 命中率单元格: 低了标黄; 中转池点开看 L1 hit / L2 hit / Pool hit, QUIC 池看 ring hit / pool hit
     function hitCell(ring, pool, gets, name) {
       const total = (ring || 0) + (pool || 0);
       const warn = gets > 0 && total / gets < 0.9;
@@ -353,7 +353,15 @@
         pct(total, gets) + '</td>';
     }
 
-    // 格子点击 -> 弹窗: "在用"看 gets/puts, "命中%"看 ring/pool 两个来源的计数。
+    function hitCellSplit(l1Hit, l2Hit, poolHit, gets, name) {
+      const total = (l1Hit || 0) + (l2Hit || 0) + (poolHit || 0);
+      const warn = gets > 0 && total / gets < 0.9;
+      return '<td class="hitcell tap ' + (warn ? 'warn' : 'hit') + '"' +
+        ` data-l1-hit="${l1Hit || 0}" data-l2-hit="${l2Hit || 0}" data-pool="${poolHit || 0}" data-name="${name || ''}">` +
+        pct(total, gets) + '</td>';
+    }
+
+    // 格子点击 -> 弹窗: "在用"看 gets/puts, "命中%"看各层级 hit 原始计数。
     // 表格只留需要一眼看到的列, 原始计数器按需展开。
     // 一个 tbody 只挂一个监听 (事件委托), 按命中的单元格分派。
     const num = (td, attr) => fmt(Number(td.getAttribute(attr)) || 0);
@@ -373,6 +381,17 @@
         const hit = e.target.closest('td.hitcell.tap');
         if (hit) {
           e.stopPropagation();
+          if (hit.getAttribute('data-l1-hit') !== null) {
+            togglePopup(hit, () => ({
+              head: headOf(hit),
+              rows: [
+                ['L1 hit', num(hit, 'data-l1-hit')],
+                ['L2 hit', num(hit, 'data-l2-hit')],
+                ['Pool hit', num(hit, 'data-pool')],
+              ],
+            }));
+            return;
+          }
           togglePopup(hit, () => ({
             head: headOf(hit),
             rows: [['ring hit', num(hit, 'data-ring')], ['pool hit', num(hit, 'data-pool')]],
@@ -469,6 +488,8 @@
         const l1Of = p => (p.l1_occupancy != null ? (p.l1_occupancy || 0) : 0);
         const l2Of = p => (p.l1_occupancy != null ? (p.l2_occupancy || 0) : (p.occupancy || 0));
         const l1CapOf = p => (p.l1_occupancy != null ? (p.l1_cap || 0) : null);
+        const l1HitOf = p => (p.L1_hit ?? p.l1_hit ?? 0);
+        const l2HitOf = p => (p.L2_hit ?? p.l2_hit ?? p.ring_hit ?? 0);
         const sum = pools.reduce((a, p) => {
           const size = classSize(p.class);
           const n = inUseOf(p.gets, p.puts, p.abandoned);
@@ -476,7 +497,8 @@
           const l2 = l2Of(p);
           a.gets += p.gets || 0;
           a.puts += p.puts || 0;
-          a.ring += p.ring_hit || 0;
+          a.l1Hit += l1HitOf(p);
+          a.l2Hit += l2HitOf(p);
           a.pool += p.pool_hit || 0;
           a.alloc += p.alloc || 0;
           a.demoted += p.demoted || 0;
@@ -487,7 +509,7 @@
           a.l1Bytes += l1 * size;
           a.l2Bytes += l2 * size;
           return a;
-        }, { gets: 0, puts: 0, ring: 0, pool: 0, alloc: 0, demoted: 0, inUse: 0, inUseBytes: 0, l1: 0, l2: 0, l1Bytes: 0, l2Bytes: 0 });
+        }, { gets: 0, puts: 0, l1Hit: 0, l2Hit: 0, pool: 0, alloc: 0, demoted: 0, inUse: 0, inUseBytes: 0, l1: 0, l2: 0, l1Bytes: 0, l2Bytes: 0 });
         const nwInUse = maxDigits([...visible.map(p => inUseOf(p.gets, p.puts, p.abandoned)), sum.inUse]);
         const nwL1 = maxDigits([...visible.map(l1Of), sum.l1]);
         const cwL1 = maxDigits(visible.map(p => l1CapOf(p) ?? 0));
@@ -507,7 +529,7 @@
             ${pairCell(inUse, inUse * size, { col: 'iu', tap: true, gets: p.gets, puts: p.puts, name: p.class })}
             ${capPairCell(l1, l1CapOf(p), l1 * size, { col: 'l1' })}
             ${capPairCell(l2, p.max || 0, l2 * size, { col: 'l2' })}
-            ${hitCell(p.ring_hit || 0, p.pool_hit || 0, p.gets, p.class)}
+            ${hitCellSplit(l1HitOf(p), l2HitOf(p), p.pool_hit || 0, p.gets, p.class)}
             <td>${fmt(p.alloc)}</td>
             <td class="pair demoted">${p.demoted ? `<span class="warn">${fmt(p.demoted)}</span>` : '0'}</td>`;
           tbody.appendChild(tr);
@@ -520,7 +542,7 @@
           ${pairCell(sum.inUse, sum.inUseBytes, { col: 'iu', tap: true, gets: sum.gets, puts: sum.puts, name: t('buffer.total') })}
           ${pairCell(sum.l1, sum.l1Bytes, { col: 'l1' })}
           ${pairCell(sum.l2, sum.l2Bytes, { col: 'l2' })}
-          ${hitCell(sum.ring, sum.pool, sum.gets, t('buffer.total'))}
+          ${hitCellSplit(sum.l1Hit, sum.l2Hit, sum.pool, sum.gets, t('buffer.total'))}
           <td>${fmt(sum.alloc)}</td>
           <td class="pair demoted">${sum.demoted ? `<span class="warn">${fmt(sum.demoted)}</span>` : '0'}</td>`;
         tbody.appendChild(totalRow);

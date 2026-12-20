@@ -20,8 +20,8 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 	// the pools hold" number on a memory-capped router.
 	rows := make([]map[string]any, 0, len(classStats))
 	var (
-		totalGets, totalPuts, totalRing, totalPool, totalAlloc, totalDemoted uint64
-		totalOcc, totalL1Occ, totalL2Occ, totalBytes                         int
+		totalGets, totalPuts, totalL1Hit, totalL2Hit, totalPool, totalAlloc, totalDemoted uint64
+		totalOcc, totalL1Occ, totalL2Occ, totalBytes                                      int
 	)
 	for _, s := range classStats {
 		if s.Gets == 0 && s.Occupancy == 0 {
@@ -31,7 +31,8 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 		bytes := s.Occupancy * class
 		totalGets += s.Gets
 		totalPuts += s.Puts
-		totalRing += s.RingHit
+		totalL1Hit += s.L1Hit
+		totalL2Hit += s.L2Hit
 		totalPool += s.PoolHit
 		totalAlloc += s.Alloc
 		totalDemoted += s.Demoted
@@ -43,7 +44,8 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 			"class":        fmt.Sprintf("%dB", class),
 			"gets":         s.Gets,
 			"puts":         s.Puts,
-			"ring_hit":     s.RingHit,
+			"L1_hit":       s.L1Hit,
+			"L2_hit":       s.L2Hit,
 			"pool_hit":     s.PoolHit,
 			"alloc":        s.Alloc,
 			"demoted":      s.Demoted,
@@ -79,7 +81,7 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 	out := map[string]any{
 		"pools": rows,
 		"total": map[string]any{
-			"gets": totalGets, "puts": totalPuts, "ring_hit": totalRing,
+			"gets": totalGets, "puts": totalPuts, "L1_hit": totalL1Hit, "L2_hit": totalL2Hit,
 			"pool_hit": totalPool, "alloc": totalAlloc, "demoted": totalDemoted,
 			"occupancy": totalOcc, "l1_occupancy": totalL1Occ, "l2_occupancy": totalL2Occ,
 		},

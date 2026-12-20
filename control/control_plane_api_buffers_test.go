@@ -10,10 +10,13 @@ import (
 )
 
 func TestControlPlaneBufferStatsExactClassesAndBudget(t *testing.T) {
-	// Populate a half-step class (6144B) and verify it appears under its exact
-	// class name, with L1/L2 occupancy, budget summary, and no dead quic_addr row.
+	// Populate a half-step class (6144B), trigger an L1 hit, and verify it
+	// appears under its exact class name with L1_hit/L2_hit, L1/L2 occupancy,
+	// budget summary, and no dead quic_addr row.
 	const halfStep = 6144
 	buf := pool.GetBuffer(halfStep)
+	pool.PutBuffer(buf)
+	buf = pool.GetBuffer(halfStep)
 	pool.PutBuffer(buf)
 
 	var cp ControlPlane
@@ -21,11 +24,19 @@ func TestControlPlaneBufferStatsExactClassesAndBudget(t *testing.T) {
 	var doc struct {
 		Pools []struct {
 			Class       string `json:"class"`
+			L1Hit       uint64 `json:"L1_hit"`
+			L2Hit       uint64 `json:"L2_hit"`
 			Occupancy   int    `json:"occupancy"`
 			L1Occupancy int    `json:"l1_occupancy"`
 			L2Occupancy int    `json:"l2_occupancy"`
+			L1Cap       int    `json:"l1_cap"`
+			Max         int    `json:"max"`
 			Bytes       int    `json:"bytes"`
 		} `json:"pools"`
+		Total struct {
+			L1Hit uint64 `json:"L1_hit"`
+			L2Hit uint64 `json:"L2_hit"`
+		} `json:"total"`
 		Budget struct {
 			TotalBytes    int64 `json:"total_bytes"`
 			ReservedBytes int64 `json:"reserved_bytes"`
@@ -49,10 +60,16 @@ func TestControlPlaneBufferStatsExactClassesAndBudget(t *testing.T) {
 		}
 		if p.Class == "6144B" {
 			found6K = true
-			if p.Occupancy < 1 || p.Bytes != p.Occupancy*halfStep {
-				t.Fatalf("class 6144B: occ=%d bytes=%d", p.Occupancy, p.Bytes)
+			if p.Occupancy < 1 || p.Bytes != p.Occupancy*halfStep || p.L1Cap <= 0 || p.Max <= 0 {
+				t.Fatalf("class 6144B: occ=%d bytes=%d l1_cap=%d max=%d", p.Occupancy, p.Bytes, p.L1Cap, p.Max)
+			}
+			if p.L1Hit < 1 {
+				t.Fatalf("class 6144B: L1_hit=%d, want >= 1", p.L1Hit)
 			}
 		}
+	}
+	if doc.Total.L1Hit < 1 {
+		t.Fatalf("total.L1_hit=%d, want >= 1", doc.Total.L1Hit)
 	}
 	if !found6K {
 		t.Fatalf("expected exact half-step class 6144B in BufferStats, got %+v", doc.Pools)

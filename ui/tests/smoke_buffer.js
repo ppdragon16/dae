@@ -59,10 +59,10 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 // 响应里没有 in_use: 面板要用 gets/puts 自己算
 const DATA = {
   retained: { buffers: 2535, bytes: 8524340, userspace_bytes: 8450624, quic_bytes: 73716 },
-  total: { gets: 8072659, puts: 8066071, ring_hit: 7000000, pool_hit: 44000, alloc: 78772, demoted: 23339, occupancy: 2491 },
+  total: { gets: 8072659, puts: 8066071, L1_hit: 6500000, L2_hit: 500000, pool_hit: 44000, alloc: 78772, demoted: 23339, occupancy: 2491 },
   pools: [
-    { class: '4096B', gets: 23568, puts: 18606, ring_hit: 18602, pool_hit: 0, alloc: 4966, demoted: 0, occupancy: 4, l1_occupancy: 1, l2_occupancy: 3, l1_cap: 128, max: 128, bytes: 16384 },
-    { class: '16B', gets: 40174, puts: 43930, ring_hit: 0, pool_hit: 39997, alloc: 177, demoted: 0, occupancy: 0, l1_occupancy: 0, l2_occupancy: 0, l1_cap: 0, max: 32, bytes: 0 },
+    { class: '4096B', gets: 23568, puts: 18606, L1_hit: 18000, L2_hit: 602, pool_hit: 0, alloc: 4966, demoted: 0, occupancy: 4, l1_occupancy: 1, l2_occupancy: 3, l1_cap: 128, max: 128, bytes: 16384 },
+    { class: '16B', gets: 40174, puts: 43930, L1_hit: 0, L2_hit: 0, pool_hit: 39997, alloc: 177, demoted: 0, occupancy: 0, l1_occupancy: 0, l2_occupancy: 0, l1_cap: 0, max: 32, bytes: 0 },
   ],
   quic: [
     { name: 'quic_buffer', stats: { Gets: 1213276, Puts: 1213252, RingHit: 1211205, PoolHit: 79, Alloc: 1992, Demoted: 2044, Occupancy: 3, Max: 4096, ByteSize: 1492 } },
@@ -149,7 +149,7 @@ eq('Total 是最后一行', cards[1].querySelector('tbody').children[2].classNam
   eq('在用格子可点', /<td class="pair fit iu tap"/.test(rowHtml), true);
   eq('L1/L2 cache 列按内容收紧', /<td class="pair fit l1"/.test(rowHtml) && /<td class="pair fit l2"/.test(rowHtml), true);
   eq('列宽由数据决定 (合计行也计入)', cards[1].querySelector('table').getAttribute('style'), '--nw-iu:5ch;--nw-l1:1ch;--cw-l1:3ch;--nw-l2:1ch;--cw-l2:3ch');
-  eq('命中% 格子可点', /<td class="hitcell tap .*data-ring="18602" data-pool="0"/.test(rowHtml), true);
+  eq('命中% 格子可点', /<td class="hitcell tap .*data-l1-hit="18000" data-l2-hit="602" data-pool="0"/.test(rowHtml), true);
 
   const handlers = tbody._handlers.click;
   const popupText = () => {
@@ -163,9 +163,13 @@ eq('Total 是最后一行', cards[1].querySelector('tbody').children[2].classNam
   handlers({ target: { closest: (sel) => (sel === 'td.pair.tap' ? pairTd : null) }, stopPropagation() {} });
   eq('在用弹出 gets/puts', [popupText().includes('gets'), popupText().includes('23,568'), popupText().includes('18,606')], [true, true, true]);
 
-  const hitTd = fakeTd({ 'data-name': '4096B', 'data-ring': '18602', 'data-pool': '0' });
+  const hitTd = fakeTd({ 'data-name': '4096B', 'data-l1-hit': '18000', 'data-l2-hit': '602', 'data-pool': '0' });
   handlers({ target: { closest: (sel) => (sel === 'td.hitcell.tap' ? hitTd : null) }, stopPropagation() {} });
-  eq('命中% 弹出 ring/pool', [popupText().includes('ring hit'), popupText().includes('18,602'), popupText().includes('pool hit')], [true, true, true]);
+  eq('命中% 弹出 L1 hit / L2 hit / Pool hit', [
+    popupText().includes('L1 hit'), popupText().includes('18,000'),
+    popupText().includes('L2 hit'), popupText().includes('602'),
+    popupText().includes('Pool hit'),
+  ], [true, true, true, true, true]);
 }
 
 // ---- QUIC 表: 6 列 (缓存列合并了 cap: count / cap (bytes)) ----
@@ -231,9 +235,9 @@ eq('QUIC alloc / 降级 分两列', [quicRows[0][4], quicRows[0][5]], ['1,992', 
   const DATA2 = {
     retained: { buffers: 10, bytes: 61440, userspace_bytes: 61440, quic_bytes: 0 },
     budget: { total_bytes: 16 * 1024 * 1024, reserved_bytes: 65536, actual_bytes: 61440 },
-    total: { gets: 20, puts: 20, ring_hit: 18, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6 },
+    total: { gets: 20, puts: 20, L1_hit: 15, L2_hit: 3, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6 },
     pools: [
-      { class: '6144B', gets: 20, puts: 20, ring_hit: 18, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6, l1_cap: 128, max: 32, bytes: 61440 },
+      { class: '6144B', gets: 20, puts: 20, L1_hit: 15, L2_hit: 3, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6, l1_cap: 128, max: 32, bytes: 61440 },
     ],
     quic: [],
   };
