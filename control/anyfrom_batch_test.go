@@ -6,7 +6,9 @@
 package control
 
 import (
+	"errors"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -72,5 +74,154 @@ func TestAnyfromBatchedWritesDeliverEveryPacket(t *testing.T) {
 
 	if got := <-received; got != want {
 		t.Fatalf("received %d packets, want %d (stranded in the batch queue)", got, want)
+	}
+}
+
+// TestAnyfromSendBatchDoesNotWriteReusedFD verifies that sendBatch executes
+// sendmmsg inside rawConn.Control rather than calling the syscall on a cached
+// raw integer fd. Closing the underlying UDPConn and reusing its fd number for
+// another socket must not cause sendBatch to transmit on the replacement fd.
+func TestAnyfromSendBatchDoesNotWriteReusedFD(t *testing.T) {
+	recv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen recv: %v", err)
+	}
+	defer recv.Close()
+	dst := recv.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	sendConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen send: %v", err)
+	}
+	af := &Anyfrom{UDPConn: sendConn, ttl: time.Second, refCount: 1}
+
+	// Prime rawConn with one real packet and drain it.
+	b0 := pool.GetBuffer(16)
+	b0 = append(b0[:0], "warm"...)
+	if _, err := af.WriteToAddrPortBatched(b0, dst); err != nil {
+		t.Fatalf("warmup write: %v", err)
+	}
+	_ = recv.SetReadDeadline(time.Now().Add(time.Second))
+	var tmp [64]byte
+	if _, _, err := recv.ReadFromUDPAddrPort(tmp[:]); err != nil {
+		t.Fatalf("warmup read: %v", err)
+	}
+
+	// Close the underlying UDPConn directly (simulating a Close racing with an
+	// already-dequeued flush) and immediately allocate a fresh UDP socket so
+	// Linux recycles the freed fd number.
+	if err := sendConn.Close(); err != nil {
+		t.Fatalf("close sendConn: %v", err)
+	}
+	reused, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen reused: %v", err)
+	}
+	defer reused.Close()
+
+	// Also open a pipe/file? A UDP socket is the worst-case target because
+	// sendmmsg with a valid UDP sockaddr would actually deliver a datagram to
+	// recv if the stale fd number were reused.
+	b1 := pool.GetBuffer(16)
+	b1 = append(b1[:0], "leak"...)
+	af.sendBatch([]sendReq{{data: b1, dst: dst}})
+
+	_ = recv.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	n, _, err := recv.ReadFromUDPAddrPort(tmp[:])
+	if err == nil {
+		t.Fatalf("stale sendBatch delivered %d bytes (%q) via reused fd!", n, string(tmp[:n]))
+	}
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("unexpected read err: %v", err)
+	}
+}
+
+// TestAnyfromCloseRaceWithConcurrentWrites hammers concurrent batched/timed
+// writes against Close() under -race to verify no panic, no out-of-bounds
+// fastBuf index, and clean net.ErrClosed once closed.
+func TestAnyfromCloseRaceWithConcurrentWrites(t *testing.T) {
+	recv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen recv: %v", err)
+	}
+	defer recv.Close()
+	dst := recv.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	for range 8 {
+		sendConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("listen send: %v", err)
+		}
+		af := &Anyfrom{UDPConn: sendConn, ttl: time.Second, refCount: 1}
+
+		const writers = 64
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := range writers {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				for range 32 {
+					b := pool.GetBuffer(16)
+					b = append(b[:0], "race"...)
+					if id%2 == 0 {
+						_, _ = af.WriteToAddrPortBatched(b, dst)
+					} else {
+						_, _ = af.BatchWriteToAddrPort(b, dst)
+					}
+				}
+			}(w)
+		}
+
+		close(start)
+		time.Sleep(time.Millisecond)
+		_ = af.Close()
+		wg.Wait()
+
+		// Post-close writes must return net.ErrClosed and recycle b.
+		b := pool.GetBuffer(16)
+		if _, err := af.WriteToAddrPortBatched(b, dst); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("post-close WriteToAddrPortBatched err = %v, want net.ErrClosed", err)
+		}
+		b2 := pool.GetBuffer(16)
+		if _, err := af.BatchWriteToAddrPort(b2, dst); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("post-close BatchWriteToAddrPort err = %v, want net.ErrClosed", err)
+		}
+	}
+}
+
+// TestAnyfromSendBatchZeroAllocs verifies the pooled sendBatchOp keeps the
+// rawConn.Control sendmmsg path allocation-free after warmup.
+func TestAnyfromSendBatchZeroAllocs(t *testing.T) {
+	recv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen recv: %v", err)
+	}
+	defer recv.Close()
+	_ = recv.SetReadBuffer(4 << 20)
+	dst := recv.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	sendConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen send: %v", err)
+	}
+	af := &Anyfrom{UDPConn: sendConn, ttl: time.Second, refCount: 1}
+	defer af.Close()
+
+	// Warm rawConn + sendBatchOpPool + buffer pool.
+	warm := pool.GetBuffer(16)
+	warm = append(warm[:0], "warm"...)
+	af.sendBatch([]sendReq{{data: warm, dst: dst}})
+
+	reqs := make([]sendReq, 1)
+	allocs := testing.AllocsPerRun(50, func() {
+		b := pool.GetBuffer(16)
+		b = append(b[:0], "ping"...)
+		reqs[0] = sendReq{data: b, dst: dst}
+		af.sendBatch(reqs)
+	})
+	if allocs != 0 {
+		t.Fatalf("sendBatch allocated %.1f times per call, want 0", allocs)
 	}
 }

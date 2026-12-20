@@ -57,14 +57,48 @@ type fastBuf struct {
 	mu       sync.Mutex
 	n        int
 	flushing bool
+	closed   bool
 	reqs     [sendBufSlots]sendReq
 }
 
 type sendBuf struct {
-	mu    sync.Mutex
-	reqs  [sendBufSlots]sendReq
-	count int
-	timer *time.Timer // fires sendBufTimeout after first request
+	mu     sync.Mutex
+	reqs   [sendBufSlots]sendReq
+	count  int
+	closed bool
+	timer  *time.Timer // fires sendBufTimeout after first request
+}
+
+// sendBatchOp holds the sendmmsg(2) scratch arrays for one flush. Pooling it
+// keeps sendBatch allocation-free even though rawConn.Control takes a closure
+// across an interface boundary.
+type sendBatchOp struct {
+	msgs     [sendBufSlots]mmsghdr
+	iovs     [sendBufSlots]unix.Iovec
+	rawAddrs [sendBufSlots][28]byte
+	addrLens [sendBufSlots]uint32
+	n        int
+	sent     uintptr
+	errno    syscall.Errno
+	fn       func(uintptr)
+}
+
+func (op *sendBatchOp) run(fd uintptr) {
+	op.sent, _, op.errno = unix.Syscall6(
+		unix.SYS_SENDMMSG,
+		fd,
+		uintptr(unsafe.Pointer(&op.msgs[0])),
+		uintptr(op.n),
+		0, 0, 0,
+	)
+}
+
+var sendBatchOpPool = sync.Pool{
+	New: func() any {
+		op := &sendBatchOp{}
+		op.fn = op.run
+		return op
+	},
 }
 
 type Anyfrom struct {
@@ -73,10 +107,14 @@ type Anyfrom struct {
 	ttl           time.Duration
 	refCount      int32
 
-	// fd is the cached raw file descriptor, obtained once from
-	// SyscallConn().  Used by BatchWriteToAddrPort to bypass the
-	// Go net layer.
-	fd atomic.Int32 // 0 = not resolved; real UDP fds are always > 0
+	// rawConn is resolved once from SyscallConn(). sendBatch executes
+	// sendmmsg(2) inside rawConn.Control so Go's internal/poll.FD holds an
+	// active fd reference for the duration of the syscall and cannot close or
+	// recycle the OS fd while a flush is in flight.
+	rawConnOnce sync.Once
+	rawConn     syscall.RawConn
+	rawConnErr  error
+	closed      atomic.Bool
 
 	sBuf    sendBuf
 	fastBuf fastBuf
@@ -202,18 +240,16 @@ func (p *AnyfromPool) Obtain(lAddr netip.AddrPort, ttl time.Duration) (conn *Any
 	return p.createAnyfrom(lAddr, ttl)
 }
 
-// ensureFD lazily resolves the raw file descriptor from SyscallConn.
-func (af *Anyfrom) ensureFD() error {
-	if af.fd.Load() != 0 {
-		return nil
-	}
-	rawConn, err := af.SyscallConn()
-	if err != nil {
-		return err
-	}
-	return rawConn.Control(func(fd uintptr) {
-		af.fd.Store(int32(fd))
+// ensureRawConn lazily resolves syscall.RawConn from UDPConn.
+func (af *Anyfrom) ensureRawConn() (syscall.RawConn, error) {
+	af.rawConnOnce.Do(func() {
+		if af.UDPConn == nil {
+			af.rawConnErr = net.ErrClosed
+			return
+		}
+		af.rawConn, af.rawConnErr = af.UDPConn.SyscallConn()
 	})
+	return af.rawConn, af.rawConnErr
 }
 
 // BatchWriteToAddrPort queues b for the next sendmmsg(2) batch, which goes out
@@ -224,7 +260,11 @@ func (af *Anyfrom) ensureFD() error {
 // asynchronously and returned to the pool after the flush, so the caller must
 // not touch or recycle it. Ownership transfers even when an error is returned.
 func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, error) {
-	if err := af.ensureFD(); err != nil {
+	if af.closed.Load() {
+		pool.PutBuffer(b)
+		return 0, net.ErrClosed
+	}
+	if _, err := af.ensureRawConn(); err != nil {
 		pool.PutBuffer(b)
 		return 0, err
 	}
@@ -232,6 +272,11 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 	data := b
 
 	af.sBuf.mu.Lock()
+	if af.sBuf.closed {
+		af.sBuf.mu.Unlock()
+		pool.PutBuffer(b)
+		return 0, net.ErrClosed
+	}
 
 	idx := af.sBuf.count
 	// If same destination as previous slot, zero the dst so
@@ -319,11 +364,22 @@ func (af *Anyfrom) sendBatch(reqs []sendReq) {
 	if n == 0 {
 		return
 	}
+	defer func() {
+		for i := range reqs {
+			pool.PutBuffer(reqs[i].data)
+			reqs[i].data = nil
+		}
+	}()
 
-	var msgs [sendBufSlots]mmsghdr
-	var iovs [sendBufSlots]unix.Iovec
-	var rawAddrs [sendBufSlots][28]byte
-	var addrLens [sendBufSlots]uint32
+	rawConn, err := af.ensureRawConn()
+	if err != nil {
+		return
+	}
+
+	op := sendBatchOpPool.Get().(*sendBatchOp)
+	op.n = n
+	op.sent = 0
+	op.errno = 0
 
 	lastValid := 0
 	for i := range n {
@@ -338,58 +394,69 @@ func (af *Anyfrom) sendBatch(reqs []sendReq) {
 		if len(req.data) > 0 {
 			base = &req.data[0]
 		}
-		iovs[i] = unix.Iovec{Base: base}
+		op.iovs[i] = unix.Iovec{Base: base}
 		// Len is uint32 on 32-bit Linux and uint64 on 64-bit, so a literal
 		// uint64 conversion does not compile for 386/arm/mips*; SetLen is the
 		// portable setter the standard library uses for the same struct.
-		iovs[i].SetLen(len(req.data))
+		op.iovs[i].SetLen(len(req.data))
 
 		if req.dst.IsValid() {
-			// Encode sockaddr for this slot.
+			// Encode sockaddr for this slot, clearing any bytes left over from
+			// an earlier pooled batch (e.g. IPv4 -> IPv6 reuse).
+			op.rawAddrs[i] = [28]byte{}
 			addr := req.dst.Addr()
 			port := req.dst.Port()
 			if addr.Is4() {
-				rawAddrs[i][0], rawAddrs[i][1] = 2, 0
-				binary.BigEndian.PutUint16(rawAddrs[i][2:4], port)
+				binary.NativeEndian.PutUint16(op.rawAddrs[i][0:2], unix.AF_INET)
+				binary.BigEndian.PutUint16(op.rawAddrs[i][2:4], port)
 				a4 := addr.As4()
-				copy(rawAddrs[i][4:8], a4[:])
-				addrLens[i] = 16
+				copy(op.rawAddrs[i][4:8], a4[:])
+				op.addrLens[i] = 16
 			} else {
-				rawAddrs[i][0], rawAddrs[i][1] = 10, 0
-				binary.BigEndian.PutUint16(rawAddrs[i][2:4], port)
+				binary.NativeEndian.PutUint16(op.rawAddrs[i][0:2], unix.AF_INET6)
+				binary.BigEndian.PutUint16(op.rawAddrs[i][2:4], port)
 				a16 := addr.As16()
-				copy(rawAddrs[i][8:24], a16[:])
-				addrLens[i] = 28
+				copy(op.rawAddrs[i][8:24], a16[:])
+				op.addrLens[i] = 28
 			}
 			lastValid = i
-			msgs[i] = mmsghdr{
+			op.msgs[i] = mmsghdr{
 				hdr: unix.Msghdr{
-					Name:    &rawAddrs[i][0],
-					Namelen: addrLens[i],
-					Iov:     &iovs[i],
+					Name:    &op.rawAddrs[i][0],
+					Namelen: op.addrLens[i],
+					Iov:     &op.iovs[i],
 					Iovlen:  1,
 				},
 			}
 		} else {
 			// Same destination as a previous slot; reuse its sockaddr.
-			msgs[i] = mmsghdr{
+			op.msgs[i] = mmsghdr{
 				hdr: unix.Msghdr{
-					Name:    &rawAddrs[lastValid][0],
-					Namelen: addrLens[lastValid],
-					Iov:     &iovs[i],
+					Name:    &op.rawAddrs[lastValid][0],
+					Namelen: op.addrLens[lastValid],
+					Iov:     &op.iovs[i],
 					Iovlen:  1,
 				},
 			}
 		}
 	}
 
-	sent, _, e := unix.Syscall6(
-		unix.SYS_SENDMMSG,
-		uintptr(af.fd.Load()),
-		uintptr(unsafe.Pointer(&msgs[0])),
-		uintptr(n),
-		0, 0, 0,
-	)
+	ctrlErr := rawConn.Control(op.fn)
+	sent := op.sent
+	e := op.errno
+
+	for i := range n {
+		op.iovs[i].Base = nil
+		op.msgs[i] = mmsghdr{}
+	}
+	sendBatchOpPool.Put(op)
+
+	if ctrlErr != nil {
+		if log.IsLevelEnabled(log.DebugLevel) && !errors.Is(ctrlErr, net.ErrClosed) {
+			log.Debugf("[sendmmsg] control error: %v", ctrlErr)
+		}
+		return
+	}
 	if e != 0 {
 		if log.IsLevelEnabled(log.DebugLevel) {
 			log.Debugf("[sendmmsg] flush error: %v", e)
@@ -404,12 +471,6 @@ func (af *Anyfrom) sendBatch(reqs []sendReq) {
 		// full-flush path from paying logrus's argument boxing per batch.
 		log.Debugf("[sendmmsg] flushed %d of %d datagrams", sent, n)
 	}
-
-	// Free data buffers.
-	for i := range reqs {
-		pool.PutBuffer(reqs[i].data)
-		reqs[i].data = nil
-	}
 }
 
 // WriteToAddrPortBatched queues b for an immediate batched send. Ownership of b
@@ -419,17 +480,37 @@ func (af *Anyfrom) sendBatch(reqs []sendReq) {
 // goroutines; otherwise it returns immediately and a flusher picks the packet
 // up. Unlike the timer-based path there is no added latency for a lone reply.
 func (af *Anyfrom) WriteToAddrPortBatched(b []byte, dst netip.AddrPort) (int, error) {
-	if err := af.ensureFD(); err != nil {
+	if af.closed.Load() {
+		pool.PutBuffer(b)
+		return 0, net.ErrClosed
+	}
+	if _, err := af.ensureRawConn(); err != nil {
 		pool.PutBuffer(b)
 		return 0, err
 	}
 	q := &af.fastBuf
 	q.mu.Lock()
-	if q.n == sendBufSlots {
-		// Full: drain before enqueueing so the packet is not lost.
+	if q.closed {
 		q.mu.Unlock()
-		af.drainFast()
+		pool.PutBuffer(b)
+		return 0, net.ErrClosed
+	}
+	for q.n == sendBufSlots {
+		// Full: pop and send the full batch directly, then re-check under the
+		// lock so concurrent senders refilling the queue cannot push q.n past
+		// sendBufSlots.
+		var batch [sendBufSlots]sendReq
+		copy(batch[:], q.reqs[:])
+		clear(q.reqs[:])
+		q.n = 0
+		q.mu.Unlock()
+		af.sendBatch(batch[:])
 		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			pool.PutBuffer(b)
+			return 0, net.ErrClosed
+		}
 	}
 	q.reqs[q.n] = sendReq{data: b, dst: dst}
 	q.n++
@@ -459,6 +540,7 @@ func (af *Anyfrom) drainFast() {
 		}
 		var batch [sendBufSlots]sendReq
 		copy(batch[:n], q.reqs[:n])
+		clear(q.reqs[:n])
 		q.n = 0
 		q.mu.Unlock()
 		af.sendBatch(batch[:n])
@@ -471,29 +553,32 @@ func (af *Anyfrom) drainFast() {
 func (af *Anyfrom) releaseSendBuf() {
 	for i := range af.sBuf.count {
 		pool.PutBuffer(af.sBuf.reqs[i].data)
-		af.sBuf.reqs[i].data = nil
+		af.sBuf.reqs[i] = sendReq{}
 	}
 	af.sBuf.count = 0
 }
 
 func (af *Anyfrom) Close() error {
-	if af.sBuf.timer != nil {
-		af.sBuf.timer.Stop()
-		af.sBuf.timer = nil
-	}
+	af.closed.Store(true)
 	if af.deadlineTimer != nil {
 		af.deadlineTimer.Stop()
 		af.deadlineTimer = nil
 	}
 	af.sBuf.mu.Lock()
+	af.sBuf.closed = true
+	if af.sBuf.timer != nil {
+		af.sBuf.timer.Stop()
+		af.sBuf.timer = nil
+	}
 	af.releaseSendBuf()
 	af.sBuf.mu.Unlock()
 	// Pending opportunistic batches are owned by Anyfrom; a close racing with
 	// a flush must not leak them.
 	af.fastBuf.mu.Lock()
+	af.fastBuf.closed = true
 	for i := range af.fastBuf.n {
 		pool.PutBuffer(af.fastBuf.reqs[i].data)
-		af.fastBuf.reqs[i].data = nil
+		af.fastBuf.reqs[i] = sendReq{}
 	}
 	af.fastBuf.n = 0
 	af.fastBuf.mu.Unlock()
