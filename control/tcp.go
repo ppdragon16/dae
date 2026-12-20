@@ -168,13 +168,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	var connEntry *connectionEntry
 	if !istcpdns {
 		connEntry = &connectionEntry{
-			Start: time.Now().UnixMilli(),
+			Start:   time.Now().UnixMilli(),
+			network: "tcp",
+			srcAddr: src,
+			dstAddr: dst,
 		}
-		connEntry.detailPtr.Store(&connectionDetail{
-			Network: "tcp",
-			Src:     src.String(),
-			Dst:     dst.String(),
-		})
 		connEntry.ID = registerConnection(connEntry)
 		defer unregisterConnection(connEntry.ID)
 	}
@@ -303,20 +301,16 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		networkType.String(),
 	}
 	if connEntry != nil {
-		connEntry.dialer.Store(dialOption.Dialer)
-		// Routing resolved: publish the enriched detail as a fresh immutable
-		// value. Concurrent snapshots keep reading the accept-time fields
-		// until this store, then flip to the complete set -- no torn strings.
-		prev := connEntry.detail()
-		connEntry.detailPtr.Store(&connectionDetail{
-			Network:  prev.Network,
-			Src:      prev.Src,
-			Mac:      formatClientMac(routingResult.Mac),
-			Dst:      dialOption.DialTarget,
-			Outbound: dialOption.Outbound.Name,
-			Dialer:   dialOption.Dialer.Name,
-			Domain:   sniffedDomain,
-		})
+		// Routing resolved: publish raw MAC + dial metadata once without
+		// formatting strings on the hot path.
+		connEntry.setRoute(
+			routingResult.Mac,
+			dialOption.DialTarget,
+			dialOption.Outbound.Name,
+			dialOption.Dialer.Name,
+			dialOption.Dialer,
+			sniffedDomain,
+		)
 	}
 
 	// Dial
@@ -402,7 +396,9 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	activeConnectionsCounter.Inc()
 	defer activeConnectionsCounter.Dec()
 
-	// 记录基础回调（trafficLogger 可能没有），最后统一叠加 registry 计数。
+	// Only allocate a trafficLogger closure when traffic logging is enabled;
+	// connEntry counters are updated directly inside TrafficLogConn without
+	// closure allocation or per-chunk direction string comparison.
 	var onTraffic func(dir string, n int64)
 	if tl := c.trafficLogger.Load(); tl != nil {
 		srcStr := src.Addr().String()
@@ -411,20 +407,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			tl.Log(srcStr, dstStr, dir, n)
 		}
 	}
-	if connEntry != nil {
-		base := onTraffic
-		onTraffic = func(dir string, n int64) {
-			if base != nil {
-				base(dir, n)
-			}
-			if dir == "up" {
-				connEntry.Up.Add(n)
-			} else {
-				connEntry.Down.Add(n)
-			}
-		}
-	}
-	rLogConn := NewTrafficLogConn(rConn, common.Metrics.TrafficBytes.With4(labels), onTraffic)
+	rLogConn := NewTrafficLogConn(rConn, common.Metrics.TrafficBytes.With4(labels), connEntry, onTraffic)
 	defer rLogConn.Close()
 
 	// Relay
@@ -464,10 +447,13 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 }
 
 const (
-	// relayInitialBufSize is the relay's starting buffer and its shrink floor:
-	// 64 bytes keeps an idle connection's footprint minimal, and a flow that
-	// actually carries data doubles it on the first full read.
+	// relayInitialBufSize is the relay's starting buffer (for r2l) and its
+	// shrink floor: 64 bytes keeps an idle connection's footprint minimal.
 	relayInitialBufSize = 64
+	// relayL2RInitialBufSize starts l2r (client-to-remote) reads at 2 KiB so a
+	// TLS ClientHello or HTTP request header fits in the very first read and
+	// hits WatchOnlyConnSniffer's zero-alloc fast path in a single syscall.
+	relayL2RInitialBufSize = 2048
 	// relayMaxBufSize caps the relay buffer (same as io.Copy's 32K).
 	relayMaxBufSize = 32 * 1024
 	// relayShrinkAfter is the number of consecutive small reads (< curSize/2)
@@ -479,19 +465,13 @@ const (
 	relayDeadlineArmInterval = time.Second
 )
 
-// nextRelayBufSize returns the relay buffer size to use after reading n bytes
-// into a buffer of cur bytes. The buffer grows one step only when a read filled
-// it completely (n == cur): a partially readable stream may be sender-limited,
-// and doubling on half-full reads would run the buffer up to relayMaxBufSize
-// before the flow needs it. It shrinks to the size at which the read uses at
-// least half of it (halving until n >= cur/2, floored at relayInitialBufSize),
-// so a connection that stops carrying large writes releases the buffer a past
-// burst made it hold instead of keeping it for its whole life. Reads between
-// half and full keep the current size, which is the hysteresis band that stops
-// the two rules from fighting.
-func nextRelayBufSize(cur, n int) int {
+// nextRelayBufSizeStep returns the relay buffer size to use after reading n
+// bytes into a buffer of cur bytes, growing by growFactor when a read filled
+// the buffer completely (n == cur) and shrinking down to relayInitialBufSize
+// once reads use less than half of cur.
+func nextRelayBufSizeStep(cur, n, growFactor int) int {
 	if n == cur && cur < relayMaxBufSize {
-		return min(cur*2, relayMaxBufSize)
+		return min(cur*growFactor, relayMaxBufSize)
 	}
 	for cur > relayInitialBufSize && n < cur>>1 {
 		cur = cur >> 1
@@ -499,7 +479,18 @@ func nextRelayBufSize(cur, n int) int {
 	return cur
 }
 
-// relayDirection relays src -> dst. readIdle is the caller-shared read
+// nextRelayBufSize returns the relay buffer size to use after reading n bytes
+// into a buffer of cur bytes (2x growth step).
+func nextRelayBufSize(cur, n int) int {
+	return nextRelayBufSizeStep(cur, n, 2)
+}
+
+// relayDirection relays src -> dst starting at relayInitialBufSize.
+func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
+	return relayDirectionWithBuf(dst, src, readIdle, relayInitialBufSize, 2)
+}
+
+// relayDirectionWithBuf relays src -> dst. readIdle is the caller-shared read
 // bound for this relay session: every re-arm takes time.Now().Add(its
 // current value). RelayTCP initializes it before starting any goroutine
 // and drops it to DefaultHalfCloseIdleTimeout after a clean l2r end —
@@ -508,12 +499,12 @@ func nextRelayBufSize(cur, n int) int {
 // without FIN parks this relay for the whole hour. Callers must store a
 // positive value before arming a relay: a zero or negative bound expires
 // immediately.
-func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
+func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSize, growFactor int) error {
 	// As `io.Copy` uses a 32KB buffer.
 	// See https://cs.opensource.google/go/go/+/refs/tags/go1.21.5:src/io/io.go;l=419
 	// Uses a smaller buffer for less memory blooming. And 2K is enough for tcp dns.
 	var err error
-	curSize := relayInitialBufSize
+	curSize := initBufSize
 	smallReads := 0
 	buf := pool.GetBuffer(curSize)
 	var lastReadArm time.Time
@@ -553,7 +544,7 @@ func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
 			}
 			if n == curSize && curSize < relayMaxBufSize {
 				smallReads = 0
-				if next := nextRelayBufSize(curSize, n); next != curSize {
+				if next := nextRelayBufSizeStep(curSize, n, growFactor); next != curSize {
 					pool.PutBuffer(buf)
 					buf = pool.GetBuffer(next)
 					curSize = next
@@ -562,7 +553,7 @@ func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
 				smallReads++
 				if smallReads >= relayShrinkAfter {
 					smallReads = 0
-					if next := nextRelayBufSize(curSize, n); next != curSize {
+					if next := nextRelayBufSizeStep(curSize, n, growFactor); next != curSize {
 						pool.PutBuffer(buf)
 						buf = pool.GetBuffer(next)
 						curSize = next
@@ -613,14 +604,18 @@ func RelayTCP(lConn, rConn net.Conn) error {
 	)
 	readIdle.Store(int64(DefaultTCPIdleTimeout))
 	wg.Go(func() {
-		e := relayDirection(lConn, rConn, &readIdle) // rConn -> lConn
+		// r2l starts at 64B to keep idle footprint tiny and ramps up 4x on
+		// full reads (64 -> 256 -> 1024 -> 4096 -> 16384 -> 32768).
+		e := relayDirectionWithBuf(lConn, rConn, &readIdle, relayInitialBufSize, 4) // rConn -> lConn
 		if e != nil {
 			if errState.CompareAndSwap(0, 1) {
 				r2lErr = e
 			}
 		}
 	})
-	e := relayDirection(rConn, lConn, &readIdle) // lConn -> rConn
+	// l2r starts at 2 KiB so TLS ClientHello / HTTP Host fits in the first
+	// read and triggers WatchOnlyConnSniffer's zero-alloc fast path.
+	e := relayDirectionWithBuf(rConn, lConn, &readIdle, relayL2RInitialBufSize, 2) // lConn -> rConn
 	if e != nil {
 		if errState.CompareAndSwap(0, 2) {
 			l2rErr = e

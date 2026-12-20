@@ -37,9 +37,24 @@ func recordTraffic(up bool, n int64) {
 	if n <= 0 {
 		return
 	}
-	// Cheap per-call spreading via size + direction bit; avoids a shared counter
-	// while keeping zero locks/allocs.
-	idx := (uint64(n) >> 6) & (trafficStripeCount - 1)
+	// Fibonacci multiplicative hash spreads power-of-two chunk sizes (1K..32K)
+	// across all 16 stripes instead of collapsing them onto stripe 0.
+	idx := (uint64(n) * 0x9e3779b97f4a7c15) >> 60
+	if up {
+		trafficUpStripes[idx].v.Add(n)
+		return
+	}
+	trafficDownStripes[idx].v.Add(n)
+}
+
+// recordTrafficStripe accounts one relayed chunk on the caller's pre-selected
+// stripe (typically connectionEntry.ID), spreading concurrent connections
+// uniformly across cache lines even when all flows transfer identical chunks.
+func recordTrafficStripe(up bool, n int64, stripe uint64) {
+	if n <= 0 {
+		return
+	}
+	idx := stripe & (trafficStripeCount - 1)
 	if up {
 		trafficUpStripes[idx].v.Add(n)
 		return

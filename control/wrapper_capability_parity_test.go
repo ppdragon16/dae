@@ -57,7 +57,7 @@ type parityWrapperCase struct {
 var parityWrapperCases = []parityWrapperCase{
 	{
 		name:               "TrafficLogConn",
-		build:              func(stub *parityStubConn) net.Conn { return NewTrafficLogConn(stub, nil, nil) },
+		build:              func(stub *parityStubConn) net.Conn { return NewTrafficLogConn(stub, nil, nil, nil) },
 		requireCloseWriter: true,
 	},
 	{

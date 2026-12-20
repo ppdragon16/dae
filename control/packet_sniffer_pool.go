@@ -23,9 +23,18 @@ type PacketSniffer struct {
 	Mu            sync.Mutex
 }
 
-// PacketSnifferPool is a full-cone udp conn pool
+const packetSnifferPoolShards = 64
+
+type packetSnifferShard struct {
+	mu sync.RWMutex
+	m  map[PacketSnifferKey]*PacketSniffer
+	_  [32]byte
+}
+
+// PacketSnifferPool manages per-flow UDP packet sniffers in a cache-line-padded
+// sharded typed map to avoid sync.Map key boxing on the UDP hot path.
 type PacketSnifferPool struct {
-	pool             sync.Map
+	shards           [packetSnifferPoolShards]packetSnifferShard
 	snifferKeyLocker *common.ShardedKeyLocker[PacketSnifferKey]
 }
 type PacketSnifferOptions struct {
@@ -42,11 +51,21 @@ func NewPacketSnifferPool() *PacketSnifferPool {
 	}
 }
 
+func (p *PacketSnifferPool) shardFor(key PacketSnifferKey) *packetSnifferShard {
+	return &p.shards[AddrPortPairShard(key, packetSnifferPoolShards-1)]
+}
+
 func (p *PacketSnifferPool) Remove(key PacketSnifferKey) (err error) {
 	l := p.snifferKeyLocker.Lock(key)
 	defer l.Unlock()
-	if ue, ok := p.pool.LoadAndDelete(key); ok {
-		sniffer := ue.(*PacketSniffer)
+	s := p.shardFor(key)
+	s.mu.Lock()
+	sniffer, ok := s.m[key]
+	if ok {
+		delete(s.m, key)
+	}
+	s.mu.Unlock()
+	if ok {
 		sniffer.deadlineTimer.Stop()
 		sniffer.Mu.Lock()
 		sniffer.Close()
@@ -58,7 +77,15 @@ func (p *PacketSnifferPool) Remove(key PacketSnifferKey) (err error) {
 // removeLocked removes qs from the pool if it is still registered under key,
 // stops its TTL timer, and closes it. The caller must hold qs.Mu.
 func (p *PacketSnifferPool) removeLocked(key PacketSnifferKey, qs *PacketSniffer) {
-	if !p.pool.CompareAndDelete(key, qs) {
+	s := p.shardFor(key)
+	s.mu.Lock()
+	deleted := false
+	if cur, ok := s.m[key]; ok && cur == qs {
+		delete(s.m, key)
+		deleted = true
+	}
+	s.mu.Unlock()
+	if !deleted {
 		return
 	}
 	qs.deadlineTimer.Stop()
@@ -66,11 +93,11 @@ func (p *PacketSnifferPool) removeLocked(key PacketSnifferKey, qs *PacketSniffer
 }
 
 func (p *PacketSnifferPool) Get(key PacketSnifferKey) *PacketSniffer {
-	_qs, ok := p.pool.Load(key)
-	if !ok {
-		return nil
-	}
-	return _qs.(*PacketSniffer)
+	s := p.shardFor(key)
+	s.mu.RLock()
+	qs := s.m[key]
+	s.mu.RUnlock()
+	return qs
 }
 
 // GetOrCreate returns the sniffer registered for key, creating it (and arming
@@ -79,37 +106,46 @@ func (p *PacketSnifferPool) Get(key PacketSnifferKey) *PacketSniffer {
 // the whole sniff, and the timer's expire takes it before closing — so a
 // sniffer can never be closed underneath an in-flight sniff.
 func (p *PacketSnifferPool) GetOrCreate(key PacketSnifferKey, createOption *PacketSnifferOptions) (qs *PacketSniffer, isNew bool) {
-	_qs, ok := p.pool.Load(key)
-	if !ok {
-		l := p.snifferKeyLocker.Lock(key)
-		defer l.Unlock()
-
-		_qs, ok = p.pool.Load(key)
-		if ok {
-			return _qs.(*PacketSniffer), false
-		}
-		// Create an PacketSniffer.
-		if createOption == nil {
-			createOption = &PacketSnifferOptions{}
-		}
-		if createOption.Ttl == 0 {
-			createOption.Ttl = PacketSnifferTtl
-		}
-
-		qs = &PacketSniffer{
-			Sniffer:       sniffing.NewPacketSniffer(nil),
-			Mu:            sync.Mutex{},
-			deadlineTimer: nil,
-		}
-		qs.deadlineTimer = time.AfterFunc(createOption.Ttl, func() {
-			p.expire(key, qs)
-		})
-		_qs = qs
-		p.pool.Store(key, qs)
-		// Receive UDP messages.
-		isNew = true
+	s := p.shardFor(key)
+	s.mu.RLock()
+	qs = s.m[key]
+	s.mu.RUnlock()
+	if qs != nil {
+		return qs, false
 	}
-	return _qs.(*PacketSniffer), isNew
+
+	l := p.snifferKeyLocker.Lock(key)
+	defer l.Unlock()
+
+	s.mu.RLock()
+	qs = s.m[key]
+	s.mu.RUnlock()
+	if qs != nil {
+		return qs, false
+	}
+	// Create a PacketSniffer.
+	if createOption == nil {
+		createOption = &PacketSnifferOptions{}
+	}
+	if createOption.Ttl == 0 {
+		createOption.Ttl = PacketSnifferTtl
+	}
+
+	qs = &PacketSniffer{
+		Sniffer:       sniffing.NewPacketSniffer(nil),
+		Mu:            sync.Mutex{},
+		deadlineTimer: nil,
+	}
+	qs.deadlineTimer = time.AfterFunc(createOption.Ttl, func() {
+		p.expire(key, qs)
+	})
+	s.mu.Lock()
+	if s.m == nil {
+		s.m = make(map[PacketSnifferKey]*PacketSniffer)
+	}
+	s.m[key] = qs
+	s.mu.Unlock()
+	return qs, true
 }
 
 // expire is the TTL timer callback: it removes key from the pool and closes
@@ -121,9 +157,15 @@ func (p *PacketSnifferPool) GetOrCreate(key PacketSnifferKey, createOption *Pack
 func (p *PacketSnifferPool) expire(key PacketSnifferKey, qs *PacketSniffer) {
 	l := p.snifferKeyLocker.Lock(key)
 	defer l.Unlock()
-	if !p.pool.CompareAndDelete(key, qs) {
-		// The sniffer was already removed (and closed) by Remove/removeLocked,
-		// or replaced after removal; leave any replacement untouched.
+	s := p.shardFor(key)
+	s.mu.Lock()
+	deleted := false
+	if cur, ok := s.m[key]; ok && cur == qs {
+		delete(s.m, key)
+		deleted = true
+	}
+	s.mu.Unlock()
+	if !deleted {
 		return
 	}
 	qs.Mu.Lock()

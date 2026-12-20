@@ -220,14 +220,16 @@ func chooseDialTarget(dst netip.AddrPort, domain string, override bool) (dialTar
 
 type TrafficLogConn struct {
 	net.Conn
+	connEntry *connectionEntry
 	onTraffic func(dir string, n int64)
 	counter   *common.Series
 }
 
-func NewTrafficLogConn(conn net.Conn, counter *common.Series, onTraffic func(dir string, n int64)) *TrafficLogConn {
+func NewTrafficLogConn(conn net.Conn, counter *common.Series, connEntry *connectionEntry, onTraffic func(dir string, n int64)) *TrafficLogConn {
 	return &TrafficLogConn{
-		onTraffic: onTraffic,
 		Conn:      conn,
+		connEntry: connEntry,
+		onTraffic: onTraffic,
 		counter:   counter,
 	}
 }
@@ -242,20 +244,40 @@ func (tc *TrafficLogConn) CloseWrite() error {
 
 func (tc *TrafficLogConn) Read(p []byte) (int, error) {
 	n, err := tc.Conn.Read(p)
-	tc.counter.Add(int64(n))
-	recordTraffic(false, int64(n))
-	if tc.onTraffic != nil {
-		tc.onTraffic("down", int64(n))
+	if n > 0 {
+		n64 := int64(n)
+		if tc.counter != nil {
+			tc.counter.Add(n64)
+		}
+		if tc.connEntry != nil {
+			recordTrafficStripe(false, n64, tc.connEntry.ID)
+			tc.connEntry.Down.Add(n64)
+		} else {
+			recordTraffic(false, n64)
+		}
+		if tc.onTraffic != nil {
+			tc.onTraffic("down", n64)
+		}
 	}
 	return n, err
 }
 
 func (tc *TrafficLogConn) Write(p []byte) (int, error) {
 	n, err := tc.Conn.Write(p)
-	tc.counter.Add(int64(n))
-	recordTraffic(true, int64(n))
-	if tc.onTraffic != nil {
-		tc.onTraffic("up", int64(n))
+	if n > 0 {
+		n64 := int64(n)
+		if tc.counter != nil {
+			tc.counter.Add(n64)
+		}
+		if tc.connEntry != nil {
+			recordTrafficStripe(true, n64, tc.connEntry.ID)
+			tc.connEntry.Up.Add(n64)
+		} else {
+			recordTraffic(true, n64)
+		}
+		if tc.onTraffic != nil {
+			tc.onTraffic("up", n64)
+		}
 	}
 	return n, err
 }

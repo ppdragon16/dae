@@ -25,14 +25,32 @@ func connectionsSnapshotOf(e *connectionEntry) []controlapi.ConnectionEntry {
 	return connectionEntries([]*connectionEntry{e})
 }
 
+func newTestEntry(network, src, dst, outbound, dialerName, domain string, mac [6]uint8) *connectionEntry {
+	e := &connectionEntry{
+		Start:   time.Now().UnixMilli(),
+		network: network,
+	}
+	if ap, err := netip.ParseAddrPort(src); err == nil {
+		e.srcAddr = ap
+	} else {
+		e.srcStr = src
+	}
+	if ap, err := netip.ParseAddrPort(dst); err == nil {
+		e.dstAddr = ap
+	} else {
+		e.dstStr = dst
+	}
+	e.setRoute(mac, dst, outbound, dialerName, nil, domain)
+	return e
+}
+
 // TestConnectionsSnapshotIsNewestFirst pins the ordering the dashboard relies
 // on: the registry is a map, so without an explicit sort the row order was
 // random and the previous "reverse" was a no-op.
 func TestConnectionsSnapshotIsNewestFirst(t *testing.T) {
 	var entries []*connectionEntry
 	for i := 0; i < 5; i++ {
-		e := &connectionEntry{Start: time.Now().UnixMilli()}
-		e.detailPtr.Store(&connectionDetail{Network: "tcp", Src: fmt.Sprintf("10.0.0.%d:1", i)})
+		e := newTestEntry("tcp", fmt.Sprintf("10.0.0.%d:1", i), "", "", "", "", [6]uint8{})
 		e.ID = registerConnection(e)
 		entries = append(entries, e)
 		defer unregisterConnection(e.ID)
@@ -54,8 +72,7 @@ func TestConnectionsSnapshotIsNewestFirst(t *testing.T) {
 // is a heartbeat), only moved counters are re-sent, and a vanished id is
 // reported once.
 func TestConnectionDifferReportsOnlyChanges(t *testing.T) {
-	entry := &connectionEntry{Start: time.Now().UnixMilli()}
-	entry.detailPtr.Store(&connectionDetail{Network: "tcp", Src: "192.168.1.10:1234", Dst: "example.com:443"})
+	entry := newTestEntry("tcp", "192.168.1.10:1234", "example.com:443", "", "", "", [6]uint8{})
 	id := registerConnection(entry)
 	differ := NewConnectionDiffer()
 
@@ -75,8 +92,7 @@ func TestConnectionDifferReportsOnlyChanges(t *testing.T) {
 	}
 
 	// 快照之后新出现的连接要给完整的一行 (客户端只凭 id+计数插不进表格)
-	fresh := &connectionEntry{Start: time.Now().UnixMilli()}
-	fresh.detailPtr.Store(&connectionDetail{Network: "tcp", Src: "192.168.1.20:5555", Dst: "new.example:443", Domain: "new.example"})
+	fresh := newTestEntry("tcp", "192.168.1.20:5555", "new.example:443", "", "", "new.example", [6]uint8{})
 	freshID := registerConnection(fresh)
 	changes, added, removed := differ.Next(nil, nil, nil)
 	if len(added) != 1 || added[0].ID != freshID || added[0].Dst != "new.example:443" {
@@ -143,20 +159,19 @@ func TestCloseConnectionsFilters(t *testing.T) {
 		{"tcp", "10.1.1.1:1003", "bulkA"}, // never dialled
 	}
 	for _, spec := range specs {
-		e := &connectionEntry{Start: time.Now().UnixMilli()}
-		e.detailPtr.Store(&connectionDetail{Network: spec.network, Src: spec.src, Outbound: spec.outbound})
+		e := newTestEntry(spec.network, spec.src, "", spec.outbound, "", "", [6]uint8{})
 		registerConnection(e)
 	}
 	entries := connectionsSnapshot()
 	var target, untouched, notClosable *connectionEntry
 	for _, e := range entries {
-		d := e.detail()
+		row := apiConnectionEntry(e)
 		switch {
-		case d.Outbound == "bulkA" && d.Network == "tcp" && strings.HasSuffix(d.Src, ":1000"):
+		case row.Outbound == "bulkA" && row.Network == "tcp" && strings.HasSuffix(row.Src, ":1000"):
 			target = e
-		case d.Outbound == "bulkA" && d.Network == "tcp" && strings.HasSuffix(d.Src, ":1003"):
+		case row.Outbound == "bulkA" && row.Network == "tcp" && strings.HasSuffix(row.Src, ":1003"):
 			notClosable = e
-		case d.Outbound == "bulkB", d.Network == "udp" && d.Outbound == "bulkA":
+		case row.Outbound == "bulkB", row.Network == "udp" && row.Outbound == "bulkA":
 			untouched = e
 		}
 	}
@@ -189,18 +204,23 @@ func TestCloseConnectionsFilters(t *testing.T) {
 }
 
 // TestConnectionEntryConcurrentReads pins the publish discipline the race
-// detector caught: detail fields are replaced atomically (write-then-publish),
+// detector caught: route and domain fields are published atomically,
 // so readers may loop forever over a live entry without a torn read.
 func TestConnectionEntryConcurrentReads(t *testing.T) {
-	entry := &connectionEntry{Start: time.Now().UnixMilli()}
-	entry.detailPtr.Store(&connectionDetail{Network: "tcp", Src: "10.0.0.1:1", Dst: "a.example.com:443"})
+	entry := &connectionEntry{
+		Start:   time.Now().UnixMilli(),
+		network: "tcp",
+		srcAddr: netip.MustParseAddrPort("10.0.0.1:1"),
+		dstAddr: netip.MustParseAddrPort("1.2.3.4:443"),
+	}
 	entry.conn.Store(&ConnRef{Conn: &fakeCloser{}})
 
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	// Writer: keep replacing the detail like the dial path does.
+	// Writer: publish route once and keep updating domain like the watch-only path.
 	go func() {
 		defer close(done)
+		entry.setRoute([6]uint8{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}, "a.example.com:443", "out-1", "dial-1", nil, "")
 		i := 0
 		for {
 			select {
@@ -209,14 +229,7 @@ func TestConnectionEntryConcurrentReads(t *testing.T) {
 			default:
 			}
 			i++
-			entry.detailPtr.Store(&connectionDetail{
-				Network:  "tcp",
-				Src:      "10.0.0.1:1",
-				Dst:      fmt.Sprintf("dst-%d.example.com:443", i),
-				Outbound: fmt.Sprintf("out-%d", i),
-				Dialer:   fmt.Sprintf("dial-%d", i),
-				Domain:   fmt.Sprintf("dom-%d.example.com", i),
-			})
+			entry.setDomain(fmt.Sprintf("dom-%d.example.com", i))
 		}
 	}()
 
@@ -262,10 +275,7 @@ func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
 		conn: pc, ctx: ctx, cancel: cancel,
 		counterTraffic: common.Metrics.TrafficBytes.With4([4]string{"udpout", "sub", "dns", "udp"}),
 	}
-	ue.connEntry = &connectionEntry{Start: time.Now().UnixMilli()}
-	ue.connEntry.detailPtr.Store(&connectionDetail{
-		Network: "udp", Src: "10.7.7.7:5353", Dst: "8.8.8.8:53", Outbound: "udpout", Dialer: "dns",
-	})
+	ue.connEntry = newTestEntry("udp", "10.7.7.7:5353", "8.8.8.8:53", "udpout", "dns", "", [6]uint8{})
 	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
 	ue.connEntry.ID = registerConnection(ue.connEntry)
 	defer unregisterConnection(ue.connEntry.ID)
@@ -301,14 +311,11 @@ func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
 // domain the log already showed: in the watch-only sniff path the entry is
 // registered before the peer speaks, so the domain has to be published later.
 func TestSetDomainPublishesLateSniff(t *testing.T) {
-	entry := &connectionEntry{Start: time.Now().UnixMilli()}
-	entry.detailPtr.Store(&connectionDetail{
-		Network: "tcp", Src: "10.0.0.1:1", Dst: "1.2.3.4:443", Outbound: "mix", Dialer: "d1",
-	})
+	entry := newTestEntry("tcp", "10.0.0.1:1", "1.2.3.4:443", "mix", "d1", "", [6]uint8{})
 
 	entry.setDomain("")            // no-op: nothing sniffed yet
 	entry.setDomain("example.com") // learned during relay
-	got := entry.detail()
+	got := apiConnectionEntry(entry)
 	if got.Domain != "example.com" {
 		t.Fatalf("domain = %q, want example.com", got.Domain)
 	}
@@ -322,8 +329,7 @@ func TestSetDomainPublishesLateSniff(t *testing.T) {
 // connections and nothing else -- the dashboard's "close what I filtered" path.
 func TestCloseConnectionsByIDs(t *testing.T) {
 	mk := func(network string) (*connectionEntry, *fakeCloser) {
-		e := &connectionEntry{}
-		e.detailPtr.Store(&connectionDetail{Network: network, Src: "10.9.9.9:1", Dst: "x:1"})
+		e := newTestEntry(network, "10.9.9.9:1", "x:1", "", "", "", [6]uint8{})
 		closer := &fakeCloser{}
 		e.conn.Store(&ConnRef{Conn: closer})
 		registerConnection(e)
@@ -358,10 +364,8 @@ func TestConnectionEntryCarriesMac(t *testing.T) {
 		t.Errorf("MAC = %q", got)
 	}
 
-	entry := &connectionEntry{Start: 1}
-	entry.detailPtr.Store(&connectionDetail{
-		Network: "tcp", Src: "192.168.16.180:1", Dst: "x:443", Mac: "c0:1c:6a:79:06:11",
-	})
+	entry := newTestEntry("tcp", "192.168.16.180:1", "x:443", "", "", "", [6]uint8{0xc0, 0x1c, 0x6a, 0x79, 0x06, 0x11})
+	entry.Start = 1
 	entry.ID = registerConnection(entry)
 	defer unregisterConnection(entry.ID)
 
@@ -394,10 +398,7 @@ func TestConnectionDifferReportsDialerRetire(t *testing.T) {
 	wrapper.RegisterConn(l, r)
 	defer wrapper.UnregisterConn(r)
 
-	entry := &connectionEntry{Start: time.Now().UnixMilli()}
-	entry.detailPtr.Store(&connectionDetail{
-		Network: "tcp", Src: "10.0.0.1:1", Dst: "example.com:443", Outbound: "proxy", Dialer: "n1",
-	})
+	entry := newTestEntry("tcp", "10.0.0.1:1", "example.com:443", "proxy", "n1", "", [6]uint8{})
 	entry.dialer.Store(wrapper)
 	id := registerConnection(entry)
 	defer unregisterConnection(id)

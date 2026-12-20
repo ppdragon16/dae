@@ -39,3 +39,24 @@ func TestTrafficTotalsAreCumulative(t *testing.T) {
 		t.Fatalf("snapshot disagrees with totals: %+v vs %d/%d", snap, up1, down1)
 	}
 }
+
+func TestRecordTrafficSpreadsPowerOfTwoChunks(t *testing.T) {
+	// Verify power-of-two chunks 1K..32K do not all collapse onto stripe 0.
+	stripes := make(map[uint64]struct{})
+	for _, sz := range []int64{1024, 2048, 4096, 8192, 16384, 32768} {
+		idx := (uint64(sz) * 0x9e3779b97f4a7c15) >> 60
+		stripes[idx] = struct{}{}
+	}
+	if len(stripes) < 4 {
+		t.Fatalf("power-of-two chunks collapsed onto too few stripes: %v", stripes)
+	}
+
+	up0, down0 := TrafficTotals()
+	recordTrafficStripe(true, 1024, 3)
+	recordTrafficStripe(false, 2048, 7)
+	recordTrafficStripe(true, 0, 1)
+	up1, down1 := TrafficTotals()
+	if up1-up0 != 1024 || down1-down0 != 2048 {
+		t.Fatalf("stripe totals delta = (%d, %d), want (1024, 2048)", up1-up0, down1-down0)
+	}
+}

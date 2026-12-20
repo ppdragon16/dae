@@ -15,48 +15,59 @@ import (
 )
 
 // connectionEntry is the per-connection registry entry for the JSON control
-// API's connection table. The registry itself (inConnections) already stores
-// and deletes every accepted connection on the hot path, so promoting the
-// value from struct{} to this struct costs nothing; the only per-call cost is
-// two atomic adds per relay read/write for the byte counters.
+// API's connection table. Raw addresses and MACs are stored directly so the
+// accept/routing hot path performs zero string formatting or intermediate
+// detail struct allocations; formatting happens lazily only when the API polls.
 type connectionEntry struct {
 	conn atomic.Pointer[ConnRef] // set after dial; Close targets this
 	// dialer is the wrapper this connection was dialed through, published once
 	// RouteDialOption resolves. The API reads its retired flag so a row can be
 	// marked while the wrapper is only draining.
 	dialer atomic.Pointer[dialer.Dialer]
-	// detail groups every string field the API reads. It is published through
-	// detailPtr as an immutable value: readers grab the pointer atomically and
-	// never touch the struct's string fields directly, which keeps concurrent
-	// API reads (differ snapshots, connection lists) race-free even though the
-	// accept path fills the fields after registration.
-	detailPtr atomic.Pointer[connectionDetail]
-	ID        uint64       `json:"id"`
-	Up        atomic.Int64 `json:"up"`
-	Down      atomic.Int64 `json:"down"`
-	Start     int64        `json:"start_unix_ms"`
+	// domain holds the sniffed domain once learned (blocking or watch-only
+	// sniff), published atomically so concurrent API reads stay race-free.
+	domain atomic.Pointer[string]
+
+	// Immutable accept-time fields (written before registerConnection).
+	ID      uint64 `json:"id"`
+	Start   int64  `json:"start_unix_ms"`
+	network string // "tcp" or "udp"
+	srcAddr netip.AddrPort
+	dstAddr netip.AddrPort
+	srcStr  string // optional fallback when srcAddr is invalid (tests)
+	dstStr  string // optional fallback when dstAddr is invalid (tests)
+
+	// Write-once routing metadata, published via routed.Store(true) (acquire/
+	// release edge) or written before registerConnection for UDP.
+	routed     atomic.Bool
+	mac        [6]uint8
+	dstTarget  string // dial target (domain:port if overridden, else empty/ip:port)
+	outbound   string
+	dialerName string
+
+	Up   atomic.Int64 `json:"up"`
+	Down atomic.Int64 `json:"down"`
 }
 
-// connectionDetail carries the descriptive fields of one connection. It is
-// always published fully constructed (write-then-publish), so a snapshot that
-// reads it through the atomic pointer sees a consistent set.
-type connectionDetail struct {
-	Network  string `json:"network"`       // "tcp" or "udp"
-	Src      string `json:"src"`           // client side (from the tproxy listener)
-	Mac      string `json:"mac,omitempty"` // client NIC, from the routing result
-	Dst      string `json:"dst"`           // dial target (domain if known, else ip:port)
-	Outbound string `json:"outbound"`
-	Dialer   string `json:"dialer,omitempty"`
-	Domain   string `json:"domain,omitempty"` // sniffed, when routing used it
-}
-
-// detail returns the published fields; never nil in practice (registered
-// entries always have at least the initial detail), with a safe fallback.
-func (e *connectionEntry) detail() *connectionDetail {
-	if d := e.detailPtr.Load(); d != nil {
-		return d
+// setRoute publishes the routing metadata once RouteDialOption resolves.
+// Must only be called once by the connection's owner goroutine.
+func (e *connectionEntry) setRoute(mac [6]uint8, dstTarget, outbound, dialerName string, d *dialer.Dialer, domain string) {
+	if e == nil {
+		return
 	}
-	return &connectionDetail{Network: "tcp"}
+	if d != nil {
+		e.dialer.Store(d)
+	}
+	if !e.routed.Load() {
+		e.mac = mac
+		e.dstTarget = dstTarget
+		e.outbound = outbound
+		e.dialerName = dialerName
+		e.routed.Store(true)
+	}
+	if domain != "" {
+		e.setDomain(domain)
+	}
 }
 
 // setDomain publishes the sniffed domain learned after the entry was created.
@@ -68,19 +79,42 @@ func (e *connectionEntry) setDomain(domain string) {
 	if e == nil || domain == "" {
 		return
 	}
-	prev := e.detail()
-	if prev.Domain == domain {
+	if cur := e.domain.Load(); cur != nil && *cur == domain {
 		return
 	}
-	e.detailPtr.Store(&connectionDetail{
-		Network:  prev.Network,
-		Src:      prev.Src,
-		Mac:      prev.Mac,
-		Dst:      prev.Dst,
-		Outbound: prev.Outbound,
-		Dialer:   prev.Dialer,
-		Domain:   domain,
-	})
+	d := domain
+	e.domain.Store(&d)
+}
+
+func (e *connectionEntry) networkString() string {
+	if e.network != "" {
+		return e.network
+	}
+	return "tcp"
+}
+
+func (e *connectionEntry) srcString() string {
+	if e.srcAddr.IsValid() {
+		return e.srcAddr.String()
+	}
+	return e.srcStr
+}
+
+func (e *connectionEntry) dstString(routed bool) string {
+	if routed && e.dstTarget != "" {
+		return e.dstTarget
+	}
+	if e.dstAddr.IsValid() {
+		return e.dstAddr.String()
+	}
+	return e.dstStr
+}
+
+func (e *connectionEntry) domainString() string {
+	if dp := e.domain.Load(); dp != nil {
+		return *dp
+	}
+	return ""
 }
 
 // ConnRef pairs the relay-side remote connection with its dialer name, so the
@@ -89,39 +123,55 @@ type ConnRef struct {
 	Conn interface{ Close() error }
 }
 
-// connectionRegistry is the process-wide connection table for the control
-// API. It is populated by the control plane's accept path.
+const connectionRegistryShards = 32
+
+type connectionRegistryShard struct {
+	mu   sync.Mutex
+	byID map[uint64]*connectionEntry
+	_    [48]byte
+}
+
+// connectionRegistry is the process-wide sharded connection table for the
+// control API. It is populated by the control plane's accept/UDP paths.
 var connectionRegistry = struct {
-	sync.Mutex
-	nextID uint64
-	byID   map[uint64]*connectionEntry
-}{byID: make(map[uint64]*connectionEntry)}
+	nextID atomic.Uint64
+	_      [56]byte
+	shards [connectionRegistryShards]connectionRegistryShard
+}{}
 
 // registerConnection assigns an API id to an accepted connection.
 func registerConnection(entry *connectionEntry) uint64 {
-	connectionRegistry.Lock()
-	defer connectionRegistry.Unlock()
-	connectionRegistry.nextID++
-	entry.ID = connectionRegistry.nextID
-	connectionRegistry.byID[entry.ID] = entry
-	return entry.ID
+	id := connectionRegistry.nextID.Add(1)
+	entry.ID = id
+	s := &connectionRegistry.shards[id&(connectionRegistryShards-1)]
+	s.mu.Lock()
+	if s.byID == nil {
+		s.byID = make(map[uint64]*connectionEntry)
+	}
+	s.byID[id] = entry
+	s.mu.Unlock()
+	return id
 }
 
 // unregisterConnection removes a finished connection.
 func unregisterConnection(id uint64) {
-	connectionRegistry.Lock()
-	defer connectionRegistry.Unlock()
-	delete(connectionRegistry.byID, id)
+	s := &connectionRegistry.shards[id&(connectionRegistryShards-1)]
+	s.mu.Lock()
+	delete(s.byID, id)
+	s.mu.Unlock()
 }
 
 // connectionsSnapshot lists live connections.
 func connectionsSnapshot() []*connectionEntry {
-	connectionRegistry.Lock()
-	out := make([]*connectionEntry, 0, len(connectionRegistry.byID))
-	for _, e := range connectionRegistry.byID {
-		out = append(out, e)
+	var out []*connectionEntry
+	for i := range connectionRegistryShards {
+		s := &connectionRegistry.shards[i]
+		s.mu.Lock()
+		for _, e := range s.byID {
+			out = append(out, e)
+		}
+		s.mu.Unlock()
 	}
-	connectionRegistry.Unlock()
 	// Order is map-iteration random; sort newest-first so dashboards show
 	// recent activity on top (and get a stable order between fetches).
 	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
@@ -130,9 +180,10 @@ func connectionsSnapshot() []*connectionEntry {
 
 // closeConnection closes one connection by API id.
 func closeConnection(id uint64) (controlapi.CloseStatus, error) {
-	connectionRegistry.Lock()
-	entry, ok := connectionRegistry.byID[id]
-	connectionRegistry.Unlock()
+	s := &connectionRegistry.shards[id&(connectionRegistryShards-1)]
+	s.mu.Lock()
+	entry, ok := s.byID[id]
+	s.mu.Unlock()
 	if !ok {
 		return controlapi.CloseNotFound, nil
 	}
@@ -185,22 +236,29 @@ func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
 	return out
 }
 
-// apiConnectionEntry converts one registry entry to the API's row shape.
+// apiConnectionEntry converts one registry entry to the API's row shape,
+// formatting raw addresses and MACs lazily on demand.
 func apiConnectionEntry(e *connectionEntry) controlapi.ConnectionEntry {
-	d := e.detail()
+	routed := e.routed.Load()
 	dialerRetired := false
 	if w := e.dialer.Load(); w != nil && w.Retired() {
 		dialerRetired = true
 	}
+	var mac, outbound, dialerName string
+	if routed {
+		mac = formatClientMac(e.mac)
+		outbound = e.outbound
+		dialerName = e.dialerName
+	}
 	return controlapi.ConnectionEntry{
 		ID:            e.ID,
-		Network:       d.Network,
-		Src:           d.Src,
-		Mac:           d.Mac,
-		Dst:           d.Dst,
-		Outbound:      d.Outbound,
-		Dialer:        d.Dialer,
-		Domain:        d.Domain,
+		Network:       e.networkString(),
+		Src:           e.srcString(),
+		Mac:           mac,
+		Dst:           e.dstString(routed),
+		Outbound:      outbound,
+		Dialer:        dialerName,
+		Domain:        e.domainString(),
 		DialerRetired: dialerRetired,
 		Up:            e.Up.Load(),
 		Down:          e.Down.Load(),
@@ -229,25 +287,31 @@ func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []c
 	clear(d.seen)
 	for _, e := range entries {
 		d.seen[e.ID] = struct{}{}
-		row := apiConnectionEntry(e)
 		prev, known := d.prev[e.ID]
 		if !known {
 			// 新连接: 客户端只凭 id 和计数没法把它插进表格, 给完整的一行
+			row := apiConnectionEntry(e)
 			d.prev[e.ID] = connectionDifferRow{up: row.Up, down: row.Down, dialerRetired: row.DialerRetired}
 			added = append(added, row)
 			continue
 		}
-		countersChanged := prev.up != row.Up || prev.down != row.Down
-		retiredChanged := prev.dialerRetired != row.DialerRetired
+		up := e.Up.Load()
+		down := e.Down.Load()
+		dialerRetired := false
+		if w := e.dialer.Load(); w != nil && w.Retired() {
+			dialerRetired = true
+		}
+		countersChanged := prev.up != up || prev.down != down
+		retiredChanged := prev.dialerRetired != dialerRetired
 		if !countersChanged && !retiredChanged {
 			continue
 		}
-		d.prev[e.ID] = connectionDifferRow{up: row.Up, down: row.Down, dialerRetired: row.DialerRetired}
-		change := controlapi.ConnectionUpdate{ID: e.ID, Up: row.Up, Down: row.Down}
+		d.prev[e.ID] = connectionDifferRow{up: up, down: down, dialerRetired: dialerRetired}
+		change := controlapi.ConnectionUpdate{ID: e.ID, Up: up, Down: down}
 		if retiredChanged {
 			// Carry the flip explicitly: a wrapper can be retired while its
 			// connection is idle, so the counters never move on their own.
-			v := row.DialerRetired
+			v := dialerRetired
 			change.DialerRetired = &v
 		}
 		changes = append(changes, change)
@@ -296,15 +360,26 @@ func filterMatches(filter controlapi.ConnectionCloseFilter, e *connectionEntry) 
 	if filter.All {
 		return true
 	}
-	d := e.detail()
-	if filter.Network != "" && !strings.EqualFold(filter.Network, d.Network) {
+	if filter.Network != "" && !strings.EqualFold(filter.Network, e.networkString()) {
 		return false
 	}
-	if filter.Outbound != "" && filter.Outbound != d.Outbound {
-		return false
+	if filter.Outbound != "" {
+		if !e.routed.Load() || filter.Outbound != e.outbound {
+			return false
+		}
 	}
-	if filter.Src != "" && !srcMatches(d.Src, filter.Src) {
-		return false
+	if filter.Src != "" {
+		if e.srcAddr.IsValid() {
+			if want, err := netip.ParseAddr(filter.Src); err == nil {
+				if e.srcAddr.Addr() != want {
+					return false
+				}
+			} else if !srcMatches(e.srcAddr.String(), filter.Src) {
+				return false
+			}
+		} else if !srcMatches(e.srcStr, filter.Src) {
+			return false
+		}
 	}
 	return true
 }

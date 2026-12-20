@@ -36,3 +36,15 @@ func TestNextRelayBufSize(t *testing.T) {
 		})
 	}
 }
+
+func TestNextRelayBufSizeStep4x(t *testing.T) {
+	// Verify r2l 4x ramp-up: 64 -> 256 -> 1024 -> 4096 -> 16384 -> 32768.
+	wantSeq := []int{64, 256, 1024, 4096, 16384, 32768, 32768}
+	cur := wantSeq[0]
+	for i := 1; i < len(wantSeq); i++ {
+		cur = nextRelayBufSizeStep(cur, cur, 4)
+		if cur != wantSeq[i] {
+			t.Fatalf("step %d: got %d, want %d", i, cur, wantSeq[i])
+		}
+	}
+}

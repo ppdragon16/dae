@@ -220,17 +220,19 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// TCP, so listing, filtering and closing work uniformly). The endpoint is
 	// closable through the registry because UdpEndpoint.Close satisfies the
 	// ConnRef interface.
-	ue.connEntry = &connectionEntry{Start: time.Now().UnixMilli()}
+	ue.connEntry = &connectionEntry{
+		Start:      time.Now().UnixMilli(),
+		network:    "udp",
+		srcAddr:    ueKey.Src,
+		dstAddr:    ueKey.Dst,
+		mac:        routingResult.Mac,
+		dstTarget:  dialOption.DialTarget,
+		outbound:   dialOption.Outbound.Name,
+		dialerName: dialOption.Dialer.Name,
+	}
+	ue.connEntry.routed.Store(true)
 	ue.connEntry.dialer.Store(dialOption.Dialer)
-	ue.connEntry.detailPtr.Store(&connectionDetail{
-		Network:  "udp",
-		Src:      ueKey.Src.String(),
-		Mac:      formatClientMac(routingResult.Mac),
-		Dst:      dialOption.DialTarget,
-		Outbound: dialOption.Outbound.Name,
-		Dialer:   dialOption.Dialer.Name,
-		Domain:   sniffingResult.domain,
-	})
+	ue.connEntry.setDomain(sniffingResult.domain)
 	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
 	ue.connEntry.ID = registerConnection(ue.connEntry)
 

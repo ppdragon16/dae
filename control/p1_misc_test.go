@@ -69,7 +69,7 @@ func TestUdpEndpointPoolRemoveIfMatchKeepsReplacedEndpoint(t *testing.T) {
 	ue1 := &UdpEndpoint{UdpEndpointKey: key, conn: c1, ctx: ctx1, cancel: cancel1}
 	ue2 := &UdpEndpoint{UdpEndpointKey: key, conn: c2, ctx: ctx2, cancel: cancel2}
 
-	pool.pool.Store(key, ue2)
+	pool.store(key, ue2)
 
 	// Exiting ue1 must NOT delete or close ue2.
 	pool.RemoveIfMatch(key, ue1)

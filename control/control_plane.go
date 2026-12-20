@@ -98,6 +98,59 @@ func (c *ControlPlane) outboundGroups() []*outbound.DialerGroup {
 	return c.outboundTable().groups
 }
 
+const inConnShards = 32
+
+type inConnShard struct {
+	mu sync.Mutex
+	m  map[net.Conn]struct{}
+	_  [48]byte
+}
+
+// inConnSet tracks accepted TCP connections across cache-line-padded shards
+// for shutdown abort, avoiding write-heavy sync.Map key boxing and node allocs.
+type inConnSet struct {
+	shards [inConnShards]inConnShard
+	seq    atomic.Uint64
+}
+
+func (s *inConnSet) add(conn net.Conn) uint64 {
+	idx := s.seq.Add(1) & (inConnShards - 1)
+	sh := &s.shards[idx]
+	sh.mu.Lock()
+	if sh.m == nil {
+		sh.m = make(map[net.Conn]struct{})
+	}
+	sh.m[conn] = struct{}{}
+	sh.mu.Unlock()
+	return idx
+}
+
+func (s *inConnSet) remove(idx uint64, conn net.Conn) {
+	sh := &s.shards[idx]
+	sh.mu.Lock()
+	delete(sh.m, conn)
+	sh.mu.Unlock()
+}
+
+func (s *inConnSet) abortAll() error {
+	var conns []net.Conn
+	for i := range inConnShards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		for c := range sh.m {
+			conns = append(conns, c)
+		}
+		sh.mu.Unlock()
+	}
+	var errs []error
+	for _, c := range conns {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 type ControlPlane struct {
 	core       *controlPlaneCore
 	deferFuncs []func() error
@@ -112,7 +165,7 @@ type ControlPlane struct {
 	// groups) for display/API iteration, since ids no longer follow config order.
 	outbounds      atomic.Pointer[outboundTable]
 	groupDefHashes map[string]uint64
-	inConnections  sync.Map
+	inConnections  inConnSet
 	// retiredDialers are wrappers no group references any more but whose
 	// existing connections are still draining (see Dialer.Retire). They close
 	// themselves when idle; plane shutdown closes whatever is left.
@@ -1198,7 +1251,7 @@ func (c *ControlPlane) loopTcp(tcpListener net.Listener) {
 			break
 		}
 		go func(lconn net.Conn) {
-			c.inConnections.Store(lconn, struct{}{})
+			inConnIdx := c.inConnections.add(lconn)
 			// Unconditional close on the way out: handleConn itself only
 			// closes lconn via the deferred sniffer, which is registered
 			// when sniffing is enabled. On every early-error path (dial
@@ -1207,7 +1260,7 @@ func (c *ControlPlane) loopTcp(tcpListener net.Listener) {
 			// client socket stayed ESTABLISHED and the browser spun
 			// forever on a connection nobody would ever serve or reset.
 			defer lconn.Close()
-			defer c.inConnections.Delete(lconn)
+			defer c.inConnections.remove(inConnIdx, lconn)
 			if err := c.handleConn(lconn); err != nil && c.ctx.Err() == nil {
 				if log.IsLevelEnabled(log.ErrorLevel) {
 					log.Errorf("%+v", common.Wrap(err, "handleConn"))
@@ -2767,14 +2820,7 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 }
 
 func (c *ControlPlane) AbortConnections() (err error) {
-	var errs []error
-	c.inConnections.Range(func(key, value any) bool {
-		if err = key.(net.Conn).Close(); err != nil {
-			errs = append(errs, err)
-		}
-		return true
-	})
-	return errors.Join(errs...)
+	return c.inConnections.abortAll()
 }
 
 // Close tears the planedown. It is idempotent: a plane is closed either by a

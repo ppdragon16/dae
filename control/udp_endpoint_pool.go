@@ -27,7 +27,8 @@ type UdpHandler func(data []byte, from netip.AddrPort) error
 
 type UdpEndpoint struct {
 	UdpEndpointKey
-	conn net.PacketConn
+	conn          net.PacketConn
+	writeAddrPort PacketConnAddrPort // cached at Create time; avoids per-packet type assertion in WriteTo
 
 	af     *Anyfrom
 	afPool *AnyfromPool
@@ -118,7 +119,9 @@ func (ue *UdpEndpoint) run() {
 	defer activeConnectionCounter.Dec()
 	defer ue.runOnClose()
 	var readFunc ReadPacketFunc
-	if pc, ok := ue.conn.(PacketConnAddrPort); ok {
+	if ue.writeAddrPort != nil {
+		readFunc = ue.writeAddrPort.ReadFromAddrPort
+	} else if pc, ok := ue.conn.(PacketConnAddrPort); ok {
 		readFunc = pc.ReadFromAddrPort
 	} else {
 		readFunc = func(buf []byte) (int, netip.AddrPort, error) {
@@ -198,9 +201,11 @@ func (ue *UdpEndpoint) run() {
 			break
 		}
 		ue.counterTraffic.Add(int64(n))
-		recordTraffic(false, int64(n))
 		if ue.connEntry != nil {
+			recordTrafficStripe(false, int64(n), ue.connEntry.ID)
 			ue.connEntry.Down.Add(int64(n))
+		} else {
+			recordTraffic(false, int64(n))
 		}
 		ue.markNatTraffic()
 		// A reply that uses less than half of the buffer does not need this
@@ -295,15 +300,17 @@ func (ue *UdpEndpoint) IsClosed() bool {
 }
 
 func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error) {
-	if pc, ok := ue.conn.(PacketConnAddrPort); ok {
-		n, err = pc.WriteToAddrPort(b, addr)
+	if ue.writeAddrPort != nil {
+		n, err = ue.writeAddrPort.WriteToAddrPort(b, addr)
 	} else {
 		n, err = ue.conn.WriteTo(b, net.UDPAddrFromAddrPort(addr))
 	}
 	ue.counterTraffic.Add(int64(n))
-	recordTraffic(true, int64(n))
 	if ue.connEntry != nil {
+		recordTrafficStripe(true, int64(n), ue.connEntry.ID)
 		ue.connEntry.Up.Add(int64(n))
+	} else {
+		recordTraffic(true, int64(n))
 	}
 	if n > 0 {
 		// Client-to-upstream traffic counts toward the NAT window too.
@@ -321,9 +328,20 @@ func (ue *UdpEndpoint) Close() error {
 // UdpEndpointKey is the pool key. Dst=0 for Full-Cone NAT, non-zero for QUIC.
 type UdpEndpointKey = AddrPortPair
 
-// UdpEndpointPool is a full-cone udp conn pool
+const udpEndpointPoolShards = 64
+
+type udpEndpointShard struct {
+	mu sync.RWMutex
+	m  map[UdpEndpointKey]*UdpEndpoint
+	// Pad to 64 bytes (sync.RWMutex is 24B, map header is 8B -> 32B used)
+	// to prevent false sharing between neighboring shards.
+	_ [32]byte
+}
+
+// UdpEndpointPool is a full-cone udp conn pool backed by a cache-line-padded
+// sharded typed map to avoid per-packet sync.Map key boxing (48B per lookup).
 type UdpEndpointPool struct {
-	pool                 sync.Map
+	shards               [udpEndpointPoolShards]udpEndpointShard
 	UdpEndpointKeyLocker *common.ShardedKeyLocker[UdpEndpointKey]
 }
 
@@ -331,9 +349,20 @@ var DefaultUdpEndpointPool = UdpEndpointPool{
 	UdpEndpointKeyLocker: common.NewShardedKeyLocker(1024, AddrPortPairShard),
 }
 
+func (p *UdpEndpointPool) shardFor(key UdpEndpointKey) *udpEndpointShard {
+	return &p.shards[AddrPortPairShard(key, udpEndpointPoolShards-1)]
+}
+
 func (p *UdpEndpointPool) Remove(key UdpEndpointKey) (err error) {
-	if ue, ok := p.pool.LoadAndDelete(key); ok {
-		ue.(*UdpEndpoint).Close()
+	s := p.shardFor(key)
+	s.mu.Lock()
+	ue, ok := s.m[key]
+	if ok {
+		delete(s.m, key)
+	}
+	s.mu.Unlock()
+	if ok {
+		ue.Close()
 	}
 	return nil
 }
@@ -341,18 +370,33 @@ func (p *UdpEndpointPool) Remove(key UdpEndpointKey) (err error) {
 // RemoveIfMatch deletes key only if it still maps to ue, preventing an exiting
 // endpoint goroutine from evicting a newer endpoint created under the same key.
 func (p *UdpEndpointPool) RemoveIfMatch(key UdpEndpointKey, ue *UdpEndpoint) {
-	p.pool.CompareAndDelete(key, ue)
+	s := p.shardFor(key)
+	s.mu.Lock()
+	if cur, ok := s.m[key]; ok && cur == ue {
+		delete(s.m, key)
+	}
+	s.mu.Unlock()
 	if ue != nil {
 		_ = ue.Close()
 	}
 }
 
 func (p *UdpEndpointPool) Get(key UdpEndpointKey) (udpEndpoint *UdpEndpoint, ok bool) {
-	_ue, ok := p.pool.Load(key)
-	if !ok {
-		return nil, ok
+	s := p.shardFor(key)
+	s.mu.RLock()
+	udpEndpoint, ok = s.m[key]
+	s.mu.RUnlock()
+	return udpEndpoint, ok
+}
+
+func (p *UdpEndpointPool) store(key UdpEndpointKey, ue *UdpEndpoint) {
+	s := p.shardFor(key)
+	s.mu.Lock()
+	if s.m == nil {
+		s.m = make(map[UdpEndpointKey]*UdpEndpoint)
 	}
-	return _ue.(*UdpEndpoint), ok
+	s.m[key] = ue
+	s.mu.Unlock()
 }
 
 func (p *UdpEndpointPool) Create(
@@ -368,9 +412,11 @@ func (p *UdpEndpointPool) Create(
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	writeAP, _ := udpConn.(PacketConnAddrPort)
 	ue = &UdpEndpoint{
 		UdpEndpointKey: key,
 		conn:           udpConn,
+		writeAddrPort:  writeAP,
 		natTimeout:     initNatTimeout,
 		ctx:            ctx,
 		cancel:         cancel,
@@ -378,6 +424,6 @@ func (p *UdpEndpointPool) Create(
 		afPool:         afPool,
 	}
 	ue.lastTrafficNano.Store(udpNatNowNano())
-	p.pool.Store(key, ue)
+	p.store(key, ue)
 	return
 }
