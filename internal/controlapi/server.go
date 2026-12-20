@@ -10,6 +10,7 @@ package controlapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -502,17 +503,14 @@ func (s *Server) tokenOk(r *http.Request) bool {
 	return false
 }
 
-// constEq compares two secrets in constant time. Equal panics when the
-// lengths differ (which would leak length via panic/no-panic), so both inputs
-// are padded to a common length first: the loop count then depends only on
-// the padded size, never on how much of a guessed prefix matched.
+// constEq compares two secrets in constant time without leaking length,
+// allowing trailing NUL bypasses, or allocating padding proportional to the
+// attacker's input length. Both inputs are hashed to fixed 32-byte SHA-256
+// digests and compared with subtle.ConstantTimeCompare.
 func constEq(a, b string) bool {
-	if len(a) != len(b) {
-		n := max(len(a), len(b))
-		a += strings.Repeat("\x00", n-len(a))
-		b += strings.Repeat("\x00", n-len(b))
-	}
-	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
 // ---- shared JSON helpers ----

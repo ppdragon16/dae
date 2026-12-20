@@ -15,9 +15,9 @@ import (
 // at line rate; 5 attempts then one per 6 seconds makes an online guess
 // impractical while a fat-fingered human retries comfortably.
 const (
-	loginBurst       = 5
-	loginRefillPerMS = 5.0 / 6000.0 // one token per 6s
-	loginBucketCap   = 512          // distinct IPs remembered before the oldest is dropped
+	loginBurst          = 5
+	loginRefillInterval = 6 * time.Second // one token per 6s
+	loginBucketCap      = 512             // distinct IPs remembered before the oldest is dropped
 )
 
 type loginBuckets struct {
@@ -32,32 +32,38 @@ var loginLimiter = &loginBuckets{
 }
 
 // allow reports whether this IP may attempt a login now. The map is capped:
-// when it grows past loginBucketCap the oldest entry by lastTry is evicted,
-// so an IP spray cannot grow memory unboundedly.
+// when a new IP arrives at loginBucketCap the oldest entry by lastTry is
+// evicted, so an IP spray cannot grow memory unboundedly.
 func (l *loginBuckets) allow(ip string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.byIP) >= loginBucketCap {
-		oldestIP, oldest := "", now
-		for ip, t := range l.lastTry {
-			if t.Before(oldest) {
-				oldestIP, oldest = ip, t
+	tokens, exists := l.byIP[ip]
+	if !exists {
+		if len(l.byIP) >= loginBucketCap {
+			var oldestIP string
+			var oldest time.Time
+			for k, t := range l.lastTry {
+				if oldestIP == "" || t.Before(oldest) {
+					oldestIP, oldest = k, t
+				}
+			}
+			if oldestIP != "" {
+				delete(l.byIP, oldestIP)
+				delete(l.lastTry, oldestIP)
 			}
 		}
-		if oldestIP != "" {
-			delete(l.byIP, oldestIP)
-			delete(l.lastTry, oldestIP)
-		}
+		tokens = loginBurst
+	} else if elapsed := now.Sub(l.lastTry[ip]); elapsed > 0 {
+		tokens = min(float64(loginBurst), tokens+float64(elapsed)/float64(loginRefillInterval))
 	}
-	refill := now.Sub(l.lastTry[ip]).Seconds() * loginRefillPerMS
-	tokens := min(loginBurst, l.byIP[ip]+refill)
+	if !exists || now.After(l.lastTry[ip]) {
+		l.lastTry[ip] = now
+	}
 	if tokens < 1 {
 		l.byIP[ip] = tokens
-		l.lastTry[ip] = now
 		return false
 	}
 	l.byIP[ip] = tokens - 1
-	l.lastTry[ip] = now
 	return true
 }
 
