@@ -34,6 +34,7 @@ type TimeWheelCache[K comparable, V any] struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
+	done   chan struct{}
 	pool   *sync.Pool
 }
 
@@ -69,6 +70,7 @@ func NewTimeWheelCache[K comparable, V any](
 		onRecycle: onRecycle,
 		ctx:       ctx,
 		cancel:    cancel,
+		done:      make(chan struct{}),
 		pool: &sync.Pool{
 			New: func() any { return &twcEntry[K, V]{} },
 		},
@@ -80,6 +82,7 @@ func NewTimeWheelCache[K comparable, V any](
 func (c *TimeWheelCache[K, V]) wheelLoop() {
 	ticker := time.NewTicker(c.tick)
 	defer ticker.Stop()
+	defer close(c.done)
 
 	for {
 		select {
@@ -257,7 +260,11 @@ func (c *TimeWheelCache[K, V]) Clear() {
 	c.slots = make([]*twcEntry[K, V], c.slotSize)
 }
 
+// Close stops the time-wheel goroutine and waits for it to exit. The
+// onRecycle callback must not call Close on the same cache (it would deadlock
+// waiting for the goroutine that is executing the callback).
 func (c *TimeWheelCache[K, V]) Close() error {
 	c.cancel()
+	<-c.done
 	return nil
 }

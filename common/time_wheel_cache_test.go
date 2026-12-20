@@ -29,6 +29,49 @@ func TestTimeWheelCacheClear(t *testing.T) {
 	}
 }
 
+func TestTimeWheelCacheCloseWaitsForWheel(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	callbackDone := make(chan struct{})
+	c := NewTimeWheelCache[string, int](2*time.Millisecond, time.Millisecond,
+		func(string, int, bool) {
+			close(started)
+			<-release
+			close(callbackDone)
+		})
+	c.Save("k", 1)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("time-wheel callback did not start")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		_ = c.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned while onRecycle callback was still running")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after onRecycle callback finished")
+	}
+	select {
+	case <-callbackDone:
+	default:
+		t.Fatal("Close returned before onRecycle callback completed")
+	}
+}
+
 func TestTimeWheelCacheExactRevolutionTTLDoesNotDouble(t *testing.T) {
 	// slotSize is clamped to minSlotSize (64).
 	const tick = time.Second
