@@ -752,15 +752,56 @@ func (d *Dialer) ResetLatency() {
 	}
 }
 
-func (d *Dialer) NotifyStatusChange() {
+// LastLatency returns the most recent latency sample recorded for g.
+func (d *Dialer) LastLatency(g DialerGroup) (time.Duration, bool) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.notifyStatusChangeLocked()
+	ln := d.Latencies10[g]
+	d.mu.Unlock()
+	if ln == nil {
+		return 0, false
+	}
+	return ln.LastLatency()
 }
 
-// notifyStatusChangeLocked must be called with d.mu held.
-func (d *Dialer) notifyStatusChangeLocked() {
+// AvgLatency returns the average of up to the last 10 latency samples recorded for g.
+func (d *Dialer) AvgLatency(g DialerGroup) (time.Duration, bool) {
+	d.mu.Lock()
+	ln := d.Latencies10[g]
+	d.mu.Unlock()
+	if ln == nil {
+		return 0, false
+	}
+	return ln.AvgLatency()
+}
+
+// MovingAverageLatency returns the EMA latency recorded for g (0 if unset).
+func (d *Dialer) MovingAverageLatency(g DialerGroup) time.Duration {
+	d.mu.Lock()
+	lat := d.MovingAverage[g]
+	d.mu.Unlock()
+	return lat
+}
+
+func (d *Dialer) snapshotDialerGroupsLocked() []DialerGroup {
+	if len(d.registeredDialerGroups) == 0 {
+		return nil
+	}
+	groups := make([]DialerGroup, 0, len(d.registeredDialerGroups))
 	for g := range d.registeredDialerGroups {
+		groups = append(groups, g)
+	}
+	return groups
+}
+
+func (d *Dialer) NotifyStatusChange() {
+	// Snapshot registered groups under d.mu and notify OUTSIDE d.mu so the
+	// global lock order stays strictly s.mu -> g.mu -> d.mu (no cycle against
+	// DialerGroup.ReplaceDialers which calls Register/Unregister under g.mu,
+	// and no self-deadlock when selectors read d.LastLatency/MovingAverage).
+	d.mu.Lock()
+	groups := d.snapshotDialerGroupsLocked()
+	d.mu.Unlock()
+	for _, g := range groups {
 		g.NotifyStatusChange(d)
 	}
 }
@@ -776,11 +817,13 @@ func (d *Dialer) ReportUnavailable() {
 func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.NetworkType, err error) {
 	if ok {
 		maxTimeoutPenalty := time.Duration(0)
+		d.mu.Lock()
 		for g := range d.registeredDialerGroups {
 			if p := g.GetTimeoutPenalty(); p > maxTimeoutPenalty {
 				maxTimeoutPenalty = p
 			}
 		}
+		d.mu.Unlock()
 		if latency > maxTimeoutPenalty && maxTimeoutPenalty > 0 {
 			ok = false
 		}
@@ -859,9 +902,12 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 			}
 		}
 	}
-	// Notify all registered groups once after all statistics are updated
-	d.notifyStatusChangeLocked()
+	// Snapshot groups before releasing d.mu, then notify outside d.mu.
+	groups := d.snapshotDialerGroupsLocked()
 	d.mu.Unlock()
+	for _, g := range groups {
+		g.NotifyStatusChange(d)
+	}
 
 	// alive -> not alive no longer aborts immediately: arm a deferred abort
 	// that fires one CheckInterval later unless a recovery cancels it (see

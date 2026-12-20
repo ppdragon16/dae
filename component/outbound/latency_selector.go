@@ -68,7 +68,7 @@ func (s *LatencyBasedSelector) Select(networkType *common.NetworkType) *dialer.D
 }
 
 func (s *LatencyBasedSelector) getSortingLatency(d *dialer.Dialer) time.Duration {
-	return s.dialerToLatency[d] + s.dialerGroup.dialerToAnnotation[d].AddLatency
+	return s.dialerToLatency[d] + s.dialerGroup.GetAddLatency(d)
 }
 
 var dialerSlicePool = sync.Pool{
@@ -78,7 +78,7 @@ var dialerSlicePool = sync.Pool{
 }
 
 func (s *LatencyBasedSelector) getSortedAliveDialers(networkType *common.NetworkType, buf []*dialer.Dialer) (aliveDialers []*dialer.Dialer) {
-	allDialers := s.dialerGroup.Dialers
+	allDialers := s.dialerGroup.dialersSnapshot()
 	aliveDialers = buf[:0]
 	for _, d := range allDialers {
 		if isDialerAlive(d, networkType) {
@@ -120,6 +120,7 @@ func (s *LatencyBasedSelector) PrintLatencies(networkType *common.NetworkType, l
 	dialersBuf := dialerSlicePool.Get().([]*dialer.Dialer)
 	aliveDialers := s.getSortedAliveDialers(networkType, dialersBuf)
 	s.printLatencies(aliveDialers, networkType, logfn)
+	clear(aliveDialers)
 	dialerSlicePool.Put(aliveDialers[:0])
 }
 
@@ -145,7 +146,7 @@ func (s *LatencyBasedSelector) printLatencies(aliveDialers []*dialer.Dialer, net
 			if dialer.SubscriptionTag != "" {
 				tagStr = fmt.Sprintf(" [%v]", dialer.SubscriptionTag)
 			}
-			latencyStr := common.LatencyString(s.dialerToLatency[dialer], s.dialerGroup.dialerToAnnotation[dialer].AddLatency)
+			latencyStr := common.LatencyString(s.dialerToLatency[dialer], s.dialerGroup.GetAddLatency(dialer))
 			if !dialer.NeedAliveState() {
 				latencyStr = fmt.Sprintf("Always Alive (%v)", latencyStr)
 			}
@@ -162,11 +163,11 @@ func (s *LatencyBasedSelector) printLatencies(aliveDialers []*dialer.Dialer, net
 func (s *LatencyBasedSelector) getLatencyData(dialer *dialer.Dialer) (latency time.Duration, hasLatency bool) {
 	switch s.dialerGroup.selectionPolicy.Policy {
 	case consts.DialerSelectionPolicy_MinLastLatency:
-		latency, hasLatency = dialer.Latencies10[s.dialerGroup].LastLatency()
+		latency, hasLatency = dialer.LastLatency(s.dialerGroup)
 	case consts.DialerSelectionPolicy_MinAverage10Latencies:
-		latency, hasLatency = dialer.Latencies10[s.dialerGroup].AvgLatency()
+		latency, hasLatency = dialer.AvgLatency(s.dialerGroup)
 	case consts.DialerSelectionPolicy_MinMovingAverageLatencies:
-		latency = dialer.MovingAverage[s.dialerGroup]
+		latency = dialer.MovingAverageLatency(s.dialerGroup)
 		hasLatency = latency > 0
 	}
 	return
@@ -224,7 +225,7 @@ func (s *LatencyBasedSelector) logDialerSelection(oldBestDialer *dialer.Dialer, 
 		"network":     networkType.String(),
 	}
 	if newBestDialer != nil {
-		logFields[string(s.dialerGroup.selectionPolicy.Policy)] = common.LatencyString(s.dialerToLatency[newBestDialer], s.dialerGroup.dialerToAnnotation[newBestDialer].AddLatency)
+		logFields[string(s.dialerGroup.selectionPolicy.Policy)] = common.LatencyString(s.dialerToLatency[newBestDialer], s.dialerGroup.GetAddLatency(newBestDialer))
 	}
 	if oldBestDialer == nil {
 		log.WithFields(logFields).Warnf("Group %vselects dialer", re)
@@ -247,13 +248,13 @@ func (s *LatencyBasedSelector) logCheckLatency(aliveDialers []*dialer.Dialer, di
 		return
 	}
 
-	lastLatency, ok := dialer.Latencies10[s.dialerGroup].LastLatency()
+	lastLatency, ok := dialer.LastLatency(s.dialerGroup)
 	if !ok {
 		return
 	}
 	common.Metrics.CheckLatency.With4(labels).Set(int64(lastLatency.Milliseconds()))
 
-	movingLatency := dialer.MovingAverage[s.dialerGroup]
+	movingLatency := dialer.MovingAverageLatency(s.dialerGroup)
 	if movingLatency > 0 {
 		common.Metrics.CheckMovingLatency.With4(labels).Set(int64(movingLatency.Milliseconds()))
 	}
@@ -289,6 +290,7 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 	var oncePrintLatencies sync.Once
 	dialersBuf := dialerSlicePool.Get().([]*dialer.Dialer)
 	defer func() {
+		clear(dialersBuf)
 		dialerSlicePool.Put(dialersBuf[:0])
 	}()
 
@@ -303,7 +305,7 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 		}
 		s.logCheckLatency(aliveDialers, d, networkType)
 		if oldDialer != newDialer {
-			_, oldInGroup := s.dialerGroup.dialerToAnnotation[oldDialer]
+			oldInGroup := s.dialerGroup.HasDialer(oldDialer)
 			switch {
 			case oldDialer == nil,
 				newDialer == nil,

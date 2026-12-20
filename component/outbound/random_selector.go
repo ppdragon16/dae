@@ -93,37 +93,36 @@ func (s *RandomSelector) updateDialerAliveState(dialer *dialer.Dialer, alive boo
 func (s *RandomSelector) getLatencyData(dialer *dialer.Dialer) (latency time.Duration, hasLatency bool) {
 	switch s.dialerGroup.selectionPolicy.Policy {
 	case consts.DialerSelectionPolicy_MinLastLatency:
-		latency, hasLatency = dialer.Latencies10[s.dialerGroup].LastLatency()
+		latency, hasLatency = dialer.LastLatency(s.dialerGroup)
 	case consts.DialerSelectionPolicy_MinAverage10Latencies:
-		latency, hasLatency = dialer.Latencies10[s.dialerGroup].AvgLatency()
+		latency, hasLatency = dialer.AvgLatency(s.dialerGroup)
 	case consts.DialerSelectionPolicy_MinMovingAverageLatencies:
-		latency = dialer.MovingAverage[s.dialerGroup]
+		latency = dialer.MovingAverageLatency(s.dialerGroup)
 		hasLatency = latency > 0
 	}
 	return
 }
 
 func (s *RandomSelector) getSortedHighestPriorityAliveDialers(networkType *common.NetworkType) (aliveDialers []*dialer.Dialer) {
-	highestPriority := s.getHighestPriority(networkType)
-	for _, d := range s.dialerGroup.Dialers {
-		if isDialerAlive(d, networkType) && s.dialerGroup.dialerToAnnotation[d].Priority == highestPriority {
+	dialers := s.dialerGroup.dialersSnapshot()
+	highestPriority := math.MinInt
+	for _, d := range dialers {
+		if !isDialerAlive(d, networkType) {
+			continue
+		}
+		if anno := s.dialerGroup.GetAnnotation(d); anno != nil && anno.Priority > highestPriority {
+			highestPriority = anno.Priority
+		}
+	}
+	for _, d := range dialers {
+		if !isDialerAlive(d, networkType) {
+			continue
+		}
+		if anno := s.dialerGroup.GetAnnotation(d); anno != nil && anno.Priority == highestPriority {
 			aliveDialers = append(aliveDialers, d)
 		}
 	}
 	return aliveDialers
-}
-
-func (s *RandomSelector) getHighestPriority(networkType *common.NetworkType) (highestPriority int) {
-	highestPriority = math.MinInt
-	for _, d := range s.dialerGroup.Dialers {
-		if isDialerAlive(d, networkType) {
-			priority := s.dialerGroup.dialerToAnnotation[d].Priority
-			if priority > highestPriority {
-				highestPriority = priority
-			}
-		}
-	}
-	return
 }
 
 func (s *RandomSelector) NotifyStatusChange(dialer *dialer.Dialer) {

@@ -2,6 +2,7 @@ package outbound
 
 import (
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -109,5 +110,110 @@ func TestRandomSelectorRemoveDialers(t *testing.T) {
 				t.Fatalf("random selector network index %d still holds the removed dialer", i)
 			}
 		}
+	}
+}
+
+// TestDialerGroupSelectorConcurrentNoDeadlockOrRace hammers ReplaceDialers,
+// PrintLatency, dialer.Update (which invokes NotifyStatusChange), Select,
+// CurrentLatency, and CurrentPriority concurrently under -race. Before fixing
+// lock ordering (s.mu -> g.mu -> d.mu) and nil-checking removed annotations,
+// this deadlocked or triggered data races / nil-pointer panics.
+func TestDialerGroupSelectorConcurrentNoDeadlockOrRace(t *testing.T) {
+	for _, policy := range []consts.DialerSelectionPolicy{
+		consts.DialerSelectionPolicy_MinMovingAverageLatencies,
+		consts.DialerSelectionPolicy_MinLastLatency,
+		consts.DialerSelectionPolicy_Random,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			option := &dialer.GlobalOption{
+				CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+					CheckInterval:  time.Hour,
+					CheckTolerance: 5 * time.Millisecond,
+				}),
+			}
+			d1 := newNamedDialer(option, "d1")
+			d2 := newNamedDialer(option, "d2")
+			d3 := newNamedDialer(option, "d3")
+
+			g := NewDialerGroup(option, "stress",
+				[]*dialer.Dialer{d1, d2},
+				[]*dialer.Annotation{{Priority: 1, AddLatency: 5 * time.Millisecond}, {Priority: 1}},
+				dialer.DialerSelectionPolicy{
+					Policy:         policy,
+					EmaAlpha:       0.3,
+					TimeoutPenalty: 5 * time.Second,
+				},
+				nil,
+			)
+			defer g.Close()
+
+			done := make(chan struct{})
+			go func() {
+				var wg sync.WaitGroup
+				// Writer 1: ReplaceDialers alternating membership (g.mu -> d.mu, then s.mu).
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range 60 {
+						if i%2 == 0 {
+							g.ReplaceDialers(
+								[]*dialer.Dialer{d1, d3},
+								[]*dialer.Annotation{{Priority: 2, AddLatency: 2 * time.Millisecond}, {Priority: 1}},
+							)
+						} else {
+							g.ReplaceDialers(
+								[]*dialer.Dialer{d1, d2},
+								[]*dialer.Annotation{{Priority: 1, AddLatency: 5 * time.Millisecond}, {Priority: 2}},
+							)
+						}
+					}
+				}()
+
+				// Writer 2: dialer.Update -> d.mu then NotifyStatusChange (s.mu -> g.mu -> d.mu).
+				for _, d := range []*dialer.Dialer{d1, d2, d3} {
+					wg.Add(1)
+					go func(dl *dialer.Dialer) {
+						defer wg.Done()
+						for i := range 80 {
+							dl.Update(true, time.Duration(10+i%50)*time.Millisecond, TestNetworkType, nil)
+						}
+					}(d)
+				}
+
+				// Reader 1: PrintLatency (s.mu.RLock -> g.mu.RLock).
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 80 {
+						g.selector.PrintLatencies(TestNetworkType, func(...any) {})
+						g.PrintLatency()
+					}
+				}()
+
+				// Reader 2: Select / CurrentLatency / CurrentPriority / GetPriority on all dialers
+				// (including dialers temporarily removed from the group).
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range 120 {
+						_, _ = g.Select(TestNetworkType)
+						for _, d := range []*dialer.Dialer{d1, d2, d3} {
+							_ = g.CurrentLatency(d)
+							_ = g.CurrentPriority(d)
+							_ = g.GetPriority(d, 20*time.Millisecond)
+						}
+					}
+				}()
+
+				wg.Wait()
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("deadlock detected in concurrent DialerGroup/Selector stress test")
+			}
+		})
 	}
 }

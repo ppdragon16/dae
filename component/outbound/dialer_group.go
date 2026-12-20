@@ -84,10 +84,46 @@ func NewDialerGroup(
 // Close unregisters the group from its dialers (called when the plane is torn
 // down).
 func (g *DialerGroup) Close() error {
-	for _, d := range g.Dialers {
+	for _, d := range g.dialersSnapshot() {
 		d.UnregisterDialerGroup(g)
 	}
 	return nil
+}
+
+// dialersSnapshot returns the current slice header under g.mu.RLock.
+// ReplaceDialers always allocates a fresh slice rather than mutating the old
+// backing array, so callers may iterate the returned slice after unlocking.
+func (g *DialerGroup) dialersSnapshot() []*dialer.Dialer {
+	g.mu.RLock()
+	out := g.Dialers
+	g.mu.RUnlock()
+	return out
+}
+
+// HasDialer reports whether d is currently registered in this group.
+func (g *DialerGroup) HasDialer(d *dialer.Dialer) bool {
+	if d == nil {
+		return false
+	}
+	g.mu.RLock()
+	_, ok := g.dialerToAnnotation[d]
+	g.mu.RUnlock()
+	return ok
+}
+
+// GetAddLatency returns d's configured add_latency annotation, or 0 if d is no
+// longer in the group.
+func (g *DialerGroup) GetAddLatency(d *dialer.Dialer) time.Duration {
+	if d == nil {
+		return 0
+	}
+	g.mu.RLock()
+	anno := g.dialerToAnnotation[d]
+	g.mu.RUnlock()
+	if anno == nil {
+		return 0
+	}
+	return anno.AddLatency
 }
 
 // ReplaceDialers atomically replaces the dialer set in this group.
@@ -216,6 +252,9 @@ func (g *DialerGroup) GetPriority(d *dialer.Dialer, latency time.Duration) int {
 	g.mu.RLock()
 	anno := g.dialerToAnnotation[d]
 	g.mu.RUnlock()
+	if anno == nil {
+		return 0
+	}
 	for _, p := range anno.ConditionalPriority {
 		if latency >= p.Low && latency <= p.High {
 			return p.Pri
@@ -240,13 +279,13 @@ func (g *DialerGroup) Selected(networkType *common.NetworkType) *dialer.Dialer {
 func (g *DialerGroup) CurrentLatency(d *dialer.Dialer) time.Duration {
 	switch g.GetSelectionPolicy() {
 	case consts.DialerSelectionPolicy_MinLastLatency:
-		lat, _ := d.Latencies10[g].LastLatency()
+		lat, _ := d.LastLatency(g)
 		return lat
 	case consts.DialerSelectionPolicy_MinAverage10Latencies:
-		lat, _ := d.Latencies10[g].AvgLatency()
+		lat, _ := d.AvgLatency(g)
 		return lat
 	case consts.DialerSelectionPolicy_MinMovingAverageLatencies:
-		return d.MovingAverage[g]
+		return d.MovingAverageLatency(g)
 	default:
 		return 0
 	}
@@ -257,7 +296,7 @@ func (g *DialerGroup) CurrentLatency(d *dialer.Dialer) time.Duration {
 // fixed Priority is not the effective one; callers that display "the priority"
 // want this.
 func (g *DialerGroup) CurrentPriority(d *dialer.Dialer) int {
-	latency := g.CurrentLatency(d) + g.GetAnnotation(d).AddLatency
+	latency := g.CurrentLatency(d) + g.GetAddLatency(d)
 	return g.GetPriority(d, latency)
 }
 
@@ -301,9 +340,11 @@ func (g *DialerGroup) PrintLatency() {
 	if log.IsLevelEnabled(log.InfoLevel) {
 		for i := range 4 {
 			networkType := common.IndexToNetworkType(i)
-			g.mu.RLock()
+			// Do not hold g.mu around PrintLatencies: selectors acquire s.mu
+			// first and then read group state under g.mu.RLock (s.mu -> g.mu).
+			// Taking g.mu.RLock here would invert that order and deadlock when
+			// ReplaceDialers waits on g.mu.Lock against NotifyStatusChange.
 			g.selector.PrintLatencies(networkType, log.Infoln)
-			g.mu.RUnlock()
 		}
 	}
 }

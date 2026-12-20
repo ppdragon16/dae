@@ -29,10 +29,11 @@ func NewFixedSelector(dialerGroup *DialerGroup, aliveChangeCallback func(alive b
 func (s *FixedSelector) RemoveDialers([]*dialer.Dialer) {}
 
 func (s *FixedSelector) Select(networkType *common.NetworkType) (dialer *dialer.Dialer) {
-	if s.dialerGroup.selectionPolicy.FixedIndex >= len(s.dialerGroup.Dialers) {
+	dialers := s.dialerGroup.dialersSnapshot()
+	if s.dialerGroup.selectionPolicy.FixedIndex >= len(dialers) {
 		return nil
 	}
-	dialer = s.dialerGroup.Dialers[s.dialerGroup.selectionPolicy.FixedIndex]
+	dialer = dialers[s.dialerGroup.selectionPolicy.FixedIndex]
 	if !dialer.Alive() {
 		return nil
 	}
@@ -59,10 +60,11 @@ func (s *FixedSelector) updateAliveState(dialer *dialer.Dialer, alive bool) {
 }
 
 func (s *FixedSelector) NotifyStatusChange(dialer *dialer.Dialer) {
-	if s.dialerGroup.selectionPolicy.FixedIndex >= len(s.dialerGroup.Dialers) {
+	dialers := s.dialerGroup.dialersSnapshot()
+	if s.dialerGroup.selectionPolicy.FixedIndex >= len(dialers) {
 		return
 	}
-	if dialer == s.dialerGroup.Dialers[s.dialerGroup.selectionPolicy.FixedIndex] {
+	if dialer == dialers[s.dialerGroup.selectionPolicy.FixedIndex] {
 		s.updateAliveState(dialer, dialer.Alive())
 		for i := range 4 {
 			networkType := common.IndexToNetworkType(i)
@@ -79,10 +81,11 @@ func (s *FixedSelector) PrintLatencies(networkType *common.NetworkType, logfn fu
 		builder.WriteString(fmt.Sprintf("Group '%v':\n", s.dialerGroup.Name))
 	}
 
-	if s.dialerGroup.selectionPolicy.FixedIndex >= len(s.dialerGroup.Dialers) {
+	dialers := s.dialerGroup.dialersSnapshot()
+	if s.dialerGroup.selectionPolicy.FixedIndex >= len(dialers) {
 		builder.WriteString("\t<Index Out Of Range>\n")
 	} else {
-		dialer := s.dialerGroup.Dialers[s.dialerGroup.selectionPolicy.FixedIndex]
+		dialer := dialers[s.dialerGroup.selectionPolicy.FixedIndex]
 		if dialer.Alive() {
 			tagStr := ""
 			if dialer.SubscriptionTag != "" {
