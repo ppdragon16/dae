@@ -682,6 +682,10 @@ func emptyConfig() (conf *config.Config, err error) {
 }
 
 func init() {
+	userspaceBudget, quicRingBudget := common.ComputeBufferBudgets()
+	pool.SetPoolBudget(userspaceBudget)
+	quic.SetPacketBufferByteBudget(quicRingBudget)
+
 	utls.SetBufferPool(pool.GetBuffer, pool.PutBuffer)
 	utls.NewBytesBufferFunc = func() utls.BytesBuffer { return pool.NewPooledBuffer() }
 	quicpool.GetBuffer = pool.GetBuffer
