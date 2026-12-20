@@ -63,12 +63,23 @@ func (c *ControlPlane) handleTcpDns(
 	var length uint16
 	var err error
 	var data []byte
+	// Bound the client request read so a stalling peer cannot pin this
+	// goroutine and fd forever (Slowloris).
+	_ = lConn.SetReadDeadline(time.Now().Add(TCPDNSReadTimeout))
 	// Read dns request
 	if err = binary.Read(lConn, binary.BigEndian, &length); err == nil {
+		if length < 12 {
+			_ = lConn.SetReadDeadline(time.Time{})
+			if log.IsLevelEnabled(log.DebugLevel) {
+				log.Debugf("ignoring truncated tcp dns request: length=%d", length)
+			}
+			return nil
+		}
 		data = pool.GetBuffer(int(length))
 		defer pool.PutBuffer(data)
 		_, err = io.ReadFull(lConn, data)
 	}
+	_ = lConn.SetReadDeadline(time.Time{})
 	if err != nil {
 		if log.IsLevelEnabled(log.DebugLevel) {
 			log.Debugf("failed to read tcp dns request: %v", err)
@@ -128,6 +139,11 @@ func (c *ControlPlane) handleTcpDns(
 // RTT, and only counts time with unacknowledged retransmitted data;
 // idle connections are unaffected.
 const tcpUserTimeoutMs = 30000
+
+// TCPDNSReadTimeout bounds reading a DNS-over-TCP request header and body.
+// Without it, a peer that connects to port 53 and stalls pins this goroutine
+// and fd indefinitely.
+const TCPDNSReadTimeout = 10 * time.Second
 
 // TCPDNSWriteTimeout bounds a DNS-over-TCP response write. Without it, a
 // client that fills the kernel send buffer and then stalls blocks Write

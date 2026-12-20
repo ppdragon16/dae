@@ -289,10 +289,16 @@ func dnsSkipDomain(data []byte, off int) (int, error) {
 }
 
 func dnsId(data []byte) uint16 {
+	if len(data) < 2 {
+		return 0
+	}
 	return uint16(data[0])<<8 | uint16(data[1])
 }
 
 func dnsIdSet(data []byte, id uint16) {
+	if len(data) < 2 {
+		return
+	}
 	data[0] = byte(id >> 8)
 	data[1] = byte(id & 0xff)
 }
