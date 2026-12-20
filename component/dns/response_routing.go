@@ -455,11 +455,13 @@ func (m *ResponseMatcher) match(
 	rcode uint16,
 	trace *[]MatchStep,
 ) (upstreamIndex consts.DnsResponseOutboundIndex, err error) {
-	domainMatchBitmap := common.ObtainDomainBitmap()
-	defer common.RecycleDomainBitmap(domainMatchBitmap)
-	// Always fetch: this call is also what clears the pooled bitmap (see the
-	// request matcher).
-	m.domainMatcher.MatchDomainBitmapInplace(qName, domainMatchBitmap)
+	var domainMatchBitmap []uint32
+	defer func() {
+		if domainMatchBitmap != nil {
+			common.RecycleDomainBitmap(domainMatchBitmap)
+		}
+	}()
+	bitmapFetched := false
 	goodSubrule := false
 	badRule := false
 	ruleIndex := -1
@@ -482,6 +484,11 @@ func (m *ResponseMatcher) match(
 		}
 		switch match.Type {
 		case consts.MatchType_DomainSet:
+			if !bitmapFetched {
+				domainMatchBitmap = common.ObtainDomainBitmap()
+				m.domainMatcher.MatchDomainBitmapInplace(qName, domainMatchBitmap)
+				bitmapFetched = true
+			}
 			if (domainMatchBitmap[i>>5] & (1 << (uint(i) & 31))) != 0 {
 				goodSubrule = true
 			}

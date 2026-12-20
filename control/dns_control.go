@@ -223,6 +223,10 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 		lookupOpWake:       make(chan struct{}, 1),
 		lookupOpDone:       make(chan struct{}),
 	}
+	c.dnsCache.SetMaxEntries(32768)
+	c.requestSelectCache.SetMaxEntries(32768)
+	c.sniffDomainCache.SetSnapshotEnabled(false)
+	c.sniffDomainCache.SetMaxEntries(32768)
 	c.sniffVerifyMode.Store(option.SniffVerifyMode)
 	go c.lookupWorkerLoop()
 	c.coreIpDomainCache = common.NewTimeWheelCache(
@@ -231,6 +235,7 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 				c.recycleLookupCache(v.ip, v.bitmap)
 			}
 		})
+	c.coreIpDomainCache.SetSnapshotEnabled(false)
 	return c, nil
 }
 
@@ -625,22 +630,30 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 
 	var err error
 	// Check ip version preference and qtype.
+	// Skip the alternate lookup completely when the query is already for the
+	// preferred qtype (the preferred type is never rejected).
 	switch queryInfo.qtype {
 	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
-		if c.qtypePrefer == 0 {
+		if c.qtypePrefer == 0 || c.qtypePrefer == queryInfo.qtype {
 			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
 		} else {
-			// Try to make both A and AAAA lookups.
+			// Non-preferred qtype: check whether the preferred qtype has an answer.
 			type alternateResult struct {
 				err       error
 				hasAnswer bool
 			}
-			resultCh := make(chan *alternateResult, 1)
+			resultCh := make(chan alternateResult, 1)
 			go func() {
 				dnsResp2 := dnsResponseDataPool.Get().(*dnsResponseData)
-				data2 := pool.GetBuffer(len(data))
+				var altBuf [512]byte
+				var data2 []byte
+				if len(data) <= len(altBuf) {
+					data2 = altBuf[:len(data)]
+				} else {
+					data2 = pool.GetBuffer(len(data))
+					defer pool.PutBuffer(data2)
+				}
 				defer func() {
-					pool.PutBuffer(data2)
 					if dnsResp2.respData != nil && dnsResp2.fromPool {
 						putDnsRespBuf(dnsResp2.respData)
 					}
@@ -658,16 +671,17 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 				queryInfo2 := dnsQueryInfo(data2)
 				if queryInfo2.qname == "" {
 					// Malformed after the switch; treat as no answer.
-					resultCh <- &alternateResult{err: common.Errf("alternate query malformed")}
+					resultCh <- alternateResult{err: common.Errf("alternate query malformed")}
 					return
 				}
 				err := c.handleDNSRequest(data2, req, queryInfo2, dnsResp2)
 				if err != nil {
-					resultCh <- &alternateResult{err: err}
+					resultCh <- alternateResult{err: err}
 					return
 				}
-				ips, _ := dnsAnswers(dnsResp2.respData)
-				resultCh <- &alternateResult{hasAnswer: len(ips) > 0}
+				var altIPs [8]netip.Addr
+				ips, _ := dnsAnswersInto(dnsResp2.respData, altIPs[:0])
+				resultCh <- alternateResult{hasAnswer: len(ips) > 0}
 			}()
 			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
 			result := <-resultCh
@@ -675,7 +689,7 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 			if err != nil {
 				break
 			}
-			if c.qtypePrefer != queryInfo.qtype && result.hasAnswer && dnsResp.respData != nil {
+			if result.hasAnswer && dnsResp.respData != nil {
 				c.reject(dnsResp.respData)
 			}
 		}
@@ -772,7 +786,9 @@ func (c *DnsController) handleDNSRequest(
 		if err != nil {
 			return err
 		}
-		c.requestSelectCache.Save(hashKey, RequestIndex)
+		if shouldCacheDomainName(queryInfo.qname) {
+			c.requestSelectCache.Save(hashKey, RequestIndex)
+		}
 	}
 
 	if RequestIndex == consts.DnsRequestOutboundIndex_Reject {
@@ -881,9 +897,13 @@ Dial:
 		// Learn the ECH public names this answer advertises before the client
 		// can use them: the sniffer needs them to tell a real ECH ClientHello
 		// (outer SNI = public name) from GREASE ECH (outer SNI = real name).
-		if qtype := queryInfo.qtype; qtype == uint16(dnsmessage.TypeSVCB) || qtype == uint16(dnsmessage.TypeHTTPS) || qtype == uint16(dnsmessage.TypeANY) {
-			for _, list := range dnsECHConfigLists(dnsResp.respData) {
-				sniffing.RegisterECHConfigList(list)
+		// Only parse on fresh answers (dnsResp.isNew): cached hits were already
+		// registered when stored and would otherwise contend on echPublicNames.mu.
+		if dnsResp.isNew {
+			if qtype := queryInfo.qtype; qtype == uint16(dnsmessage.TypeSVCB) || qtype == uint16(dnsmessage.TypeHTTPS) || qtype == uint16(dnsmessage.TypeANY) {
+				for _, list := range dnsECHConfigLists(dnsResp.respData) {
+					sniffing.RegisterECHConfigList(list)
+				}
 			}
 		}
 		upstream = winner
@@ -1239,8 +1259,10 @@ func (c *DnsController) forwardDNSRaceGroup(
 	chosenIdx := -1
 	var chosenEntry *dnsCache
 	chosenFresh := false
+	var chosenNow time.Time
 	if c.enableCache {
-		now := time.Now()
+		chosenNow = time.Now()
+		now := chosenNow
 		for i := range usable {
 			cand := &usable[i]
 			key := c.GetHashKey(queryInfo.qname, queryInfo.qtype, cand.dialArg.Outbound, cand.dialArg.Dialer)
@@ -1274,7 +1296,7 @@ func (c *DnsController) forwardDNSRaceGroup(
 	}
 	if chosenEntry != nil {
 		cand := &usable[chosenIdx]
-		respData, _ := copyResponseFromCache(chosenEntry)
+		respData, _ := copyResponseFromCacheAt(chosenEntry, chosenNow)
 		*out = cand.dialArg
 		c.useCachedResponse(queryInfo, data, dnsResp, cand.upstream, chosenEntry, respData, chosenEntry.takeIsNew())
 		countCacheLookup(!chosenFresh)
@@ -2042,9 +2064,13 @@ func (c *DnsController) singleFlightForwardDNS(
 
 func shouldSaveToCache(upstream *dns.Upstream, qname string) bool {
 	// Skip cache for static entries to allow dynamic updates
-	if upstream.Scheme == dns.UpstreamScheme_Static {
+	if upstream != nil && upstream.Scheme == dns.UpstreamScheme_Static {
 		return false
 	}
+	return shouldCacheDomainName(qname)
+}
+
+func shouldCacheDomainName(qname string) bool {
 	if len(qname) <= 24 {
 		return true
 	}

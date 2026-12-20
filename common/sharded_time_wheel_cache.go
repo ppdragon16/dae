@@ -15,17 +15,26 @@ import (
 const (
 	shardedWheelCount    = 64
 	shardedWheelMask     = shardedWheelCount - 1
-	maxShardedWheelSlots = 256
+	maxShardedWheelSlots = 128
 )
 
+// timeWheelShard separates the read-only hot snapshot pointer onto its own
+// 64-byte cache line so background ticker locks / writes on mu never bounce
+// readSnap across cores, and pads the struct to a multiple of 64 bytes (128B)
+// so adjacent shards never share a cache line.
 type timeWheelShard[K comparable, V any] struct {
+	// Cache line 0 (64B): lock-free read hot path.
+	readSnap atomic.Pointer[twcReadSnapshot[K, V]]
+	_        [56]byte
+
+	// Cache line 1 (64B): write/ticker state.
 	mu                 sync.RWMutex
 	data               map[K]*twcEntry[K, V]
-	readSnap           atomic.Pointer[twcReadSnapshot[K, V]]
-	readHitsSinceWrite atomic.Int32
 	slots              []*twcEntry[K, V]
+	readHitsSinceWrite atomic.Int32
+	count              atomic.Int32
 	cursor             uint32
-	_                  [40]byte // pad to avoid false sharing across adjacent shards
+	_                  [4]byte
 }
 
 // ShardedTimeWheelCache distributes entries across 64 independent time-wheel
@@ -38,10 +47,11 @@ type ShardedTimeWheelCache[K comparable, V any] struct {
 	hash      func(K) uint64
 	onRecycle func(key K, value V, replaced bool)
 
-	slotSize uint32
-	slotMask uint32
-	tick     time.Duration
-	ttl      time.Duration
+	slotSize           uint32
+	slotMask           uint32
+	tick               time.Duration
+	ttl                time.Duration
+	maxEntriesPerShard atomic.Int32
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -83,6 +93,17 @@ func (c *ShardedTimeWheelCache[K, V]) shardFor(key K) *timeWheelShard[K, V] {
 	return &c.shards[c.hash(key)&shardedWheelMask]
 }
 
+// SetMaxEntries sets an approximate total upper bound on cached entries
+// distributed evenly across shards (0 = unlimited).
+func (c *ShardedTimeWheelCache[K, V]) SetMaxEntries(maxTotal int) {
+	if maxTotal <= 0 {
+		c.maxEntriesPerShard.Store(0)
+		return
+	}
+	perShard := (maxTotal + shardedWheelCount - 1) / shardedWheelCount
+	c.maxEntriesPerShard.Store(int32(perShard))
+}
+
 func (c *ShardedTimeWheelCache[K, V]) wheelLoop() {
 	ticker := time.NewTicker(c.tick)
 	defer ticker.Stop()
@@ -95,6 +116,11 @@ func (c *ShardedTimeWheelCache[K, V]) wheelLoop() {
 		case <-ticker.C:
 			for i := range c.shards {
 				s := &c.shards[i]
+				// Skip empty shards without touching s.mu to avoid
+				// cache-line invalidation on idle shards.
+				if s.count.Load() == 0 {
+					continue
+				}
 				s.mu.Lock()
 				s.cursor = (s.cursor + 1) & c.slotMask
 				c.evictSlotLocked(s, s.cursor)
@@ -162,8 +188,7 @@ func (c *ShardedTimeWheelCache[K, V]) insertEntryLocked(s *timeWheelShard[K, V],
 	s.slots[entry.slotIndex] = entry
 }
 
-func (c *ShardedTimeWheelCache[K, V]) removeEntryLocked(s *timeWheelShard[K, V], entry *twcEntry[K, V]) {
-	delete(s.data, entry.key)
+func (c *ShardedTimeWheelCache[K, V]) unlinkSlotLocked(s *timeWheelShard[K, V], entry *twcEntry[K, V]) {
 	if entry.prev != nil {
 		entry.prev.next = entry.next
 	} else {
@@ -171,6 +196,28 @@ func (c *ShardedTimeWheelCache[K, V]) removeEntryLocked(s *timeWheelShard[K, V],
 	}
 	if entry.next != nil {
 		entry.next.prev = entry.prev
+	}
+	entry.prev = nil
+	entry.next = nil
+}
+
+func (c *ShardedTimeWheelCache[K, V]) removeEntryLocked(s *timeWheelShard[K, V], entry *twcEntry[K, V]) {
+	delete(s.data, entry.key)
+	c.unlinkSlotLocked(s, entry)
+	s.count.Store(int32(len(s.data)))
+}
+
+func (c *ShardedTimeWheelCache[K, V]) evictOneLocked(s *timeWheelShard[K, V]) {
+	for step := uint32(1); step <= c.slotSize; step++ {
+		idx := (s.cursor + step) & c.slotMask
+		if e := s.slots[idx]; e != nil {
+			c.removeEntryLocked(s, e)
+			if c.onRecycle != nil {
+				c.onRecycle(e.key, e.value, false)
+			}
+			c.releaseEntry(e)
+			return
+		}
 	}
 }
 
@@ -196,11 +243,19 @@ func (c *ShardedTimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Durat
 	defer s.mu.Unlock()
 
 	if old, ok := s.data[key]; ok {
-		c.removeEntryLocked(s, old)
+		oldVal := old.value
+		c.unlinkSlotLocked(s, old)
+		old.value = value
+		c.insertEntryLocked(s, old, ttl)
 		if c.onRecycle != nil {
-			c.onRecycle(key, old.value, true)
+			c.onRecycle(key, oldVal, true)
 		}
-		c.releaseEntry(old)
+		s.invalidateReadSnapLocked()
+		return
+	}
+
+	if maxCap := int(c.maxEntriesPerShard.Load()); maxCap > 0 && len(s.data) >= maxCap {
+		c.evictOneLocked(s)
 	}
 
 	entry := c.pool.Get().(*twcEntry[K, V])
@@ -208,6 +263,7 @@ func (c *ShardedTimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Durat
 	entry.value = value
 	c.insertEntryLocked(s, entry, ttl)
 	s.data[key] = entry
+	s.count.Store(int32(len(s.data)))
 	s.invalidateReadSnapLocked()
 }
 
@@ -217,10 +273,13 @@ func (c *ShardedTimeWheelCache[K, V]) RefreshOrSaveWithTTL(key K, ttl time.Durat
 	defer s.mu.Unlock()
 
 	if old, ok := s.data[key]; ok {
-		c.removeEntryLocked(s, old)
+		c.unlinkSlotLocked(s, old)
 		c.insertEntryLocked(s, old, ttl)
-		s.data[key] = old
 		return false
+	}
+
+	if maxCap := int(c.maxEntriesPerShard.Load()); maxCap > 0 && len(s.data) >= maxCap {
+		c.evictOneLocked(s)
 	}
 
 	entry := c.pool.Get().(*twcEntry[K, V])
@@ -228,6 +287,7 @@ func (c *ShardedTimeWheelCache[K, V]) RefreshOrSaveWithTTL(key K, ttl time.Durat
 	entry.value = makeVal()
 	c.insertEntryLocked(s, entry, ttl)
 	s.data[key] = entry
+	s.count.Store(int32(len(s.data)))
 	s.invalidateReadSnapLocked()
 	return true
 }
@@ -244,7 +304,11 @@ func (c *ShardedTimeWheelCache[K, V]) Get(key K) (V, bool) {
 	if ok {
 		val = entry.value
 	}
-	shouldPromote := len(s.data) <= twcMaxSnapshotEntries && s.readHitsSinceWrite.Add(1) == twcPromoteReads
+	shouldPromote := false
+	if ok && len(s.data) <= twcMaxSnapshotEntries {
+		threshold := max(int32(twcPromoteReads), int32(len(s.data)))
+		shouldPromote = s.readHitsSinceWrite.Add(1) == threshold
+	}
 	s.mu.RUnlock()
 	if shouldPromote {
 		c.promoteReadSnap(s)
@@ -285,6 +349,7 @@ func (c *ShardedTimeWheelCache[K, V]) Clear() {
 		}
 		s.data = make(map[K]*twcEntry[K, V], 16)
 		s.slots = make([]*twcEntry[K, V], c.slotSize)
+		s.count.Store(0)
 		s.invalidateReadSnapLocked()
 		s.mu.Unlock()
 	}

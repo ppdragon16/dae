@@ -59,11 +59,12 @@ type Dns struct {
 // the members' resolver indices, used for dialing and for response-rule
 // matching. Members/Upstream are the lazily resolved views.
 type raceGroup struct {
-	Tag      string
-	Specs    []string
-	Indices  []uint8
-	Members  []*Upstream
-	Upstream *Upstream
+	Tag           string
+	Specs         []string
+	Indices       []uint8
+	Members       []*Upstream
+	Upstream      *Upstream
+	readyUpstream atomic.Pointer[Upstream]
 }
 
 // Release frees shared interned structures held by the request/response
@@ -556,6 +557,7 @@ func (s *Dns) raceGroupMembers(idx uint8) []*Upstream {
 		g.Members = resolved
 		if g.Upstream != nil {
 			g.Upstream.RaceGroup = &RaceGroup{Tag: g.Tag, Members: resolved}
+			g.readyUpstream.Store(g.Upstream)
 		}
 	}
 	s.raceMu.Unlock()
@@ -566,21 +568,20 @@ func (s *Dns) raceGroupMembers(idx uint8) []*Upstream {
 // index, with its members attached, or nil when the index is not a race group
 // or its members cannot be resolved.
 func (s *Dns) raceGroupUpstream(idx uint8) *Upstream {
-	s.raceMu.RLock()
+	// Fast path: s.raceGroups is immutable after config load and readyUpstream
+	// is published once Members are attached — zero mutex locks on steady-state
+	// DNS queries.
 	g := s.raceGroups[idx]
 	if g == nil || g.Upstream == nil {
-		s.raceMu.RUnlock()
 		return nil
 	}
-	up, ready := g.Upstream, g.Members != nil
-	s.raceMu.RUnlock()
-	if ready {
+	if up := g.readyUpstream.Load(); up != nil {
 		return up
 	}
 	if len(s.raceGroupMembers(idx)) == 0 {
 		return nil
 	}
-	return up
+	return g.Upstream
 }
 
 // GetRaceUpstreams returns the resolved member upstreams of a race group,

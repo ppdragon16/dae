@@ -61,11 +61,14 @@ type TimeWheelCache[K comparable, V any] struct {
 	data      map[K]*twcEntry[K, V]
 	onRecycle func(key K, value V, replaced bool)
 
-	// readSnap is an immutable K->V copy published after twcPromoteReads
-	// consecutive reads without a mutation. Get reads it lock-free with zero
+	// readSnap is an immutable K->V copy published after enough consecutive
+	// lock-backed hit reads without a mutation. Get reads it lock-free with zero
 	// atomic writes (eliminating RWMutex readerCount cache-line contention).
+	// Set snapshotDisabled=true for write-heavy / read-rare caches.
 	readSnap           atomic.Pointer[twcReadSnapshot[K, V]]
 	readHitsSinceWrite atomic.Int32
+	snapshotDisabled   bool
+	maxEntries         int
 
 	// 时间轮配置
 	slots    []*twcEntry[K, V]
@@ -131,10 +134,29 @@ func (c *TimeWheelCache[K, V]) invalidateReadSnapLocked() {
 	c.readHitsSinceWrite.Store(0)
 }
 
+// SetSnapshotEnabled enables or disables the lock-free read snapshot.
+// Disable it for write-heavy / rarely-read caches (e.g. coreIpDomainCache)
+// where cloning the map would waste CPU and double memory.
+func (c *TimeWheelCache[K, V]) SetSnapshotEnabled(enabled bool) {
+	c.mu.Lock()
+	c.snapshotDisabled = !enabled
+	if !enabled {
+		c.invalidateReadSnapLocked()
+	}
+	c.mu.Unlock()
+}
+
+// SetMaxEntries sets an upper bound on cached entries (0 = unlimited).
+func (c *TimeWheelCache[K, V]) SetMaxEntries(maxEntries int) {
+	c.mu.Lock()
+	c.maxEntries = maxEntries
+	c.mu.Unlock()
+}
+
 func (c *TimeWheelCache[K, V]) promoteReadSnap() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.readSnap.Load() != nil || len(c.data) > twcMaxSnapshotEntries {
+	if c.snapshotDisabled || c.readSnap.Load() != nil || len(c.data) > twcMaxSnapshotEntries {
 		return
 	}
 	m := make(map[K]V, len(c.data))
@@ -142,6 +164,34 @@ func (c *TimeWheelCache[K, V]) promoteReadSnap() {
 		m[k] = e.value
 	}
 	c.readSnap.Store(&twcReadSnapshot[K, V]{m: m})
+}
+
+func (c *TimeWheelCache[K, V]) unlinkSlotLocked(entry *twcEntry[K, V]) {
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	} else {
+		c.slots[entry.slotIndex] = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	}
+	entry.prev = nil
+	entry.next = nil
+}
+
+// evictOneLocked drops the soonest-expiring entry from the wheel when at cap.
+func (c *TimeWheelCache[K, V]) evictOneLocked() {
+	for step := uint32(1); step <= c.slotSize; step++ {
+		idx := (c.cursor + step) & c.slotMask
+		if e := c.slots[idx]; e != nil {
+			c.removeEntry(e)
+			if c.onRecycle != nil {
+				c.onRecycle(e.key, e.value, false)
+			}
+			c.releaseEntry(e)
+			return
+		}
+	}
 }
 
 func (c *TimeWheelCache[K, V]) evictSlot(index uint32) {
@@ -195,11 +245,19 @@ func (c *TimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Duration) {
 	defer c.mu.Unlock()
 
 	if old, ok := c.data[key]; ok {
-		c.removeEntry(old)
+		oldVal := old.value
+		c.unlinkSlotLocked(old)
+		old.value = value
+		c.insertEntryLocked(old, ttl)
 		if c.onRecycle != nil {
-			c.onRecycle(key, old.value, true)
+			c.onRecycle(key, oldVal, true)
 		}
-		c.releaseEntry(old)
+		c.invalidateReadSnapLocked()
+		return
+	}
+
+	if c.maxEntries > 0 && len(c.data) >= c.maxEntries {
+		c.evictOneLocked()
 	}
 
 	entry := c.pool.Get().(*twcEntry[K, V])
@@ -219,10 +277,13 @@ func (c *TimeWheelCache[K, V]) RefreshOrSaveWithTTL(key K, ttl time.Duration, ma
 	defer c.mu.Unlock()
 
 	if old, ok := c.data[key]; ok {
-		c.removeEntry(old)
+		c.unlinkSlotLocked(old)
 		c.insertEntryLocked(old, ttl)
-		c.data[key] = old
 		return false
+	}
+
+	if c.maxEntries > 0 && len(c.data) >= c.maxEntries {
+		c.evictOneLocked()
 	}
 
 	entry := c.pool.Get().(*twcEntry[K, V])
@@ -245,7 +306,11 @@ func (c *TimeWheelCache[K, V]) Get(key K) (V, bool) {
 	if ok {
 		val = entry.value
 	}
-	shouldPromote := len(c.data) <= twcMaxSnapshotEntries && c.readHitsSinceWrite.Add(1) == twcPromoteReads
+	shouldPromote := false
+	if ok && !c.snapshotDisabled && len(c.data) <= twcMaxSnapshotEntries {
+		threshold := max(int32(twcPromoteReads), int32(len(c.data)))
+		shouldPromote = c.readHitsSinceWrite.Add(1) == threshold
+	}
 	c.mu.RUnlock()
 	if shouldPromote {
 		c.promoteReadSnap()

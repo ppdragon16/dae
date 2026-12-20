@@ -89,6 +89,7 @@ type dnsCache struct {
 	Data       []byte
 	TTLOffsets []uint16
 	FetchedAt  time.Time
+	MinRawTTL  uint32 // minimum raw TTL across TTLOffsets for O(1) isExpired
 	IsNew      int32
 
 	// respVerdict caches the last client-independent ResponseSelect decision
@@ -118,19 +119,19 @@ func NewCommonDnsCache() *commonDnsCache {
 	return c
 }
 
+func (c *commonDnsCache) SetMaxEntries(maxTotal int) {
+	c.cache.SetMaxEntries(maxTotal)
+}
+
 func (e *dnsCache) isExpired(now time.Time) bool {
-	elapsed := uint32(max(int64(now.Sub(e.FetchedAt)/time.Second), 0))
-	for _, offset := range e.TTLOffsets {
-		rawTtl := binary.BigEndian.Uint32(e.Data[offset : offset+4])
-		clientTtl := uint32(0)
-		if rawTtl > elapsed {
-			clientTtl = rawTtl - elapsed
-		}
-		if clientTtl < minClientTtl {
-			return true
-		}
+	if len(e.TTLOffsets) == 0 {
+		return false
 	}
-	return false
+	elapsed := uint32(max(int64(now.Sub(e.FetchedAt)/time.Second), 0))
+	if e.MinRawTTL <= elapsed {
+		return true
+	}
+	return e.MinRawTTL-elapsed < minClientTtl
 }
 
 func (e *dnsCache) takeIsNew() bool {
@@ -208,10 +209,14 @@ func (c *commonDnsCache) Range(fn func(key HashKey, value *dnsCache, ttl time.Du
 }
 
 func copyResponseFromCache(cache *dnsCache) ([]byte, bool) {
+	return copyResponseFromCacheAt(cache, time.Now())
+}
+
+func copyResponseFromCacheAt(cache *dnsCache, now time.Time) ([]byte, bool) {
 	respData := getDnsRespBuf(len(cache.Data))
 	copy(respData, cache.Data)
 
-	elapsed := uint32(max(int64(time.Since(cache.FetchedAt)/time.Second), 0))
+	elapsed := uint32(max(int64(now.Sub(cache.FetchedAt)/time.Second), 0))
 	expired := false
 	for _, offset := range cache.TTLOffsets {
 		rawTtl := binary.BigEndian.Uint32(respData[offset : offset+4])
@@ -254,10 +259,12 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions)
 		return
 	}
 
-	ttlOffsets := make([]uint16, 0, lenRRs)
+	ttlOffsets := make([]uint16, 0, min(lenRRs, 16))
 	var maxTTL uint32
+	minTTL := ^uint32(0)
 	if opt.FixedTtl > 0 {
 		maxTTL = uint32(opt.FixedTtl)
+		minTTL = maxTTL
 		for off, ok := it.Next(); ok; off, ok = it.Next() {
 			ttlOffsets = append(ttlOffsets, uint16(off+4))
 			binary.BigEndian.PutUint32(data[off+4:off+8], maxTTL)
@@ -274,7 +281,13 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions)
 			if ttl > maxTTL {
 				maxTTL = ttl
 			}
+			if ttl < minTTL {
+				minTTL = ttl
+			}
 		}
+	}
+	if len(ttlOffsets) == 0 {
+		minTTL = 0
 	}
 	// A TTL of zero means "do not cache" (RFC 2181), and min_save_ttl is the
 	// operator's larger floor.
@@ -288,10 +301,13 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions)
 
 	newCache := &dnsCache{}
 	newCache.TTLOffsets = ttlOffsets
+	newCache.MinRawTTL = minTTL
 	newCache.FetchedAt = time.Now()
 	atomic.StoreInt32(&newCache.IsNew, 1)
 
-	if opt.DirectSave {
+	// Only take direct ownership when the slice doesn't pin significant slack
+	// capacity (e.g. a 1500B read buffer holding a 90B reply).
+	if opt.DirectSave && cap(data) <= len(data)+64 {
 		newCache.Data = data
 	} else {
 		dataCopy := make([]byte, len(data))

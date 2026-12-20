@@ -384,9 +384,9 @@ func TestAnyfromPoolFastPathAndLazyExpiry(t *testing.T) {
 		ttl:      ttl,
 		refCount: 0,
 	}
-	af.lastUsedNano.Store(time.Now().UnixNano())
+	af.sawActivity.Store(true)
 	p.pool[addr] = af
-	p.fastPool.Store(addr, af)
+	p.publishSnapLocked()
 
 	// Keep the entry busy across >2x TTL: lazy timer must re-arm rather than close it.
 	deadline := time.Now().Add(ttl * 3)
@@ -413,8 +413,10 @@ func TestAnyfromPoolFastPathAndLazyExpiry(t *testing.T) {
 	if !af.closed.Load() {
 		t.Fatalf("expected Anyfrom to be closed after idle TTL")
 	}
-	if _, ok := p.fastPool.Load(addr); ok {
-		t.Fatalf("expected expired Anyfrom to be removed from fastPool")
+	if snap := p.fastSnap.Load(); snap != nil {
+		if _, ok := (*snap)[addr]; ok {
+			t.Fatalf("expected expired Anyfrom to be removed from fastSnap")
+		}
 	}
 	p.mu.RLock()
 	_, inPool := p.pool[addr]
@@ -436,9 +438,9 @@ func TestAnyfromPoolFastPathAndLazyExpiry(t *testing.T) {
 		ttl:      20 * time.Millisecond,
 		refCount: 0,
 	}
-	af2.lastUsedNano.Store(time.Now().UnixNano())
+	af2.sawActivity.Store(true)
 	p2.pool[addr] = af2
-	p2.fastPool.Store(addr, af2)
+	p2.publishSnapLocked()
 
 	var wg sync.WaitGroup
 	var errCount atomic.Int64

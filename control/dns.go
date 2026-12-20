@@ -8,6 +8,7 @@ package control
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/http3"
@@ -692,13 +694,117 @@ func (d *DoTcpAndUdp) Close() error {
 	return errors.Join(d.doTcp.Close(), d.doUdp.Close())
 }
 
+type staticEntryCache struct {
+	entry *config.DnsStaticEntry
+	ttl   uint32
+	a     [][4]byte
+	aaaa  [][16]byte
+}
+
 type StaticForwarder struct {
 	name    string
 	routing *dns.Dns
+	parsed  atomic.Pointer[staticEntryCache]
+}
+
+func (s *StaticForwarder) parsedEntry(entry *config.DnsStaticEntry) *staticEntryCache {
+	if p := s.parsed.Load(); p != nil && p.entry == entry {
+		return p
+	}
+	ttl := entry.TTL
+	if ttl == 0 {
+		ttl = 300
+	}
+	p := &staticEntryCache{
+		entry: entry,
+		ttl:   ttl,
+	}
+	if len(entry.A) > 0 {
+		p.a = make([][4]byte, 0, len(entry.A))
+		for _, ip := range entry.A {
+			if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
+				p.a = append(p.a, addr.As4())
+			}
+		}
+	}
+	if len(entry.AAAA) > 0 {
+		p.aaaa = make([][16]byte, 0, len(entry.AAAA))
+		for _, ip := range entry.AAAA {
+			if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() {
+				p.aaaa = append(p.aaaa, addr.As16())
+			}
+		}
+	}
+	s.parsed.Store(p)
+	return p
+}
+
+// buildStaticWireResponse encodes a single-question A/AAAA (or empty-answer
+// non-TXT/non-ANY) static DNS response directly onto the wire without full
+// miekg/dns Unpack/Pack reflection and RR allocations.
+func buildStaticWireResponse(data []byte, qEnd int, qtype uint16, p *staticEntryCache) []byte {
+	var (
+		nA    int
+		nAAAA int
+	)
+	switch qtype {
+	case dnsmessage.TypeA:
+		nA = len(p.a)
+	case dnsmessage.TypeAAAA:
+		nAAAA = len(p.aaaa)
+	}
+	totalLen := qEnd + nA*16 + nAAAA*28
+	resp := make([]byte, qEnd, totalLen)
+	copy(resp, data[:qEnd])
+	// Preserve ID (0..1) and RD/Opcode from flags[2], set QR=1, AA=0, TC=0, RA=1, RCODE=0.
+	resp[2] = (data[2] & 0x79) | 0x80
+	resp[3] = 0x80
+	binary.BigEndian.PutUint16(resp[4:6], 1)
+	binary.BigEndian.PutUint16(resp[6:8], uint16(nA+nAAAA))
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+
+	for i := range nA {
+		var rr [16]byte
+		rr[0], rr[1] = 0xc0, 0x0c // compression pointer to QNAME at offset 12
+		binary.BigEndian.PutUint16(rr[2:4], dnsmessage.TypeA)
+		binary.BigEndian.PutUint16(rr[4:6], dnsmessage.ClassINET)
+		binary.BigEndian.PutUint32(rr[6:10], p.ttl)
+		binary.BigEndian.PutUint16(rr[10:12], 4)
+		copy(rr[12:16], p.a[i][:])
+		resp = append(resp, rr[:]...)
+	}
+	for i := range nAAAA {
+		var rr [28]byte
+		rr[0], rr[1] = 0xc0, 0x0c
+		binary.BigEndian.PutUint16(rr[2:4], dnsmessage.TypeAAAA)
+		binary.BigEndian.PutUint16(rr[4:6], dnsmessage.ClassINET)
+		binary.BigEndian.PutUint32(rr[6:10], p.ttl)
+		binary.BigEndian.PutUint16(rr[10:12], 16)
+		copy(rr[12:28], p.aaaa[i][:])
+		resp = append(resp, rr[:]...)
+	}
+	return resp
 }
 
 func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
-	// Parse the DNS request
+	entry, ok := s.routing.GetStaticEntry(s.name)
+	if !ok {
+		return nil, fmt.Errorf("failed to get static entry")
+	}
+
+	// Fast wire path for single-question non-TXT/non-ANY queries (99.9% of
+	// static lookups: A, AAAA, HTTPS, SVCB, etc.).
+	if len(data) >= 17 && binary.BigEndian.Uint16(data[4:6]) == 1 && binary.BigEndian.Uint16(data[10:12]) == 0 {
+		if nameEnd, err := dnsSkipDomain(data, 12); err == nil && nameEnd+4 <= len(data) {
+			qtype := binary.BigEndian.Uint16(data[nameEnd : nameEnd+2])
+			if qtype != dnsmessage.TypeTXT && qtype != dnsmessage.TypeANY {
+				return buildStaticWireResponse(data, nameEnd+4, qtype, s.parsedEntry(entry)), nil
+			}
+		}
+	}
+
+	// Fallback to miekg/dns for TXT, ANY, EDNS0 additional records, or unusual packets.
 	var msg dnsmessage.Msg
 	if err := msg.Unpack(data); err != nil {
 		return nil, fmt.Errorf("failed to unpack DNS request: %w", err)
@@ -713,10 +819,6 @@ func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
 	qtype := q.Qtype
 
 	var answers []dnsmessage.RR
-	entry, ok := s.routing.GetStaticEntry(s.name)
-	if !ok {
-		return nil, fmt.Errorf("failed to get static entry")
-	}
 	// Use configured TTL or default (300)
 	ttl := entry.TTL
 	if ttl == 0 {

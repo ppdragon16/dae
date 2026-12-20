@@ -137,6 +137,10 @@ type DnsManager struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 
+	// udpReadBuf is exclusively used by the single read() goroutine for plain
+	// UDP upstream replies, avoiding per-packet outbound/pool mutex locks.
+	udpReadBuf [consts.EthernetMtu]byte
+
 	stream bool
 	dialer string
 }
@@ -197,15 +201,13 @@ func (m *DnsManager) read() (data []byte, err error) {
 		// anything larger comes back over TCP via the TC bit instead. Keep
 		// the two in sync: raising the clamp without raising this buffer
 		// silently truncates answers again.
-		buf := pool.GetBuffer(consts.EthernetMtu)
+		buf := m.udpReadBuf[:]
 		var n int
 		if n, err = m.conn.Read(buf); err != nil {
-			pool.PutBuffer(buf)
 			return nil, AsDebug(err, "failed to read udp DNS resp payload")
 		}
 		data = make([]byte, n)
 		copy(data, buf[:n])
-		pool.PutBuffer(buf)
 	}
 	return data, nil
 }

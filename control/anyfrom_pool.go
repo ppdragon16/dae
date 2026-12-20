@@ -112,8 +112,11 @@ type Anyfrom struct {
 	deadlineTimer *time.Timer
 	ttl           time.Duration
 	refCount      int32
-	lastUsedNano  atomic.Int64
-	timerArmed    atomic.Bool
+	// sawActivity replaces per-Recycle time.Now().UnixNano() stores with a
+	// read-first atomic flag: steady-state DNS traffic does zero time.Now()
+	// calls and zero MESI cache-line writes on this field.
+	sawActivity atomic.Bool
+	timerArmed  atomic.Bool
 
 	// rawConn is resolved once from SyscallConn(). sendBatch executes
 	// sendmmsg(2) inside rawConn.Control so Go's internal/poll.FD holds an
@@ -124,8 +127,12 @@ type Anyfrom struct {
 	rawConnErr  error
 	closed      atomic.Bool
 
-	sBuf    sendBuf
-	fastBuf fastBuf
+	// sBufPending lets sparse WriteToAddrPort skip sBuf.mu.Lock() when no
+	// batched packets are queued.
+	sBufPending atomic.Bool
+	_           [64]byte // isolate hot fastBuf from refCount/sawActivity
+	sBuf        sendBuf
+	fastBuf     fastBuf
 
 	// Burst detection: writes are counted in a sliding sendBufTimeout
 	// window.  Below batchThreshold they go direct; above it they switch
@@ -138,12 +145,22 @@ type Anyfrom struct {
 
 // AnyfromPool is a full-cone udp listener pool
 type AnyfromPool struct {
-	pool     map[netip.AddrPort]*Anyfrom
-	fastPool sync.Map // lock-free read mirror of pool (netip.AddrPort -> *Anyfrom)
+	pool map[netip.AddrPort]*Anyfrom
+	// fastSnap is an immutable CoW mirror of pool: avoids sync.Map.Load's
+	// 24B netip.AddrPort -> any heap boxing on every DNS query.
+	fastSnap atomic.Pointer[map[netip.AddrPort]*Anyfrom]
 	mu       sync.RWMutex
 	afReqCh  chan *afRequest
 	done     chan struct{}
 	stopOnce sync.Once
+}
+
+func (p *AnyfromPool) publishSnapLocked() {
+	snap := make(map[netip.AddrPort]*Anyfrom, len(p.pool))
+	for k, v := range p.pool {
+		snap[k] = v
+	}
+	p.fastSnap.Store(&snap)
 }
 
 var defaultAnyfromPool atomic.Pointer[AnyfromPool]
@@ -190,9 +207,8 @@ func (p *AnyfromPool) Start(ctx context.Context) {
 			})
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			for k, af := range p.pool {
+			for _, af := range p.pool {
 				atomic.StoreInt32(&af.refCount, anyfromRefClosed)
-				p.fastPool.CompareAndDelete(k, af)
 				if af.deadlineTimer != nil {
 					af.deadlineTimer.Stop()
 					af.deadlineTimer = nil
@@ -200,6 +216,7 @@ func (p *AnyfromPool) Start(ctx context.Context) {
 				af.Close()
 			}
 			p.pool = make(map[netip.AddrPort]*Anyfrom)
+			p.fastSnap.Store(nil)
 		}()
 		for {
 			select {
@@ -250,10 +267,10 @@ func (p *AnyfromPool) createAnyfrom(lAddr netip.AddrPort, ttl time.Duration) (*A
 			ttl:      ttl,
 			refCount: initialRefCount,
 		}
-		af.lastUsedNano.Store(time.Now().UnixNano())
+		af.sawActivity.Store(true)
 
 		p.pool[lAddr] = af
-		p.fastPool.Store(lAddr, af)
+		p.publishSnapLocked()
 		return af, nil
 	case <-timer.C:
 		return nil, errors.New("timeout to create UDP conn for Anyfrom")
@@ -273,9 +290,8 @@ func (af *Anyfrom) tryAcquire() bool {
 }
 
 func (p *AnyfromPool) Obtain(lAddr netip.AddrPort, ttl time.Duration) (conn *Anyfrom, err error) {
-	if v, ok := p.fastPool.Load(lAddr); ok {
-		af := v.(*Anyfrom)
-		if af.tryAcquire() {
+	if snap := p.fastSnap.Load(); snap != nil {
+		if af, ok := (*snap)[lAddr]; ok && af.tryAcquire() {
 			return af, nil
 		}
 	}
@@ -285,11 +301,10 @@ func (p *AnyfromPool) Obtain(lAddr netip.AddrPort, ttl time.Duration) (conn *Any
 
 	if af, ok := p.pool[lAddr]; ok {
 		if af.tryAcquire() {
-			p.fastPool.Store(lAddr, af)
 			return af, nil
 		}
 		delete(p.pool, lAddr)
-		p.fastPool.CompareAndDelete(lAddr, af)
+		p.publishSnapLocked()
 	}
 
 	return p.createAnyfrom(lAddr, ttl)
@@ -356,6 +371,8 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 			af.sBuf.timer.Reset(time.Hour) // effectively stop the timer
 		}
 		af.flushLocked()
+	} else {
+		af.sBufPending.Store(true)
 	}
 
 	af.sBuf.mu.Unlock()
@@ -387,7 +404,9 @@ func (af *Anyfrom) WriteToAddrPort(b []byte, dst netip.AddrPort) (int, error) {
 		// Flush any pending batch data from a previous window to
 		// preserve packet ordering.  Normally the timer has already
 		// fired, but scheduling delays can leave data stranded.
-		af.flushSendBuf()
+		if af.sBufPending.Load() {
+			af.flushSendBuf()
+		}
 		n, err := af.UDPConn.WriteToUDPAddrPort(b, dst)
 		pool.PutBuffer(b)
 		return n, err
@@ -406,10 +425,12 @@ func (af *Anyfrom) flushSendBuf() {
 func (af *Anyfrom) flushLocked() {
 	n := af.sBuf.count
 	if n == 0 {
+		af.sBufPending.Store(false)
 		return
 	}
 	af.sendBatch(af.sBuf.reqs[:n])
 	af.sBuf.count = 0
+	af.sBufPending.Store(false)
 }
 
 // sendBatch sends reqs in a single sendmmsg(2) call and recycles their
@@ -644,14 +665,16 @@ func (af *Anyfrom) Close() error {
 }
 
 func (p *AnyfromPool) Recycle(lAddr netip.AddrPort, af *Anyfrom) {
-	// Record last-used time before releasing our ref so an expiry timer that
-	// observes refCount == 0 sees the fresh timestamp.
-	af.lastUsedNano.Store(time.Now().UnixNano())
+	// Mark activity with a read-first check so steady-state DNS replies avoid
+	// both time.Now() and MESI cache-line invalidation.
+	if !af.sawActivity.Load() {
+		af.sawActivity.Store(true)
+	}
 	if atomic.AddInt32(&af.refCount, -1) > 0 {
 		return
 	}
 	// Fast path: the lazy expiry timer is already armed (or af is closing).
-	// The timer callback checks lastUsedNano when it fires and re-arms itself,
+	// The timer callback checks sawActivity when it fires and re-arms itself,
 	// avoiding p.mu.Lock() + Timer.Reset() on every zero-ref transition.
 	if af.timerArmed.Load() || af.closed.Load() {
 		return
@@ -677,17 +700,8 @@ func (p *AnyfromPool) onAnyfromExpire(lAddr netip.AddrPort, af *Anyfrom) {
 	if af.closed.Load() || af.deadlineTimer == nil {
 		return
 	}
-	if atomic.LoadInt32(&af.refCount) > 0 {
+	if atomic.LoadInt32(&af.refCount) > 0 || af.sawActivity.Swap(false) {
 		af.deadlineTimer.Reset(af.ttl)
-		return
-	}
-	idle := time.Duration(time.Now().UnixNano() - af.lastUsedNano.Load())
-	if idle < af.ttl {
-		remaining := af.ttl - idle
-		if remaining <= 0 {
-			remaining = time.Millisecond
-		}
-		af.deadlineTimer.Reset(remaining)
 		return
 	}
 	if !atomic.CompareAndSwapInt32(&af.refCount, 0, anyfromRefClosed) {
@@ -698,7 +712,7 @@ func (p *AnyfromPool) onAnyfromExpire(lAddr netip.AddrPort, af *Anyfrom) {
 	}
 	if p.pool[lAddr] == af {
 		delete(p.pool, lAddr)
+		p.publishSnapLocked()
 	}
-	p.fastPool.CompareAndDelete(lAddr, af)
 	af.Close()
 }
