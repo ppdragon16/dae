@@ -38,34 +38,72 @@ var (
 	ErrNoIpRecord = fmt.Errorf("no ip record found")
 )
 
-func ResolveHttp(client *http.Client, url *url.URL, data []byte) ([]byte, error) {
-	// disable redirect https://github.com/daeuniverse/dae/pull/649#issuecomment-2379577896
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return fmt.Errorf("do not use a server that will redirect, url: %v", url.String())
+// RejectRedirect forbids HTTP redirects for DoH upstreams.
+// See https://github.com/daeuniverse/dae/pull/649#issuecomment-2379577896.
+func RejectRedirect(req *http.Request, via []*http.Request) error {
+	target := req.URL
+	if len(via) > 0 && via[0] != nil && via[0].URL != nil {
+		target = via[0].URL
+	}
+	return fmt.Errorf("do not use a server that will redirect, url: %v", target)
+}
+
+func ResolveHttp(client *http.Client, serverURL *url.URL, data []byte) ([]byte, error) {
+	if len(data) < 2 {
+		return nil, fmt.Errorf("dns query too short (%d bytes)", len(data))
 	}
 
-	// According https://datatracker.ietf.org/doc/html/rfc8484#section-4
-	// msg id should set to 0 when transport over HTTPS for cache friendly.
-	binary.BigEndian.PutUint16(data[0:2], 0)
+	// Never mutate the shared *http.Client: callers share one client across
+	// concurrent queries. If the caller has not installed a redirect policy,
+	// apply RejectRedirect on a shallow copy (keeping Transport shared).
+	if client.CheckRedirect == nil {
+		c := *client
+		c.CheckRedirect = RejectRedirect
+		client = &c
+	}
 
-	q := url.Query()
-	q.Set("dns", base64.RawURLEncoding.EncodeToString(data))
-	url.RawQuery = q.Encode()
+	// According to https://datatracker.ietf.org/doc/html/rfc8484#section-4,
+	// msg id should be set to 0 when transported over HTTPS for cacheability.
+	// Copy into a pooled buffer so we never mutate caller-owned data (shared
+	// across racing upstreams).
+	msg := pool.GetBuffer(len(data))
+	copy(msg, data)
+	binary.BigEndian.PutUint16(msg[0:2], 0)
+	encoded := base64.RawURLEncoding.EncodeToString(msg)
+	pool.PutBuffer(msg)
 
-	req, err := http.NewRequest(http.MethodGet, url.String(), nil)
+	// Copy the shared *url.URL so concurrent queries cannot overwrite each
+	// other's RawQuery and cross-contaminate DNS answers.
+	reqURL := *serverURL
+	if reqURL.RawQuery == "" {
+		reqURL.RawQuery = "dns=" + encoded
+	} else {
+		q := reqURL.Query()
+		q.Set("dns", encoded)
+		reqURL.RawQuery = q.Encode()
+	}
+
+	req, err := http.NewRequest(http.MethodGet, reqURL.String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/dns-message")
-	req.Host = url.Host
+	req.Host = reqURL.Host
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	buf, err := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("unexpected DoH HTTP status: %s", resp.Status)
+	}
+	buf, err := io.ReadAll(io.LimitReader(resp.Body, consts.DnsMaxMessageSize+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(buf) > consts.DnsMaxMessageSize {
+		return nil, fmt.Errorf("DoH response exceeds maximum DNS message size (%d bytes)", consts.DnsMaxMessageSize)
 	}
 	return buf, nil
 }

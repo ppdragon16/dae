@@ -114,8 +114,12 @@ func NewDoH(upstream *dns.Upstream, dialArgument dialArgument, http3 bool) *DoH 
 		roundTripper = getHttpRoundTripper(upstream.Hostname, dialArgument.Dialer, dialArgument.Target)
 	}
 	return &DoH{
-		http3:  http3,
-		client: &http.Client{Transport: roundTripper, Timeout: dnsForwardTimeout},
+		http3: http3,
+		client: &http.Client{
+			Transport:     roundTripper,
+			Timeout:       dnsForwardTimeout,
+			CheckRedirect: netutils.RejectRedirect,
+		},
 		serverURL: &url.URL{
 			Scheme: "https",
 			Host:   dialArgument.Target.String(),
