@@ -123,7 +123,7 @@ func (c *TimeWheelCache[K, V]) insertEntryLocked(entry *twcEntry[K, V], ttl time
 	// Round the TTL up: a TTL is a minimum, and truncating here would evict an
 	// entry up to one tick before it is due.
 	totalTicks := uint32((ttl + c.tick - 1) / c.tick)
-	entry.roundCount = totalTicks / c.slotSize
+	entry.roundCount = (totalTicks - 1) / c.slotSize
 	// 使用位运算定位槽位
 	entry.slotIndex = (c.cursor + totalTicks) & c.slotMask
 
@@ -208,7 +208,11 @@ func (c *TimeWheelCache[K, V]) Range(fn func(key K, value V, ttl time.Duration) 
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for k, e := range c.data {
-		remainingTicks := uint64(e.roundCount)*uint64(c.slotSize) + uint64((e.slotIndex-c.cursor)&c.slotMask)
+		slotDelta := uint64((e.slotIndex - c.cursor) & c.slotMask)
+		if slotDelta == 0 {
+			slotDelta = uint64(c.slotSize)
+		}
+		remainingTicks := uint64(e.roundCount)*uint64(c.slotSize) + slotDelta
 		remaining := time.Duration(remainingTicks) * c.tick
 		if !fn(k, e.value, remaining) {
 			return

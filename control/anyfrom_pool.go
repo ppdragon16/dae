@@ -27,10 +27,11 @@ import (
 
 // mmsghdr mirrors Linux struct mmsghdr for sendmmsg(2).
 // Not defined in x/sys/unix, so we define it here.
+// Trailing alignment padding is supplied automatically by the compiler to match
+// the kernel ABI on both 64-bit (64 B) and 32-bit (32 B) targets, LE and BE.
 type mmsghdr struct {
 	hdr    unix.Msghdr
 	msgLen uint32
-	_      [4]byte // pad to 64 bytes; kernel strides at 64 B
 }
 
 const (
@@ -130,9 +131,11 @@ type Anyfrom struct {
 
 // AnyfromPool is a full-cone udp listener pool
 type AnyfromPool struct {
-	pool    map[netip.AddrPort]*Anyfrom
-	mu      sync.RWMutex
-	afReqCh chan *afRequest
+	pool     map[netip.AddrPort]*Anyfrom
+	mu       sync.RWMutex
+	afReqCh  chan *afRequest
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 var defaultAnyfromPool atomic.Pointer[AnyfromPool]
@@ -149,6 +152,7 @@ func NewAnyfromPool() *AnyfromPool {
 	return &AnyfromPool{
 		pool:    make(map[netip.AddrPort]*Anyfrom, 64),
 		afReqCh: make(chan *afRequest, 128),
+		done:    make(chan struct{}),
 	}
 }
 
@@ -171,6 +175,11 @@ func (p *AnyfromPool) Start(ctx context.Context) {
 	}
 	GetDaeNetns().With(func() error {
 		defer func() {
+			p.stopOnce.Do(func() {
+				if p.done != nil {
+					close(p.done)
+				}
+			})
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			for _, af := range p.pool {
@@ -202,8 +211,19 @@ func (p *AnyfromPool) Start(ctx context.Context) {
 
 func (p *AnyfromPool) createAnyfrom(lAddr netip.AddrPort, ttl time.Duration) (*Anyfrom, error) {
 	afResCh := make(chan *afResponse, 1)
-	p.afReqCh <- &afRequest{lAddr: lAddr.String(), afResCh: afResCh}
+	req := &afRequest{lAddr: lAddr.String(), afResCh: afResCh}
+	timer := time.NewTimer(1 * time.Second)
+	defer timer.Stop()
 	select {
+	case <-p.done:
+		return nil, net.ErrClosed
+	case p.afReqCh <- req:
+	case <-timer.C:
+		return nil, errors.New("timeout to create UDP conn for Anyfrom")
+	}
+	select {
+	case <-p.done:
+		return nil, net.ErrClosed
 	case afRes := <-afResCh:
 		if afRes.err != nil {
 			return nil, afRes.err
@@ -222,7 +242,7 @@ func (p *AnyfromPool) createAnyfrom(lAddr netip.AddrPort, ttl time.Duration) (*A
 
 		p.pool[lAddr] = af
 		return af, nil
-	case <-time.After(1 * time.Second):
+	case <-timer.C:
 		return nil, errors.New("timeout to create UDP conn for Anyfrom")
 	}
 }
@@ -599,6 +619,9 @@ func (p *AnyfromPool) Recycle(lAddr netip.AddrPort, af *Anyfrom) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if af.closed.Load() {
+		return
+	}
 	if af.deadlineTimer != nil {
 		af.deadlineTimer.Reset(af.ttl)
 	} else {

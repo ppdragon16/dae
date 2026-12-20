@@ -78,21 +78,31 @@ type Utls struct {
 
 type FunctionOrString any
 
-func FunctionOrStringToFunction(fs FunctionOrString) (f *config_parser.Function) {
+func FunctionOrStringToFunctionE(fs FunctionOrString) (*config_parser.Function, error) {
 	switch fs := fs.(type) {
 	case string:
-		return &config_parser.Function{Name: fs}
+		return &config_parser.Function{Name: fs}, nil
 	case *config_parser.Function:
-		return fs
-	case []*config_parser.Function:
-		if len(fs) == 1 {
-			return fs[0]
-		} else {
-			panic(fmt.Sprintf("unknown type of 'fallback' in section routing: %T", fs))
+		if fs == nil {
+			return nil, fmt.Errorf("invalid fallback: nil function")
 		}
+		return fs, nil
+	case []*config_parser.Function:
+		if len(fs) == 1 && fs[0] != nil {
+			return fs[0], nil
+		}
+		return nil, fmt.Errorf("invalid fallback: expected a single outbound/function, got %d functions", len(fs))
 	default:
-		panic(fmt.Sprintf("unknown type of 'fallback' in section routing: %T", fs))
+		return nil, fmt.Errorf("unknown type of 'fallback': %T", fs)
 	}
+}
+
+func FunctionOrStringToFunction(fs FunctionOrString) (f *config_parser.Function) {
+	f, err := FunctionOrStringToFunctionE(fs)
+	if err != nil {
+		panic(err.Error())
+	}
+	return f
 }
 
 type FunctionListOrString any

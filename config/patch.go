@@ -105,12 +105,17 @@ func patchCheckInterval(params *Config) error {
 
 func patchEmptyDns(params *Config) error {
 	ApplyEmptyDnsDefaults(&params.Dns)
+	if _, err := FunctionOrStringToFunctionE(params.Dns.Routing.Request.Fallback); err != nil {
+		return fmt.Errorf("dns.routing.request: %w", err)
+	}
+	if _, err := FunctionOrStringToFunctionE(params.Dns.Routing.Response.Fallback); err != nil {
+		return fmt.Errorf("dns.routing.response: %w", err)
+	}
 	return nil
 }
 
 func patchMustOutbound(params *Config) error {
-	ApplyMustOutboundRewrite(&params.Routing)
-	return nil
+	return ApplyMustOutboundRewrite(&params.Routing)
 }
 
 // ApplyEmptyDnsDefaults fills in the same DNS routing fallback defaults
@@ -130,7 +135,7 @@ func ApplyEmptyDnsDefaults(dns *Dns) {
 // (e.g. must_direct) to <name>(must) so that the routing matcher can
 // resolve the base name against the outbound name→id map.
 // Exported for the same reason as ApplyEmptyDnsDefaults.
-func ApplyMustOutboundRewrite(routing *Routing) {
+func ApplyMustOutboundRewrite(routing *Routing) error {
 	for i := range routing.Rules {
 		if strings.HasPrefix(routing.Rules[i].Outbound.Name, "must_") {
 			if routing.Rules[i].Outbound.Name == "must_rules" {
@@ -142,11 +147,16 @@ func ApplyMustOutboundRewrite(routing *Routing) {
 			})
 		}
 	}
-	if f := FunctionOrStringToFunction(routing.Fallback); strings.HasPrefix(f.Name, "must_") {
+	f, err := FunctionOrStringToFunctionE(routing.Fallback)
+	if err != nil {
+		return fmt.Errorf("routing: %w", err)
+	}
+	if strings.HasPrefix(f.Name, "must_") {
 		f.Name = strings.TrimPrefix(f.Name, "must_")
 		f.Params = append(f.Params, &config_parser.Param{
 			Val: "must",
 		})
 		routing.Fallback = f
 	}
+	return nil
 }

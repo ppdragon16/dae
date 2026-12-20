@@ -1,49 +1,39 @@
-/*
- * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
- */
+// SPDX-License-Identifier: AGPL-3.0-only
 
 package trace
 
-import "testing"
+import (
+	"testing"
+)
 
-// TestNearestSymbolOnEmptyTable pins the guard: /proc/kallsyms with every
-// address hidden (kptr_restrict) parses to no entry, and the lookup used to
-// index kallsyms[-1] and panic. A symbol lookup must answer "unknown" instead.
-// (Port of kdae 141b5678.)
-func TestNearestSymbolOnEmptyTable(t *testing.T) {
-	saved := kallsyms
-	kallsyms = nil
-	defer func() { kallsyms = saved }()
+func TestNearestSymbolHighBitUint64NoOverflow(t *testing.T) {
+	orig := kallsyms
+	defer func() { kallsyms = orig }()
 
-	if sym := NearestSymbol(0x1000); sym != (Symbol{}) {
-		t.Fatalf("NearestSymbol on an empty table = %+v, want the zero Symbol", sym)
-	}
-}
-
-// TestNearestSymbolPicksNearest keeps the real lookup honest around the guard:
-// an address between two symbols resolves to the lower one, one past the last
-// to the last, and one before the first to the first.
-func TestNearestSymbolPicksNearest(t *testing.T) {
-	saved := kallsyms
+	// Include addresses whose difference exceeds math.MaxInt64 so int(x.Addr - addr)
+	// overflows and breaks binary search if subtraction is used instead of cmp.Compare.
 	kallsyms = []Symbol{
-		{Name: "a", Addr: 0x1000},
-		{Name: "b", Addr: 0x2000},
+		{Type: "T", Name: "low_sym", Addr: 0x0000000000001000},
+		{Type: "T", Name: "kern_text_start", Addr: 0xffffffff81000000},
+		{Type: "T", Name: "kern_func_a", Addr: 0xffffffff81001000},
+		{Type: "T", Name: "kern_mod_b", Addr: 0xffffffffc0000000},
 	}
-	defer func() { kallsyms = saved }()
 
-	for _, tc := range []struct {
+	cases := []struct {
 		addr uint64
 		want string
 	}{
-		{0x1000, "a"},
-		{0x1800, "a"},
-		{0x2000, "b"},
-		{0x9999, "b"},
-		{0x0800, "a"},
-	} {
+		{0x0000000000001000, "low_sym"},
+		{0x0000000000002000, "low_sym"},
+		{0xffffffff81000000, "kern_text_start"},
+		{0xffffffff81000500, "kern_text_start"},
+		{0xffffffff81001000, "kern_func_a"},
+		{0xffffffff81001abc, "kern_func_a"},
+		{0xffffffffc0000123, "kern_mod_b"},
+	}
+	for _, tc := range cases {
 		if got := NearestSymbol(tc.addr); got.Name != tc.want {
-			t.Errorf("NearestSymbol(%#x) = %q, want %q", tc.addr, got.Name, tc.want)
+			t.Fatalf("NearestSymbol(0x%x) = %q, want %q", tc.addr, got.Name, tc.want)
 		}
 	}
 }

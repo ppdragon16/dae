@@ -7,6 +7,7 @@ package trace
 
 import (
 	"bufio"
+	"cmp"
 	"os"
 	"sort"
 	"strconv"
@@ -60,7 +61,7 @@ func NearestSymbol(addr uint64) Symbol {
 		// render the zero Symbol as an unknown address.
 		return Symbol{}
 	}
-	idx, _ := slices.BinarySearchFunc(kallsyms, addr, func(x Symbol, addr uint64) int { return int(x.Addr - addr) })
+	idx, _ := slices.BinarySearchFunc(kallsyms, addr, func(x Symbol, addr uint64) int { return cmp.Compare(x.Addr, addr) })
 	if idx == len(kallsyms) {
 		return kallsyms[idx-1]
 	}

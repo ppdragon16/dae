@@ -28,3 +28,79 @@ func TestTimeWheelCacheClear(t *testing.T) {
 		t.Fatal("entry 2 should be gone after clear")
 	}
 }
+
+func TestTimeWheelCacheExactRevolutionTTLDoesNotDouble(t *testing.T) {
+	// slotSize is clamped to minSlotSize (64).
+	const tick = time.Second
+	c := NewTimeWheelCache[string, int](64*tick, tick, nil)
+	defer c.Close()
+
+	// Stop the real wall-clock ticker so we can inspect exact slot/round math deterministically.
+	c.Close()
+
+	cases := []struct {
+		key        string
+		ttl        time.Duration
+		wantRounds uint32
+		wantRem    time.Duration
+	}{
+		{"1tick", 1 * tick, 0, 1 * tick},
+		{"63ticks", 63 * tick, 0, 63 * tick},
+		// Exact full wheel revolution: previously roundCount=1 caused TTL to double to 128 ticks.
+		{"64ticks", 64 * tick, 0, 64 * tick},
+		{"65ticks", 65 * tick, 1, 65 * tick},
+		{"128ticks", 128 * tick, 1, 128 * tick},
+	}
+
+	c.mu.Lock()
+	c.cursor = 0
+	c.mu.Unlock()
+
+	for _, tc := range cases {
+		c.SaveWithTTL(tc.key, 1, tc.ttl)
+	}
+
+	c.mu.RLock()
+	for _, tc := range cases {
+		e := c.data[tc.key]
+		if e == nil {
+			c.mu.RUnlock()
+			t.Fatalf("%s missing", tc.key)
+		}
+		if e.roundCount != tc.wantRounds {
+			c.mu.RUnlock()
+			t.Fatalf("%s: roundCount = %d, want %d", tc.key, e.roundCount, tc.wantRounds)
+		}
+	}
+	c.mu.RUnlock()
+
+	remByKey := make(map[string]time.Duration)
+	c.Range(func(k string, _ int, rem time.Duration) bool {
+		remByKey[k] = rem
+		return true
+	})
+	for _, tc := range cases {
+		if got := remByKey[tc.key]; got != tc.wantRem {
+			t.Fatalf("%s: Range remaining = %v, want %v", tc.key, got, tc.wantRem)
+		}
+	}
+
+	// Manually step 64 ticks and verify "64ticks" evicts at tick 64 (not tick 128).
+	for step := 1; step <= 64; step++ {
+		c.mu.Lock()
+		c.cursor = (c.cursor + 1) & c.slotMask
+		c.evictSlot(c.cursor)
+		c.mu.Unlock()
+		if step < 64 {
+			if _, ok := c.Get("64ticks"); !ok {
+				t.Fatalf("64ticks evicted early at step %d", step)
+			}
+		}
+	}
+	if _, ok := c.Get("64ticks"); ok {
+		t.Fatal("64ticks still alive after 64 ticks (TTL doubled!)")
+	}
+	if _, ok := c.Get("65ticks"); !ok {
+		t.Fatal("65ticks evicted early at step 64")
+	}
+}

@@ -99,8 +99,9 @@ func recycleScratchDelete[S ~[]E, E any](s *S) {
 type bpfMapJanitor struct {
 	bpf func() *bpfObjects
 
-	wake chan bool // true=cleanup now, false/closed=stop
-	done chan struct{}
+	wake   chan struct{} // buffered(1), never closed; Wake() sends non-blocking
+	stopCh chan struct{} // closed once by stop()
+	done   chan struct{}
 	// pressure holds the categories whose map rejected a write (see
 	// janitorPressure*). The next round forces exactly those categories past
 	// their intervals: the periodic cadence can be minutes away, while the map
@@ -120,9 +121,10 @@ type bpfMapJanitor struct {
 
 func newBpfMapJanitor(bpf func() *bpfObjects) bpfMapJanitor {
 	return bpfMapJanitor{
-		bpf:  bpf,
-		wake: make(chan bool, 1),
-		done: make(chan struct{}),
+		bpf:    bpf,
+		wake:   make(chan struct{}, 1),
+		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
 		cookiePidScratch: janitorScratch[uint64, bpfPidPname]{
 			delete: make([]uint64, 0, janitorDeleteInitCap),
 		},
@@ -181,10 +183,10 @@ func (j *bpfMapJanitor) reservePressureSweep(nowNano int64) uint32 {
 }
 
 // Wake signals the janitor to perform a cleanup round immediately. Safe
-// to call concurrently from any goroutine.
+// to call concurrently from any goroutine, including during or after Stop.
 func (j *bpfMapJanitor) Wake() {
 	select {
-	case j.wake <- true:
+	case j.wake <- struct{}{}:
 	default:
 	}
 }
@@ -200,10 +202,14 @@ func (j *bpfMapJanitor) Start(ctx context.Context) {
 
 		for {
 			select {
-			case shouldCleanup := <-j.wake:
-				if !shouldCleanup {
-					return
-				}
+			case <-j.stopCh:
+				return
+			default:
+			}
+			select {
+			case <-j.stopCh:
+				return
+			case <-j.wake:
 				// External signal (e.g. connection set to CLOSING):
 				// run a cleanup round immediately.
 			case <-ctx.Done():
@@ -309,7 +315,12 @@ func (j *bpfMapJanitor) Stop() {
 }
 
 func (j *bpfMapJanitor) stop() {
-	close(j.wake)
+	if j.stopCh != nil {
+		close(j.stopCh)
+	}
+	if j.done == nil {
+		return
+	}
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	select {

@@ -2284,7 +2284,9 @@ func (c *ControlPlane) reparseRoutingSection() (*config.Routing, error) {
 			if err := config.SectionParser(reflect.ValueOf(&routingCfg), sec); err != nil {
 				return nil, fmt.Errorf("failed to parse routing section: %w", err)
 			}
-			config.ApplyMustOutboundRewrite(&routingCfg)
+			if err := config.ApplyMustOutboundRewrite(&routingCfg); err != nil {
+				return nil, fmt.Errorf("failed to rewrite routing section: %w", err)
+			}
 			return &routingCfg, nil
 		}
 	}

@@ -221,7 +221,7 @@ func (ue *UdpEndpoint) run() {
 	if ue.afPool != nil {
 		ue.afPool.Recycle(ue.Dst, ue.af)
 	}
-	DefaultUdpEndpointPool.Remove(ue.UdpEndpointKey)
+	DefaultUdpEndpointPool.RemoveIfMatch(ue.UdpEndpointKey, ue)
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(readErr)
 		if !isNetError || isClosed || (!isTimeout && ue.dialer.NeedAliveState()) {
@@ -322,6 +322,15 @@ func (p *UdpEndpointPool) Remove(key UdpEndpointKey) (err error) {
 		ue.(*UdpEndpoint).Close()
 	}
 	return nil
+}
+
+// RemoveIfMatch deletes key only if it still maps to ue, preventing an exiting
+// endpoint goroutine from evicting a newer endpoint created under the same key.
+func (p *UdpEndpointPool) RemoveIfMatch(key UdpEndpointKey, ue *UdpEndpoint) {
+	p.pool.CompareAndDelete(key, ue)
+	if ue != nil {
+		_ = ue.Close()
+	}
 }
 
 func (p *UdpEndpointPool) Get(key UdpEndpointKey) (udpEndpoint *UdpEndpoint, ok bool) {
