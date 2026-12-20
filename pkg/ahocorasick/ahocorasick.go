@@ -200,6 +200,10 @@ func NewMatcher(dictionary [][]byte) (m *Matcher, err error) {
 func (m *Matcher) Contains(in []byte) bool {
 	n := int32(0)
 	for _, b := range in {
+		if !IsValidChar(b) {
+			n = 0
+			continue
+		}
 		if n != 0 {
 			n = m.fails[int(n)*N+int(table[b])]
 		}

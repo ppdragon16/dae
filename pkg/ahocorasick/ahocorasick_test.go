@@ -89,3 +89,52 @@ func TestContainsBasic(t *testing.T) {
 		}
 	}
 }
+
+func TestContainsInvalidCharsNoFalsePositive(t *testing.T) {
+	// When a state has an 'a' child, an invalid byte (whose table[b] == 0 ==
+	// index of 'a') must reset the state to root rather than staying at the
+	// current node and matching the rest of a split keyword.
+	m, err := NewMatcher([][]byte{[]byte("google.com"), []byte("google.a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []string{"google.Xcom", "google.\x00com", "google./com", "google.Acom"} {
+		if m.Contains([]byte(in)) {
+			t.Fatalf("Contains(%q) = true, want false", in)
+		}
+	}
+	// A valid keyword after an invalid byte must still match.
+	if !m.Contains([]byte("Xgoogle.com")) {
+		t.Fatalf("Contains(%q) = false, want true", "Xgoogle.com")
+	}
+
+	// Fuzz with mixed valid + invalid bytes against brute-force substring check.
+	rng := rand.New(rand.NewSource(42))
+	const valid = "abcdefghijklmnopqrstuvwxyz-.^$0123456789_"
+	const mixed = valid + "ABCDEFGHIJKLMNOPQRSTUVWXYZ/ \x00!@#"
+	for round := range 50 {
+		keywords := make([][]byte, 1+rng.Intn(20))
+		for i := range keywords {
+			b := make([]byte, 1+rng.Intn(8))
+			for j := range b {
+				b[j] = valid[rng.Intn(len(valid))]
+			}
+			keywords[i] = b
+		}
+		fm, err := NewMatcher(keywords)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 500 {
+			in := make([]byte, rng.Intn(32))
+			for i := range in {
+				in[i] = mixed[rng.Intn(len(mixed))]
+			}
+			got := fm.Contains(in)
+			want := bruteContains(keywords, in)
+			if got != want {
+				t.Fatalf("round %d: Contains(%q) = %v, want %v (keywords=%q)", round, in, got, want, keywords)
+			}
+		}
+	}
+}
