@@ -58,6 +58,43 @@
     '.card-drop-target { outline: 2px dashed var(--green); outline-offset: -2px; }',
     // 空白处松手 = 插入: 插在哪一行前的绿色虚线空框 (同高, 插在流里, 下面的卡片会
     // 跟着让位, 直接看到插入后的位置)
+    // 页面高度变化时滚动条出现/消失不能再改布局宽度 (否则重置/拖高度时内容会横向
+    // 跳一下, 抓手和鼠标错位)
+    'html { scrollbar-gutter: stable; }',
+    // 页面上的"重置布局"按钮 (data-reset-cards, 放在时间范围那一行最左边)
+    '.reset-layout {',
+    '  margin-right: auto;',
+    '  border: 1px solid var(--divider-color); background: var(--card-bg);',
+    '  color: var(--grey); font-size: 11.5px; padding: 3px 8px; border-radius: 6px;',
+    '  cursor: pointer; white-space: nowrap;',
+    '}',
+    '.reset-layout:hover { color: var(--text-color); border-color: var(--primary-color); }',
+    // 图类卡片: 底边一条横线抓手, 上下拖只改高度 (卡片撑满行, 同行的另一张卡一起变高)
+    '.card-resizable { position: relative; display: flex; flex-direction: column; }',
+    // 被拖过高度的卡片: 高度就是拖到的值 (能往小拖). 内容要跟着缩: 图表 svg/canvas
+    // 的 min-height 归零 (不然内容顶住卡片); 内容真的放不下时裁掉, 不要溢出盖住抓手.
+    '.card-resized { overflow: hidden; }',
+    '.card-resized svg, .card-resized canvas { min-height: 0 !important; }',
+    // 被拖过高度的饼图卡: 饼图按高度等比放大 (保持正方形, 图例在右边)
+    '.card-resized .pie-body { flex: 1 1 auto; min-height: 0; }',
+    // 饼图的宽 = 高 (正方形), 但不能超过饼图区的 60% (否则把右边的图例挤没/挤出界);
+    // min-height: 0 让它跟着卡片缩小时也能缩回去
+    '.card-resized .pie-body > svg { height: 100%; width: auto; max-width: 60%; min-height: 0; flex: 0 1 auto; }',
+    '.card-resize {',
+    '  position: absolute; left: 0; right: 0; bottom: 0; height: 14px;',
+    '  cursor: ns-resize; touch-action: pan-y; z-index: 2;',
+    '}',
+    '.card-resize::after {',
+    "  content: ''; position: absolute; left: 50%; bottom: 4px;",
+    '  width: 36px; height: 4px; border-radius: 2px; transform: translateX(-50%);',
+    '  background: var(--divider-color);',
+    '}',
+    '.card-resize:hover::after { background: var(--muted); }',
+    // 折叠起来的图类卡片只留标题行: 不显示高度抓手, 也不保留拖出来的高度
+    '.card-resizable.folded > .card-resize { display: none; }',
+    '.card-resizable.folded { height: auto !important; min-height: 0 !important; }',
+    '.card-resize:active::after { background: var(--primary-color); }',
+    // 图类卡片底边一根横线抓手
     '.card-insert-slot {',
     '  box-sizing: border-box; flex: 0 0 auto; min-width: 0;',
     '  border: 2px dashed var(--green); border-radius: var(--border-radius);',
@@ -425,6 +462,11 @@
     paintInsertSlot(null);
     pruneEmptySplits(d.container);
     if (moved) save(d.container, d.orderKey, d.direct);
+    // 整行 <-> 半宽组会改卡片宽度: 通知页面按新宽度重画图表 (各页面都有 resize
+    // 监听, viewBox 是绘制时的尺寸, 不重画会被拉伸/变小).
+    if (moved && typeof global.dispatchEvent === 'function') {
+      try { global.dispatchEvent(new Event('resize')); } catch (_) {}
+    }
   }
 
   // 触摸长按才起拖: 按住超过 HOLD_MS 且手指没挪动 (HOLD_MOVE 以内) 才开始
@@ -441,7 +483,7 @@
     global.removeEventListener('pointerup', onHoldEnd);
     global.removeEventListener('pointercancel', onHoldEnd);
     global.removeEventListener('blur', onHoldEnd);
-    if (!drag) global.removeEventListener('touchmove', blockTouchScroll);
+    if (!drag && !resize) global.removeEventListener('touchmove', blockTouchScroll);
   }
 
   function onHoldMove(ev) {
@@ -455,15 +497,15 @@
     cancelHold();
   }
 
-  function startHold(ev, card, grip, container, orderKey, direct) {
+  function startHold(ev, onFire) {
     cancelHold();
-    const h = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, timer: 0 };
+    const h = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, timer: 0, fire: onFire };
     hold = h;
     h.timer = setTimeout(() => {
       if (hold !== h) return;
-      const id = h.id, x = h.x, y = h.y;
+      const fire = h.fire;
       cancelHold();
-      startDrag({ pointerId: id, clientX: x, clientY: y, button: 0 }, card, grip, container, orderKey, direct);
+      fire();
     }, HOLD_MS);
     global.addEventListener('pointermove', onHoldMove);
     global.addEventListener('pointerup', onHoldEnd);
@@ -474,7 +516,7 @@
   // 拖动期间 (长按之后) 挡住 touchmove 的默认滚动: touch-action 是 pan-y, 不挡的话
   // 手指一动浏览器就把手势接管去滚页面 (pointercancel), 卡片拖一半就断.
   function blockTouchScroll(ev) {
-    if (drag && ev.cancelable) ev.preventDefault();
+    if ((drag || resize) && ev.cancelable) ev.preventDefault();
   }
 
   function startDrag(ev, card, grip, container, orderKey, direct) {
@@ -514,6 +556,7 @@
   function injectHandles(container, orderKey, title, direct) {
     ensureStyle();
     for (const card of cardsOf(container, direct)) {
+      injectResizeHandle(card, container, orderKey);
       if (card.querySelector('[data-card-grip]')) continue;
       const grip = document.createElement('button');
       grip.type = 'button';
@@ -533,7 +576,8 @@
           // 决定 —— 长按期间不拦, 拖动开始后 preventDefault. 只到拖动开始才挂的话,
           // 浏览器已经用 pan-y 接管了手势 (pointercancel), 拖一下就断.
           global.addEventListener('touchmove', blockTouchScroll, { passive: false });
-          startHold(ev, card, grip, container, orderKey, direct);
+          startHold(ev, () => startDrag({ pointerId: ev.pointerId, clientX: ev.clientX, clientY: ev.clientY, button: 0 },
+            card, grip, container, orderKey, direct));
           return;
         }
         ev.preventDefault();
@@ -655,16 +699,180 @@
     return true;
   }
 
+  // ---- 图类卡片 (含 svg/canvas 的折线图/饼图/画布) 的高度拖拽 ----
+  // 卡片底边一根横线抓手: 上下拖只改高度 (min-height, 宽度不动); 同一行 (.split) 的
+  // 另一张卡跟着行高走 (grid stretch). 高度按页面记在 localStorage:
+  // dae.cardHeights.<page> = { cardId: px }. 表类卡片 (列表/表格) 不加抓手.
+  const RESIZE_MIN_H = 120;   // 合理的最小高度 (卡片标题行 + 一点图表/图例)
+
+  function heightsKey(orderKey) {
+    return 'dae.cardHeights.' + (orderKey ? String(orderKey).split('.').pop() : 'page');
+  }
+
+  function readHeights(orderKey) {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(heightsKey(orderKey)) || 'null'); } catch (_) {}
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  function writeHeights(orderKey, map) {
+    try { localStorage.setItem(heightsKey(orderKey), JSON.stringify(map)); } catch (_) {}
+  }
+
+  function isChartCard(card) {
+    return !!(card.querySelector && card.querySelector('svg, canvas'));
+  }
+
+  function fireResize() {
+    if (typeof global.dispatchEvent !== 'function') return;
+    try { global.dispatchEvent(new Event('resize')); } catch (_) {}
+  }
+
+  // 拖高度改的是"行"的高度: 卡片在 .split 里就设整行 (grid 容器), 同行的另一张卡
+  // 被 stretch 成同样高; 整行的卡就设它自己.
+  function resizeTarget(card, container) {
+    const row = container && rowOf ? rowOf(card, container) : null;
+    return row || card;
+  }
+
+  // 行被拖高了: 行里的卡 (包括同行的另一张) 都标 card-resized, 让它们的内容
+  // 跟着行高缩/裁 —— 否则另一张卡的图表还按原高度画, 会溢出盖住下一行.
+  function markRowResized(target, card) {
+    const cards = target === card ? [card] : Array.from(target.querySelectorAll('[data-card-id]'));
+    for (const c of cards) if (c.classList) c.classList.add('card-resized');
+  }
+
+  function applyHeights(container, direct, orderKey) {
+    const saved = readHeights(orderKey);
+    for (const card of cardsOf(container, direct)) {
+      const h = Number(saved[card.getAttribute('data-card-id')]);
+      if (h > 0) {
+        // height 按 border-box 算 = 量到的高度 (否则会多出 padding 那么高);
+        // 刷新后仍能往上/往下拖 (下限是 RESIZE_MIN_H, 不是记着的这个高度)
+        const target = resizeTarget(card, container);
+        target.style.boxSizing = 'border-box';
+        target.style.height = Math.max(RESIZE_MIN_H, Math.round(h)) + 'px';
+        markRowResized(target, card);
+      }
+    }
+  }
+
+  function injectResizeHandle(card, container, orderKey) {
+    if (!isChartCard(card)) return;
+    if (card.querySelector('[data-card-resize]')) return;
+    if (card.classList) card.classList.add('card-resizable');
+    const bar = document.createElement('div');
+    bar.className = 'card-resize';
+    bar.setAttribute('data-card-resize', '');
+    bar.addEventListener('pointerdown', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (ev.pointerType === 'touch') {
+        global.addEventListener('touchmove', blockTouchScroll, { passive: false });
+        startHold(ev, () => startResize({ pointerId: ev.pointerId, clientY: ev.clientY, button: 0 }, card, orderKey, container));
+        return;
+      }
+      startResize(ev, card, orderKey, container);
+    });
+    card.appendChild(bar);
+  }
+
+  let resize = null;
+
+  function startResize(ev, card, orderKey, container) {
+    if (resize) return;
+    if (ev.button !== undefined && ev.button !== 0) return;
+    const target = resizeTarget(card, container);
+    const r0 = rectOf(card);
+    const h0 = r0.height;   // 卡片被行 stretch 过: 就是行高
+    resize = { card, target, orderKey, id: ev.pointerId, y: ev.clientY, h0, h: h0, top0: r0.top };
+    // 卡片没有全局 box-sizing: border-box: 不设置的话高度按 content-box 算,
+    // 按下的一瞬间卡片会多出 padding 那么高 (咯噔一下)
+    // 用 height (固定) 而不是 min-height: min-height 记的是拖到的值, 下次只能
+    // 往大拖、缩不回去.
+    target.style.boxSizing = 'border-box';
+    target.style.height = Math.round(h0) + 'px';
+    markRowResized(target, card);
+    global.addEventListener('pointermove', onResizeMove);
+    global.addEventListener('pointerup', onResizeEnd);
+    global.addEventListener('pointercancel', onResizeEnd);
+    global.addEventListener('blur', onResizeEnd);
+    global.addEventListener('touchmove', blockTouchScroll, { passive: false });
+  }
+
+  function onResizeMove(ev) {
+    if (!resize || ev.pointerId !== resize.id) return;
+    // 页面总高度变了 (滚动条出现/消失, 滚动位置被夹回) 时卡片在视口里的位置会跳:
+    // 用卡片当前的 top 补偿, 让抓手始终贴着指针 (不跟手的问题).
+    const top = rectOf(resize.card).top;
+    const h = Math.max(RESIZE_MIN_H, Math.round(resize.h0 + (ev.clientY - resize.y) - (top - resize.top0)));
+    resize.h = h;
+    resize.target.style.height = h + 'px';
+    fireResize();   // 图按新高度重画 (页面里的 resize 处理会 debounce)
+  }
+
+  function onResizeEnd(ev) {
+    if (!resize || (ev && ev.pointerId !== undefined && ev.pointerId !== resize.id)) return;
+    const cancelled = !!(ev && (ev.type === 'pointercancel' || ev.type === 'blur'));
+    const r = resize;
+    resize = null;
+    global.removeEventListener('pointermove', onResizeMove);
+    global.removeEventListener('pointerup', onResizeEnd);
+    global.removeEventListener('pointercancel', onResizeEnd);
+    global.removeEventListener('blur', onResizeEnd);
+    global.removeEventListener('touchmove', blockTouchScroll);
+    if (cancelled) {
+      r.target.style.height = Math.round(r.h0) + 'px';
+    } else {
+      const saved = readHeights(r.orderKey);
+      saved[r.card.getAttribute('data-card-id')] = r.h;
+      writeHeights(r.orderKey, saved);
+    }
+    fireResize();
+  }
+
+  // 调试/修复用: 清掉本面板记住的卡片布局 (顺序/分组) 和高度, 刷新后回到默认.
+  // 控制台里跑 CARDS.forget() 或全局的 resetCards() 即可 (返回删掉的 key).
+  let lastOrderKey = '';
+
+  function forget() {
+    const orderKey = lastOrderKey;
+    const removed = [];
+    try {
+      if (orderKey) {
+        localStorage.removeItem(orderKey);
+        removed.push(orderKey);
+      }
+      const hk = heightsKey(orderKey);
+      localStorage.removeItem(hk);
+      removed.push(hk);
+    } catch (_) {}
+    return removed;
+  }
+
+  // 页面上的"重置布局"按钮: 清掉本面板记住的布局/高度并刷新页面
+  function bindResetButtons() {
+    if (!document || !document.querySelectorAll) return;
+    for (const b of document.querySelectorAll('[data-reset-cards]')) {
+      if (b.getAttribute && b.getAttribute('data-reset-bound')) continue;
+      if (b.setAttribute) b.setAttribute('data-reset-bound', '1');
+      b.addEventListener('click', () => { if (typeof global.resetCards === 'function') global.resetCards(); });
+    }
+  }
+
   function init(opts) {
     const o = opts || {};
     if (!document || !document.querySelector) return null;
     const container = typeof o.container === 'string' ? document.querySelector(o.container) : o.container;
     if (!container) return null;
     const orderKey = o.orderKey || '';
+    lastOrderKey = orderKey;
     const direct = !!o.direct;
+    bindResetButtons();
     injectHandles(container, orderKey, o.title, direct);
     restore(container, orderKey, direct);
     pruneEmptySplits(container);
+    applyHeights(container, direct, orderKey);
     return {
       ids: () => cardsOf(container, direct).map(c => c.getAttribute('data-card-id')),
       rows: () => layoutOf(container, direct),
@@ -674,5 +882,12 @@
     };
   }
 
-  global.CARDS = { init, swap, edgeScrollDelta, dragging: () => !!drag };
+  global.CARDS = { init, swap, edgeScrollDelta, dragging: () => !!drag, forget };
+  // 控制台里直接 resetCards(): 清掉本面板记住的布局/高度并刷新页面 (页面里的 DOM
+  // 顺序不会自己变, 刷新后才回到源码里的默认顺序).
+  global.resetCards = () => {
+    const removed = forget();
+    try { if (global.location && global.location.reload) global.location.reload(); } catch (_) {}
+    return removed;
+  };
 })(window);

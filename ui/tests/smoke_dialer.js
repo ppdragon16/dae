@@ -464,6 +464,7 @@ setTimeout(async () => {
   eq('再点: 展开 + 记住 (▴)', [mod.trendFolded(), card.classList.contains('folded'), store['dae.dialerTrendFolded'], btn.textContent],
      [false, false, '0', '▴']);
   delete store['dae.dialerTrendFolded'];
+  eq('resize 时重画趋势图 (拖卡片改宽度)', /addEventListener\('resize'[\s\S]{0,400}?if \(trendBlocks\) renderTrend\(\)/.test(html), true);
   eq('抓手上移到时间范围行 (cards.js 候选顺序)', /querySelector\('\.range-bar'\) \|\| card\.querySelector\('\.hd'\)/.test(fs.readFileSync(UI + '/cards.js', 'utf8')), true);
 }
 

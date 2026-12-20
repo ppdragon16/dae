@@ -686,6 +686,7 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   eq('趋势卡: 正文从折线图开始', /<div class="trend-body" id="trend-body">\s*<svg id="trend-chart"/.test(html), true);
   eq('趋势卡: 收起只隐藏正文, 时间范围行保留 (折叠后抓手还在)', /#trend-card\.folded #trend-body\s*\{[^}]*display:\s*none/.test(html) &&
      !/#trend-card\.folded \.range-bar/.test(html), true);
+  eq('resize 时重画趋势图 (拖卡片改宽度)', /addEventListener\('resize'[\s\S]{0,300}?if \(trendBlocks\) renderTrend\(\)/.test(html), true);
   eq('趋势卡: 抓手进时间范围行 (cards.js 候选顺序)', /querySelector\('\.range-bar'\) \|\| card\.querySelector\('\.hd'\)/.test(fs.readFileSync(UI + '/cards.js', 'utf8')), true);
   eq('趋势卡: 折叠按钮方向同其它卡 (展开 ▴ / 折叠 ▾)', /btn\.textContent = trendFolded \? '▾' : '▴'/.test(html) &&
      !/'▸'/.test(html), true);

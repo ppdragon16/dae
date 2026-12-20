@@ -221,7 +221,10 @@
     }
     .dns-head .k { font-size: 12.5px; font-weight: 700; flex: 1 1 auto; }
     .dns-head .now { font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
-    .dns-card svg { display: block; width: 100%; flex: 1; min-height: 120px; overflow: visible; }
+    /* 给折线图一个明确高度: flex-basis 0 + height:auto 时, svg 的 viewBox 宽高比会
+       把高度按宽度放大 (卡片拖成全宽后图变得很高). height:120px 是基准, flex-grow
+       只在卡片被行高撑开时才长高. */
+    .dns-card svg { display: block; width: 100%; height: 120px; flex: 1 1 auto; min-height: 120px; overflow: visible; }
     .pie-head {
       display: flex;
       align-items: baseline;
@@ -271,7 +274,10 @@
     .pie-legend .empty { font-size: 11.5px; color: var(--muted); }
 
     /* 三个趋势图各一张小卡片 (最近窗口的 metrics history, 带纵横坐标) */
-    .trend-card svg { display: block; width: 100%; height: 120px; overflow: visible; }
+    /* 趋势卡撑满行高: 同一行另一张卡更高时 (比如出口时延带图例), 折线图跟着长高,
+       不留空白 (CHART.line 按 svg 的 clientHeight 画, 跟着 flex 高度走) */
+    .trend-card { display: flex; flex-direction: column; }
+    .trend-card svg { display: block; width: 100%; height: 120px; flex: 1 1 auto; min-height: 120px; overflow: visible; }
     /* 流量趋势的"对数刻度"开关 (偏好与流量面板共享) */
     .log-inline {
       display: inline-flex; align-items: center; gap: 3px;
@@ -331,6 +337,7 @@
 
     <!-- 页面级时间范围: 下面所有图 (趋势 / 出站流量 / DNS 缓存) 共用 -->
     <div class="range-bar">
+      <button type="button" class="reset-layout" data-reset-cards data-i18n="card.resetLayout">重置布局</button>
       <span class="k" data-i18n="range.title">时间范围</span>
       <div class="range-dd" id="rangeWindow"></div>
     </div>
@@ -604,7 +611,10 @@
       if (trendTimer) return;
       window.addEventListener('resize', () => {
         clearTimeout(trendResizeTimer);
-        trendResizeTimer = setTimeout(() => { if (trendRows) renderTrends(trendRows); }, 150);
+        trendResizeTimer = setTimeout(() => {
+          if (trendRows) renderTrends(trendRows);
+          if (outLatBlocks) renderOutLatency();
+        }, 150);
       });
       pollTrends();
       trendTimer = setInterval(() => {

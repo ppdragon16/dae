@@ -122,6 +122,9 @@ const eq = (label, got, want) => {
   const b2 = win.HIST.blocks(fetchText);
   eq('按网络顺序取第一个有排名的 (tcp6 -> d1 的 110)', mod.outLatSeries(b2, 'us').map(p => p.v), [110]);
 
+  // 窗口尺寸变化 (拖卡片/转屏): resize 时出口时延也要重画
+  eq('resize 时重画出口时延', /addEventListener\('resize'[\s\S]{0,300}?if \(outLatBlocks\) renderOutLatency\(\)/.test(fs.readFileSync(UI + '/index.html', 'utf8')), true);
+
   // 空数据: 清空图
   fetchText = '';
   await mod.pollOutLatency();

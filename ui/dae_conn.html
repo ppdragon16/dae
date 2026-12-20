@@ -264,6 +264,10 @@
     .hd .k { font-size: 12.5px; font-weight: 700; }
     .meta { font-size: 11px; color: var(--grey); }
     .chart { display: block; width: 100%; height: 150px; overflow: visible; }
+    /* 趋势卡 (拖高度): 卡片和 trend-body 都是 flex 列, 图的 150px 是基准, 撑开时长高 */
+    .card:has(> .trend-body) { display: flex; flex-direction: column; }
+    .card:has(> .trend-body) > .trend-body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+    .card:has(> .trend-body) .chart { flex: 1 1 auto; min-height: 110px; }
     .trend-legend {
       display: flex;
       flex-wrap: wrap;
@@ -1080,8 +1084,14 @@
       restoreShowClosed();
       load();
       startTimers();
-      // 视口变化 (转屏、地址栏收起、窗口缩放) 要重算列表高度
+      // 视口变化 (转屏、地址栏收起、窗口缩放、拖卡片改宽度) 要重算列表高度
       window.addEventListener('resize', fitScroll);
+      // 折线图也按新宽度重画 (viewBox 是画的时候的尺寸)
+      let trendResizeTimer = 0;
+      window.addEventListener('resize', () => {
+        clearTimeout(trendResizeTimer);
+        trendResizeTimer = setTimeout(() => { if (trendBlocks) renderTrend(); }, 150);
+      });
       // 切回页面: 重开流拿一份新 snapshot (后台期间流可能被挂起/断开),
       // 并立刻刷趋势与定时器
       onPageVisible(() => { restartConnStream(); refreshTrend(); startTimers(); });

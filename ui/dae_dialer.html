@@ -388,6 +388,10 @@
     .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .meta { font-size: 11px; color: var(--grey); }
     .chart { display: block; width: 100%; height: 150px; overflow: visible; }
+    /* 趋势卡 (拖高度): 卡片和 trend-body 都是 flex 列, 图的 150px 是基准, 撑开时长高 */
+    .card:has(> .trend-body) { display: flex; flex-direction: column; }
+    .card:has(> .trend-body) > .trend-body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+    .card:has(> .trend-body) .chart { flex: 1 1 auto; min-height: 110px; }
     .trend-legend {
       display: flex;
       flex-wrap: wrap;
@@ -1666,6 +1670,8 @@
         redirLayoutTimer = setTimeout(() => {
           redirLayoutTimer = null;
           layoutRedirItems();
+          // 卡片宽度变了 (拖成整行/半宽、转屏): 折线图按新宽度重画
+          if (trendBlocks) renderTrend();
         }, 120);
       });
     }

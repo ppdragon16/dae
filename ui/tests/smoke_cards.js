@@ -73,8 +73,10 @@ function makeNode(tag) {
 
 function match(el, sel) {
   if (!el || !el.tagName) return false;
+  if (sel.includes(',')) return sel.split(',').some(x => match(el, x.trim()));
   if (sel === '[data-card-id]') return 'data-card-id' in el.attrs;
   if (sel === '[data-card-grip]') return 'data-card-grip' in el.attrs;
+  if (sel === '[data-card-resize]') return 'data-card-resize' in el.attrs;
   if (sel[0] === '.') return String(el.className).split(/\s+/).includes(sel.slice(1));
   if (sel[0] === '#') return el.attrs.id === sel.slice(1);
   return el.tagName === sel;
@@ -132,6 +134,7 @@ const win = {
   addEventListener(ev, fn) { (this._ev = this._ev || {})[ev] = (this._ev[ev] || []).concat(fn); },
   removeEventListener(ev, fn) { this._ev = this._ev || {}; this._ev[ev] = (this._ev[ev] || []).filter(f => f !== fn); },
   fire(ev, payload) { for (const fn of ((this._ev || {})[ev] || []).slice()) fn(Object.assign({ preventDefault() {}, stopPropagation() {} }, payload)); },
+  dispatchEvent(ev) { (this._sent = this._sent || []).push(ev && ev.type); },
 };
 win.window = win;
 
@@ -653,6 +656,7 @@ eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true
   eq('半宽: 松手后 a 单独占一行的左半 (.split 里 1 张卡, 右边空着)', [a.parentNode !== box, /^split\b/.test(a.parentNode.className),
     a.parentNode.children.length, api.ids()], [true, true, 1, ['a', 'b', 'c']]);
   eq('半宽: 临时标记已去掉', /card-insert-split/.test(a.parentNode.className), false);
+  eq('拖完派发 resize (让页面按新宽度重画图表)', (win._sent || []).includes('resize'), true);
   // 保存/恢复: 半宽单卡记 [id, null], 刷新/重建后仍是半宽 (右边还空着)
   api.save();
   eq('半宽单卡保存为 [id, null]', JSON.parse(store['dae.cardOrder.half']), [['a', null], ['b'], ['c']]);
@@ -744,6 +748,165 @@ eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true
      /HOLD_MS = 350/.test(holdSrc) && /HOLD_MOVE = 8/.test(holdSrc) && /touch-action: pan-y/.test(holdSrc) &&
      /blockTouchScroll/.test(holdSrc) && /addEventListener\('touchmove', blockTouchScroll, \{ passive: false \}\)/.test(holdSrc), true);
   delete store['dae.cardOrder.hold'];
+}
+
+// 图类卡片 (含 svg/canvas 图表) 底边有高度抓手: 上下拖只改高度并记住; 表类卡片没有
+{
+  const box = makeNode('div');
+  const chart = makeNode('div'); chart.className = 'card'; chart.setAttribute('data-card-id', 'c1');
+  chart._rect = { left: 0, top: 0, width: 400, height: 200 };
+  chart.appendChild(makeNode('svg'));
+  box.appendChild(chart);
+  const table = makeNode('div'); table.className = 'card'; table.setAttribute('data-card-id', 't1');
+  table._rect = { left: 0, top: 220, width: 400, height: 120 };
+  box.appendChild(table);
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rsz', title: '拖动' });
+  const handle = chart.querySelector('[data-card-resize]');
+  eq('图类卡片有底边抓手 + 可调高度标记; 表类卡片没有',
+     [!!handle, chart.classList.contains('card-resizable'), table.querySelector('[data-card-resize]') === null],
+     [true, true, true]);
+  handle.fire('pointerdown', { pointerId: 80, button: 0, clientX: 5, clientY: 200 });
+  eq('按下不改高度 (box-sizing: border-box, height = 实测高度)', [chart.style.boxSizing, chart.style.height], ['border-box', '200px']);
+  win.fire('pointermove', { pointerId: 80, clientX: 5, clientY: 260 });
+  eq('下拉 60px: 卡片高度加 60', chart.style.height, '260px');
+  eq('拖高度时派发 resize (图按新高度重画)', (win._sent || []).includes('resize'), true);
+  win.fire('pointerup', { pointerId: 80, type: 'pointerup' });
+  eq('松手记住高度', JSON.parse(store['dae.cardHeights.rsz']), { c1: 260 });
+
+  chart.style.height = '';
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rsz', title: '拖动' });
+  eq('重新初始化按记住的高度 (height 不是 min-height)', chart.style.height, '260px');
+
+  chart._rect.height = 260;   // 浏览器里 min-height 撑开后，getBoundingClientRect 就是 260
+  const h2 = chart.querySelector('[data-card-resize]');
+  h2.fire('pointerdown', { pointerId: 81, button: 0, clientX: 5, clientY: 260 });
+  win.fire('pointermove', { pointerId: 81, clientX: 5, clientY: 340 });
+  win.fire('pointercancel', { pointerId: 81, type: 'pointercancel' });
+  eq('取消拖高度: 回到记着的高度', chart.style.height, '260px');
+
+  // 刷新后还能缩小: 记着的是 height, 不是下限; 下限是 RESIZE_MIN_H (120)
+  chart._rect.height = 260;
+  chart.querySelector('[data-card-resize]').fire('pointerdown', { pointerId: 82, button: 0, clientX: 5, clientY: 260 });
+  win.fire('pointermove', { pointerId: 82, clientX: 5, clientY: 60 });   // 往上拖 200
+  eq('往上拖能缩小 (到下限 120)', chart.style.height, '120px');
+  win.fire('pointerup', { pointerId: 82, type: 'pointerup' });
+  eq('缩小后的高度被记住', JSON.parse(store['dae.cardHeights.rsz']).c1, 120);
+
+  // 拖动中页面滚动/滚动条变化让卡片在视口里跳了 40px: 高度要补偿, 抓手仍贴着鼠标
+  chart._rect.height = 200;
+  chart._rect.top = 0;
+  chart.querySelector('[data-card-resize]').fire('pointerdown', { pointerId: 83, button: 0, clientX: 5, clientY: 200 });
+  chart._rect.top = -40;   // 页面滚动被夹回, 卡片在视口里上移 40
+  win.fire('pointermove', { pointerId: 83, clientX: 5, clientY: 200 });
+  eq('拖动中内容跳位时高度补偿 (186 -> 网格上移 40 时 +40)', chart.style.height, '240px');
+  win.fire('pointercancel', { pointerId: 83, type: 'pointercancel' });
+  chart._rect.top = 0;
+
+  // 宽度只靠卡片布局, 高度抓手不改宽度
+  eq('高度抓手只动 height (不改宽度)', chart.style.width, undefined);
+
+  const flexPages = ['dae_dns.html', 'dae_conn.html', 'dae_dialer.html', 'dae_traffic.html']
+    .map(f => [f, fs.readFileSync(UI + '/' + f, 'utf8')]);
+  eq('图类内容随卡片高度撑开 (.card:has(> .chart/.trend-body/canvas))',
+     flexPages.every(([, t]) => /\.card:has\(> (\.chart|\.trend-body|canvas)/.test(t)), true);
+  const rszSrc = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('分类: 只有含 svg/canvas 的卡片加抓手; 高度记在 dae.cardHeights.<page>',
+     /querySelector\('svg, canvas'\)/.test(rszSrc) && /card-resize/.test(rszSrc) &&
+     /'dae\.cardHeights\.'/.test(rszSrc) && /card-resizable \{ position: relative/.test(rszSrc), true);
+  eq('拖过高度的饼图卡: 饼图按高度等比放大 (.card-resized .pie-body svg)',
+     /\.card-resized \.pie-body\s*\{[^}]*flex:\s*1 1 auto/.test(rszSrc) &&
+     /\.card-resized \.pie-body > svg\s*\{[^}]*height:\s*100%[^}]*width:\s*auto/.test(rszSrc), true);
+  eq('饼图不挤掉图例 (max-width 60%) + 能缩回 (min-height 0)',
+     /\.card-resized \.pie-body > svg\s*\{[^}]*max-width:\s*60%[^}]*min-height:\s*0/.test(rszSrc), true);
+  eq('折叠的图类卡片: 不显示高度抓手 + 不保留拖出来的高度',
+     /\.card-resizable\.folded > \.card-resize\s*\{[^}]*display:\s*none/.test(rszSrc) &&
+     /\.card-resizable\.folded\s*\{[^}]*height:\s*auto !important[^}]*min-height:\s*0 !important/.test(rszSrc), true);
+  eq('高度用 height + 合理下限 (RESIZE_MIN_H = 120)',
+     /RESIZE_MIN_H = 120/.test(rszSrc) && /\.style\.height = /.test(rszSrc) &&
+     /\.style\.minHeight = /.test(rszSrc) === false, true);
+  eq('拖高度时补偿内容跳位 (top0 + scrollbar-gutter: stable)',
+     /top0/.test(rszSrc) && /- \(top - resize\.top0\)/.test(rszSrc) && /scrollbar-gutter:\s*stable/.test(rszSrc), true);
+  eq('被拖过高度的卡片: 能往小拖 (内容跟着缩, 放不下就裁掉: overflow hidden + 图 min-height 0)',
+     /\.card-resized\s*\{[^}]*overflow:\s*hidden/.test(rszSrc) &&
+     /\.card-resized svg, \.card-resized canvas\s*\{[^}]*min-height:\s*0 !important/.test(rszSrc) &&
+     !/fit-content/.test(rszSrc), true);
+  delete store['dae.cardHeights.rsz'];
+}
+
+// 半宽卡片 (.split 里) 拖高度: 高度设到整行上, 同行的另一张卡跟着变高 (grid stretch)
+{
+  const box = makeNode('div');
+  const split = makeNode('div'); split.className = 'split';
+  box.appendChild(split);
+  const c1 = makeNode('div'); c1.className = 'card'; c1.setAttribute('data-card-id', 'c1');
+  c1._rect = { left: 0, top: 0, width: 380, height: 200 };
+  c1.appendChild(makeNode('svg'));
+  const c2 = makeNode('div'); c2.className = 'card'; c2.setAttribute('data-card-id', 'c2');
+  c2._rect = { left: 400, top: 0, width: 380, height: 200 };
+  c2.appendChild(makeNode('svg'));
+  split.appendChild(c1); split.appendChild(c2);
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rszrow', title: '拖动' });
+  const h = c1.querySelector('[data-card-resize]');
+  h.fire('pointerdown', { pointerId: 90, button: 0, clientX: 5, clientY: 200 });
+  win.fire('pointermove', { pointerId: 90, clientX: 5, clientY: 280 });
+  eq('半宽行: 高度设在整行 (.split) 上, 两张卡自己不设高度 (由 stretch 跟随)',
+     [split.style.height, c1.style.height || '', c2.style.height || ''], ['280px', '', '']);
+  eq('半宽行: 同行两张卡都标 card-resized (内容跟着缩/裁, 不溢出盖住下一行)',
+     [c1.classList.contains('card-resized'), c2.classList.contains('card-resized')], [true, true]);
+  win.fire('pointerup', { pointerId: 90, type: 'pointerup' });
+  eq('半宽行: 记的是拖的那张卡的高度', JSON.parse(store['dae.cardHeights.rszrow']), { c1: 280 });
+  split.style.height = '';
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rszrow', title: '拖动' });
+  eq('半宽行: 重新初始化把高度恢复到整行', split.style.height, '280px');
+  delete store['dae.cardHeights.rszrow'];
+  const rowSrc = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('高度设在行上 (.split 或整行卡), 同行的卡由 grid stretch 跟着变',
+     /function resizeTarget\(card, container\)/.test(rowSrc) && /return row \|\| card;/.test(rowSrc), true);
+}
+
+// 控制台可用的清记忆函数: 清掉本面板的布局 + 高度 (返回删掉的 key)
+{
+  const box = makeNode('div');
+  const c = mkCard('c', box);
+  box.querySelectorAll = box.querySelectorAll;
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.forget', title: '拖动' });
+  store['dae.cardOrder.forget'] = JSON.stringify([['c']]);
+  store['dae.cardHeights.forget'] = JSON.stringify({ c: 200 });
+  store['dae.cardOrder.other'] = JSON.stringify([['x']]);
+  store['dae.cardHeights.other'] = JSON.stringify({ x: 100 });
+  const removed = CARDS.forget();
+  eq('forget 清掉本面板的布局 + 高度, 不动别的面板',
+     [removed.slice().sort(), ('dae.cardOrder.forget' in store), ('dae.cardHeights.forget' in store),
+      ('dae.cardOrder.other' in store), ('dae.cardHeights.other' in store)],
+     [['dae.cardHeights.forget', 'dae.cardOrder.forget'], false, false, true, true]);
+  const rszSrc2 = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('全局 resetCards 会清键并刷新页面 (控制台直接调)', typeof win.resetCards === 'function' &&
+     /global\.resetCards = \(\) => \{/.test(rszSrc2) && /global\.location\.reload/.test(rszSrc2), true);
+  store['dae.cardOrder.forget'] = JSON.stringify([['c']]);
+  eq('resetCards 也能清掉本面板', [win.resetCards().length, ('dae.cardOrder.forget' in store)], [2, false]);
+  delete store['dae.cardOrder.forget']; delete store['dae.cardHeights.forget'];
+  delete store['dae.cardOrder.other']; delete store['dae.cardHeights.other'];
+}
+
+// 页面上的"重置布局"按钮: data-reset-cards -> 点一下执行 resetCards() (清本面板记忆)
+{
+  const btn = makeNode('button');
+  btn.setAttribute('data-reset-cards', '');
+  const realQA = document.querySelectorAll;
+  document.querySelectorAll = (sel) => (sel === '[data-reset-cards]' ? [btn] : []);
+  const box = makeNode('div');
+  mkCard('c', box);
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.resetbtn', title: '拖动' });
+  store['dae.cardOrder.resetbtn'] = JSON.stringify([['c']]);
+  store['dae.cardHeights.resetbtn'] = JSON.stringify({ c: 200 });
+  btn.fire('click');
+  eq('点重置布局按钮: 清掉本面板的布局 + 高度', [('dae.cardOrder.resetbtn' in store), ('dae.cardHeights.resetbtn' in store)],
+     [false, false]);
+  document.querySelectorAll = realQA;
+  delete store['dae.cardOrder.resetbtn']; delete store['dae.cardHeights.resetbtn'];
+  const html3 = fs.readFileSync(UI + '/cards.js', 'utf8');
+  eq('绑定的按钮只绑一次 (data-reset-bound)',
+     /data-reset-bound/.test(html3) && /global\.resetCards\(\)/.test(html3), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

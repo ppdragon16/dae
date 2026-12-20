@@ -172,6 +172,10 @@
     .totals > span { flex: 1 1 auto; }
 
     canvas { width: 100%; height: 160px; display: block; }
+    /* 图类卡片 (拖高度): 卡片是 flex 列, 画布/速率图的固定高度是基准, 撑开时长高 */
+    .card:has(> canvas), .card:has(> .chart) { display: flex; flex-direction: column; }
+    .card:has(> canvas) > canvas { flex: 1 1 auto; min-height: 120px; }
+    .card:has(> .chart) > .chart { flex: 1 1 auto; min-height: 110px; }
 
     .meta { font-size: 11px; color: var(--grey); }
     /* 出站流量: 时间范围 (左) + 分组切换 (右) 同一行 */
@@ -392,6 +396,7 @@
         const main = document.getElementById('main');
         main.innerHTML = `
           <div class="range-bar">
+            <button type="button" class="reset-layout" data-reset-cards data-i18n="card.resetLayout">重置布局</button>
             <span class="k" data-i18n="range.title">时间范围</span>
             <div class="range-dd" id="rangeWindow"></div>
           </div>
@@ -727,6 +732,7 @@
       resizeTimer = setTimeout(() => {
         resizeTimer = null;
         if (rateBlocks) renderRateChart(rateBlocks);
+        if (chart) drawChart(chart);   // 实时流量画布 (高度变了)
       }, 150);
     });
 

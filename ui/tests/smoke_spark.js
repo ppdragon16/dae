@@ -113,5 +113,18 @@ eq('数据不足时隐藏趋势卡片', ['trendMemCard', 'trendConnCard', 'trend
 eq('fmtMemKb 小值', mod.fmtMemKb(820), '820 KiB');
 eq('fmtMemKb 大值', mod.fmtMemKb(46080), '45.0 MiB');
 
+// 趋势卡在并排行里撑满行高: 卡片是 flex 列, 折线图 flex:1 (另一张卡更高时图跟着长高)
+{
+  const html = fs.readFileSync(UI + '/index.html', 'utf8');
+  const svgRule = (html.match(/\.trend-card svg\s*\{[^}]*\}/) || [''])[0];
+  eq('趋势卡是 flex 列 + 图 flex-grow (基准 120px 高, 撑开时才长高)',
+     /\.trend-card\s*\{[^}]*display:\s*flex[^}]*flex-direction:\s*column/.test(html) &&
+     /flex:\s*1 1 auto/.test(svgRule) && /min-height:\s*120px/.test(svgRule) &&
+     /[^-]height:\s*120px/.test(svgRule), true);
+  const dnsRule = (html.match(/\.dns-card svg\s*\{[^}]*\}/) || [''])[0];
+  eq('出口时延/曲线卡的图也给定高度 (全宽时不按 viewBox 宽高比拉高)',
+     /flex:\s*1 1 auto/.test(dnsRule) && /[^-]height:\s*120px/.test(dnsRule), true);
+}
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);
