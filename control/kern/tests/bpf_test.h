@@ -13,6 +13,7 @@
 
 #define TEST_TCP_SYN_SEQ 0x12345678U
 
+static const __u32 one_key = 1;
 static const __u32 two_key = 2;
 static const __u32 three_key = 3;
 static const __u32 four_key = 4;

@@ -79,7 +79,6 @@
 
 // Param keys:
 static const __u32 zero_key;
-static const __u32 one_key = 1;
 
 // Outbound Connectivity Map:
 
@@ -1471,7 +1470,7 @@ route_finalize_match(struct route_ctx *ctx, const struct match_set *match_set)
 				return 1;
 			}
 		}
-		ctx->route_state &= ~ROUTE_STATE_BAD_RULE;
+		ctx->route_state &= ~(ROUTE_STATE_BAD_RULE | ROUTE_STATE_DOMAIN_BUMP);
 	}
 	return 0;
 }
@@ -2187,7 +2186,8 @@ control_plane:
 	// Set cb[] before prep so dae0peer_ingress can filter on TPROXY_MARK.
 	skb->cb[0] = TPROXY_MARK;
 	skb->cb[1] = pkt->listener_l4proto;
-	prep_redirect_to_control_plane(skb, link_h_len, &tuples, &ethh, is_wan);
+	if (prep_redirect_to_control_plane(skb, link_h_len, &tuples, &ethh, is_wan))
+		return TC_ACT_SHOT;
 	// lan_ingress is a tc ingress hook where bpf_redirect_peer is valid;
 	// wan_egress is a tc egress hook where it is not.
 	if (is_wan)
@@ -2699,8 +2699,10 @@ int handle_exit(struct trace_event_raw_sched_process_template* ctx)
     if (pid != tid)
 		return 0;
 
-	if (pid == PARAM.control_plane_pid)
-		bpf_map_update_elem(&exited_map, &zero_key, &one_key, BPF_ANY);
+	if (pid == PARAM.control_plane_pid) {
+		__u8 exited = 1;
+		bpf_map_update_elem(&exited_map, &zero_key, &exited, BPF_ANY);
+	}
 	return 0;
 }
 
