@@ -371,13 +371,13 @@
         <div class="pie-sub"><span id="trendRangeMem"></span></div>
         <svg id="spark-mem"></svg>
       </div>
-      <div class="pie-card dns-card" data-card-id="dns">
+      <div class="pie-card dns-card" id="outLatCard" data-card-id="outLat">
         <div class="dns-head">
-          <span class="k" data-i18n="dns.title">DNS 缓存</span>
-          <span class="now" id="dnsNow"></span>
+          <span class="k" data-i18n="live.outLatencyTitle">出口时延</span>
         </div>
-        <div class="pie-sub"><span id="dnsRange"></span></div>
-        <svg id="spark-dns"></svg>
+        <div class="pie-sub"><span id="outLatRange"></span></div>
+        <svg id="spark-outlat"></svg>
+        <div class="trend-legend" id="outLatLegend"></div>
       </div>
     </div>
 
@@ -727,41 +727,121 @@
       });
     }
 
-    // ---- DNS 缓存条数趋势: 与饼图共用同一时间窗口 ----
-    let dnsBusy = false;
+    // ---- 出口时延趋势: 每个时间点上"当时选中的 dialer"的时延 ----
+    // metrics 没有直接记录"选中的 dialer", 但历史里有 dae_dialer_select_index
+    // {outbound,dialer,network} (存活列表里的排名, 0 = 排第一, 999 = 不在列表里):
+    // 每个网络取排名最小的那只, 再按 tcp6->tcp4->udp6->udp4 取第一个有存活 dialer
+    // 的网络 (和"出口"行同一口径), 拿它同一时刻的 dae_check_latency.
+    // (tolerance 机制下实际选中的不一定是排第一的那只, 这里按排名还原.)
+    const OUT_NET_ORDER = ['tcp6', 'tcp4', 'udp6', 'udp4'];
 
-    async function pollDnsCache() {
+    function mapIn(map, key, Sub) {
+      let m = map.get(key);
+      if (!m) { m = new Sub(); map.set(key, m); }
+      return m;
+    }
+
+    function outLatSeries(blocks, outbound) {
+      const lat = new Map();     // dialer -> Map(t -> ms)
+      const rank = new Map();    // network -> Map(dialer -> Map(t -> rank))
+      for (const b of blocks || []) {
+        for (let i = 0; i < b.schema.length; i++) {
+          const id = b.schema[i];
+          const name = HIST.nameOf(id);
+          if (name !== 'dae_check_latency' && name !== 'dae_dialer_select_index') continue;
+          if (HIST.labelOf(id, 'outbound') !== outbound) continue;
+          const dialer = HIST.labelOf(id, 'dialer');
+          if (!dialer) continue;
+          const dst = name === 'dae_check_latency'
+            ? mapIn(lat, dialer, Map)
+            : mapIn(mapIn(rank, HIST.labelOf(id, 'network'), Map), dialer, Map);
+          for (const row of b.rows) {
+            const v = row[i + 1];
+            if (Number.isFinite(v)) dst.set(row[0], v);
+          }
+        }
+      }
+      const times = new Set();
+      for (const m of lat.values()) for (const t of m.keys()) times.add(t);
+      const out = [];
+      for (const tt of [...times].sort((a, b) => a - b)) {
+        for (const net of OUT_NET_ORDER) {
+          const rn = rank.get(net);
+          if (!rn) continue;
+          let best = null, bestRank = Infinity;
+          for (const [dialer, m] of rn) {
+            const r = m.get(tt);
+            if (r !== undefined && r < bestRank) { bestRank = r; best = dialer; }
+          }
+          if (best === null || bestRank >= 999) continue;
+          const m = lat.get(best);
+          const v = m ? m.get(tt) : undefined;
+          if (v === undefined || !(v > 0)) continue;
+          out.push({ t: tt, v: v });
+          break;
+        }
+      }
+      return out;
+    }
+
+    let outLatBusy = false;
+    let outLatBlocks = null;
+
+    async function pollOutLatency() {
       ensureRange();
-      if (dnsBusy) return;
-      dnsBusy = true;
+      if (outLatBusy) return;
+      outLatBusy = true;
       try {
         const text = await apiText('/api/metrics/history?window=' + RANGE.current +
-          '&names=dae_dns_cache_size');
-        const pts = HIST.series(HIST.blocks(text), 'dae_dns_cache_size', { sum: true });
-        const svg = document.getElementById('spark-dns');
-        const now = document.getElementById('dnsNow');
-        if (pts.length < 2) {
-          svg.innerHTML = '';
-          now.textContent = pts.length ? String(pts[0].v) : '—';
-          return;
-        }
-        // 卡片里的图比趋势图高, 宽度也随卡片变化
-        const height = Math.max(110, svg.clientHeight || 150);
-        CHART.line(svg, [{ points: pts, color: 'var(--primary-color)' }],
-          { fmtY: CHART.fmtCount, zeroBased: true, height: height });
-        now.textContent = String(pts[pts.length - 1].v);
+          '&names=dae_check_latency,dae_dialer_select_index');
+        outLatBlocks = HIST.blocks(text);
+        renderOutLatency();
       } catch (err) {
-        console.debug('dns cache history unavailable:', err.message);
+        console.debug('outbound latency history unavailable:', err.message);
       } finally {
-        dnsBusy = false;
+        outLatBusy = false;
       }
+    }
+
+    function renderOutLatency() {
+      const svg = document.getElementById('spark-outlat');
+      const legend = document.getElementById('outLatLegend');
+      if (!svg || !legend) return;
+      const lines = [];
+      const items = [];
+      let colorIndex = 0;
+      for (const g of outboundGroups || []) {
+        const pts = outLatSeries(outLatBlocks, g && g.outbound);
+        if (!pts.length) continue;
+        const color = CHART.pieColor(colorIndex++);
+        const label = String(g.outbound || '').toUpperCase();
+        const sel = g.selected || {};
+        const first = firstSelected(sel);
+        lines.push({ points: pts, color: color, label: label });
+        items.push({
+          name: g.outbound,
+          label: label,
+          color: color,
+          value: pts[pts.length - 1].v,
+          title: first ? t('live.outboundTitle', { dialer: first.name, net: first.net }) : '',
+        });
+      }
+      const drawn = CHART.line(svg, lines, {
+        fmtY: v => Math.round(v) + 'ms',
+        zeroBased: false,
+        logY: CHART.logPref('latency'),
+        // 卡片里的图比趋势图高, 宽度也随卡片变化
+        height: Math.max(110, svg.clientHeight || 150),
+      });
+      if (!drawn) svg.innerHTML = '';
+      CHART.legend(legend, items, { fmt: v => (v > 0 ? Math.round(v) + 'ms' : '—') });
     }
 
     // 三处副标题跟着窗口走 (控件本身由 chart.js 的 RANGE 管理)
     function syncRangeLabels() {
       const label = RANGE.label();
       document.getElementById('pieRange').textContent = label;
-      document.getElementById('dnsRange').textContent = label;
+      document.getElementById('outLatRange').textContent = label;
       for (const id of ['trendRangeMem', 'trendRangeConn', 'trendRangeTraffic']) {
         const el = document.getElementById(id);
         if (el) el.textContent = label;
@@ -793,21 +873,30 @@
         syncRangeLabels();
         pollTrends();
         pollPie();
-        pollDnsCache();
+        pollOutLatency();
       });
       syncRangeLabels();
     }
+
+    // 时延历史比流量大很多 (latency 每个值在 4 个 network 标签下重复: 1h ~100KB,
+    // 24h ~2.6MB), 所以单独用一个慢一点的定时器 (和拨号器页的时延趋势一样 60s),
+    // 不跟着 30s 的饼图轮询走.
+    const OUTLAT_POLL_MS = 60000;
+    let outLatTimer = null;
 
     function startPie() {
       if (pieTimer) return;
       ensureRange();
       pollPie();
-      pollDnsCache();
+      pollOutLatency();
       pieTimer = setInterval(() => {
         if (document.hidden) return;
         pollPie();
-        pollDnsCache();
       }, PIE_POLL_MS);
+      outLatTimer = setInterval(() => {
+        if (document.hidden) return;
+        pollOutLatency();
+      }, OUTLAT_POLL_MS);
     }
 
     // ---- 出口: 当前选中的 dialer 的延迟 + network 覆盖 ----
@@ -1018,6 +1107,7 @@
         // 带上上一次的延迟重画: 这里传 null 会让整行先闪一下 "—", 等下一秒的
         // metrics 轮询才恢复。签名比较会判断出选中关系是否真的变了。
         renderOutbounds(outboundGroups, outboundLat);
+        renderOutLatency();   // 选中的 dialer 变了, 时延趋势的线也要换
       } catch (err) {
         // 瞬时失败保留上一次的选中关系, 出口行不闪空
       }
@@ -1065,7 +1155,7 @@
         pollOutbounds();
         pollTrends();
         pollPie();
-        pollDnsCache();
+        pollOutLatency();
       });
     }
 

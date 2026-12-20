@@ -96,7 +96,7 @@ const eq = (label, got, want) => {
   eq('先取数也不会发出 window=null', urls.some(u => /window=null/.test(u)), false);
   eq('三个请求都用 1h', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['1h', '1h', '1h']);
   eq('饼图标题范围 (不再带 up+down)', gid['pieRange'].textContent, '最近 1 小时');
-  eq('DNS 范围', gid['dnsRange'].textContent, '最近 1 小时');
+  eq('出口时延范围', gid['outLatRange'].textContent, '最近 1 小时');
   eq('趋势范围 (三张趋势卡各一份)', ['trendRangeMem', 'trendRangeConn', 'trendRangeTraffic'].map(id => gid[id].textContent),
      ['最近 1 小时', '最近 1 小时', '最近 1 小时']);
   eq('按钮文案 = 当前范围', btn.children[1].textContent, '最近 1 小时');
@@ -120,7 +120,7 @@ const eq = (label, got, want) => {
   eq('持久化到 localStorage', store['dae.rangeWindow'], '30m');
   eq('选完自动收起', menu.hidden, true);
   eq('按钮文案跟随', btn.children[1].textContent, '最近 30 分钟');
-  eq('标签随之更新', [gid['pieRange'].textContent, gid['dnsRange'].textContent,
+  eq('标签随之更新', [gid['pieRange'].textContent, gid['outLatRange'].textContent,
      gid['trendRangeMem'].textContent, gid['trendRangeConn'].textContent, gid['trendRangeTraffic'].textContent],
      ['最近 30 分钟', '最近 30 分钟', '最近 30 分钟', '最近 30 分钟', '最近 30 分钟']);
   eq('选中项切到 30m', menu.children.map(o => o.getAttribute('aria-selected')),

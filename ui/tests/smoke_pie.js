@@ -171,7 +171,7 @@ eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
   // 布局: 三行成对 —— 内存趋势+DNS, 连接趋势+连接饼图, 流量趋势+出站流量饼图
   const html = fs.readFileSync(UI + '/index.html', 'utf8');
   eq('卡片顺序 (三行成对)', [...html.matchAll(/data-card-id="(\w+)"/g)].map(x => x[1]),
-     ['live', 'trendMem', 'dns', 'trendConn', 'connPie', 'trendTraffic', 'pie']);
+     ['live', 'trendMem', 'outLat', 'trendConn', 'connPie', 'trendTraffic', 'pie']);
   eq('三行 .split', (html.match(/<div class="split">/g) || []).length, 3);
   eq('连接饼图用实时指标的分组', /renderConnPie\(m\.connByGroup\)/.test(html) &&
      /out\.connByGroup\.set\(key,/.test(html), true);
@@ -188,7 +188,7 @@ eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
 
   const html = fs.readFileSync(UI + '/index.html', 'utf8');
   eq('页面引入 cards.js', html.includes('<script src="cards.js"></script>'), true);
-  eq('六张卡都有 data-card-id (含两个饼图 + DNS)', ['live', 'trendMem', 'dns', 'trendConn', 'connPie', 'trendTraffic', 'pie']
+  eq('六张卡都有 data-card-id (含两个饼图 + 出口时延)', ['live', 'trendMem', 'outLat', 'trendConn', 'connPie', 'trendTraffic', 'pie']
     .filter(id => !html.includes('data-card-id="' + id + '"')), []);
   eq('DOMContentLoaded 里初始化拖动', /I18N\.apply\(document\);\s*\n\s*initCardDrag\(\);/.test(html), true);
   eq('.split 用 auto-fill (剩一张保持半宽, 空位可插回)', /\.split\s*\{[^}]*repeat\(auto-fill,\s*minmax\(280px, 1fr\)\)/.test(html), true);
