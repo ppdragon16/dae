@@ -95,6 +95,20 @@ type DnsControllerOption struct {
 	EcsDefault string
 }
 
+type lookupCacheOpKind uint8
+
+const (
+	lookupOpAdd lookupCacheOpKind = iota
+	lookupOpRemove
+	lookupOpClear
+)
+
+type lookupCacheOp struct {
+	kind   lookupCacheOpKind
+	ip     netip.Addr
+	bitmap *[32]uint32
+}
+
 type coreIpDomainCacheValue struct {
 	ip     netip.Addr
 	bitmap *[32]uint32
@@ -146,6 +160,15 @@ type DnsController struct {
 	bitmapInternMu sync.Mutex
 	bitmapIntern   map[[32]uint32]*[32]uint32
 
+	// Serialized FIFO queue for eBPF domain lookup map updates (add/remove/clear)
+	// so concurrent insertions and time-wheel evictions never reorder relative
+	// to coreIpDomainCache mutations.
+	lookupOpMu     sync.Mutex
+	lookupOps      []lookupCacheOp
+	lookupOpClosed bool
+	lookupOpWake   chan struct{}
+	lookupOpDone   chan struct{}
+
 	singleFlightGroup common.SingleFlight[HashKey, []byte, singleFlightParam] // Key: Hash by qname + ip + *outbound
 }
 
@@ -163,8 +186,13 @@ func parseIpVersionPreference(prefer int) (uint16, error) {
 }
 
 func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsController, err error) {
-	// Parse ip version preference.
+	// Parse ip version preference and default ECS before spawning cache
+	// time-wheel goroutines so error returns never leak background workers.
 	prefer, err := parseIpVersionPreference(option.IpVersionPrefer)
+	if err != nil {
+		return nil, err
+	}
+	ecsDefaultSpec, err := ParseEcsDefault(option.EcsDefault)
 	if err != nil {
 		return nil, err
 	}
@@ -185,18 +213,18 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 		optimisticCache:    option.OptimisticCache,
 		cacheStaleWindow:   option.CacheStaleWindow,
 		minSaveTtl:         option.MinSaveTtl,
-		ecsDefaultSpec:     nil,
+		ecsDefaultSpec:     ecsDefaultSpec,
 		dnsForwarderCache:  sync.Map{},
 		dnsCache:           NewCommonDnsCache(),
 		dnsCacheHashSeed:   maphash.MakeSeed(),
 		requestSelectCache: common.NewTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](1*time.Hour, 5*time.Second, nil),
 		sniffDomainCache:   common.NewTimeWheelCache[HashKey, struct{}](1*time.Hour, 5*time.Second, nil),
 		bitmapIntern:       make(map[[32]uint32]*[32]uint32),
+		lookupOpWake:       make(chan struct{}, 1),
+		lookupOpDone:       make(chan struct{}),
 	}
 	c.sniffVerifyMode.Store(option.SniffVerifyMode)
-	if c.ecsDefaultSpec, err = ParseEcsDefault(option.EcsDefault); err != nil {
-		return nil, err
-	}
+	go c.lookupWorkerLoop()
 	c.coreIpDomainCache = common.NewTimeWheelCache(
 		1*time.Hour, 5*time.Second, func(_ HashKey, v coreIpDomainCacheValue, replaced bool) {
 			if !replaced {
@@ -638,12 +666,10 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	}
 
 	// Send back the dns response.
-	// Never recycle anyfrom for Non-ASIS upstreams because they are limited.
-	// Note: zero-ttl means "immortal".
-	var ttl time.Duration
-	if dnsResp.upstreamFrom != nil && dnsResp.upstreamFrom.IsAsIs {
-		ttl = AnyfromTimeoutDefault
-	}
+	// req.Dst is the client's destination IP:53 (arbitrary per client), not the
+	// upstream server address, so always apply a finite TTL on the Anyfrom
+	// socket to prevent scanning port 53 across IPs from permanently leaking FDs.
+	ttl := AnyfromTimeoutDefault
 	afPool := getDefaultAnyfromPool()
 	var af *Anyfrom
 	if afPool == nil {
@@ -714,6 +740,7 @@ func (c *DnsController) handleDNSRequest(
 			Port:     req.Dst.Port(),
 			Ip46:     netutils.FromAddr(req.Dst.Addr()),
 			IsAsIs:   true,
+			Outbound: consts.OutboundLogicalAnd,
 			// Every client-chosen resolver collapses into one series.
 			Label: "asis",
 		}
@@ -1506,35 +1533,103 @@ func (c *DnsController) updateLookupCache(qname string, domainBitmap []uint32, i
 
 	for _, ip := range ips {
 		hashKey := QnameIpHash(qHash, ip)
-		if v, ok := c.coreIpDomainCache.Get(hashKey); ok {
-			// Just update ttl, no need to update ebpf map.
-			c.coreIpDomainCache.SaveWithTTL(hashKey, v, lookupTTL)
-			continue
+		inserted := c.coreIpDomainCache.RefreshOrSaveWithTTL(hashKey, lookupTTL, func() coreIpDomainCacheValue {
+			if bitmapToCache == nil {
+				bitmapToCache = c.internBitmap(domainBitmap)
+			}
+			// Enqueue under the cache lock so the add is strictly ordered
+			// before any subsequent time-wheel eviction for this key.
+			c.enqueueLookupOp(lookupCacheOp{kind: lookupOpAdd, ip: ip, bitmap: bitmapToCache})
+			return coreIpDomainCacheValue{ip: ip, bitmap: bitmapToCache}
+		})
+		if inserted {
+			common.Metrics.CoreIpDomainBitmap.With0().Inc()
 		}
-		if bitmapToCache == nil {
-			bitmapToCache = c.internBitmap(domainBitmap)
-		}
-		go newLookupCacheAsync(c, ip, bitmapToCache)
-		c.coreIpDomainCache.SaveWithTTL(hashKey, coreIpDomainCacheValue{ip: ip, bitmap: bitmapToCache}, lookupTTL)
-		common.Metrics.CoreIpDomainBitmap.With0().Inc()
 	}
 	return nil
 }
 
 func (c *DnsController) recycleLookupCache(ip netip.Addr, bitmap *[32]uint32) {
-	go lookupCacheTimeoutAsync(c, ip, bitmap)
+	c.enqueueLookupOp(lookupCacheOp{kind: lookupOpRemove, ip: ip, bitmap: bitmap})
 	common.Metrics.CoreIpDomainBitmap.With0().Dec()
 }
 
-func newLookupCacheAsync(c *DnsController, ip netip.Addr, domainBitmap *[32]uint32) {
-	if err := c.newLookupCache(ip, domainBitmap); err != nil {
-		log.Errorf("failed to update lookup cache to ebpf for ip %v: %v", ip, err)
+func (c *DnsController) enqueueLookupOp(op lookupCacheOp) {
+	if c.lookupOpWake == nil {
+		c.execLookupOp(op)
+		return
+	}
+	c.lookupOpMu.Lock()
+	if c.lookupOpClosed {
+		c.lookupOpMu.Unlock()
+		return
+	}
+	c.lookupOps = append(c.lookupOps, op)
+	c.lookupOpMu.Unlock()
+	select {
+	case c.lookupOpWake <- struct{}{}:
+	default:
 	}
 }
 
-func lookupCacheTimeoutAsync(c *DnsController, ip netip.Addr, domainBitmap *[32]uint32) {
-	if err := c.lookupCacheTimeout(ip, domainBitmap); err != nil {
-		log.Errorf("failed to delete lookup cache from ebpf for ip %v: %v", ip, err)
+func (c *DnsController) lookupWorkerLoop() {
+	defer close(c.lookupOpDone)
+	for {
+		c.lookupOpMu.Lock()
+		if len(c.lookupOps) == 0 {
+			if c.lookupOpClosed {
+				c.lookupOpMu.Unlock()
+				return
+			}
+			c.lookupOpMu.Unlock()
+			<-c.lookupOpWake
+			continue
+		}
+		batch := c.lookupOps
+		c.lookupOps = nil
+		c.lookupOpMu.Unlock()
+		for _, op := range batch {
+			c.execLookupOp(op)
+		}
+	}
+}
+
+func (c *DnsController) closeLookupWorker() {
+	if c.lookupOpWake == nil {
+		return
+	}
+	c.lookupOpMu.Lock()
+	if !c.lookupOpClosed {
+		c.lookupOpClosed = true
+		select {
+		case c.lookupOpWake <- struct{}{}:
+		default:
+		}
+	}
+	c.lookupOpMu.Unlock()
+	<-c.lookupOpDone
+}
+
+func (c *DnsController) execLookupOp(op lookupCacheOp) {
+	switch op.kind {
+	case lookupOpAdd:
+		if c.newLookupCache != nil {
+			if err := c.newLookupCache(op.ip, op.bitmap); err != nil {
+				log.Errorf("failed to update lookup cache to ebpf for ip %v: %v", op.ip, err)
+			}
+		}
+	case lookupOpRemove:
+		if c.lookupCacheTimeout != nil {
+			if err := c.lookupCacheTimeout(op.ip, op.bitmap); err != nil {
+				log.Errorf("failed to delete lookup cache from ebpf for ip %v: %v", op.ip, err)
+			}
+		}
+	case lookupOpClear:
+		if c.clearLookupCache != nil {
+			if err := c.clearLookupCache(); err != nil {
+				log.WithError(err).Warn("ReplayDomainBitmaps: failed to clear domain state")
+			}
+		}
 	}
 }
 
@@ -1982,9 +2077,7 @@ func (c *DnsController) ReplayDomainBitmaps(matchBitmap func(fqdn string, bitmap
 	c.bitmapIntern = make(map[[32]uint32]*[32]uint32)
 	c.bitmapInternMu.Unlock()
 	if c.clearLookupCache != nil {
-		if err := c.clearLookupCache(); err != nil {
-			log.WithError(err).Warn("ReplayDomainBitmaps: failed to clear domain state")
-		}
+		c.enqueueLookupOp(lookupCacheOp{kind: lookupOpClear})
 	}
 
 	// Rebuild by scanning the raw DNS responses.
@@ -2061,14 +2154,18 @@ func (c *DnsController) Close() error {
 	if c.requestSelectCache != nil {
 		c.requestSelectCache.Close()
 	}
+	if c.sniffDomainCache != nil {
+		c.sniffDomainCache.Close()
+	}
 	if c.dnsCache != nil && !c.dnsCacheShared {
 		c.dnsCache.Close()
 	}
 
-	// Clean up cache & deadline timers.
+	// Clean up cache & deadline timers, then drain and stop the lookup worker.
 	if c.coreIpDomainCache != nil {
 		c.coreIpDomainCache.Close()
 	}
+	c.closeLookupWorker()
 
 	// Close all DNS forwarders and unregister their dialer close listeners.
 	c.dnsForwardersClosed.Store(true)

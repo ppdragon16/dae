@@ -116,22 +116,7 @@ func (c *TimeWheelCache[K, V]) Save(key K, value V) {
 	c.SaveWithTTL(key, value, c.ttl)
 }
 
-func (c *TimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if old, ok := c.data[key]; ok {
-		c.removeEntry(old)
-		if c.onRecycle != nil {
-			c.onRecycle(key, old.value, true)
-		}
-		c.releaseEntry(old)
-	}
-
-	entry := c.pool.Get().(*twcEntry[K, V])
-	entry.key = key
-	entry.value = value
-
+func (c *TimeWheelCache[K, V]) insertEntryLocked(entry *twcEntry[K, V], ttl time.Duration) {
 	if ttl < c.tick {
 		ttl = c.tick
 	}
@@ -149,8 +134,48 @@ func (c *TimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Duration) {
 		entry.next.prev = entry
 	}
 	c.slots[entry.slotIndex] = entry
+}
 
+func (c *TimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if old, ok := c.data[key]; ok {
+		c.removeEntry(old)
+		if c.onRecycle != nil {
+			c.onRecycle(key, old.value, true)
+		}
+		c.releaseEntry(old)
+	}
+
+	entry := c.pool.Get().(*twcEntry[K, V])
+	entry.key = key
+	entry.value = value
+	c.insertEntryLocked(entry, ttl)
 	c.data[key] = entry
+}
+
+// RefreshOrSaveWithTTL atomically refreshes the TTL of an existing entry
+// (without invoking onRecycle) or inserts a new entry constructed by makeVal.
+// makeVal runs under the cache lock only when key is absent, allowing callers
+// to enqueue ordered side-effects strictly before any subsequent eviction.
+func (c *TimeWheelCache[K, V]) RefreshOrSaveWithTTL(key K, ttl time.Duration, makeVal func() V) (inserted bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if old, ok := c.data[key]; ok {
+		c.removeEntry(old)
+		c.insertEntryLocked(old, ttl)
+		c.data[key] = old
+		return false
+	}
+
+	entry := c.pool.Get().(*twcEntry[K, V])
+	entry.key = key
+	entry.value = makeVal()
+	c.insertEntryLocked(entry, ttl)
+	c.data[key] = entry
+	return true
 }
 
 func (c *TimeWheelCache[K, V]) Get(key K) (V, bool) {

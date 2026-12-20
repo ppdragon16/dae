@@ -56,8 +56,10 @@ var (
 )
 
 type dnsRouteCacheKey struct {
-	upstream *dns.Upstream
-	src      netip.Addr
+	upstream  *dns.Upstream
+	src       netip.Addr
+	l4proto   consts.L4ProtoStr
+	ipversion consts.IpVersionStr
 }
 
 // outboundTable is an immutable snapshot of the live outbound layout. Topology
@@ -1542,10 +1544,12 @@ func (c *ControlPlane) chooseBestDnsDialer(
 			return common.Errf("unexpected ipversion: %v", ver)
 		}
 		outboundIndex := dnsUpstream.Outbound
-		if outboundIndex < consts.OutboundUserDefinedMin || outboundIndex > consts.OutboundUserDefinedMax {
+		if dnsUpstream.IsAsIs || outboundIndex > consts.OutboundUserDefinedMax {
 			var ok bool
 			routeCache := c.dnsRouteCache.Load()
 			if routeKey.upstream != nil && routeCache != nil {
+				routeKey.l4proto = proto
+				routeKey.ipversion = ver
 				outboundIndex, ok = routeCache.Get(routeKey)
 			}
 			if !ok {

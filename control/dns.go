@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -340,14 +341,21 @@ type DoTLS struct {
 	dns.Upstream
 	dialArgument dialArgument
 
-	pool chan *utls.Conn
+	mu          sync.Mutex
+	closed      bool
+	maxPoolSize int
+	pool        []*utls.Conn
 }
 
+var _ io.Closer = (*DoTLS)(nil)
+
 func NewDoTLS(upstream *dns.Upstream, dialArgument dialArgument) *DoTLS {
+	maxPool := getTcpPoolSize()
 	return &DoTLS{
 		Upstream:     *upstream,
 		dialArgument: dialArgument,
-		pool:         make(chan *utls.Conn, getTcpPoolSize()),
+		maxPoolSize:  maxPool,
+		pool:         make([]*utls.Conn, 0, maxPool),
 	}
 }
 
@@ -371,20 +379,31 @@ func (d *DoTLS) createNewConn(ctx context.Context) (*utls.Conn, error) {
 }
 
 func (d *DoTLS) getConn(ctx context.Context) (*utls.Conn, error) {
-	select {
-	case conn := <-d.pool:
+	d.mu.Lock()
+	if n := len(d.pool); n > 0 {
+		conn := d.pool[n-1]
+		d.pool[n-1] = nil
+		d.pool = d.pool[:n-1]
+		d.mu.Unlock()
 		return conn, nil
-	default:
-		return d.createNewConn(ctx)
 	}
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	return d.createNewConn(ctx)
 }
 
 func (d *DoTLS) putConn(conn *utls.Conn) {
-	select {
-	case d.pool <- conn:
-	default:
-		conn.Close()
+	d.mu.Lock()
+	if d.closed || len(d.pool) >= d.maxPoolSize {
+		d.mu.Unlock()
+		_ = conn.Close()
+		return
 	}
+	d.pool = append(d.pool, conn)
+	d.mu.Unlock()
 }
 
 func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
@@ -410,11 +429,16 @@ func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
 	return resp, nil
 }
 
-func (d *DoTLS) Close() {
-	close(d.pool)
-	for conn := range d.pool {
-		conn.Close()
+func (d *DoTLS) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	conns := d.pool
+	d.pool = nil
+	d.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
 	}
+	return nil
 }
 
 type DoTcpOrUdp struct {

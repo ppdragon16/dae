@@ -648,11 +648,17 @@ func (s *Dns) HasClientRequestRules() bool {
 
 func (s *Dns) ResponseSelect(qname string, qtype uint16, ips []netip.Addr, rcode uint16, fromUpstream *Upstream, srcMac [6]byte, srcIp netip.Addr) (upstreamIndex consts.DnsResponseOutboundIndex, upstream *Upstream, err error) {
 	// Prepare routing.
-	s.upstream2IndexMu.Lock()
-	from := s.upstream2Index[fromUpstream]
-	s.upstream2IndexMu.Unlock()
+	from := consts.DnsRequestOutboundIndex_AsIs
+	if fromUpstream != nil && !fromUpstream.IsAsIs {
+		s.upstream2IndexMu.Lock()
+		idx, ok := s.upstream2Index[fromUpstream]
+		s.upstream2IndexMu.Unlock()
+		if ok {
+			from = consts.DnsRequestOutboundIndex(idx)
+		}
+	}
 	// Route.
-	upstreamIndex, err = s.respMatcher.Match(qname, qtype, ips, consts.DnsRequestOutboundIndex(from), srcMac, srcIp, rcode)
+	upstreamIndex, err = s.respMatcher.Match(qname, qtype, ips, from, srcMac, srcIp, rcode)
 	if err != nil {
 		return 0, nil, err
 	}

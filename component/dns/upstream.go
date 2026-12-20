@@ -125,6 +125,7 @@ func NewUpstream(ctx context.Context, upstream *url.URL, resolverNetwork string)
 			Hostname: hostname,
 			Port:     port,
 			Path:     path,
+			Outbound: consts.OutboundLogicalAnd,
 		}
 		up.Label = up.String()
 		return up, nil
@@ -144,6 +145,7 @@ func NewUpstream(ctx context.Context, upstream *url.URL, resolverNetwork string)
 		Port:     port,
 		Path:     path,
 		Ip46:     ip46,
+		Outbound: consts.OutboundLogicalAnd,
 	}
 	up.Label = up.String()
 	return up, nil

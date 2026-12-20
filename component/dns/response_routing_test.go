@@ -363,6 +363,11 @@ func TestResponseSelectRCodeNxdomainAccept(t *testing.T) {
 			{Raw: mustURL(t, "udp://1.1.1.1:53"), upstream: member, init: 1},
 			{Raw: mustURL(t, "udp://8.8.8.8:53"), upstream: member2, init: 1}, // re-resolve target at index 1
 		},
+		upstream2Index: map[*Upstream]int{
+			nil:     int(consts.DnsRequestOutboundIndex_AsIs),
+			member:  0,
+			member2: 1,
+		},
 	}
 	rules := []*config_parser.RoutingRule{
 		testResponseRule("accept", testResponseFunction("rcode", "nxdomain")),
@@ -636,5 +641,46 @@ routing {
 		if got != tc.want {
 			t.Fatalf("%s: outbound = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestResponseSelectAsIsDoesNotMatchUpstreamZero(t *testing.T) {
+	builder, err := NewResponseMatcherBuilder([]*config_parser.RoutingRule{
+		testResponseRule("reject", testResponseFunction("upstream", "alidns")),
+	}, map[string]uint8{"alidns": 0}, "accept", nil)
+	if err != nil {
+		t.Fatalf("NewResponseMatcherBuilder: %v", err)
+	}
+	m, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	ali := &Upstream{Scheme: UpstreamScheme_UDP, Hostname: "223.5.5.5", Port: 53}
+	s := &Dns{
+		respMatcher: m,
+		upstream2Index: map[*Upstream]int{
+			nil: int(consts.DnsRequestOutboundIndex_AsIs),
+			ali: 0,
+		},
+	}
+
+	// Dynamic AsIs upstream is not in upstream2Index and must be classified as
+	// AsIs (accept), NOT zero value 0 (alidns -> reject).
+	asisUp := &Upstream{Scheme: UpstreamScheme_UDP, Hostname: "8.8.8.8", Port: 53, IsAsIs: true}
+	idx, _, err := s.ResponseSelect("example.com", 1, nil, 0, asisUp, [6]byte{}, netip.MustParseAddr("10.0.0.1"))
+	if err != nil {
+		t.Fatalf("ResponseSelect(asis): %v", err)
+	}
+	if idx != consts.DnsResponseOutboundIndex_Accept {
+		t.Fatalf("ResponseSelect(asis) = %v, want Accept (was misclassified as upstream 0)", idx)
+	}
+
+	// Upstream 0 itself must still match upstream(alidns) -> reject.
+	idx, _, err = s.ResponseSelect("example.com", 1, nil, 0, ali, [6]byte{}, netip.MustParseAddr("10.0.0.1"))
+	if err != nil {
+		t.Fatalf("ResponseSelect(alidns): %v", err)
+	}
+	if idx != consts.DnsResponseOutboundIndex_Reject {
+		t.Fatalf("ResponseSelect(alidns) = %v, want Reject", idx)
 	}
 }
