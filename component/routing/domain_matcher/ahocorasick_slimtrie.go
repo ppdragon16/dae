@@ -431,6 +431,11 @@ func ToSuffixTrieStrings(s []string) []string {
 	return to
 }
 func (n *AhocorasickSlimtrie) Build() (err error) {
+	defer func() {
+		if err != nil {
+			n.Release()
+		}
+	}()
 	if n.err != nil {
 		return n.err
 	}

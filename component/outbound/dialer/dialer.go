@@ -435,19 +435,30 @@ func (d *Dialer) closeRetiredIfIdle() {
 // that lets the relay goroutine actually exit and run its defers
 // (activeConnectionsCounter.Dec, UnregisterConn, rLogConn.Close).
 func (d *Dialer) AbortConns() {
+	type connPair struct {
+		lConn io.Closer
+		rConn io.Closer
+	}
 	d.activeConnsMu.Lock()
-	defer d.activeConnsMu.Unlock()
+	pairs := make([]connPair, 0, len(d.activeConns))
 	for rConn, lConn := range d.activeConns {
+		pairs = append(pairs, connPair{lConn: lConn, rConn: rConn})
+	}
+	clear(d.activeConns)
+	d.activeConnsMu.Unlock()
+
+	for _, p := range pairs {
 		// Close the local side first so a goroutine parked in
 		// Write(lConn) or Read(lConn) gets unblocked; then close
 		// the upstream side to also unblock the opposite relay
 		// direction.
-		if lConn != nil {
-			lConn.Close()
+		if p.lConn != nil {
+			_ = p.lConn.Close()
 		}
-		rConn.Close()
+		if p.rConn != nil {
+			_ = p.rConn.Close()
+		}
 	}
-	clear(d.activeConns)
 	d.AbortUdpEndpoints()
 }
 
@@ -470,13 +481,20 @@ func (d *Dialer) RegisterUdpEndpoint(ue io.Closer) (unregister func()) {
 }
 
 // AbortUdpEndpoints closes every registered UDP endpoint and empties the
-// registry. Safe to call with activeConnsMu held (AbortConns does):
-// endpoint Close paths never take activeConnsMu, so no lock cycle exists.
+// registry outside udpEndpointsMu so Close implementations cannot deadlock by
+// calling their unregister callback.
 func (d *Dialer) AbortUdpEndpoints() {
 	d.udpEndpointsMu.Lock()
-	defer d.udpEndpointsMu.Unlock()
+	endpoints := make([]io.Closer, 0, len(d.udpEndpoints))
 	for ue := range d.udpEndpoints {
-		ue.Close()
+		endpoints = append(endpoints, ue)
 	}
 	clear(d.udpEndpoints)
+	d.udpEndpointsMu.Unlock()
+
+	for _, ue := range endpoints {
+		if ue != nil {
+			_ = ue.Close()
+		}
+	}
 }

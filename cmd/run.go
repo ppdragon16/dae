@@ -156,7 +156,7 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 
 	// Serve tproxy TCP/UDP server util signals.
 	var listener *control.Listener
-	sigs := make(chan os.Signal, 1)
+	sigs := make(chan os.Signal, 8)
 	errCh := make(chan error, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGILL, syscall.SIGUSR1, syscall.SIGUSR2)
 	go func() {
@@ -294,6 +294,11 @@ loop:
 				}
 				// New logger.
 				logger.SetLogger(newConf.Global.LogLevel, disableTimestamp, nil)
+
+				// Wait for any in-flight async hot-update goroutine (update-sub,
+				// update-dns, update-routing) to finish before ejecting BPF and
+				// swapping the control plane/config snapshot.
+				asyncUpdateWg.Wait()
 
 				// New control plane.
 				obj := c.EjectBpf()

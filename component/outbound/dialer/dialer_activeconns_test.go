@@ -110,3 +110,44 @@ func TestActiveConnsConcurrentAccess(t *testing.T) {
 	}
 	d.AbortConns() // must be a safe no-op on an empty registry
 }
+
+type callbackCloser struct {
+	net.Conn
+	onClose func()
+}
+
+func (c *callbackCloser) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	if c.Conn != nil {
+		return c.Conn.Close()
+	}
+	return nil
+}
+
+func TestAbortConnsDoesNotDeadlockOnReentrantUnregister(t *testing.T) {
+	d := newRegistryTestDialer()
+	l, r := net.Pipe()
+	var rc *callbackCloser
+	rc = &callbackCloser{
+		Conn: r,
+		onClose: func() {
+			d.UnregisterConn(rc)
+		},
+	}
+	d.RegisterConn(l, rc)
+
+	var unreg func()
+	udpCloser := &callbackCloser{
+		onClose: func() {
+			if unreg != nil {
+				unreg()
+			}
+		},
+	}
+	unreg = d.RegisterUdpEndpoint(udpCloser)
+
+	// Must not deadlock when Close() re-enters UnregisterConn / unregister.
+	d.AbortConns()
+}

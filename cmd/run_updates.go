@@ -10,11 +10,17 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
 	log "github.com/sirupsen/logrus"
 )
+
+// asyncUpdateWg tracks in-flight asynchronous SIGHUP hot-update goroutines
+// (update-sub, update-dns, update-routing) so a concurrent SIGUSR1 full reload
+// waits for them to finish before ejecting BPF and swapping the control plane.
+var asyncUpdateWg sync.WaitGroup
 
 // runUpdateSignal handles one SIGHUP update request: guards duplicate signals,
 // writes the progress marker, runs the update (optionally asynchronously), and
@@ -57,7 +63,11 @@ func runUpdateSignal(
 		finish(err)
 	}
 	if async {
-		go runOnce()
+		asyncUpdateWg.Add(1)
+		go func() {
+			defer asyncUpdateWg.Done()
+			runOnce()
+		}()
 		return
 	}
 	runOnce()

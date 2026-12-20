@@ -490,6 +490,9 @@ func (d *DoTcpOrUdp) ForwardDNS(data []byte) (resp []byte, err error) {
 }
 
 func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]byte, error) {
+	if len(d.mu) == 0 || len(d.dnsManager) < len(d.mu) {
+		return nil, errors.New("dns forwarder pool is empty")
+	}
 	if !dnsDialerAlive(d.dialArgument.Dialer) {
 		return nil, outbound.ErrNoAliveDialer
 	}

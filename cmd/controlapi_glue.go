@@ -196,6 +196,7 @@ func stopControlAPIServer() {
 	if srv != nil {
 		srv.Close()
 	}
+	stopMetricsHistory()
 	// The DNS top collector is process-wide and flushes on close.
 	dnstop.Stop()
 }
@@ -240,6 +241,11 @@ func signalUpdate(marker byte) func(context.Context) error {
 func daemonPid() (int, error) {
 	b, err := os.ReadFile(PidFilePath)
 	if err != nil {
+		// Control API runs inside the daemon process itself; when started with
+		// --disable-pidfile the pidfile does not exist, so signal self directly.
+		if os.IsNotExist(err) {
+			return os.Getpid(), nil
+		}
 		return 0, fmt.Errorf("read %v: %w", PidFilePath, err)
 	}
 	var pid int

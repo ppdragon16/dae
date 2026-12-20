@@ -137,7 +137,7 @@ func (c *ControlPlane) RouteDialOption(
 	if exists {
 		outboundIndex = redirected
 	}
-	if groups[outboundIndex] == nil {
+	if int(outboundIndex) >= len(groups) || groups[outboundIndex] == nil {
 		err = common.Errf("outbound id from bpf has no live outbound: %v", outboundIndex)
 		return
 	}

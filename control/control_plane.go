@@ -310,6 +310,18 @@ func NewControlPlane(
 	}
 
 	var deferFuncs []func() error
+	succeeded := false
+	var initCleanup []func()
+	defer func() {
+		if !succeeded {
+			for i := len(initCleanup) - 1; i >= 0; i-- {
+				initCleanup[i]()
+			}
+			for i := len(deferFuncs) - 1; i >= 0; i-- {
+				_ = deferFuncs[i]()
+			}
+		}
+	}()
 
 	/// Allow the current process to lock memory for eBPF resources.
 	if err = rlimit.RemoveMemlock(); err != nil {
@@ -382,6 +394,11 @@ func NewControlPlane(
 			}
 			return nil, err
 		}
+		initCleanup = append(initCleanup, func() {
+			if bpf != nil {
+				_ = bpf.Close()
+			}
+		})
 	}
 	log.Infof("Loaded eBPF programs and maps")
 	// Publish the crash policy to the data path before anything can redirect:
@@ -404,13 +421,13 @@ func NewControlPlane(
 		&kernelVersion,
 		_bpf != nil,
 	)
-	defer func() {
-		if err != nil {
-			// Flip back.
-			core.Flip()
-			_ = core.Close()
-		}
-	}()
+	// core now owns bpf (and closes it only when !isReload); avoid double-close.
+	bpf = nil
+	initCleanup = append(initCleanup, func() {
+		// Flip back.
+		core.Flip()
+		_ = core.Close()
+	})
 
 	common.InitMetrics()
 	if os.Getenv("DAE_BUFFER_TRACK_STACK") == "1" {
@@ -553,6 +570,7 @@ func NewControlPlane(
 	if err != nil {
 		return nil, common.Errf("RoutingMatcherBuilder.BuildUserspace: %w", err)
 	}
+	initCleanup = append(initCleanup, routingMatcher.Release)
 	core.setDomainBitLength(builder.DomainBitLength())
 
 	// Release temporary allocations from rule processing to avoid memory spike.
@@ -564,10 +582,12 @@ func NewControlPlane(
 		if err != nil {
 			return nil, common.Errf("NewTrafficLogger: %w", err)
 		}
+		initCleanup = append(initCleanup, trafficLogger.Close)
 	}
 
 	// New control plane.
 	ctx, cancel := context.WithCancel(context.Background())
+	initCleanup = append(initCleanup, cancel)
 	plane := &ControlPlane{
 		core:                        core,
 		deferFuncs:                  deferFuncs,
@@ -585,8 +605,12 @@ func NewControlPlane(
 		bpfMapJanitor: newBpfMapJanitor(func() *bpfObjects { return core.bpf.bpfObjects }),
 	}
 	plane.routingMatcher.Store(routingMatcher)
-	plane.dnsRouteCache.Store(common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil))
-	plane.dnsRoutingResultCache.Store(common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil))
+	dnsRouteCache := common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)
+	initCleanup = append(initCleanup, func() { _ = dnsRouteCache.Close() })
+	plane.dnsRouteCache.Store(dnsRouteCache)
+	dnsRoutingResultCache := common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)
+	initCleanup = append(initCleanup, func() { _ = dnsRoutingResultCache.Close() })
+	plane.dnsRoutingResultCache.Store(dnsRoutingResultCache)
 	if trafficLogger != nil {
 		plane.trafficLogger.Store(trafficLogger)
 	}
@@ -606,11 +630,6 @@ func NewControlPlane(
 	if err := plane.rebuildOutboundRedirects(groups); err != nil {
 		return nil, err
 	}
-	defer func() {
-		if err != nil {
-			cancel()
-		}
-	}()
 
 	/// DNS upstream.
 	dnsUpstream, err := dns.New(dnsConfig, &dns.NewOption{
@@ -621,6 +640,12 @@ func NewControlPlane(
 	if err != nil {
 		return nil, err
 	}
+	ownedDns := dnsUpstream
+	initCleanup = append(initCleanup, func() {
+		if ownedDns != nil {
+			ownedDns.Release()
+		}
+	})
 	// Init immediately to avoid DNS leaking in the very beginning because param control_plane_dns_routing will
 	// be set in callback.
 	if err = dnsUpstream.CheckUpstreamsFormat(); err != nil {
@@ -669,7 +694,9 @@ func NewControlPlane(
 	if err != nil {
 		return nil, err
 	}
+	ownedDns = nil
 	plane.dnsController.Store(initialDnsController)
+	initCleanup = append(initCleanup, func() { _ = initialDnsController.Close() })
 	// Use an indirect closure so that when the DNS controller is
 	// hot-swapped (UpdateDns), the deferred Close targets the
 	// currently active controller rather than the initial one.
@@ -774,6 +801,7 @@ func NewControlPlane(
 	// restart.
 	go plane.autoUpdateSubscriptions(plane.ctx)
 
+	succeeded = true
 	return plane, nil
 }
 
@@ -1232,7 +1260,7 @@ func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan ch
 		param, err := obtainUdpRoutineParam(udpConn)
 		if err != nil {
 			if !strings.Contains(err.Error(), "use of closed network connection") {
-				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+				if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
 					log.Errorf("ReadMsgUDPAddrPort failed: %v", err)
 				}
 			}
