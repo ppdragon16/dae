@@ -12,7 +12,6 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/sniffing/internal/quicutils"
-	"github.com/daeuniverse/outbound/pool"
 )
 
 const (
@@ -184,12 +183,11 @@ func (s *Sniffer) sniffQuicBlock(buf []byte) (next []byte, err error) {
 	// This function will modify the packet in place, thus we should save the first byte and MaxPacketNumberLength
 	// and recover it later.
 	firstByte := header[0]
-	rawPacketNumber := pool.GetBuffer(quicutils.MaxPacketNumberLength)
-	defer pool.PutBuffer(rawPacketNumber)
-	copy(rawPacketNumber, header[boundary-quicutils.MaxPacketNumberLength:])
+	var rawPacketNumber [quicutils.MaxPacketNumberLength]byte
+	copy(rawPacketNumber[:], header[boundary-quicutils.MaxPacketNumberLength:])
 	defer func() {
 		header[0] = firstByte
-		copy(header[boundary-quicutils.MaxPacketNumberLength:], rawPacketNumber)
+		copy(header[boundary-quicutils.MaxPacketNumberLength:], rawPacketNumber[:])
 	}()
 
 	// Derive or reuse the keys for this destination connection id. Repeated

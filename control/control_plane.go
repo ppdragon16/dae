@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -362,7 +363,7 @@ func NewControlPlane(
 	var ProgramOptions = ebpf.ProgramOptions{
 		KernelTypes: nil,
 	}
-	if log.IsLevelEnabled(log.PanicLevel) {
+	if log.IsLevelEnabled(log.DebugLevel) {
 		ProgramOptions.LogLevel = ebpf.LogLevelBranch | ebpf.LogLevelStats
 		// ProgramOptions.LogLevel = ebpf.LogLevelInstruction | ebpf.LogLevelStats
 	}
@@ -811,13 +812,31 @@ func NewControlPlane(
 // publishProcessGauges refreshes the slow-moving process gauges (heap, stack,
 // RSS, memory limit, retained buffer bytes). Called by the 10s sampler. Traffic
 // totals are excluded on purpose -- see handleMetrics.
+// Uses runtime/metrics.Read (lock-free, zero STW) instead of runtime.ReadMemStats.
 func (c *ControlPlane) publishProcessGauges() {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	common.Metrics.StackInuse.With0().Set(int64(ms.StackInuse) / 1024)
-	common.Metrics.HeapInuse.With0().Set(int64(ms.HeapInuse) / 1024)
-	common.Metrics.HeapIdle.With0().Set(int64(ms.HeapIdle) / 1024)
-	common.Metrics.HeapReleased.With0().Set(int64(ms.HeapReleased) / 1024)
+	samples := [5]metrics.Sample{
+		{Name: "/memory/classes/heap/stacks:bytes"},
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(samples[:])
+	val := func(s metrics.Sample) uint64 {
+		if s.Value.Kind() == metrics.KindUint64 {
+			return s.Value.Uint64()
+		}
+		return 0
+	}
+	stackInuse := val(samples[0])
+	heapInuse := val(samples[1]) + val(samples[2])
+	heapReleased := val(samples[4])
+	heapIdle := val(samples[3]) + heapReleased
+
+	common.Metrics.StackInuse.With0().Set(int64(stackInuse) / 1024)
+	common.Metrics.HeapInuse.With0().Set(int64(heapInuse) / 1024)
+	common.Metrics.HeapIdle.With0().Set(int64(heapIdle) / 1024)
+	common.Metrics.HeapReleased.With0().Set(int64(heapReleased) / 1024)
 	if rss, err := common.ReadRSSKb(); err == nil {
 		common.Metrics.RssKb.With0().Set(rss)
 	}
@@ -1134,11 +1153,12 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	// upstream) cannot starve static/domestic lookups and the rest of the UDP
 	// path. The shared pool keeps handling QUIC/STUN/VoIP and ordered flows.
 	const (
-		udpWorkerCount     = 100
 		udpTaskQueueLength = 10240
-		dnsWorkerCount     = 128
 		dnsTaskQueueLength = 4096
 	)
+	procs := runtime.GOMAXPROCS(0)
+	udpWorkerCount := min(100, max(16, procs*12))
+	dnsWorkerCount := min(128, max(32, procs*16))
 	udpTaskChan := c.startUdpWorkers(udpWorkerCount, udpTaskQueueLength)
 	dnsTaskChan := c.startUdpWorkers(dnsWorkerCount, dnsTaskQueueLength)
 	udpConns := make([]*net.UDPConn, 0, len(listener.extraPacketConns)+1)
@@ -1222,12 +1242,34 @@ var udpRoutineParamPool = sync.Pool{
 	New: func() any { return &udpRoutineParam{} },
 }
 
+// udpRxBufPool is a per-P lock-free pool for incoming TPROXY UDP/DNS datagrams.
+// Keeping RX buffers out of outbound/pool eliminates cross-core classPool mutex
+// contention between loopUdp and all UDP/DNS workers. Storing *[EthernetMtu]byte
+// avoids a 24-byte slice-header heap allocation on Put.
+var udpRxBufPool = sync.Pool{
+	New: func() any {
+		return new([consts.EthernetMtu]byte)
+	},
+}
+
+func getUdpRxBuf() []byte {
+	return udpRxBufPool.Get().(*[consts.EthernetMtu]byte)[:]
+}
+
+func putUdpRxBuf(b []byte) {
+	if cap(b) != consts.EthernetMtu {
+		return
+	}
+	arr := (*[consts.EthernetMtu]byte)(b[:consts.EthernetMtu])
+	udpRxBufPool.Put(arr)
+}
+
 func obtainUdpRoutineParam(udpConn *net.UDPConn, oobBuf []byte) (param *udpRoutineParam, err error) {
 	param = udpRoutineParamPool.Get().(*udpRoutineParam)
-	param.buf = pool.GetBuffer(consts.EthernetMtu)
+	param.buf = getUdpRxBuf()
 	n, oobn, _, src, err := udpConn.ReadMsgUDPAddrPort(param.buf, oobBuf)
 	if err != nil {
-		pool.PutBuffer(param.buf)
+		putUdpRxBuf(param.buf)
 		recycleUdpRoutineParam(param)
 		return nil, err
 	}
@@ -1270,7 +1312,7 @@ func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan ch
 		}
 		if !param.dst.IsValid() {
 			// Malformed oob: drop the packet and keep reading.
-			pool.PutBuffer(param.buf)
+			putUdpRxBuf(param.buf)
 			recycleUdpRoutineParam(param)
 			continue
 		}
@@ -1281,7 +1323,7 @@ func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan ch
 			select {
 			case dnsTaskChan <- param:
 			case <-c.ctx.Done():
-				pool.PutBuffer(param.buf)
+				putUdpRxBuf(param.buf)
 				recycleUdpRoutineParam(param)
 			}
 		} else if shouldBypassUdpOrdering(param.dst.Port()) {
@@ -1290,7 +1332,7 @@ func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan ch
 			select {
 			case udpTaskChan <- param:
 			case <-c.ctx.Done():
-				pool.PutBuffer(param.buf)
+				putUdpRxBuf(param.buf)
 				recycleUdpRoutineParam(param)
 			}
 		} else {
@@ -1360,7 +1402,7 @@ func (c *ControlPlane) udpRoutine(param *udpRoutineParam) {
 				handled := dc.Handle(data, dq)
 				if handled {
 					RecycleDnsRequest(dq)
-					pool.PutBuffer(data)
+					putUdpRxBuf(data)
 					return
 				}
 				RecycleDnsRequest(dq)
@@ -1374,7 +1416,7 @@ func (c *ControlPlane) udpRoutine(param *udpRoutineParam) {
 			log.Errorf("%+v", common.Wrap(e, "handlePkt"))
 		}
 	}
-	pool.PutBuffer(data)
+	putUdpRxBuf(data)
 }
 
 type emitParam struct {
@@ -1408,7 +1450,7 @@ func obtainUdpEmitTask(src, dst netip.AddrPort, data []byte, c *ControlPlane) *U
 }
 
 func recycleUdpEmitTask(t *UdpTask[emitParam]) {
-	pool.PutBuffer(t.param.data)
+	putUdpRxBuf(t.param.data)
 	t.param.data = nil
 	t.exec = nil
 	udpEmitTaskPool.Put(t)

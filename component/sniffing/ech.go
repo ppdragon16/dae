@@ -25,7 +25,7 @@ import (
 const echPublicNameTTL = time.Hour
 
 type echRegistry struct {
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	names map[string]time.Time
 }
 
@@ -46,6 +46,14 @@ func registerECHPublicName(name string) {
 		return
 	}
 	now := time.Now()
+	// Fast path: skip write lock if already registered with > half TTL remaining.
+	echPublicNames.mu.RLock()
+	if exp, ok := echPublicNames.names[name]; ok && exp.Sub(now) > echPublicNameTTL/2 {
+		echPublicNames.mu.RUnlock()
+		return
+	}
+	echPublicNames.mu.RUnlock()
+
 	echPublicNames.mu.Lock()
 	if len(echPublicNames.names) > 1024 {
 		for n, expiry := range echPublicNames.names {
@@ -66,14 +74,21 @@ func IsECHPublicName(name string) bool {
 		return false
 	}
 	now := time.Now()
-	echPublicNames.mu.Lock()
+	echPublicNames.mu.RLock()
 	expiry, ok := echPublicNames.names[name]
-	if ok && now.After(expiry) {
-		delete(echPublicNames.names, name)
-		ok = false
+	echPublicNames.mu.RUnlock()
+	if !ok {
+		return false
 	}
-	echPublicNames.mu.Unlock()
-	return ok
+	if now.After(expiry) {
+		echPublicNames.mu.Lock()
+		if exp, exists := echPublicNames.names[name]; exists && now.After(exp) {
+			delete(echPublicNames.names, name)
+		}
+		echPublicNames.mu.Unlock()
+		return false
+	}
+	return true
 }
 
 // resetECHPublicNames drops all learned names. Test-only.

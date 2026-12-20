@@ -99,9 +99,12 @@ func (k *Keys) Matches(destConnId []byte, version Version) bool {
 // HeaderProtection_ encrypt/decrypt firstByte and packetNumber in place.
 func (k *Keys) HeaderProtection_(sample []byte, longHeader bool, firstByte *byte, potentialPacketNumber []byte) (packetNumber []byte, err error) {
 	block := k.block
-	// Get mask.
-	mask := pool.GetBuffer(block.BlockSize())
-	defer pool.PutBuffer(mask)
+	// Get mask (AES block size is 16 bytes; avoid global buffer pool lock).
+	var maskBuf [16]byte
+	mask := maskBuf[:]
+	if bs := block.BlockSize(); bs > len(maskBuf) {
+		mask = make([]byte, bs)
+	}
 	block.Encrypt(mask, sample)
 	// Encrypt/decrypt first byte.
 	if longHeader {

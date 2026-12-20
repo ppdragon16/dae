@@ -1,19 +1,25 @@
 package common
 
 import (
-	"unsafe"
-
-	"github.com/daeuniverse/outbound/pool"
+	"sync"
 )
 
+// domainBitmapPool is a per-P lock-free pool of 128-byte domain match bitmaps,
+// keeping high-frequency DNS/routing matching off outbound/pool's global mutex.
+var domainBitmapPool = sync.Pool{
+	New: func() any {
+		return new([32]uint32)
+	},
+}
+
 func ObtainDomainBitmap() []uint32 {
-	buf := pool.GetBuffer(128)
-	return unsafe.Slice((*uint32)(unsafe.Pointer(&buf[0])), 32)
+	return domainBitmapPool.Get().(*[32]uint32)[:]
 }
 
 func RecycleDomainBitmap(bitmap []uint32) {
-	if bitmap == nil || cap(bitmap) == 0 {
+	if cap(bitmap) != 32 {
 		return
 	}
-	pool.PutBuffer(unsafe.Slice((*byte)(unsafe.Pointer(&bitmap[0])), 128))
+	arr := (*[32]uint32)(bitmap[:32])
+	domainBitmapPool.Put(arr)
 }

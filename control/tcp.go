@@ -470,6 +470,13 @@ const (
 	relayInitialBufSize = 64
 	// relayMaxBufSize caps the relay buffer (same as io.Copy's 32K).
 	relayMaxBufSize = 32 * 1024
+	// relayShrinkAfter is the number of consecutive small reads (< curSize/2)
+	// before stepping down the relay buffer size, avoiding thrashing between
+	// 32 KiB and 64 B on intermittent small frames (e.g. HTTP/2 PING/WINDOW_UPDATE).
+	relayShrinkAfter = 8
+	// relayDeadlineArmInterval throttles SetReadDeadline / SetWriteDeadline
+	// syscalls/runtime-timer mutations on active high-throughput TCP streams.
+	relayDeadlineArmInterval = time.Second
 )
 
 // nextRelayBufSize returns the relay buffer size to use after reading n bytes
@@ -507,12 +514,34 @@ func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
 	// Uses a smaller buffer for less memory blooming. And 2K is enough for tcp dns.
 	var err error
 	curSize := relayInitialBufSize
+	smallReads := 0
 	buf := pool.GetBuffer(curSize)
+	var lastReadArm time.Time
+	var lastReadIdle time.Duration
+	var lastWriteArm time.Time
 	for {
-		src.SetReadDeadline(time.Now().Add(time.Duration(readIdle.Load())))
+		idle := time.Duration(readIdle.Load())
+		now := time.Now()
+		if lastReadArm.IsZero() || idle < lastReadIdle || now.Sub(lastReadArm) >= relayDeadlineArmInterval {
+			slack := time.Duration(0)
+			if idle >= 5*relayDeadlineArmInterval {
+				slack = relayDeadlineArmInterval
+			}
+			src.SetReadDeadline(now.Add(idle + slack))
+			lastReadArm = now
+			lastReadIdle = idle
+		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
-			dst.SetWriteDeadline(time.Now().Add(DefaultTCPWriteTimeout))
+			wNow := time.Now()
+			if lastWriteArm.IsZero() || wNow.Sub(lastWriteArm) >= relayDeadlineArmInterval {
+				slack := time.Duration(0)
+				if DefaultTCPWriteTimeout >= 5*relayDeadlineArmInterval {
+					slack = relayDeadlineArmInterval
+				}
+				dst.SetWriteDeadline(wNow.Add(DefaultTCPWriteTimeout + slack))
+				lastWriteArm = wNow
+			}
 			_, werr := dst.Write(buf[:n])
 			if werr != nil {
 				if errors.Is(werr, net.ErrClosed) {
@@ -522,10 +551,25 @@ func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
 				}
 				break
 			}
-			if next := nextRelayBufSize(curSize, n); next != curSize {
-				pool.PutBuffer(buf)
-				buf = pool.GetBuffer(next)
-				curSize = next
+			if n == curSize && curSize < relayMaxBufSize {
+				smallReads = 0
+				if next := nextRelayBufSize(curSize, n); next != curSize {
+					pool.PutBuffer(buf)
+					buf = pool.GetBuffer(next)
+					curSize = next
+				}
+			} else if curSize > relayInitialBufSize && n < curSize>>1 {
+				smallReads++
+				if smallReads >= relayShrinkAfter {
+					smallReads = 0
+					if next := nextRelayBufSize(curSize, n); next != curSize {
+						pool.PutBuffer(buf)
+						buf = pool.GetBuffer(next)
+						curSize = next
+					}
+				}
+			} else {
+				smallReads = 0
 			}
 		}
 		if rerr != nil {

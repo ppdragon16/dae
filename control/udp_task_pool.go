@@ -22,8 +22,16 @@ import (
 // before they ever reach the queue, defeating the purpose — which is why the
 // ordering-sensitive path emits directly from loopUdp rather than through the
 // udpWorker pool.
-const UdpTaskQueueLength = 128
-const shardingCount = 128
+const (
+	UdpTaskQueueLength = 128
+	shardingCount      = 128
+	// udpTaskConvoyIdleTimeout is how long a per-flow ordering convoy stays
+	// alive without packets. The convoy only preserves arrival order during
+	// active bursts (UdpEndpoint independently owns the 2-minute NAT binding),
+	// so retiring idle convoys after 15s slashes goroutine/stack/channel RSS
+	// under UDP peer churn without hurting ordering.
+	udpTaskConvoyIdleTimeout = 15 * time.Second
+)
 
 type Hasher[K comparable] func(K) uint32
 
@@ -41,22 +49,27 @@ type UdpTaskQueue[K comparable, P any] struct {
 }
 
 func convoy[K comparable, P any](q *UdpTaskQueue[K, P], p *UdpTaskPool[K, P]) {
-	t := time.NewTimer(q.agingTime)
-	defer t.Stop()
+	// Use a coarse ticker instead of per-packet Timer.Stop()+Reset() so high-PPS
+	// UDP flows don't hammer Go's runtime timer heap on every datagram.
+	tickInterval := q.agingTime
+	if tickInterval <= 0 {
+		tickInterval = udpTaskConvoyIdleTimeout
+	}
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
 
+	sawTraffic := false
 	for {
 		select {
 		case task := <-q.ch:
+			sawTraffic = true
 			task.exec(task)
-			if !t.Stop() {
-				select {
-				case <-t.C:
-				default:
-				}
-			}
-			t.Reset(q.agingTime)
 
-		case <-t.C:
+		case <-ticker.C:
+			if sawTraffic {
+				sawTraffic = false
+				continue
+			}
 			cleanup(q, p)
 			return
 		}
@@ -160,7 +173,7 @@ func (p *UdpTaskPool[K, P]) EmitTask(key K, task *UdpTask[P]) bool {
 	q = p.queuePool.Get().(*UdpTaskQueue[K, P])
 	q.key = key
 	atomic.StoreInt32(&q.valid, 1)
-	q.agingTime = DefaultNatTimeoutUDP
+	q.agingTime = udpTaskConvoyIdleTimeout
 
 	shard.m[key] = q
 	go convoy(q, p)

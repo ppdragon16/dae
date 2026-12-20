@@ -268,6 +268,41 @@ func (g *DialerGroup) GetAnnotation(d *dialer.Dialer) *dialer.Annotation {
 	return g.dialerToAnnotation[d]
 }
 
+// UpdatePriorities atomically updates the priority annotations of matching
+// dialers via copy-on-write so lock-free readers of annotationsSnap never race
+// with map or struct field mutations.
+func (g *DialerGroup) UpdatePriorities(match func(d *dialer.Dialer) bool, pri int, condPris []*dialer.Priority, hasPriority bool) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	matched := 0
+	var nextMap map[*dialer.Dialer]*dialer.Annotation
+	for _, d := range g.Dialers {
+		if !match(d) {
+			continue
+		}
+		if nextMap == nil {
+			nextMap = make(map[*dialer.Dialer]*dialer.Annotation, len(g.dialerToAnnotation))
+			for k, v := range g.dialerToAnnotation {
+				nextMap[k] = v
+			}
+		}
+		var next dialer.Annotation
+		if cur := nextMap[d]; cur != nil {
+			next = *cur
+		}
+		next.Priority = pri
+		next.ConditionalPriority = condPris
+		next.HasPriority = hasPriority
+		nextMap[d] = &next
+		matched++
+	}
+	if nextMap != nil {
+		g.dialerToAnnotation = nextMap
+		g.annotationsSnap.Store(&nextMap)
+	}
+	return matched
+}
+
 // Returns the priority given an observed latency.
 // If a "ConditionalPriority" is present, it is applied;
 // Otherwise the default fixed Priority is returned.

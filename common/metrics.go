@@ -28,7 +28,7 @@ var (
 	}
 )
 
-// Series 存储预格式化的标签前缀和原子数值
+// Series 存储预格式化的标签前缀和原子数值，独立缓存行避免跨指标伪共享
 type Series struct {
 	prefix []byte // 预生成的 "metric_name{label1="v1",...} "
 	// ident is prefix without the trailing space: the column name the metrics
@@ -36,14 +36,17 @@ type Series struct {
 	// does not copy a string per series.
 	ident string
 	value atomic.Int64 // 原子操作，确保高频更新无锁
+	_     [16]byte     // pad to 64B cache line (24 + 16 + 8 + 16 = 64)
 }
 
 // Gauge 核心结构
 type Gauge struct {
 	name      string
 	labelKeys []string
-	// 使用 sync.Map 保证 With 查找在高并发下依然高效且线程安全
-	series sync.Map // map[string]*Series
+	// Immutable copy-on-write snapshot map: zero allocations on With0/1/2/4
+	// lookups (unlike sync.Map.Load(uint64) which boxes uint64 on every call).
+	mu     sync.Mutex
+	series atomic.Pointer[map[uint64]*Series]
 }
 
 var metricSeed = maphash.MakeSeed()
@@ -69,9 +72,17 @@ func NewGauge(name string, labelKeys ...string) *Gauge {
 
 // --- 强类型 With 接口：彻底规避 ...string 产生的切片逃逸 ---
 
+func (g *Gauge) lookup(key uint64) (*Series, bool) {
+	if m := g.series.Load(); m != nil {
+		s, ok := (*m)[key]
+		return s, ok
+	}
+	return nil, false
+}
+
 func (g *Gauge) With0() *Series {
-	if s, ok := g.series.Load(uint64(0)); ok {
-		return s.(*Series)
+	if s, ok := g.lookup(0); ok {
+		return s
 	}
 	return g.createSlow(0, "", "", "", "")
 }
@@ -82,8 +93,8 @@ func (g *Gauge) With1(v1 string) *Series {
 	h.WriteString(v1)
 	key := h.Sum64()
 
-	if s, ok := g.series.Load(key); ok {
-		return s.(*Series)
+	if s, ok := g.lookup(key); ok {
+		return s
 	}
 	return g.createSlow(key, v1, "", "", "")
 }
@@ -95,8 +106,8 @@ func (g *Gauge) With2(v [2]string) *Series {
 	h.WriteString(v[1])
 	key := h.Sum64()
 
-	if s, ok := g.series.Load(key); ok {
-		return s.(*Series)
+	if s, ok := g.lookup(key); ok {
+		return s
 	}
 	return g.createSlow(key, v[0], v[1], "", "")
 }
@@ -110,8 +121,8 @@ func (g *Gauge) With4(v [4]string) *Series {
 	h.WriteString(v[3])
 	key := h.Sum64()
 
-	if s, ok := g.series.Load(key); ok {
-		return s.(*Series)
+	if s, ok := g.lookup(key); ok {
+		return s
 	}
 	return g.createSlow(key, v[0], v[1], v[2], v[3])
 }
@@ -127,20 +138,47 @@ func (g *Gauge) Delete4(v [4]string) bool {
 	h.WriteString(v[1])
 	h.WriteString(v[2])
 	h.WriteString(v[3])
-	_, existed := g.series.LoadAndDelete(h.Sum64())
-	return existed
+	key := h.Sum64()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.series.Load()
+	if cur == nil {
+		return false
+	}
+	if _, existed := (*cur)[key]; !existed {
+		return false
+	}
+	next := make(map[uint64]*Series, len(*cur)-1)
+	for k, s := range *cur {
+		if k != key {
+			next[k] = s
+		}
+	}
+	g.series.Store(&next)
+	return true
 }
 
 // Reset 清空所有 Series，用于重建前清除残余指标
 func (g *Gauge) Reset() {
-	g.series.Range(func(key, _ any) bool {
-		g.series.Delete(key)
-		return true
-	})
+	g.mu.Lock()
+	g.series.Store(nil)
+	g.mu.Unlock()
 }
 
 // getOrCreate 核心逻辑：显式参数传递，彻底规避切片逃逸
 func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	var cur map[uint64]*Series
+	if p := g.series.Load(); p != nil {
+		cur = *p
+		if s, ok := cur[key]; ok {
+			return s
+		}
+	}
+
 	// 2. 慢路径：创建新 Series (仅在每个标签组合第一次出现时运行)
 	// 预估容量：指标名 + 4对标签键值 + 标点符号，128字节通常足够
 	buf := make([]byte, 0, 128)
@@ -168,9 +206,13 @@ func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
 
 	newS := &Series{prefix: buf, ident: strings.TrimSuffix(string(buf), " ")}
 
-	// 使用 LoadOrStore 确保并发环境下 Series 的唯一性
-	actual, _ := g.series.LoadOrStore(key, newS)
-	return actual.(*Series)
+	next := make(map[uint64]*Series, len(cur)+1)
+	for k, s := range cur {
+		next[k] = s
+	}
+	next[key] = newS
+	g.series.Store(&next)
+	return newS
 }
 
 // --- Series 数值操作：绝对无锁 ---
@@ -221,20 +263,21 @@ func (g *Gauge) GatherTo(w io.Writer, lineBuf []byte) error {
 		return err
 	}
 
-	var writeErr error
-	g.series.Range(func(_, value any) bool {
-		s := value.(*Series)
-		// 复用传入的 lineBuf
-		l := lineBuf[:0]
-		l = append(l, s.prefix...)
-		l = strconv.AppendInt(l, s.value.Load(), 10)
-		l = append(l, '\n')
+	if m := g.series.Load(); m != nil {
+		for _, s := range *m {
+			// 复用传入的 lineBuf
+			l := lineBuf[:0]
+			l = append(l, s.prefix...)
+			l = strconv.AppendInt(l, s.value.Load(), 10)
+			l = append(l, '\n')
 
-		_, writeErr = w.Write(l)
-		return writeErr == nil // 写入失败时停止遍历
-	})
+			if _, err := w.Write(l); err != nil {
+				return err
+			}
+		}
+	}
 
-	return writeErr
+	return nil
 }
 
 // GatherAll 将所有注册的指标流式写入目标 Writer
@@ -272,11 +315,11 @@ func Snapshot() (idents []string, values []int64) {
 	snapshotPairsMu.Lock()
 	pairs := snapshotPairs[:0]
 	for _, g := range globalRegistry {
-		g.series.Range(func(_, v any) bool {
-			s := v.(*Series)
-			pairs = append(pairs, snapshotPair{id: s.ident, v: s.value.Load()})
-			return true
-		})
+		if m := g.series.Load(); m != nil {
+			for _, s := range *m {
+				pairs = append(pairs, snapshotPair{id: s.ident, v: s.value.Load()})
+			}
+		}
 	}
 	registryMu.RUnlock()
 

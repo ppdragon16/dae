@@ -17,7 +17,6 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/ahocorasick"
 	"github.com/daeuniverse/dae/pkg/trie"
-	"github.com/daeuniverse/outbound/pool"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -26,6 +25,16 @@ var ValidDomainChars = trie.NewValidChars([]byte("0123456789abcdefghijklmnopqrst
 var bitmapPool = sync.Pool{
 	New: func() any {
 		return make([]uint32, 128)
+	},
+}
+
+// regexpDomainBufPool holds a 256-byte scratch buffer solely for regexp.Match,
+// whose internal (*Regexp).find leaks its []byte argument. Isolating it keeps
+// MatchDomainBitmapInplace's primary stack [256]byte non-escaping (0 allocs,
+// 0 pool ops whenever no regexp rules are present).
+var regexpDomainBufPool = sync.Pool{
+	New: func() any {
+		return new([256]byte)
 	},
 }
 
@@ -329,40 +338,37 @@ func (n *AhocorasickSlimtrie) MatchDomainBitmapInplace(domain string, bitmap []u
 		bitmap[i] = 0
 	}
 
-	buf := pool.GetBuffer(256)
-	defer pool.PutBuffer(buf)
+	var buf [256]byte
 	dLen := len(domain)
-	if dLen == 0 || dLen > 253 {
+	if dLen == 0 {
 		return
 	}
-
-	// Faster byte level: strings.ToLower(strings.TrimSuffix(domain, "."))
+	// Strip trailing root dot before enforcing RFC 1035 max FQDN length (253).
 	if domain[dLen-1] == '.' {
 		dLen--
 	}
+	if dLen == 0 || dLen > 253 {
+		return
+	}
 	acDomainBytes := buf[:dLen+2] // ^domain$
 	acDomainBytes[0] = '^'
+	hasAnchor := false
 	for i := 0; i < dLen; i++ {
 		c := domain[i]
 		if c >= 'A' && c <= 'Z' {
 			c += 'a' - 'A'
+		} else if c == '^' || c == '$' {
+			hasAnchor = true
 		}
 		acDomainBytes[i+1] = c
 	}
 	acDomainBytes[dLen+1] = '$'
 
-	// Domain should consist of 'a'-'z' and '.' and '-'
-	// NOTE: DO NOT VERIFY THE DOMAIN TO MATCH: https://github.com/daeuniverse/dae/issues/528
-	// for _, b := range []byte(domain) {
-	// 	if !ahocorasick.IsValidChar(b) {
-	// 		return bitmap
-	// 	}
-	// }
 	// "^" and "$" are the anchors of the stored patterns and never part of a
 	// name. A query carrying one would forge them -- x^example.com matched
 	// full:example.com -- so such a name skips the anchored matchers. Every
 	// other byte of the name stays unverified on purpose (dae#528).
-	if !strings.ContainsAny(domain, "^$") {
+	if !hasAnchor {
 		// Suffix matching via backward iteration (avoids string reversal allocation).
 		checkDomain := acDomainBytes[:dLen+1] // ^domain
 		for _, i := range n.validTrieIndexes {
@@ -387,18 +393,23 @@ func (n *AhocorasickSlimtrie) MatchDomainBitmapInplace(domain string, bitmap []u
 		}
 	}
 	// Regex matching.
-	domainBytes := acDomainBytes[1 : dLen+1] // domain
-	for _, i := range n.validRegexpIndexes {
-		idx, bit := i>>5, uint(i)&31
-		if bitmap[idx]&(1<<bit) != 0 {
-			continue
-		}
-		for _, r := range n.regexp[i] {
-			if r.Match(domainBytes) {
-				bitmap[idx] |= 1 << bit
-				break
+	if len(n.validRegexpIndexes) > 0 {
+		regBuf := regexpDomainBufPool.Get().(*[256]byte)
+		copy(regBuf[:dLen], acDomainBytes[1:dLen+1])
+		domainBytes := regBuf[:dLen]
+		for _, i := range n.validRegexpIndexes {
+			idx, bit := i>>5, uint(i)&31
+			if bitmap[idx]&(1<<bit) != 0 {
+				continue
+			}
+			for _, r := range n.regexp[i] {
+				if r.Match(domainBytes) {
+					bitmap[idx] |= 1 << bit
+					break
+				}
 			}
 		}
+		regexpDomainBufPool.Put(regBuf)
 	}
 }
 

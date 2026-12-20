@@ -117,11 +117,11 @@ func unregisterConnection(id uint64) {
 // connectionsSnapshot lists live connections.
 func connectionsSnapshot() []*connectionEntry {
 	connectionRegistry.Lock()
-	defer connectionRegistry.Unlock()
 	out := make([]*connectionEntry, 0, len(connectionRegistry.byID))
 	for _, e := range connectionRegistry.byID {
 		out = append(out, e)
 	}
+	connectionRegistry.Unlock()
 	// Order is map-iteration random; sort newest-first so dashboards show
 	// recent activity on top (and get a stable order between fetches).
 	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })

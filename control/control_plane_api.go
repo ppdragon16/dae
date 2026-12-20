@@ -175,21 +175,10 @@ func (c *ControlPlane) SetPriority(outboundName, dialerName, subtag, priority st
 			return 0, fmt.Errorf("failed to parse priority %q: %w", priority, err)
 		}
 	}
-	matched := 0
-	for _, d := range group.Dialers {
-		if (dialerName == "" || strings.Contains(d.Name, dialerName)) &&
-			(subtag == "" || d.SubscriptionTag == subtag) {
-			anno := group.GetAnnotation(d)
-			anno.Priority = pri
-			anno.ConditionalPriority = condPris
-			// The line carries an explicit priority now, which is what the panel
-			// reports as "set" and uses as the write-back precondition; without
-			// this it kept saying "not set (default 0)" after a successful save.
-			// Clearing flips it back so the panel shows the empty state again.
-			anno.HasPriority = !clearing
-			matched++
-		}
-	}
+	matched := group.UpdatePriorities(func(d *dialer.Dialer) bool {
+		return (dialerName == "" || strings.Contains(d.Name, dialerName)) &&
+			(subtag == "" || d.SubscriptionTag == subtag)
+	}, pri, condPris, !clearing)
 	return matched, nil
 }
 

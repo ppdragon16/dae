@@ -109,8 +109,9 @@ type WatchOnlyConnSniffer struct {
 	net.Conn
 	mu       sync.Mutex
 	sniffer  *Sniffer
+	timeout  time.Duration
 	onDomain func(domain string)
-	decided  bool
+	decided  atomic.Bool
 }
 
 // NewWatchOnlyConnSniffer returns a conn that relays immediately and
@@ -120,7 +121,7 @@ type WatchOnlyConnSniffer struct {
 func NewWatchOnlyConnSniffer(conn net.Conn, timeout time.Duration, onDomain func(domain string)) WatchOnlyConnSnifferInterface {
 	w := &WatchOnlyConnSniffer{
 		Conn:     conn,
-		sniffer:  NewStreamSniffer(conn, timeout),
+		timeout:  timeout,
 		onDomain: onDomain,
 	}
 	if w.onDomain == nil {
@@ -136,29 +137,51 @@ func NewWatchOnlyConnSniffer(conn net.Conn, timeout time.Duration, onDomain func
 
 func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 	n, err = w.Conn.Read(p)
-	if n == 0 {
+	if n == 0 || w.decided.Load() {
 		return n, err
 	}
 	w.mu.Lock()
-	if w.decided || w.sniffer == nil {
+	if w.decided.Load() {
 		w.mu.Unlock()
 		return n, err
 	}
-	w.sniffer.AppendTcpData(p[:n])
-	d, serr := w.sniffer.SniffTcpData()
-	decided := !errors.Is(serr, ErrNeedMore)
-	sniffer := w.sniffer
-	if decided {
-		w.decided = true
-		w.sniffer = nil
+	var (
+		d       string
+		serr    error
+		decided bool
+		sniffer *Sniffer
+	)
+	if w.sniffer == nil {
+		// Fast path: classify the first read directly in place without
+		// allocating a Sniffer or borrowing a 4 KiB pooled buffer. Only fall
+		// back to buffering when the ClientHello/HTTP request spans multiple
+		// reads (ErrNeedMore).
+		d, serr = sniffTcpBuffer(p[:n])
+		decided = !errors.Is(serr, ErrNeedMore)
+		if decided {
+			w.decided.Store(true)
+		} else {
+			w.sniffer = NewStreamSniffer(w.Conn, w.timeout)
+			w.sniffer.AppendTcpData(p[:n])
+		}
+	} else {
+		w.sniffer.AppendTcpData(p[:n])
+		d, serr = w.sniffer.SniffTcpData()
+		decided = !errors.Is(serr, ErrNeedMore) || w.sniffer.BufLen() >= sniffHTTPMaxBufferedSize
+		if decided {
+			sniffer = w.sniffer
+			w.sniffer = nil
+			w.decided.Store(true)
+		}
 	}
 	w.mu.Unlock()
 	if decided {
-		// The verdict is final: report it once and release the sniffer's
-		// pooled buffer. Leaking it was one 4 KiB pool buffer per
-		// watch-only-sniffed TCP connection.
+		// The verdict is final: report it once and release any lazily-allocated
+		// sniffer buffer.
 		w.onDomain(d) // empty on a terminal verdict
-		_ = sniffer.Close()
+		if sniffer != nil {
+			_ = sniffer.Close()
+		}
 	}
 	return n, err
 }
@@ -171,7 +194,7 @@ func (w *WatchOnlyConnSniffer) Release() {
 	w.mu.Lock()
 	sniffer := w.sniffer
 	w.sniffer = nil
-	w.decided = true
+	w.decided.Store(true)
 	w.mu.Unlock()
 	if sniffer != nil {
 		_ = sniffer.Close()
@@ -180,8 +203,7 @@ func (w *WatchOnlyConnSniffer) Release() {
 
 func (w *WatchOnlyConnSniffer) Close() error {
 	w.mu.Lock()
-	decided := w.decided
-	w.decided = true
+	decided := w.decided.Swap(true)
 	sniffer := w.sniffer
 	w.sniffer = nil
 	w.mu.Unlock()

@@ -242,13 +242,12 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// until their own NAT timeout. The watcher unregisters when the
 	// endpoint closes for any other reason (NAT timeout, pool removal).
 	unregisterUe := dialOption.Dialer.RegisterUdpEndpoint(ue)
-	go func() {
-		<-ue.ctx.Done()
+	ue.onClose = func() {
 		unregisterUe()
 		// Drop the API row with the endpoint, whichever path closed it: NAT
 		// timeout, pool removal, dialer abort or the connection API.
 		unregisterConnection(ue.connEntry.ID)
-	}()
+	}
 
 	// Receive UDP messages.
 	go ue.run()

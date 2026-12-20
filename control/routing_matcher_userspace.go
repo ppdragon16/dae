@@ -120,14 +120,12 @@ func (m *RoutingMatcher) match(
 	bin128s[consts.MatchType_SourceIpSet] = sourceAddr
 	bin128s[consts.MatchType_Mac] = mac
 
-	domainMatchBitmap := common.ObtainDomainBitmap()
-	defer common.RecycleDomainBitmap(domainMatchBitmap)
-	// The bitmap comes from a pool and is not zeroed on recycle, and
-	// MatchDomainBitmapInplace is what clears it (it also handles the empty
-	// domain by clearing and returning). Starting from "already fetched" when
-	// the domain is empty used to leave the previous call's bits in place, so a
-	// flow with no verified domain could match a domain rule from an unrelated
-	// earlier evaluation.
+	var domainMatchBitmap []uint32
+	defer func() {
+		if domainMatchBitmap != nil {
+			common.RecycleDomainBitmap(domainMatchBitmap)
+		}
+	}()
 	bitmapFetched := false
 
 	goodSubrule := false
@@ -160,6 +158,7 @@ func (m *RoutingMatcher) match(
 			}
 		case consts.MatchType_DomainSet:
 			if !bitmapFetched {
+				domainMatchBitmap = common.ObtainDomainBitmap()
 				m.domainMatcher.MatchDomainBitmapInplace(domain, domainMatchBitmap)
 				bitmapFetched = true
 			}

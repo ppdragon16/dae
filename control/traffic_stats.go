@@ -17,22 +17,34 @@ import (
 // entire hot-path cost: one atomic add per relayed chunk, next to the metric
 // update that already happens there. Rates are deliberately not computed here;
 // see TrafficTotals.
+// Separate cache lines prevent false sharing between concurrent upload and
+// download byte updates across cores.
+type paddedTrafficCounter struct {
+	v atomic.Int64
+	_ [56]byte
+}
+
+const trafficStripeCount = 16
+
 var (
-	trafficUpTotal   atomic.Int64 // bytes since process start
-	trafficDownTotal atomic.Int64
+	trafficUpStripes   [trafficStripeCount]paddedTrafficCounter
+	trafficDownStripes [trafficStripeCount]paddedTrafficCounter
 )
 
 // recordTraffic accounts one relayed chunk. It runs on the copy hot path, so it
-// does nothing but atomic adds -- no locks, no allocations, no time calls.
+// does nothing but a single atomic add onto a cache-line-isolated stripe.
 func recordTraffic(up bool, n int64) {
 	if n <= 0 {
 		return
 	}
+	// Cheap per-call spreading via size + direction bit; avoids a shared counter
+	// while keeping zero locks/allocs.
+	idx := (uint64(n) >> 6) & (trafficStripeCount - 1)
 	if up {
-		trafficUpTotal.Add(n)
+		trafficUpStripes[idx].v.Add(n)
 		return
 	}
-	trafficDownTotal.Add(n)
+	trafficDownStripes[idx].v.Add(n)
 }
 
 // TrafficTotals returns the bytes relayed since process start, per direction.
@@ -40,7 +52,11 @@ func recordTraffic(up bool, n int64) {
 // so clients divide the delta by their own elapsed time -- that stays correct
 // when a poll is late or missed, which a server-side one-second window does not.
 func TrafficTotals() (up, down int64) {
-	return trafficUpTotal.Load(), trafficDownTotal.Load()
+	for i := range trafficStripeCount {
+		up += trafficUpStripes[i].v.Load()
+		down += trafficDownStripes[i].v.Load()
+	}
+	return up, down
 }
 
 // TrafficSnapshot returns the running totals for /api/traffic.

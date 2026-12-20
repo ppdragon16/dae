@@ -53,6 +53,19 @@ type UdpEndpoint struct {
 	// connEntry is this endpoint's row in the control API connection table,
 	// so a UDP flow shows up (and can be closed) next to the TCP ones.
 	connEntry *connectionEntry
+
+	// onClose cleans up dialer + connection-registry registrations when the
+	// endpoint terminates, avoiding a dedicated per-endpoint watcher goroutine.
+	onCloseOnce sync.Once
+	onClose     func()
+}
+
+func (ue *UdpEndpoint) runOnClose() {
+	ue.onCloseOnce.Do(func() {
+		if ue.onClose != nil {
+			ue.onClose()
+		}
+	})
 }
 
 type ReadPacketFunc func(buf []byte) (int, netip.AddrPort, error)
@@ -103,6 +116,7 @@ func (ue *UdpEndpoint) run() {
 	activeConnectionCounter := common.Metrics.ActiveConnections.With4(ue.labels)
 	activeConnectionCounter.Inc()
 	defer activeConnectionCounter.Dec()
+	defer ue.runOnClose()
 	var readFunc ReadPacketFunc
 	if pc, ok := ue.conn.(PacketConnAddrPort); ok {
 		readFunc = pc.ReadFromAddrPort
