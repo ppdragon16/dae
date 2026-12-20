@@ -604,12 +604,22 @@ enum routing_result_state {
 // cross-CPU cache-line bouncing on high-PPS established flows.
 #define LAST_SEEN_UPDATE_INTERVAL_NS 1000000000ULL
 
-static __always_inline void touch_last_seen(__u64 *last_seen_ns)
+static __always_inline void touch_last_seen_at(__u64 *last_seen_ns, __u64 now)
 {
-	__u64 now = bpf_ktime_get_ns();
-
 	if (now - *last_seen_ns >= LAST_SEEN_UPDATE_INTERVAL_NS)
 		*last_seen_ns = now;
+}
+
+static __always_inline void touch_last_seen(__u64 *last_seen_ns)
+{
+	touch_last_seen_at(last_seen_ns, bpf_ktime_get_ns());
+}
+
+static __always_inline __u64 get_now_ns(__u64 *cached_ns)
+{
+	if (!*cached_ns)
+		*cached_ns = bpf_ktime_get_ns();
+	return *cached_ns;
 }
 
 static __always_inline __u8 ipv4_get_dscp(const struct iphdr *iph)
@@ -1726,12 +1736,13 @@ fill_redirect_tuple_from_forward_packet(const struct __sk_buff *skb,
 static __always_inline void
 fill_redirect_entry_from_forward_packet(__u32 ifindex, __u32 link_h_len,
 					const struct ethhdr *ethh, __u8 from_wan,
+					__u64 now_ns,
 					struct redirect_entry *redirect_entry)
 {
 	__builtin_memset(redirect_entry, 0, sizeof(*redirect_entry));
 	redirect_entry->ifindex = ifindex;
 	redirect_entry->from_wan = from_wan;
-	redirect_entry->last_seen_ns = bpf_ktime_get_ns();
+	redirect_entry->last_seen_ns = now_ns;
 	if (link_h_len == ETH_HLEN && ethh) {
 		__builtin_memcpy(redirect_entry->smac, ethh->h_source, 6);
 		__builtin_memcpy(redirect_entry->dmac, ethh->h_dest, 6);
@@ -1747,7 +1758,8 @@ static __always_inline bool mac_eq6(const __u8 a[6], const __u8 b[6])
 static __always_inline int
 publish_redirect_track_for_packet(struct __sk_buff *skb, __u32 link_h_len,
 				  const struct tuples *tuples,
-				  const struct ethhdr *ethh, __u8 from_wan)
+				  const struct ethhdr *ethh, __u8 from_wan,
+				  __u64 now_ns)
 {
 	struct redirect_tuple redirect_tuple = {};
 	struct redirect_entry *existing;
@@ -1774,13 +1786,15 @@ publish_redirect_track_for_packet(struct __sk_buff *skb, __u32 link_h_len,
 				     mac_eq6(existing->dmac, zero_mac);
 		}
 		if (macs_match) {
-			touch_last_seen(&existing->last_seen_ns);
+			touch_last_seen_at(&existing->last_seen_ns,
+					   get_now_ns(&now_ns));
 			return 0;
 		}
 	}
 
 	fill_redirect_entry_from_forward_packet(skb->ifindex, link_h_len, ethh,
-						from_wan, &redirect_entry);
+						from_wan, get_now_ns(&now_ns),
+						&redirect_entry);
 
 	map_ret = bpf_map_update_elem(&redirect_track, &redirect_tuple,
 				      &redirect_entry, BPF_ANY);
@@ -1830,26 +1844,39 @@ rewrite_packet_for_control_plane(struct __sk_buff *skb, __u32 link_h_len,
 }
 
 static __noinline int prep_redirect_to_control_plane(
-	struct __sk_buff *skb, __u32 link_h_len, struct tuples *tuples,
-	struct ethhdr *ethh, __u8 from_wan)
+	struct __sk_buff *skb, __u32 link_flags, const struct tuples *tuples,
+	const struct ethhdr *ethh, __u64 now_ns)
 {
+	__u32 link_h_len = link_flags >> 1;
+	__u8 from_wan = link_flags & 1;
 	int ret = rewrite_packet_for_control_plane(skb, link_h_len, from_wan);
 
 	if (ret)
 		return ret;
 	return publish_redirect_track_for_packet(skb, link_h_len, tuples, ethh,
-						 from_wan);
+						 from_wan, now_ns);
 }
 
 static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
-						 struct pid_pname **p)
+						 struct pid_pname **p,
+						 __u64 *now_ns)
 {
+	if (p)
+		*p = NULL;
+	// Fast O(1) mark bypass before socket-cookie lookup and ktime read:
+	// dae's own outbound proxy sockets carry dae_socket_mark / 0x100.
+	if (PARAM.dae_socket_mark && skb->mark == PARAM.dae_socket_mark)
+		return true;
+	if ((skb->mark & 0x100) == 0x100)
+		return true;
+
 	struct pid_pname *pid_pname;
 	__u64 cookie = bpf_get_socket_cookie(skb);
 
 	pid_pname = bpf_map_lookup_elem(&cookie_pid_map, &cookie);
 	if (pid_pname) {
-		touch_last_seen(&pid_pname->last_seen_ns);
+		touch_last_seen_at(&pid_pname->last_seen_ns,
+				   get_now_ns(now_ns));
 		if (p) {
 			// Assign.
 			*p = pid_pname;
@@ -1864,12 +1891,6 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 		}
 		return pid_pname->pid == pid_tproxy;
 	}
-	if (p)
-		*p = NULL;
-	if (PARAM.dae_socket_mark && skb->mark == PARAM.dae_socket_mark)
-		return true;
-	if ((skb->mark & 0x100) == 0x100)
-		return true;
 	return false;
 }
 
@@ -1928,6 +1949,14 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		}
 	}
 
+	__u64 now_ns = 0;
+	struct pid_pname *pid_pname = NULL;
+
+	if (is_wan && pid_is_control_plane(skb, &pid_pname, &now_ns)) {
+		// From control plane. Direct.
+		return TC_ACT_PIPE;
+	}
+
 	// Parse packet using scratch map + fast path.
 	__u32 scratch_key = 0;
 	struct parsed_packet *pkt =
@@ -1936,7 +1965,6 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	if (!pkt)
 		return TC_ACT_SHOT;
 
-	__builtin_memset(pkt, 0, sizeof(*pkt));
 	int parse_ret = parse_packet(skb, link_h_len, pkt);
 	if (parse_ret) {
 		if (parse_ret < 0) {
@@ -1969,13 +1997,6 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	u16 protocol = skb->protocol;
 	u32 ifindex = skb->ifindex;
 
-	struct pid_pname *pid_pname = NULL;
-
-	if (is_wan && pid_is_control_plane(skb, &pid_pname)) {
-		// From control plane. Direct.
-		return TC_ACT_PIPE;
-	}
-
 	bool isdns = tuples.five.dport == bpf_htons(53) && (l4proto == IPPROTO_UDP || l4proto == IPPROTO_TCP);
 	struct routing_result *routing_result = NULL;
 
@@ -1993,7 +2014,8 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &tuples.five);
 
 		if (routing_result) {
-			touch_last_seen(&routing_result->last_seen_ns);
+			touch_last_seen_at(&routing_result->last_seen_ns,
+					   get_now_ns(&now_ns));
 			if (tcph.fin || tcph.rst)
 				routing_result->state = STATE_CLOSING;
 			if (routing_result->outbound == OUTBOUND_DIRECT)
@@ -2027,7 +2049,8 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 			udp_tuples_key.sport = 0;
 		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &udp_tuples_key);
 		if (routing_result) {
-			touch_last_seen(&routing_result->last_seen_ns);
+			touch_last_seen_at(&routing_result->last_seen_ns,
+					   get_now_ns(&now_ns));
 			switch (routing_result->outbound) {
 			case OUTBOUND_DIRECT:
 				goto direct;
@@ -2125,7 +2148,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		// connection reusing the 4-tuple (different ISN).
 		routing_result->syn_seq = tcph.seq;
 	}
-	routing_result->last_seen_ns = bpf_ktime_get_ns();
+	routing_result->last_seen_ns = get_now_ns(&now_ns);
 
 	if (l4proto == IPPROTO_UDP) {
 		// Unchecked updates used to fail silently here; the control plane then
@@ -2252,7 +2275,9 @@ control_plane:
 	// Set cb[] before prep so dae0peer_ingress can filter on TPROXY_MARK.
 	skb->cb[0] = TPROXY_MARK;
 	skb->cb[1] = pkt->listener_l4proto;
-	if (prep_redirect_to_control_plane(skb, link_h_len, &tuples, &ethh, is_wan))
+	if (prep_redirect_to_control_plane(skb,
+					   (link_h_len << 1) | (is_wan ? 1 : 0),
+					   &tuples, &ethh, now_ns))
 		return TC_ACT_SHOT;
 	// lan_ingress is a tc ingress hook where bpf_redirect_peer is valid;
 	// wan_egress is a tc egress hook where it is not.
@@ -2528,6 +2553,16 @@ load_redirect_tuple(struct __sk_buff *skb,
 	return ret;
 }
 
+static __always_inline void pkt_store_mac(void *dst, const __u8 mac[6])
+{
+	volatile __u16 *d = dst;
+	const __u16 *s = (const __u16 *)mac;
+
+	d[0] = s[0];
+	d[1] = s[1];
+	d[2] = s[2];
+}
+
 // Reply traffic.
 SEC("tc/dae0_ingress")
 int tproxy_dae0_ingress(struct __sk_buff *skb)
@@ -2546,12 +2581,21 @@ int tproxy_dae0_ingress(struct __sk_buff *skb)
 
 	touch_last_seen(&redirect_entry->last_seen_ns);
 
-	bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_source),
-			    redirect_entry->dmac, sizeof(redirect_entry->dmac),
-			    0);
-	bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_dest),
-			    redirect_entry->smac, sizeof(redirect_entry->smac),
-			    0);
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+
+	if (likely((void *)(eth + 1) <= data_end)) {
+		pkt_store_mac(eth->h_source, redirect_entry->dmac);
+		pkt_store_mac(eth->h_dest, redirect_entry->smac);
+	} else {
+		bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_source),
+				    redirect_entry->dmac,
+				    sizeof(redirect_entry->dmac), 0);
+		bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_dest),
+				    redirect_entry->smac,
+				    sizeof(redirect_entry->smac), 0);
+	}
 	__u32 type = redirect_entry->from_wan ? PACKET_HOST : PACKET_OTHERHOST;
 
 	bpf_skb_change_type(skb, type);
