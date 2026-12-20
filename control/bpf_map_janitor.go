@@ -52,7 +52,7 @@ const (
 	routingTuplesTimeoutClosing = 10 * time.Second
 	routingTuplesTimeoutUdp     = 1 * time.Minute
 
-	janitorBatchLookupSize = 64
+	janitorBatchLookupSize = 512
 	janitorDeleteInitCap   = 32
 
 	// janitorPressureLogInterval rate-limits the report of an urgent sweep: a

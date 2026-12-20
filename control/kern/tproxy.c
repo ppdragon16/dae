@@ -277,7 +277,7 @@ typedef char dae_event_slot_layout_check[(sizeof(struct dae_event_slot) == 24) ?
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 1 << 18); /* 256 KiB of throttled diagnostics */
+	__uint(max_entries, 1 << 14); /* 16 KiB of throttled 24-byte diagnostics */
 } event_ringbuf SEC(".maps");
 
 struct {
@@ -579,7 +579,9 @@ struct route_ctx {
 	struct lpm_key lpm_key_saddr, lpm_key_daddr, lpm_key_mac;
 	__u32 domain_word_idx;
 	__u32 domain_word_bits;
+	__u32 domain_bump_word_bits;
 	bool domain_word_cached;
+	bool domain_bump_cached;
 	__u8 route_state;
 };
 
@@ -597,6 +599,18 @@ enum routing_result_state {
 };
 
 // Functions:
+
+// Throttle shared map last_seen_ns writes to 1s intervals to eliminate
+// cross-CPU cache-line bouncing on high-PPS established flows.
+#define LAST_SEEN_UPDATE_INTERVAL_NS 1000000000ULL
+
+static __always_inline void touch_last_seen(__u64 *last_seen_ns)
+{
+	__u64 now = bpf_ktime_get_ns();
+
+	if (now - *last_seen_ns >= LAST_SEEN_UPDATE_INTERVAL_NS)
+		*last_seen_ns = now;
+}
 
 static __always_inline __u8 ipv4_get_dscp(const struct iphdr *iph)
 {
@@ -740,10 +754,20 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 	__builtin_memset(tcph, 0, sizeof(struct tcphdr));
 	__builtin_memset(udph, 0, sizeof(struct udphdr));
 
-	// Pull 128 bytes: eth(14)+IP(20)+TCP(20)+options.
-#define HEADER_PULL_SIZE 128
-	if (bpf_skb_pull_data(skb, HEADER_PULL_SIZE))
-		return -1;
+	// Only pull header bytes when the linear head is actually shorter than
+	// Eth(14)+IPv6(40)+TCP(20) = 74 bytes (and shorter than skb->len).
+	// Avoids forcing __pskb_pull_tail() paged-frag copies on GSO/TSO SKBs
+	// whose headers are already linear. Packets with IPv4 options or IPv6
+	// extension headers beyond data_end cleanly fall back to parse_transport_slow.
+#define HEADER_PULL_SIZE 74
+	{
+		__u32 linear_len = (__u32)((long)skb->data_end - (long)skb->data);
+
+		if (linear_len < HEADER_PULL_SIZE && linear_len < skb->len) {
+			if (bpf_skb_pull_data(skb, HEADER_PULL_SIZE))
+				return -1;
+		}
+	}
 
 	data = (void *)(long)skb->data;
 	data_end = (void *)(long)skb->data_end;
@@ -1269,19 +1293,30 @@ static __always_inline int route_match_domain_set(struct route_ctx *ctx,
 		else
 			ctx->domain_word_bits = 0;
 		ctx->domain_word_cached = true;
+		ctx->domain_bump_cached = false;
 	}
 
 	if ((ctx->domain_word_bits >> (index % 32)) & 1) {
 		ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
 	} else {
 		// dae_ppdn: also check domain_bump_map for partial domain matches
-		struct domain_routing *domain_bump;
-		__be32 daddr[4];
+		// (cached per 32-rule bitmap word alongside domain_word_bits).
+		if (!ctx->domain_bump_cached) {
+			struct domain_routing *domain_bump;
+			__be32 daddr[4];
 
-		__builtin_memcpy(daddr, ctx->lpm_key_daddr.data, sizeof(daddr));
-		domain_bump = bpf_map_lookup_elem(&domain_bump_map, daddr);
-		if (domain_bump &&
-		    (domain_bump->bitmap[index / 32] >> (index % 32)) & 1) {
+			__builtin_memcpy(daddr, ctx->lpm_key_daddr.data,
+					 sizeof(daddr));
+			domain_bump =
+				bpf_map_lookup_elem(&domain_bump_map, daddr);
+			if (domain_bump)
+				ctx->domain_bump_word_bits =
+					domain_bump->bitmap[bitmap_word_idx];
+			else
+				ctx->domain_bump_word_bits = 0;
+			ctx->domain_bump_cached = true;
+		}
+		if ((ctx->domain_bump_word_bits >> (index % 32)) & 1) {
 			ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
 			ctx->route_state |= ROUTE_STATE_DOMAIN_BUMP;
 		}
@@ -1703,16 +1738,47 @@ fill_redirect_entry_from_forward_packet(__u32 ifindex, __u32 link_h_len,
 	}
 }
 
+static __always_inline bool mac_eq6(const __u8 a[6], const __u8 b[6])
+{
+	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] &&
+	       a[3] == b[3] && a[4] == b[4] && a[5] == b[5];
+}
+
 static __always_inline int
 publish_redirect_track_for_packet(struct __sk_buff *skb, __u32 link_h_len,
 				  const struct tuples *tuples,
 				  const struct ethhdr *ethh, __u8 from_wan)
 {
 	struct redirect_tuple redirect_tuple = {};
+	struct redirect_entry *existing;
 	struct redirect_entry redirect_entry = {};
 	long map_ret;
 
 	fill_redirect_tuple_from_forward_packet(skb, tuples, &redirect_tuple);
+
+	// Fast path: redirect_track is portless ({sip, dip}). Avoid acquiring the
+	// hash bucket spinlock via bpf_map_update_elem on every established packet
+	// when the entry is already up to date.
+	existing = bpf_map_lookup_elem(&redirect_track, &redirect_tuple);
+	if (existing && existing->ifindex == skb->ifindex &&
+	    existing->from_wan == from_wan) {
+		bool macs_match;
+
+		if (link_h_len == ETH_HLEN && ethh) {
+			macs_match = mac_eq6(existing->smac, ethh->h_source) &&
+				     mac_eq6(existing->dmac, ethh->h_dest);
+		} else {
+			static const __u8 zero_mac[6] = {0};
+
+			macs_match = mac_eq6(existing->smac, zero_mac) &&
+				     mac_eq6(existing->dmac, zero_mac);
+		}
+		if (macs_match) {
+			touch_last_seen(&existing->last_seen_ns);
+			return 0;
+		}
+	}
+
 	fill_redirect_entry_from_forward_packet(skb->ifindex, link_h_len, ethh,
 						from_wan, &redirect_entry);
 
@@ -1783,7 +1849,7 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 
 	pid_pname = bpf_map_lookup_elem(&cookie_pid_map, &cookie);
 	if (pid_pname) {
-		pid_pname->last_seen_ns = bpf_ktime_get_ns();
+		touch_last_seen(&pid_pname->last_seen_ns);
 		if (p) {
 			// Assign.
 			*p = pid_pname;
@@ -1927,7 +1993,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &tuples.five);
 
 		if (routing_result) {
-			routing_result->last_seen_ns = bpf_ktime_get_ns();
+			touch_last_seen(&routing_result->last_seen_ns);
 			if (tcph.fin || tcph.rst)
 				routing_result->state = STATE_CLOSING;
 			if (routing_result->outbound == OUTBOUND_DIRECT)
@@ -1961,7 +2027,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 			udp_tuples_key.sport = 0;
 		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &udp_tuples_key);
 		if (routing_result) {
-			routing_result->last_seen_ns = bpf_ktime_get_ns();
+			touch_last_seen(&routing_result->last_seen_ns);
 			switch (routing_result->outbound) {
 			case OUTBOUND_DIRECT:
 				goto direct;
@@ -2204,6 +2270,13 @@ block:
 
 static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 {
+	// Fast exit: do_lan_egress only drops locally-originated ICMPv6 NDP
+	// Redirect packets. Skip >99.99% of LAN egress traffic before touching
+	// scratch maps or pulling skb data.
+	if (likely(skb->ingress_ifindex != NOWHERE_IFINDEX ||
+		   skb->protocol != bpf_htons(ETH_P_IPV6)))
+		return TC_ACT_PIPE;
+
 	__u32 scratch_key = 0;
 	struct parse_transport_ctx *ctx =
 		bpf_map_lookup_elem(&parse_ctx_scratch_map, &scratch_key);
@@ -2355,11 +2428,17 @@ load_redirect_tuple_fast(struct __sk_buff *skb,
 {
 	void *data, *data_end;
 
-	// Pull header data to linear region for direct access.
-	// 128 bytes is enough for: ethhdr(14) + iphdr(40) + addresses.
-#define REDIRECT_PULL_SIZE 128
-	if (bpf_skb_pull_data(skb, REDIRECT_PULL_SIZE))
-		return LOAD_REDIRECT_TUPLE_FALLBACK;
+	// Only pull header bytes when the linear head is shorter than
+	// ethhdr(14) + ipv6hdr(40) = 54 bytes (and shorter than skb->len).
+#define REDIRECT_PULL_SIZE (ETH_HLEN + sizeof(struct ipv6hdr))
+	{
+		__u32 linear_len = (__u32)((long)skb->data_end - (long)skb->data);
+
+		if (linear_len < REDIRECT_PULL_SIZE && linear_len < skb->len) {
+			if (bpf_skb_pull_data(skb, REDIRECT_PULL_SIZE))
+				return LOAD_REDIRECT_TUPLE_FALLBACK;
+		}
+	}
 
 	data = (void *)(long)skb->data;
 	data_end = (void *)(long)skb->data_end;
@@ -2465,7 +2544,7 @@ int tproxy_dae0_ingress(struct __sk_buff *skb)
 	if (!redirect_entry)
 		return TC_ACT_OK;
 
-	redirect_entry->last_seen_ns = bpf_ktime_get_ns();
+	touch_last_seen(&redirect_entry->last_seen_ns);
 
 	bpf_skb_store_bytes(skb, offsetof(struct ethhdr, h_source),
 			    redirect_entry->dmac, sizeof(redirect_entry->dmac),
@@ -2586,7 +2665,7 @@ static __always_inline int _update_map_elem_by_cookie(const __u64 cookie,
 	struct pid_pname *existing = bpf_map_lookup_elem(&cookie_pid_map, &cookie);
 	if (existing) {
 		// Cookie to pid mapping already exists.
-		existing->last_seen_ns = bpf_ktime_get_ns();
+		touch_last_seen(&existing->last_seen_ns);
 		return 0;
 	}
 
@@ -2618,6 +2697,15 @@ static __always_inline int _update_map_elem_by_cookie(const __u64 cookie,
 
 static __always_inline int update_map_elem_by_cookie(const __u64 cookie)
 {
+	if (likely(cookie != 0)) {
+		struct pid_pname *existing =
+			bpf_map_lookup_elem(&cookie_pid_map, &cookie);
+		if (likely(existing != NULL)) {
+			touch_last_seen(&existing->last_seen_ns);
+			return 0;
+		}
+	}
+
 	int ret;
 	struct pid_pname val = {};
 

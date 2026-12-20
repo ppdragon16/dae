@@ -8,6 +8,7 @@ package control
 import (
 	"context"
 	"errors"
+	"math/bits"
 	"net/netip"
 	"os"
 	"regexp"
@@ -30,6 +31,7 @@ import (
 // coreFlip should be 0 or 1
 var coreFlip = 0
 var exitHandlerClose func() error
+var dockerIfaceRe = regexp.MustCompile(`^docker\d+$`)
 
 type controlPlaneCore struct {
 	mu sync.Mutex
@@ -194,7 +196,7 @@ func getIfParamsFromLink(link netlink.Link) (ifParams bpfIfParams, err error) {
 		ifParams.RxCksmOffload = true
 	}
 	switch {
-	case regexp.MustCompile(`^docker\d+$`).MatchString(link.Attrs().Name):
+	case dockerIfaceRe.MatchString(link.Attrs().Name):
 		ifParams.UseNonstandardOffloadAlgorithm = true
 	default:
 	}
@@ -553,44 +555,20 @@ func (c *controlPlaneCore) _bindWan(ifname string) error {
 		return nil
 	})
 
-	filterIngress := &netlink.BpfFilter{
-		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: link.Attrs().Index,
-			Parent:    netlink.HANDLE_MIN_INGRESS,
-			Handle:    netlink.MakeHandle(0x2023, 0b010+uint16(c.flip)),
-			Protocol:  unix.ETH_P_ALL,
-			Priority:  1,
-		},
-		Name:         consts.AppName + "_wan_ingress",
-		DirectAction: true,
+	// Clean up any legacy wan_ingress filters (both flip slots) left behind by
+	// older versions. The wan_ingress hook was a no-op that paid a full
+	// bpf_skb_pull_data + L2/L3/L4 parse on 100% of WAN download packets.
+	for _, flipHandle := range [...]uint16{0b010, 0b011} {
+		_ = netlink.FilterDel(&netlink.BpfFilter{
+			FilterAttrs: netlink.FilterAttrs{
+				LinkIndex: link.Attrs().Index,
+				Parent:    netlink.HANDLE_MIN_INGRESS,
+				Handle:    netlink.MakeHandle(0x2023, flipHandle),
+				Protocol:  unix.ETH_P_ALL,
+				Priority:  1,
+			},
+		})
 	}
-	if linkHdrLen > 0 {
-		filterIngress.Fd = c.bpf.bpfPrograms.TproxyWanIngressL2.FD()
-		filterIngress.Name = filterIngress.Name + "_l2"
-	} else {
-		filterIngress.Fd = c.bpf.bpfPrograms.TproxyWanIngressL3.FD()
-		filterIngress.Name = filterIngress.Name + "_l3"
-	}
-	_ = netlink.FilterDel(filterIngress)
-	// Remove and add.
-	if !c.isReload {
-		// Clean up thoroughly.
-		filterIngressFlipped := deepcopy.Copy(filterIngress).(*netlink.BpfFilter)
-		filterIngressFlipped.FilterAttrs.Handle ^= 1
-		_ = netlink.FilterDel(filterIngressFlipped)
-	}
-	if err := netlink.FilterAdd(filterIngress); err != nil {
-		return common.Errf("cannot attach ebpf object to filter ingress: %w", err)
-	}
-	if c.isReload {
-		c.tryDeleteFlippedFilter(filterIngress)
-	}
-	c.deferFuncs = append(c.deferFuncs, func() error {
-		if err := netlink.FilterDel(filterIngress); err != nil && !os.IsNotExist(err) {
-			return common.Errf("FilterDel(%v:%v): %w", ifname, filterIngress.Name, err)
-		}
-		return nil
-	})
 
 	return nil
 }
@@ -725,6 +703,10 @@ type domainState struct {
 	matched []uint32
 	// total = number of currently cached domains for this IP.
 	total uint32
+	// Cached last-pushed eBPF bitmaps to skip unchanged BPF map update syscalls.
+	hasLast     bool
+	lastBump    bpfDomainRouting
+	lastRouting bpfDomainRouting
 }
 
 // add applies a domain's match bitmap to the per-IP state. An all-zero bitmap
@@ -732,16 +714,40 @@ type domainState struct {
 // domain_routing_map invariant (matched[i] == total) correct.
 func (s *domainState) add(bitmap *[32]uint32) {
 	s.total++
-	for i := range s.matched {
-		s.matched[i] += getBit(bitmap[:], i)
+	n := len(s.matched)
+	for w, word := range bitmap {
+		base := w * 32
+		if base >= n {
+			break
+		}
+		for word != 0 {
+			bit := bits.TrailingZeros32(word)
+			idx := base + bit
+			if idx < n {
+				s.matched[idx]++
+			}
+			word &= word - 1
+		}
 	}
 }
 
 // remove undoes add for the same bitmap.
 func (s *domainState) remove(bitmap *[32]uint32) {
 	s.total--
-	for i := range s.matched {
-		s.matched[i] -= getBit(bitmap[:], i)
+	n := len(s.matched)
+	for w, word := range bitmap {
+		base := w * 32
+		if base >= n {
+			break
+		}
+		for word != 0 {
+			bit := bits.TrailingZeros32(word)
+			idx := base + bit
+			if idx < n {
+				s.matched[idx]--
+			}
+			word &= word - 1
+		}
 	}
 }
 
@@ -775,16 +781,27 @@ func computeDomainBitmaps(s *domainState) (bump, routing bpfDomainRouting) {
 	return bump, routing
 }
 
-// flushDomainState pushes the bitmaps derived from s to the eBPF maps for ip.
+// flushDomainState pushes the bitmaps derived from s to the eBPF maps for ip,
+// skipping updates whose bitmap did not change since the last push.
 func (c *controlPlaneCore) flushDomainState(ip netip.Addr, s *domainState) error {
 	bump, routing := computeDomainBitmaps(s)
 
 	ip6 := ip.As16()
 	key := common.Ipv6ByteSliceToUint32Array(ip6[:])
-	if err := c.bpf.DomainBumpMap.Update(key, bump, ebpf.UpdateAny); err != nil {
-		return err
+	if !s.hasLast || bump != s.lastBump {
+		if err := c.bpf.DomainBumpMap.Update(key, bump, ebpf.UpdateAny); err != nil {
+			return err
+		}
+		s.lastBump = bump
 	}
-	return c.bpf.DomainRoutingMap.Update(key, routing, ebpf.UpdateAny)
+	if !s.hasLast || routing != s.lastRouting {
+		if err := c.bpf.DomainRoutingMap.Update(key, routing, ebpf.UpdateAny); err != nil {
+			return err
+		}
+		s.lastRouting = routing
+	}
+	s.hasLast = true
+	return nil
 }
 
 // deleteDomainState removes ip from both eBPF maps.
