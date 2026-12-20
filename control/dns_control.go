@@ -142,7 +142,7 @@ type DnsController struct {
 	// nothing will ever sweep or close again.
 	dnsForwardersClosed atomic.Bool
 	dnsForwarderCache   sync.Map // map[dnsForwarderKey]*dnsForwarderEntry
-	requestSelectCache  *common.TimeWheelCache[HashKey, consts.DnsRequestOutboundIndex]
+	requestSelectCache  *common.ShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex]
 	coreIpDomainCache   *common.TimeWheelCache[HashKey, coreIpDomainCacheValue] // Key: Hash by qname + ip
 	sniffDomainCache    *common.TimeWheelCache[HashKey, struct{}]               // Key: Loose mode hashes by qname; Strict mode hashes by qname+ip. Used by VerifySniff.
 	// sniffVerifyMode is hot-updatable (global.sniff_verify_mode); stored as an
@@ -217,7 +217,7 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 		dnsForwarderCache:  sync.Map{},
 		dnsCache:           NewCommonDnsCache(),
 		dnsCacheHashSeed:   maphash.MakeSeed(),
-		requestSelectCache: common.NewTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](1*time.Hour, 5*time.Second, nil),
+		requestSelectCache: common.NewShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](1*time.Hour, 5*time.Second, hashKeyU64, nil),
 		sniffDomainCache:   common.NewTimeWheelCache[HashKey, struct{}](1*time.Hour, 5*time.Second, nil),
 		bitmapIntern:       make(map[[32]uint32]*[32]uint32),
 		lookupOpWake:       make(chan struct{}, 1),
@@ -617,7 +617,7 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 			dnstop.ObserveDone(queryInfo.qname)
 		}
 		if dnsResp.respData != nil && dnsResp.fromPool {
-			pool.PutBuffer(dnsResp.respData)
+			putDnsRespBuf(dnsResp.respData)
 		}
 		*dnsResp = dnsResponseData{}
 		dnsResponseDataPool.Put(dnsResp)
@@ -642,7 +642,7 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 				defer func() {
 					pool.PutBuffer(data2)
 					if dnsResp2.respData != nil && dnsResp2.fromPool {
-						pool.PutBuffer(dnsResp2.respData)
+						putDnsRespBuf(dnsResp2.respData)
 					}
 					*dnsResp2 = dnsResponseData{}
 					dnsResponseDataPool.Put(dnsResp2)
@@ -989,7 +989,7 @@ Dial:
 		upstream = nextUpstream
 		dnsResp.cacheEntry = nil
 		if dnsResp.respData != nil && dnsResp.fromPool {
-			pool.PutBuffer(dnsResp.respData)
+			putDnsRespBuf(dnsResp.respData)
 			// Clear both: the next round overwrites respData only on success,
 			// and an error before that would make Handle's deferred cleanup
 			// return the same array to the pool a second time.
@@ -1053,12 +1053,13 @@ func (c *DnsController) rejectAAAA(queryInfo queryInfo, data []byte, dnsResp *dn
 			"qname": queryInfo.qname,
 		}).Debugln("Reject AAAA query: no dialer can proxy IPv6")
 	}
-	respData := pool.GetBuffer(len(data))
+	respData := getDnsRespBuf(len(data))
 	copy(respData, data)
 	c.reject(respData)
 	dnsResp.respData = respData
 	dnsResp.fromPool = true
 	dnsResp.isNew = false
+	dnsResp.cacheEntry = nil
 }
 
 // forwardDNSRequest is the request phase of one lookup round: it resolves
@@ -1118,7 +1119,7 @@ func (c *DnsController) forwardDNSSingle(
 		// Strict: the entry is past its TTL and this name must not be served
 		// stale. Release the probe copy and forward instead; the singleflight
 		// dedups concurrent refreshes.
-		pool.PutBuffer(respData)
+		putDnsRespBuf(respData)
 	}
 	countCacheMiss()
 	if err := c.forwardOne(data, upstream, dialArg, queryInfo, dnsResp); err != nil {
@@ -1317,7 +1318,7 @@ func (c *DnsController) forwardDNSRaceGroup(
 				*out = cand.dialArg
 				*dnsResp = *localResp
 			} else if localResp.respData != nil && localResp.fromPool {
-				pool.PutBuffer(localResp.respData)
+				putDnsRespBuf(localResp.respData)
 			}
 			*localResp = dnsResponseData{}
 			dnsResponseDataPool.Put(localResp)
@@ -1520,7 +1521,7 @@ func (c *DnsController) ResolveForVerification(fqdn string, src netip.AddrPort, 
 			}
 		}
 		if dnsResp.respData != nil && dnsResp.fromPool {
-			pool.PutBuffer(dnsResp.respData)
+			putDnsRespBuf(dnsResp.respData)
 		}
 		*dnsResp = dnsResponseData{}
 		dnsResponseDataPool.Put(dnsResp)
@@ -1860,7 +1861,7 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 			dnsResp.fromPool = false
 		} else {
 			// Each dns handler goroutine should NOT share the same response data.
-			dnsResp.respData = pool.GetBuffer(len(respData))
+			dnsResp.respData = getDnsRespBuf(len(respData))
 			copy(dnsResp.respData, respData)
 			dnsResp.fromPool = true
 		}

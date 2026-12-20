@@ -17,7 +17,7 @@ import (
 func newTestDnsController(t *testing.T) *DnsController {
 	t.Helper()
 	c := &DnsController{
-		requestSelectCache: common.NewTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](time.Hour, 5*time.Second, nil),
+		requestSelectCache: common.NewShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](time.Hour, 5*time.Second, hashKeyU64, nil),
 		sniffDomainCache:   common.NewTimeWheelCache[HashKey, struct{}](time.Hour, 5*time.Second, nil),
 		bitmapIntern:       make(map[[32]uint32]*[32]uint32),
 		dnsCacheHashSeed:   maphash.MakeSeed(),

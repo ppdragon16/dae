@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
@@ -31,6 +32,12 @@ type DialerGroup struct {
 	// produced each dialer's annotation. Dialers sharing a line share one
 	// priority definition, so the control panel groups them by this index.
 	dialerToAnnoLine map[*dialer.Dialer]int
+
+	// Immutable lock-free snapshots updated under mu in NewDialerGroup and
+	// ReplaceDialers so high-QPS hot paths (Select, GetAnnotation,
+	// dialersSnapshot) avoid RWMutex readerCount cache-line contention.
+	dialersSnap     atomic.Pointer[[]*dialer.Dialer]
+	annotationsSnap atomic.Pointer[map[*dialer.Dialer]*dialer.Annotation]
 
 	mu sync.RWMutex
 }
@@ -57,6 +64,10 @@ func NewDialerGroup(
 	for i, d := range dialers {
 		g.dialerToAnnotation[d] = dialersAnnotations[i]
 	}
+	dialersCopy := dialers
+	annosCopy := g.dialerToAnnotation
+	g.dialersSnap.Store(&dialersCopy)
+	g.annotationsSnap.Store(&annosCopy)
 
 	var checkOptionsProvider dialer.CheckOptionsProvider
 	if option != nil {
@@ -90,10 +101,13 @@ func (g *DialerGroup) Close() error {
 	return nil
 }
 
-// dialersSnapshot returns the current slice header under g.mu.RLock.
+// dialersSnapshot returns the current slice header lock-free via dialersSnap.
 // ReplaceDialers always allocates a fresh slice rather than mutating the old
-// backing array, so callers may iterate the returned slice after unlocking.
+// backing array, so callers may iterate the returned slice safely.
 func (g *DialerGroup) dialersSnapshot() []*dialer.Dialer {
+	if p := g.dialersSnap.Load(); p != nil {
+		return *p
+	}
 	g.mu.RLock()
 	out := g.Dialers
 	g.mu.RUnlock()
@@ -104,6 +118,10 @@ func (g *DialerGroup) dialersSnapshot() []*dialer.Dialer {
 func (g *DialerGroup) HasDialer(d *dialer.Dialer) bool {
 	if d == nil {
 		return false
+	}
+	if p := g.annotationsSnap.Load(); p != nil {
+		_, ok := (*p)[d]
+		return ok
 	}
 	g.mu.RLock()
 	_, ok := g.dialerToAnnotation[d]
@@ -117,9 +135,7 @@ func (g *DialerGroup) GetAddLatency(d *dialer.Dialer) time.Duration {
 	if d == nil {
 		return 0
 	}
-	g.mu.RLock()
-	anno := g.dialerToAnnotation[d]
-	g.mu.RUnlock()
+	anno := g.GetAnnotation(d)
 	if anno == nil {
 		return 0
 	}
@@ -196,6 +212,10 @@ func (g *DialerGroup) ReplaceDialers(
 	// Update state.
 	g.Dialers = finalDialers
 	g.dialerToAnnotation = annotations
+	dialersCopy := finalDialers
+	annosCopy := annotations
+	g.dialersSnap.Store(&dialersCopy)
+	g.annotationsSnap.Store(&annosCopy)
 
 	g.mu.Unlock()
 
@@ -240,6 +260,9 @@ func (g *DialerGroup) AnnotationLine(d *dialer.Dialer) (int, bool) {
 }
 
 func (g *DialerGroup) GetAnnotation(d *dialer.Dialer) *dialer.Annotation {
+	if p := g.annotationsSnap.Load(); p != nil {
+		return (*p)[d]
+	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.dialerToAnnotation[d]
@@ -249,9 +272,7 @@ func (g *DialerGroup) GetAnnotation(d *dialer.Dialer) *dialer.Annotation {
 // If a "ConditionalPriority" is present, it is applied;
 // Otherwise the default fixed Priority is returned.
 func (g *DialerGroup) GetPriority(d *dialer.Dialer, latency time.Duration) int {
-	g.mu.RLock()
-	anno := g.dialerToAnnotation[d]
-	g.mu.RUnlock()
+	anno := g.GetAnnotation(d)
 	if anno == nil {
 		return 0
 	}
@@ -315,12 +336,9 @@ func (g *DialerGroup) SelectFallbackIpVersion(networkType *common.NetworkType, s
 }
 
 func (g *DialerGroup) Select(networkType *common.NetworkType) (dialer *dialer.Dialer, err error) {
-	g.mu.RLock()
-	if len(g.Dialers) == 0 {
-		g.mu.RUnlock()
+	if len(g.dialersSnapshot()) == 0 {
 		return nil, ErrNoDialer
 	}
-	g.mu.RUnlock()
 
 select_dialer:
 	dialer = g.selector.Select(networkType)

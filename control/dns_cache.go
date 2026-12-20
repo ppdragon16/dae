@@ -7,14 +7,46 @@ package control
 
 import (
 	"encoding/binary"
+	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/outbound/pool"
 )
+
+// dnsRespSmallCap is a cache-line-aligned (9*64B), non-power-of-two capacity
+// used by the per-P lock-free DNS response buffer pool. Being non-power-of-two
+// guarantees cap(b) == dnsRespSmallCap never collides with outbound/pool's
+// power-of-two size classes, so putDnsRespBuf safely routes every buffer back
+// to the right pool without extra ownership flags.
+const dnsRespSmallCap = 576
+
+var dnsRespBufPool = sync.Pool{
+	New: func() any {
+		return new([dnsRespSmallCap]byte)
+	},
+}
+
+func getDnsRespBuf(n int) []byte {
+	if n > 0 && n <= dnsRespSmallCap {
+		buf := dnsRespBufPool.Get().(*[dnsRespSmallCap]byte)
+		return buf[:n:dnsRespSmallCap]
+	}
+	return pool.GetBuffer(n)
+}
+
+func putDnsRespBuf(b []byte) {
+	if cap(b) == dnsRespSmallCap {
+		full := b[:dnsRespSmallCap]
+		dnsRespBufPool.Put((*[dnsRespSmallCap]byte)(unsafe.Pointer(&full[0])))
+		return
+	}
+	pool.PutBuffer(b)
+}
 
 const (
 	// extendCacheDur is the time wheel's default TTL. The DNS cache always
@@ -39,6 +71,8 @@ const (
 
 // 64位哈希，理论冲突概率为 1/2^64，不绝对安全但是够用
 type HashKey uint64
+
+func hashKeyU64(k HashKey) uint64 { return uint64(k) }
 
 // cachedRespVerdict memoizes the ResponseSelect outcome for a cached DNS
 // response when response routing does not depend on client identity (mac/sip).
@@ -71,13 +105,13 @@ type dnsCache struct {
 }
 
 type commonDnsCache struct {
-	cache *common.TimeWheelCache[HashKey, *dnsCache]
+	cache *common.ShardedTimeWheelCache[HashKey, *dnsCache]
 }
 
 func NewCommonDnsCache() *commonDnsCache {
 	c := &commonDnsCache{}
-	c.cache = common.NewTimeWheelCache[HashKey, *dnsCache](
-		extendCacheDur, 5*time.Second, func(key HashKey, value *dnsCache, replaced bool) {
+	c.cache = common.NewShardedTimeWheelCache[HashKey, *dnsCache](
+		extendCacheDur, 5*time.Second, hashKeyU64, func(key HashKey, value *dnsCache, replaced bool) {
 			common.Metrics.DnsCacheSize.With0().Dec()
 			atomic.StoreInt32(&value.IsNew, 0)
 		})
@@ -174,7 +208,7 @@ func (c *commonDnsCache) Range(fn func(key HashKey, value *dnsCache, ttl time.Du
 }
 
 func copyResponseFromCache(cache *dnsCache) ([]byte, bool) {
-	respData := pool.GetBuffer(len(cache.Data))
+	respData := getDnsRespBuf(len(cache.Data))
 	copy(respData, cache.Data)
 
 	elapsed := uint32(max(int64(time.Since(cache.FetchedAt)/time.Second), 0))

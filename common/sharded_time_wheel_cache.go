@@ -1,0 +1,297 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
+ */
+
+package common
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	shardedWheelCount    = 64
+	shardedWheelMask     = shardedWheelCount - 1
+	maxShardedWheelSlots = 256
+)
+
+type timeWheelShard[K comparable, V any] struct {
+	mu                 sync.RWMutex
+	data               map[K]*twcEntry[K, V]
+	readSnap           atomic.Pointer[twcReadSnapshot[K, V]]
+	readHitsSinceWrite atomic.Int32
+	slots              []*twcEntry[K, V]
+	cursor             uint32
+	_                  [40]byte // pad to avoid false sharing across adjacent shards
+}
+
+// ShardedTimeWheelCache distributes entries across 64 independent time-wheel
+// shards driven by a single background ticker goroutine. Each shard maintains
+// its own lock-free read snapshot so steady-state Get calls execute with zero
+// locks and zero atomic writes, while a write or eviction on one shard never
+// invalidates or blocks the other 63 shards.
+type ShardedTimeWheelCache[K comparable, V any] struct {
+	shards    [shardedWheelCount]timeWheelShard[K, V]
+	hash      func(K) uint64
+	onRecycle func(key K, value V, replaced bool)
+
+	slotSize uint32
+	slotMask uint32
+	tick     time.Duration
+	ttl      time.Duration
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	pool   sync.Pool
+}
+
+func NewShardedTimeWheelCache[K comparable, V any](
+	ttl time.Duration,
+	tick time.Duration,
+	hash func(K) uint64,
+	onRecycle func(key K, value V, replaced bool),
+) *ShardedTimeWheelCache[K, V] {
+	size := computeWheelSlotSize(ttl, tick, maxShardedWheelSlots)
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &ShardedTimeWheelCache[K, V]{
+		hash:      hash,
+		onRecycle: onRecycle,
+		slotSize:  size,
+		slotMask:  size - 1,
+		tick:      tick,
+		ttl:       ttl,
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		pool: sync.Pool{
+			New: func() any { return &twcEntry[K, V]{} },
+		},
+	}
+	for i := range c.shards {
+		c.shards[i].data = make(map[K]*twcEntry[K, V], 16)
+		c.shards[i].slots = make([]*twcEntry[K, V], size)
+	}
+	go c.wheelLoop()
+	return c
+}
+
+func (c *ShardedTimeWheelCache[K, V]) shardFor(key K) *timeWheelShard[K, V] {
+	return &c.shards[c.hash(key)&shardedWheelMask]
+}
+
+func (c *ShardedTimeWheelCache[K, V]) wheelLoop() {
+	ticker := time.NewTicker(c.tick)
+	defer ticker.Stop()
+	defer close(c.done)
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-ticker.C:
+			for i := range c.shards {
+				s := &c.shards[i]
+				s.mu.Lock()
+				s.cursor = (s.cursor + 1) & c.slotMask
+				c.evictSlotLocked(s, s.cursor)
+				s.mu.Unlock()
+			}
+		}
+	}
+}
+
+func (s *timeWheelShard[K, V]) invalidateReadSnapLocked() {
+	if s.readSnap.Load() != nil {
+		s.readSnap.Store(nil)
+	}
+	s.readHitsSinceWrite.Store(0)
+}
+
+func (c *ShardedTimeWheelCache[K, V]) promoteReadSnap(s *timeWheelShard[K, V]) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readSnap.Load() != nil || len(s.data) > twcMaxSnapshotEntries {
+		return
+	}
+	m := make(map[K]V, len(s.data))
+	for k, e := range s.data {
+		m[k] = e.value
+	}
+	s.readSnap.Store(&twcReadSnapshot[K, V]{m: m})
+}
+
+func (c *ShardedTimeWheelCache[K, V]) evictSlotLocked(s *timeWheelShard[K, V], index uint32) {
+	curr := s.slots[index]
+	evicted := false
+	for curr != nil {
+		next := curr.next
+		if curr.roundCount <= 0 {
+			c.removeEntryLocked(s, curr)
+			evicted = true
+			if c.onRecycle != nil {
+				c.onRecycle(curr.key, curr.value, false)
+			}
+			c.releaseEntry(curr)
+		} else {
+			curr.roundCount--
+		}
+		curr = next
+	}
+	if evicted {
+		s.invalidateReadSnapLocked()
+	}
+}
+
+func (c *ShardedTimeWheelCache[K, V]) insertEntryLocked(s *timeWheelShard[K, V], entry *twcEntry[K, V], ttl time.Duration) {
+	if ttl < c.tick {
+		ttl = c.tick
+	}
+	totalTicks := uint32((ttl + c.tick - 1) / c.tick)
+	entry.roundCount = (totalTicks - 1) / c.slotSize
+	entry.slotIndex = (s.cursor + totalTicks) & c.slotMask
+
+	entry.next = s.slots[entry.slotIndex]
+	entry.prev = nil
+	if entry.next != nil {
+		entry.next.prev = entry
+	}
+	s.slots[entry.slotIndex] = entry
+}
+
+func (c *ShardedTimeWheelCache[K, V]) removeEntryLocked(s *timeWheelShard[K, V], entry *twcEntry[K, V]) {
+	delete(s.data, entry.key)
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	} else {
+		s.slots[entry.slotIndex] = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	}
+}
+
+func (c *ShardedTimeWheelCache[K, V]) releaseEntry(entry *twcEntry[K, V]) {
+	var zeroK K
+	var zeroV V
+	entry.key = zeroK
+	entry.value = zeroV
+	entry.prev = nil
+	entry.next = nil
+	entry.roundCount = 0
+	entry.slotIndex = 0
+	c.pool.Put(entry)
+}
+
+func (c *ShardedTimeWheelCache[K, V]) Save(key K, value V) {
+	c.SaveWithTTL(key, value, c.ttl)
+}
+
+func (c *ShardedTimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Duration) {
+	s := c.shardFor(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if old, ok := s.data[key]; ok {
+		c.removeEntryLocked(s, old)
+		if c.onRecycle != nil {
+			c.onRecycle(key, old.value, true)
+		}
+		c.releaseEntry(old)
+	}
+
+	entry := c.pool.Get().(*twcEntry[K, V])
+	entry.key = key
+	entry.value = value
+	c.insertEntryLocked(s, entry, ttl)
+	s.data[key] = entry
+	s.invalidateReadSnapLocked()
+}
+
+func (c *ShardedTimeWheelCache[K, V]) RefreshOrSaveWithTTL(key K, ttl time.Duration, makeVal func() V) (inserted bool) {
+	s := c.shardFor(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if old, ok := s.data[key]; ok {
+		c.removeEntryLocked(s, old)
+		c.insertEntryLocked(s, old, ttl)
+		s.data[key] = old
+		return false
+	}
+
+	entry := c.pool.Get().(*twcEntry[K, V])
+	entry.key = key
+	entry.value = makeVal()
+	c.insertEntryLocked(s, entry, ttl)
+	s.data[key] = entry
+	s.invalidateReadSnapLocked()
+	return true
+}
+
+func (c *ShardedTimeWheelCache[K, V]) Get(key K) (V, bool) {
+	s := c.shardFor(key)
+	if snap := s.readSnap.Load(); snap != nil {
+		v, ok := snap.m[key]
+		return v, ok
+	}
+	s.mu.RLock()
+	entry, ok := s.data[key]
+	var val V
+	if ok {
+		val = entry.value
+	}
+	shouldPromote := len(s.data) <= twcMaxSnapshotEntries && s.readHitsSinceWrite.Add(1) == twcPromoteReads
+	s.mu.RUnlock()
+	if shouldPromote {
+		c.promoteReadSnap(s)
+	}
+	return val, ok
+}
+
+func (c *ShardedTimeWheelCache[K, V]) Range(fn func(key K, value V, ttl time.Duration) bool) {
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.RLock()
+		stop := false
+		for k, e := range s.data {
+			slotDelta := uint64((e.slotIndex - s.cursor) & c.slotMask)
+			if slotDelta == 0 {
+				slotDelta = uint64(c.slotSize)
+			}
+			remainingTicks := uint64(e.roundCount)*uint64(c.slotSize) + slotDelta
+			remaining := time.Duration(remainingTicks) * c.tick
+			if !fn(k, e.value, remaining) {
+				stop = true
+				break
+			}
+		}
+		s.mu.RUnlock()
+		if stop {
+			return
+		}
+	}
+}
+
+func (c *ShardedTimeWheelCache[K, V]) Clear() {
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		for _, e := range s.data {
+			c.releaseEntry(e)
+		}
+		s.data = make(map[K]*twcEntry[K, V], 16)
+		s.slots = make([]*twcEntry[K, V], c.slotSize)
+		s.invalidateReadSnapLocked()
+		s.mu.Unlock()
+	}
+}
+
+func (c *ShardedTimeWheelCache[K, V]) Close() error {
+	c.cancel()
+	<-c.done
+	return nil
+}

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
@@ -20,7 +21,7 @@ type LatencyBasedSelector struct {
 	dialerToAlive   map[*dialer.Dialer]bool
 	dialerToLatency map[*dialer.Dialer]time.Duration
 
-	networkIndexToDialer [4]*dialer.Dialer
+	networkIndexToDialer [4]atomic.Pointer[dialer.Dialer]
 	mu                   sync.RWMutex
 }
 
@@ -46,8 +47,8 @@ func (s *LatencyBasedSelector) RemoveDialers(removed []*dialer.Dialer) {
 		delete(s.dialerToAlive, d)
 		delete(s.dialerToLatency, d)
 		for i := range s.networkIndexToDialer {
-			if s.networkIndexToDialer[i] == d {
-				s.networkIndexToDialer[i] = nil
+			if s.networkIndexToDialer[i].Load() == d {
+				s.networkIndexToDialer[i].Store(nil)
 			}
 		}
 	}
@@ -62,9 +63,7 @@ func (s *LatencyBasedSelector) checkTolerance() time.Duration {
 
 func (s *LatencyBasedSelector) Select(networkType *common.NetworkType) *dialer.Dialer {
 	index := common.NetworkTypeToIndex(networkType)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.networkIndexToDialer[index]
+	return s.networkIndexToDialer[index].Load()
 }
 
 func (s *LatencyBasedSelector) getSortingLatency(d *dialer.Dialer) time.Duration {
@@ -128,7 +127,7 @@ func (s *LatencyBasedSelector) printLatencies(aliveDialers []*dialer.Dialer, net
 	// Note: the first aliveDialer may not be the selected one due to tolerance.
 	var selected *dialer.Dialer
 	if networkType != nil {
-		selected = s.networkIndexToDialer[common.NetworkTypeToIndex(networkType)]
+		selected = s.networkIndexToDialer[common.NetworkTypeToIndex(networkType)].Load()
 	}
 
 	var builder strings.Builder
@@ -298,7 +297,7 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 		networkType := common.IndexToNetworkType(i)
 		aliveDialers := s.getSortedAliveDialers(networkType, dialersBuf)
 		dialersBuf = aliveDialers
-		oldDialer := s.networkIndexToDialer[i]
+		oldDialer := s.networkIndexToDialer[i].Load()
 		var newDialer *dialer.Dialer
 		if len(aliveDialers) > 0 {
 			newDialer = aliveDialers[0]
@@ -311,7 +310,7 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 				newDialer == nil,
 				!oldInGroup,
 				!s.dialerToAlive[oldDialer]:
-				s.networkIndexToDialer[i] = newDialer
+				s.networkIndexToDialer[i].Store(newDialer)
 				s.logDialerSelection(oldDialer, newDialer, networkType)
 				if log.IsLevelEnabled(log.WarnLevel) {
 					oncePrintLatencies.Do(func() {
@@ -326,7 +325,7 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 				switch {
 				case newPriority > oldPriority,
 					newPriority == oldPriority && hasLatency && newLatency < oldLatency-s.checkTolerance():
-					s.networkIndexToDialer[i] = newDialer
+					s.networkIndexToDialer[i].Store(newDialer)
 					s.logDialerSelection(oldDialer, newDialer, networkType)
 					if log.IsLevelEnabled(log.WarnLevel) {
 						oncePrintLatencies.Do(func() {

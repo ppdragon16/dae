@@ -131,10 +131,7 @@ func (c *ControlPlane) RouteDialOption(
 		return
 	}
 	// Handles outbound redirects
-	c.muOutboundRedirects.RLock()
-	redirected, exists := c.outboundRedirects[outboundIndex]
-	c.muOutboundRedirects.RUnlock()
-	if exists {
+	if redirected, exists := c.lookupOutboundRedirect(outboundIndex); exists {
 		outboundIndex = redirected
 	}
 	if int(outboundIndex) >= len(groups) || groups[outboundIndex] == nil {

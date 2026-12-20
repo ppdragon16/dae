@@ -100,7 +100,7 @@ func (c *ControlPlane) handleTcpDns(
 	RecycleDnsRequest(dq)
 	defer func() {
 		if respData.respData != nil && respData.fromPool {
-			pool.PutBuffer(respData.respData)
+			putDnsRespBuf(respData.respData)
 		}
 		*respData = dnsResponseData{}
 		dnsResponseDataPool.Put(respData)

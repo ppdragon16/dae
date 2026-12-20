@@ -151,6 +151,7 @@ type ControlPlane struct {
 	globalConfig config.Global
 
 	outboundRedirects     map[consts.OutboundIndex]consts.OutboundIndex
+	outboundRedirectsSnap atomic.Pointer[outboundRedirectTable]
 	muOutboundRedirects   sync.RWMutex
 	dnsRouteCache         atomic.Pointer[common.TimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex]]
 	dnsRoutingResultCache atomic.Pointer[common.TimeWheelCache[netip.Addr, *bpfRoutingResult]]
@@ -1597,10 +1598,7 @@ func (c *ControlPlane) chooseBestDnsDialer(
 			}
 		}
 		// Handles outbound redirects
-		c.muOutboundRedirects.RLock()
-		redirected, exists := c.outboundRedirects[outboundIndex]
-		c.muOutboundRedirects.RUnlock()
-		if exists {
+		if redirected, exists := c.lookupOutboundRedirect(outboundIndex); exists {
 			outboundIndex = redirected
 		}
 		if int(outboundIndex) >= len(groups) || groups[outboundIndex] == nil {
@@ -2013,6 +2011,36 @@ func (c *ControlPlane) reparseDynamicSections() (groups []config.Group, nodes, s
 	return groups, nodes, subs, entries, nil
 }
 
+// outboundRedirectTable is a lock-free O(1) snapshot of outboundRedirects
+// (-1 means no redirect; >=0 is the redirected OutboundIndex).
+type outboundRedirectTable [256]int16
+
+// publishOutboundRedirectsLocked snapshots c.outboundRedirects into an
+// immutable table. Must hold c.muOutboundRedirects.Lock().
+func (c *ControlPlane) publishOutboundRedirectsLocked() {
+	tbl := new(outboundRedirectTable)
+	for i := range tbl {
+		tbl[i] = -1
+	}
+	for fromIdx, toIdx := range c.outboundRedirects {
+		tbl[fromIdx] = int16(toIdx)
+	}
+	c.outboundRedirectsSnap.Store(tbl)
+}
+
+func (c *ControlPlane) lookupOutboundRedirect(idx consts.OutboundIndex) (consts.OutboundIndex, bool) {
+	if tbl := c.outboundRedirectsSnap.Load(); tbl != nil {
+		if target := tbl[idx]; target >= 0 {
+			return consts.OutboundIndex(target), true
+		}
+		return 0, false
+	}
+	c.muOutboundRedirects.RLock()
+	redirected, exists := c.outboundRedirects[idx]
+	c.muOutboundRedirects.RUnlock()
+	return redirected, exists
+}
+
 // rebuildOutboundRedirects rebuilds the redirect lookup map from config groups.
 func (c *ControlPlane) rebuildOutboundRedirects(groups []config.Group) error {
 	redirects := make(map[consts.OutboundIndex]consts.OutboundIndex)
@@ -2034,6 +2062,7 @@ func (c *ControlPlane) rebuildOutboundRedirects(groups []config.Group) error {
 	c.muOutboundRedirects.Lock()
 	oldRedirects := c.outboundRedirects
 	c.outboundRedirects = redirects
+	c.publishOutboundRedirectsLocked()
 	c.muOutboundRedirects.Unlock()
 
 	// Clear kernel shortcuts for redirects that were removed or retargeted.

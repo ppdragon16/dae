@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
@@ -19,7 +20,7 @@ type RandomSelector struct {
 	dialerToAlive   map[*dialer.Dialer]bool
 	dialerToLatency map[*dialer.Dialer]time.Duration
 
-	networkIndexToDialers [4][]*dialer.Dialer
+	networkIndexToDialers [4]atomic.Pointer[[]*dialer.Dialer]
 	mu                    sync.RWMutex
 }
 
@@ -49,25 +50,28 @@ func (s *RandomSelector) RemoveDialers(removed []*dialer.Dialer) {
 		gone[d] = struct{}{}
 	}
 	for i := range s.networkIndexToDialers {
-		dst := s.networkIndexToDialers[i][:0]
-		for _, d := range s.networkIndexToDialers[i] {
+		curPtr := s.networkIndexToDialers[i].Load()
+		if curPtr == nil || len(*curPtr) == 0 {
+			continue
+		}
+		cur := *curPtr
+		dst := make([]*dialer.Dialer, 0, len(cur))
+		for _, d := range cur {
 			if _, remove := gone[d]; !remove {
 				dst = append(dst, d)
 			}
 		}
-		s.networkIndexToDialers[i] = dst
+		s.networkIndexToDialers[i].Store(&dst)
 	}
 }
 
 func (s *RandomSelector) Select(networkType *common.NetworkType) (dialer *dialer.Dialer) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	index := common.NetworkTypeToIndex(networkType)
-	dialers := s.networkIndexToDialers[index]
-	if len(dialers) == 0 {
+	ptr := s.networkIndexToDialers[index].Load()
+	if ptr == nil || len(*ptr) == 0 {
 		return nil
 	}
+	dialers := *ptr
 	return dialers[fastrand.Intn(len(dialers))]
 }
 
@@ -138,8 +142,9 @@ func (s *RandomSelector) NotifyStatusChange(dialer *dialer.Dialer) {
 
 	for i := range 4 {
 		networkType := common.IndexToNetworkType(i)
-		s.networkIndexToDialers[i] = s.getSortedHighestPriorityAliveDialers(networkType)
-		s.handleAliveStateChange(len(s.networkIndexToDialers[i]) > 0, networkType)
+		alive := s.getSortedHighestPriorityAliveDialers(networkType)
+		s.networkIndexToDialers[i].Store(&alive)
+		s.handleAliveStateChange(len(alive) > 0, networkType)
 	}
 }
 

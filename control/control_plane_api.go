@@ -66,6 +66,7 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 	} else {
 		c.outboundRedirects[fromIdx] = toIdx
 	}
+	c.publishOutboundRedirectsLocked()
 	c.muOutboundRedirects.Unlock()
 	if to == "" {
 		return c.writeOutboundConnectivity(fromIdx, 0)

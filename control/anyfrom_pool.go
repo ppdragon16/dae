@@ -421,7 +421,7 @@ func (af *Anyfrom) sendBatch(reqs []sendReq) {
 	}
 	defer func() {
 		for i := range reqs {
-			pool.PutBuffer(reqs[i].data)
+			putDnsRespBuf(reqs[i].data)
 			reqs[i].data = nil
 		}
 	}()
@@ -536,18 +536,18 @@ func (af *Anyfrom) sendBatch(reqs []sendReq) {
 // up. Unlike the timer-based path there is no added latency for a lone reply.
 func (af *Anyfrom) WriteToAddrPortBatched(b []byte, dst netip.AddrPort) (int, error) {
 	if af.closed.Load() {
-		pool.PutBuffer(b)
+		putDnsRespBuf(b)
 		return 0, net.ErrClosed
 	}
 	if _, err := af.ensureRawConn(); err != nil {
-		pool.PutBuffer(b)
+		putDnsRespBuf(b)
 		return 0, err
 	}
 	q := &af.fastBuf
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		pool.PutBuffer(b)
+		putDnsRespBuf(b)
 		return 0, net.ErrClosed
 	}
 	for q.n == sendBufSlots {
@@ -563,7 +563,7 @@ func (af *Anyfrom) WriteToAddrPortBatched(b []byte, dst netip.AddrPort) (int, er
 		q.mu.Lock()
 		if q.closed {
 			q.mu.Unlock()
-			pool.PutBuffer(b)
+			putDnsRespBuf(b)
 			return 0, net.ErrClosed
 		}
 	}
@@ -632,7 +632,7 @@ func (af *Anyfrom) Close() error {
 	af.fastBuf.mu.Lock()
 	af.fastBuf.closed = true
 	for i := range af.fastBuf.n {
-		pool.PutBuffer(af.fastBuf.reqs[i].data)
+		putDnsRespBuf(af.fastBuf.reqs[i].data)
 		af.fastBuf.reqs[i] = sendReq{}
 	}
 	af.fastBuf.n = 0

@@ -58,8 +58,8 @@ func TestReplaceDialersPurgesSelectorState(t *testing.T) {
 	if _, ok := sel.dialerToLatency[removed]; ok {
 		t.Fatal("selector latency map still holds the removed dialer")
 	}
-	for i, d := range sel.networkIndexToDialer {
-		if d == removed {
+	for i := range sel.networkIndexToDialer {
+		if sel.networkIndexToDialer[i].Load() == removed {
 			t.Fatalf("selector network index %d still points at the removed dialer", i)
 		}
 	}
@@ -104,8 +104,12 @@ func TestRandomSelectorRemoveDialers(t *testing.T) {
 	if _, ok := sel.dialerToLatency[removed]; ok {
 		t.Fatal("random selector latency map still holds the removed dialer")
 	}
-	for i, dialers := range sel.networkIndexToDialers {
-		for _, d := range dialers {
+	for i := range sel.networkIndexToDialers {
+		ptr := sel.networkIndexToDialers[i].Load()
+		if ptr == nil {
+			continue
+		}
+		for _, d := range *ptr {
 			if d == removed {
 				t.Fatalf("random selector network index %d still holds the removed dialer", i)
 			}

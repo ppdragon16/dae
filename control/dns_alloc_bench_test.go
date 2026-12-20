@@ -22,7 +22,6 @@ import (
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	D "github.com/daeuniverse/outbound/dialer"
-	"github.com/daeuniverse/outbound/pool"
 )
 
 // BenchmarkDNSRequestSingleCacheHit pins the per-query cost of the steady state
@@ -78,7 +77,7 @@ func BenchmarkDNSRequestSingleCacheHit(b *testing.B) {
 		// the client; without that the pool drains and every iteration pays a
 		// buffer allocation that production does not.
 		if dnsResp.respData != nil && dnsResp.fromPool {
-			pool.PutBuffer(dnsResp.respData)
+			putDnsRespBuf(dnsResp.respData)
 		}
 		*dnsResp = dnsResponseData{}
 	}
@@ -147,7 +146,7 @@ func BenchmarkDNSRequestRaceGroupCacheHit(b *testing.B) {
 			b.Fatal(err)
 		}
 		if dnsResp.respData != nil && dnsResp.fromPool {
-			pool.PutBuffer(dnsResp.respData)
+			putDnsRespBuf(dnsResp.respData)
 		}
 		*dnsResp = dnsResponseData{}
 	}
@@ -214,7 +213,7 @@ dns {
 	c := &DnsController{
 		enableCache:        true,
 		dnsCache:           NewCommonDnsCache(),
-		requestSelectCache: common.NewTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](time.Hour, 5*time.Second, nil),
+		requestSelectCache: common.NewShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](time.Hour, 5*time.Second, hashKeyU64, nil),
 		optimisticCache:    true,
 		cacheStaleWindow:   time.Hour,
 		minSaveTtl:         15 * time.Second,
@@ -234,7 +233,7 @@ dns {
 	key := c.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
 	c.dnsCache.Save(key, raceTestAnswer(b, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	if buf, _, _ := c.dnsCache.Get(key); buf != nil {
-		pool.PutBuffer(buf)
+		putDnsRespBuf(buf)
 	}
 
 	data := raceTestAnswer(b, qname, netip.IPv4Unspecified())
@@ -254,7 +253,7 @@ dns {
 				b.Fatal(err)
 			}
 			if dnsResp.respData != nil && dnsResp.fromPool {
-				pool.PutBuffer(dnsResp.respData)
+				putDnsRespBuf(dnsResp.respData)
 			}
 			*dnsResp = dnsResponseData{}
 		}
@@ -276,7 +275,7 @@ dns {
 					return
 				}
 				if dnsResp.respData != nil && dnsResp.fromPool {
-					pool.PutBuffer(dnsResp.respData)
+					putDnsRespBuf(dnsResp.respData)
 				}
 				*dnsResp = dnsResponseData{}
 			}

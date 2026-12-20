@@ -3,13 +3,50 @@ package common
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	minSlotSize = 64
 	maxSlotSize = 1024
+
+	// twcPromoteReads is how many lock-backed reads without an intervening
+	// mutation trigger publishing a lock-free read snapshot. Keeping it > 1
+	// avoids cloning during write-heavy bursts while warming active caches
+	// immediately.
+	twcPromoteReads = 4
+	// twcMaxSnapshotEntries caps the size of a single snapshot map so an
+	// unsharded high-cardinality cache never spends excessive time cloning.
+	// ShardedTimeWheelCache distributes entries across 64 shards, so up to
+	// 64 * twcMaxSnapshotEntries entries remain lock-free.
+	twcMaxSnapshotEntries = 1024
 )
+
+type twcReadSnapshot[K comparable, V any] struct {
+	m map[K]V
+}
+
+func computeWheelSlotSize(ttl, tick time.Duration, maxSize uint32) uint32 {
+	size := uint32(ttl / tick)
+	if size > maxSize {
+		return maxSize
+	}
+	if size < minSlotSize {
+		return minSlotSize
+	}
+	size--
+	size |= size >> 1
+	size |= size >> 2
+	size |= size >> 4
+	size |= size >> 8
+	size |= size >> 16
+	size++
+	if size > maxSize {
+		return maxSize
+	}
+	return size
+}
 
 type twcEntry[K comparable, V any] struct {
 	key        K
@@ -23,6 +60,12 @@ type TimeWheelCache[K comparable, V any] struct {
 	mu        sync.RWMutex
 	data      map[K]*twcEntry[K, V]
 	onRecycle func(key K, value V, replaced bool)
+
+	// readSnap is an immutable K->V copy published after twcPromoteReads
+	// consecutive reads without a mutation. Get reads it lock-free with zero
+	// atomic writes (eliminating RWMutex readerCount cache-line contention).
+	readSnap           atomic.Pointer[twcReadSnapshot[K, V]]
+	readHitsSinceWrite atomic.Int32
 
 	// 时间轮配置
 	slots    []*twcEntry[K, V]
@@ -40,24 +83,7 @@ type TimeWheelCache[K comparable, V any] struct {
 
 func NewTimeWheelCache[K comparable, V any](
 	ttl time.Duration, tick time.Duration, onRecycle func(key K, value V, replaced bool)) *TimeWheelCache[K, V] {
-	size := uint32(ttl / tick)
-	if size > maxSlotSize {
-		size = maxSlotSize
-	} else if size < minSlotSize {
-		size = minSlotSize
-	} else {
-		// 向上取 2 的幂运算
-		size--
-		size |= size >> 1
-		size |= size >> 2
-		size |= size >> 4
-		size |= size >> 8
-		size |= size >> 16
-		size++
-		if size > maxSlotSize {
-			size = maxSlotSize
-		}
-	}
+	size := computeWheelSlotSize(ttl, tick, maxSlotSize)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &TimeWheelCache[K, V]{
@@ -98,12 +124,34 @@ func (c *TimeWheelCache[K, V]) wheelLoop() {
 	}
 }
 
+func (c *TimeWheelCache[K, V]) invalidateReadSnapLocked() {
+	if c.readSnap.Load() != nil {
+		c.readSnap.Store(nil)
+	}
+	c.readHitsSinceWrite.Store(0)
+}
+
+func (c *TimeWheelCache[K, V]) promoteReadSnap() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.readSnap.Load() != nil || len(c.data) > twcMaxSnapshotEntries {
+		return
+	}
+	m := make(map[K]V, len(c.data))
+	for k, e := range c.data {
+		m[k] = e.value
+	}
+	c.readSnap.Store(&twcReadSnapshot[K, V]{m: m})
+}
+
 func (c *TimeWheelCache[K, V]) evictSlot(index uint32) {
 	curr := c.slots[index]
+	evicted := false
 	for curr != nil {
 		next := curr.next
 		if curr.roundCount <= 0 {
 			c.removeEntry(curr)
+			evicted = true
 			if c.onRecycle != nil {
 				c.onRecycle(curr.key, curr.value, false)
 			}
@@ -112,6 +160,9 @@ func (c *TimeWheelCache[K, V]) evictSlot(index uint32) {
 			curr.roundCount--
 		}
 		curr = next
+	}
+	if evicted {
+		c.invalidateReadSnapLocked()
 	}
 }
 
@@ -156,6 +207,7 @@ func (c *TimeWheelCache[K, V]) SaveWithTTL(key K, value V, ttl time.Duration) {
 	entry.value = value
 	c.insertEntryLocked(entry, ttl)
 	c.data[key] = entry
+	c.invalidateReadSnapLocked()
 }
 
 // RefreshOrSaveWithTTL atomically refreshes the TTL of an existing entry
@@ -178,17 +230,27 @@ func (c *TimeWheelCache[K, V]) RefreshOrSaveWithTTL(key K, ttl time.Duration, ma
 	entry.value = makeVal()
 	c.insertEntryLocked(entry, ttl)
 	c.data[key] = entry
+	c.invalidateReadSnapLocked()
 	return true
 }
 
 func (c *TimeWheelCache[K, V]) Get(key K) (V, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if entry, ok := c.data[key]; ok {
-		return entry.value, true
+	if snap := c.readSnap.Load(); snap != nil {
+		v, ok := snap.m[key]
+		return v, ok
 	}
-	var zero V
-	return zero, false
+	c.mu.RLock()
+	entry, ok := c.data[key]
+	var val V
+	if ok {
+		val = entry.value
+	}
+	shouldPromote := len(c.data) <= twcMaxSnapshotEntries && c.readHitsSinceWrite.Add(1) == twcPromoteReads
+	c.mu.RUnlock()
+	if shouldPromote {
+		c.promoteReadSnap()
+	}
+	return val, ok
 }
 
 func (c *TimeWheelCache[K, V]) GetWithKey(key K) (V, K, bool) {
@@ -258,6 +320,7 @@ func (c *TimeWheelCache[K, V]) Clear() {
 	}
 	c.data = make(map[K]*twcEntry[K, V], c.slotSize*2)
 	c.slots = make([]*twcEntry[K, V], c.slotSize)
+	c.invalidateReadSnapLocked()
 }
 
 // Close stops the time-wheel goroutine and waits for it to exit. The

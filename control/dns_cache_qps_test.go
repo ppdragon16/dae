@@ -22,7 +22,6 @@ import (
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	D "github.com/daeuniverse/outbound/dialer"
-	"github.com/daeuniverse/outbound/pool"
 	dnsmessage "github.com/miekg/dns"
 )
 
@@ -102,7 +101,7 @@ dns {
 		c := &DnsController{
 			enableCache:        true,
 			dnsCache:           NewCommonDnsCache(),
-			requestSelectCache: common.NewTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](time.Hour, 5*time.Second, nil),
+			requestSelectCache: common.NewShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](time.Hour, 5*time.Second, hashKeyU64, nil),
 			optimisticCache:    true,
 			cacheStaleWindow:   time.Hour,
 			minSaveTtl:         15 * time.Second,
@@ -130,7 +129,7 @@ dns {
 	c1.dnsCache.Save(key, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	// Burn IsNew so subsequent hits test the steady-state cached-verdict path.
 	if buf, _, _ := c1.dnsCache.Get(key); buf != nil {
-		pool.PutBuffer(buf)
+		putDnsRespBuf(buf)
 	}
 
 	data := raceTestAnswer(t, qname, netip.IPv4Unspecified())
@@ -150,7 +149,7 @@ dns {
 		t.Fatalf("c1 first query unexpectedly rejected")
 	}
 	if resp.respData != nil && resp.fromPool {
-		pool.PutBuffer(resp.respData)
+		putDnsRespBuf(resp.respData)
 	}
 
 	entry, ok := c1.dnsCache.cache.Get(key)
@@ -171,7 +170,7 @@ dns {
 		t.Fatalf("c1 second query unexpectedly rejected")
 	}
 	if resp.respData != nil && resp.fromPool {
-		pool.PutBuffer(resp.respData)
+		putDnsRespBuf(resp.respData)
 	}
 
 	// 3) TransferResponseCache into c2 (whose routing rejects 198.51.100.0/24).
@@ -186,7 +185,7 @@ dns {
 		t.Fatalf("expected c2 to reject after TransferResponseCache, but stale Accept verdict was served")
 	}
 	if resp.respData != nil && resp.fromPool {
-		pool.PutBuffer(resp.respData)
+		putDnsRespBuf(resp.respData)
 	}
 	v2 := entry.respVerdict.Load()
 	if v2 == nil || v2.routing != router2 || v2.index != consts.DnsResponseOutboundIndex_Reject {
@@ -219,7 +218,7 @@ dns {
 	keyClient := cClient.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
 	cClient.dnsCache.Save(keyClient, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	if buf, _, _ := cClient.dnsCache.Get(keyClient); buf != nil {
-		pool.PutBuffer(buf)
+		putDnsRespBuf(buf)
 	}
 
 	reqAllowed := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
@@ -235,7 +234,7 @@ dns {
 		t.Fatalf("expected 192.168.1.10 to be accepted")
 	}
 	if resp.respData != nil && resp.fromPool {
-		pool.PutBuffer(resp.respData)
+		putDnsRespBuf(resp.respData)
 	}
 
 	resp = &dnsResponseData{}
@@ -246,7 +245,7 @@ dns {
 		t.Fatalf("expected 192.168.1.99 to be rejected (must not reuse 192.168.1.10 verdict)")
 	}
 	if resp.respData != nil && resp.fromPool {
-		pool.PutBuffer(resp.respData)
+		putDnsRespBuf(resp.respData)
 	}
 
 	entryClient, ok := cClient.dnsCache.cache.Get(keyClient)
@@ -329,7 +328,7 @@ func TestRaceGroupCacheHitZeroCopyAndOrder(t *testing.T) {
 		t.Fatalf("expected winning entry A to report isNew=true on first serve")
 	}
 	if dnsResp.respData != nil && dnsResp.fromPool {
-		pool.PutBuffer(dnsResp.respData)
+		putDnsRespBuf(dnsResp.respData)
 	}
 
 	// Non-winning member B must NOT have had its IsNew cleared by PeekEntry.
@@ -362,7 +361,7 @@ func TestRaceGroupCacheHitZeroCopyAndOrder(t *testing.T) {
 		t.Fatalf("expected newly winning member B to report isNew=true")
 	}
 	if dnsResp.respData != nil && dnsResp.fromPool {
-		pool.PutBuffer(dnsResp.respData)
+		putDnsRespBuf(dnsResp.respData)
 	}
 }
 
@@ -469,5 +468,75 @@ func TestAnyfromPoolFastPathAndLazyExpiry(t *testing.T) {
 	}
 	if !af2.closed.Load() {
 		t.Fatalf("expected af2 to expire after stress workers stopped")
+	}
+}
+
+func TestDnsRespBufPoolSmallAndLarge(t *testing.T) {
+	small := getDnsRespBuf(64)
+	if len(small) != 64 || cap(small) != dnsRespSmallCap {
+		t.Fatalf("small buf len=%d cap=%d, want len=64 cap=%d", len(small), cap(small), dnsRespSmallCap)
+	}
+	putDnsRespBuf(small)
+
+	large := getDnsRespBuf(dnsRespSmallCap + 100)
+	if len(large) != dnsRespSmallCap+100 || cap(large) == dnsRespSmallCap {
+		t.Fatalf("large buf len=%d cap=%d unexpected", len(large), cap(large))
+	}
+	putDnsRespBuf(large)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				n := 48 + (i % 500)
+				b := getDnsRespBuf(n)
+				b[0] = byte(i)
+				b[n-1] = byte(i)
+				putDnsRespBuf(b)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestOutboundRedirectTableLockFree(t *testing.T) {
+	c := &ControlPlane{
+		outboundRedirects: map[consts.OutboundIndex]consts.OutboundIndex{
+			3: 5,
+		},
+	}
+	// Fallback before snapshot is published.
+	if to, ok := c.lookupOutboundRedirect(3); !ok || to != 5 {
+		t.Fatalf("fallback lookup(3) = (%d, %v), want (5, true)", to, ok)
+	}
+	if _, ok := c.lookupOutboundRedirect(4); ok {
+		t.Fatalf("fallback lookup(4) unexpectedly matched")
+	}
+
+	// Publish snapshot and verify lock-free reads & updates.
+	c.muOutboundRedirects.Lock()
+	c.publishOutboundRedirectsLocked()
+	c.muOutboundRedirects.Unlock()
+
+	if to, ok := c.lookupOutboundRedirect(3); !ok || to != 5 {
+		t.Fatalf("snap lookup(3) = (%d, %v), want (5, true)", to, ok)
+	}
+	if _, ok := c.lookupOutboundRedirect(4); ok {
+		t.Fatalf("snap lookup(4) unexpectedly matched")
+	}
+
+	c.muOutboundRedirects.Lock()
+	delete(c.outboundRedirects, 3)
+	c.outboundRedirects[4] = 2
+	c.publishOutboundRedirectsLocked()
+	c.muOutboundRedirects.Unlock()
+
+	if _, ok := c.lookupOutboundRedirect(3); ok {
+		t.Fatalf("snap lookup(3) still matched after delete")
+	}
+	if to, ok := c.lookupOutboundRedirect(4); !ok || to != 2 {
+		t.Fatalf("snap lookup(4) = (%d, %v), want (2, true)", to, ok)
 	}
 }
