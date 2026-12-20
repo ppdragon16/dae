@@ -125,6 +125,67 @@ set_ipv4_udp(struct __sk_buff *skb,
 	return TC_ACT_OK;
 }
 
+// set_ipv4_udp_utp generates an IPv4 UDP packet carrying a 20-byte BEP-29 uTP
+// ST_SYN header (version=1, type=4, extension=0, timestamp_diff=0).
+static __always_inline int
+set_ipv4_udp_utp(struct __sk_buff *skb,
+		 __u32 saddr, __u32 daddr,
+		 __u16 sport, __u16 dport)
+{
+	__u32 udp_off = ETH_HLEN + IP4_HLEN;
+	__u32 payload_off = udp_off + sizeof(struct udphdr);
+	__u32 total_len = payload_off + 20;
+
+	bpf_skb_change_tail(skb, total_len, 0);
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return TC_ACT_SHOT;
+	eth->h_dest[0] = 0x0;
+	eth->h_dest[1] = 0x1;
+	eth->h_dest[2] = 0x2;
+	eth->h_dest[3] = 0x3;
+	eth->h_dest[4] = 0x4;
+	eth->h_dest[5] = 0x5;
+	eth->h_source[0] = 0x6;
+	eth->h_source[1] = 0x7;
+	eth->h_source[2] = 0x8;
+	eth->h_source[3] = 0x9;
+	eth->h_source[4] = 0xa;
+	eth->h_source[5] = 0xb;
+	eth->h_proto = bpf_htons(ETH_P_IP);
+
+	struct iphdr *ip = data + ETH_HLEN;
+	if ((void *)(ip + 1) > data_end)
+		return TC_ACT_SHOT;
+	ip->ihl = 5;
+	ip->version = 4;
+	ip->protocol = IPPROTO_UDP;
+	ip->saddr = bpf_htonl(saddr);
+	ip->daddr = bpf_htonl(daddr);
+	ip->tos = 4 << 2;
+
+	struct udphdr *udp = data + udp_off;
+	if ((void *)(udp + 1) > data_end)
+		return TC_ACT_SHOT;
+	udp->source = bpf_htons(sport);
+	udp->dest = bpf_htons(dport);
+	udp->len = bpf_htons(sizeof(*udp) + 20);
+
+	__u8 *utp = data + payload_off;
+	if ((void *)(utp + 20) > data_end)
+		return TC_ACT_SHOT;
+	__builtin_memset(utp, 0, 20);
+	utp[0] = (4 << 4) | 1; // ST_SYN, version 1
+	utp[1] = 0;            // no extensions
+	// bytes 8..11 (timestamp_difference_microseconds) remain 0
+
+	return TC_ACT_OK;
+}
+
 // set_ipv4_tcp_established generates a mid-stream TCP packet (no SYN): the
 // datapath takes the established-flow branch and looks the flow up in
 // routing_tuples_map instead of routing it.

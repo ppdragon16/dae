@@ -1429,3 +1429,97 @@ int testcheck_route_ifindex_32bit_and_is_wan(struct __sk_buff *skb)
 	}
 	return TC_ACT_OK;
 }
+
+SEC("tc/pktgen/utp_payload_detection")
+int testpktgen_utp_payload_detection(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_utp(skb, IPV4(192,168,0,1), IPV4(1,1,1,1),
+				40010, 6881);
+}
+
+SEC("tc/setup/utp_payload_detection")
+int testsetup_utp_payload_detection(struct __sk_buff *skb)
+{
+	// l4proto(utp) -> proxy; fallback -> must_direct
+	struct match_set ms = {
+		.l4proto_type = L4ProtoType_uTP,
+		.type = MatchType_L4Proto,
+		.outbound = OUTBOUND_USER_DEFINED_MIN,
+	};
+	bpf_map_update_elem(&routing_map, &zero_key, &ms, BPF_ANY);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/utp_payload_detection")
+int testcheck_utp_payload_detection(struct __sk_buff *skb)
+{
+	__u32 *status_code;
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	if (data + sizeof(*status_code) > data_end)
+		return TC_ACT_SHOT;
+	status_code = data;
+	if (*status_code != TC_ACT_REDIRECT) {
+		bpf_printk("uTP packet status=%u, want redirect\n", *status_code);
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/utp_like_dns_query_keeps_dns_state")
+int testpktgen_utp_like_dns_query_keeps_dns_state(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_utp(skb, IPV4(192,168,0,1), IPV4(8,8,8,8),
+				40011, 53);
+}
+
+SEC("tc/setup/utp_like_dns_query_keeps_dns_state")
+int testsetup_utp_like_dns_query_keeps_dns_state(struct __sk_buff *skb)
+{
+	// Even if a UDP/53 payload matches is_utp (setting L4ProtoType_uTP),
+	// route() must still recognize ROUTE_STATE_DNS_QUERY and send it to
+	// OUTBOUND_CONTROL_PLANE_ROUTING.
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &zero_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/utp_like_dns_query_keeps_dns_state")
+int testcheck_utp_like_dns_query_keeps_dns_state(struct __sk_buff *skb)
+{
+	__u32 *status_code;
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	if (data + sizeof(*status_code) > data_end)
+		return TC_ACT_SHOT;
+	status_code = data;
+	if (*status_code != TC_ACT_REDIRECT) {
+		bpf_printk("uTP-like DNS status=%u, want redirect\n", *status_code);
+		return TC_ACT_SHOT;
+	}
+
+	struct tuples_key key = {};
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(IPV4(192,168,0,1));
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(IPV4(8,8,8,8));
+	key.sport = bpf_htons(40011);
+	key.dport = bpf_htons(53);
+	key.l4proto = IPPROTO_UDP;
+
+	struct routing_result *r =
+		bpf_map_lookup_elem(&routing_tuples_map, &key);
+	if (!r || r->outbound != OUTBOUND_CONTROL_PLANE_ROUTING) {
+		bpf_printk("uTP-like DNS lost ROUTE_STATE_DNS_QUERY\n");
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}

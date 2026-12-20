@@ -370,7 +370,8 @@ enum __attribute__((packed)) MatchType {
 
 enum L4ProtoType {
 	L4ProtoType_TCP = 1,
-	L4ProtoType_UDP,
+	L4ProtoType_UDP = 2,
+	L4ProtoType_uTP = 4,
 };
 
 enum IpVersionType {
@@ -533,6 +534,7 @@ struct parse_transport_ctx {
 	__u8 l4proto;
 	__u8 listener_l4proto;
 	__u8 pad;
+	__u32 l4_payload_offset;
 };
 
 struct {
@@ -549,6 +551,8 @@ struct parsed_packet {
 	struct udphdr udph;
 	__u8 l4proto;
 	__u8 listener_l4proto;
+	__u16 pad;
+	__u32 l4_payload_offset;
 };
 
 struct {
@@ -729,6 +733,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 	*ihl = 0;
 	*l4proto = 0;
 	*listener_l4proto = 0;
+	ctx->l4_payload_offset = 0;
 	__builtin_memset(ethh, 0, sizeof(struct ethhdr));
 	__builtin_memset(iph, 0, sizeof(struct iphdr));
 	__builtin_memset(ipv6h, 0, sizeof(struct ipv6hdr));
@@ -827,6 +832,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			udph->len = pkt_load16(&udph_ptr->len);
 			udph->check = pkt_load16(&udph_ptr->check);
 			*listener_l4proto = IPPROTO_UDP;
+			ctx->l4_payload_offset = l4_offset + sizeof(struct udphdr);
 			return 0;
 		}
 		default:
@@ -933,6 +939,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			udph->len = pkt_load16(&udph_ptr->len);
 			udph->check = pkt_load16(&udph_ptr->check);
 			*listener_l4proto = IPPROTO_UDP;
+			ctx->l4_payload_offset = offset + sizeof(struct udphdr);
 			return 0;
 		}
 		case IPPROTO_ICMPV6: {
@@ -984,6 +991,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 	*ihl = 0;
 	*l4proto = 0;
 	*listener_l4proto = 0;
+	ctx->l4_payload_offset = 0;
 	__builtin_memset(iph, 0, sizeof(struct iphdr));
 	__builtin_memset(ipv6h, 0, sizeof(struct ipv6hdr));
 	__builtin_memset(icmp6h, 0, sizeof(struct icmp6hdr));
@@ -1022,6 +1030,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 			if (ret)
 				return -EFAULT;
 			*listener_l4proto = IPPROTO_UDP;
+			ctx->l4_payload_offset = offset + sizeof(struct udphdr);
 			break;
 		default:
 			return 1;
@@ -1098,6 +1107,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 			if (ret)
 				return -EFAULT;
 			*listener_l4proto = IPPROTO_UDP;
+			ctx->l4_payload_offset = offset + sizeof(struct udphdr);
 			break;
 		case IPPROTO_ICMPV6:
 			ret = bpf_skb_load_bytes(skb, offset, icmp6h,
@@ -1151,6 +1161,7 @@ parse_packet(struct __sk_buff *skb, __u32 link_h_len,
 	out->udph = ctx->udph;
 	out->l4proto = ctx->l4proto;
 	out->listener_l4proto = ctx->listener_l4proto;
+	out->l4_payload_offset = ctx->l4_payload_offset;
 	get_tuples(skb, &out->tuples, &ctx->iph, &ctx->ipv6h, &ctx->tcph, &ctx->udph, ctx->l4proto);
 	return ret;
 }
@@ -1160,35 +1171,38 @@ parse_packet(struct __sk_buff *skb, __u32 link_h_len,
 static __always_inline bool
 is_utp(const struct __sk_buff *skb, __u8 l4proto, __u32 offset)
 {
-	if (l4proto != IPPROTO_UDP || skb->len < (offset + 160)) {
+	if (l4proto != IPPROTO_UDP || offset == 0 ||
+	    offset > skb->len || skb->len - offset < 20)
 		return false;
-	}
 
 	__u8 header[2];
-    int ret = bpf_skb_load_bytes(skb, offset, header, sizeof(header));
+	int ret = bpf_skb_load_bytes(skb, offset, header, sizeof(header));
+
 	if (ret)
 		return false;
 
-    __u8 typ = header[0] >> 4;
+	__u8 typ = header[0] >> 4;
 	__u8 version = header[0] & 0x0F;
+
 	if (version != 1 || typ > 4)
 		return false;
 
 	__u8 extension = header[1];
-
 	u32 timestamp_difference_microseconds;
-	ret = bpf_skb_load_bytes(skb, offset+64, &timestamp_difference_microseconds, sizeof(timestamp_difference_microseconds));
+
+	ret = bpf_skb_load_bytes(skb, offset + 8,
+				 &timestamp_difference_microseconds,
+				 sizeof(timestamp_difference_microseconds));
 	if (ret)
 		return false;
 	if (timestamp_difference_microseconds != 0)
-		return false; // This should be 0. for new connection.
+		return false; // This should be 0 for a new connection.
 
-	offset += 160;
+	offset += 20;
 
 	for (int i = 0; i < UTP_MAX_EXTENSIONS; i++) {
-		if (extension == 0) {
-			return true;
-		}
+		if (extension == 0)
+			return offset <= skb->len;
 		if (extension > 0x04)
 			return false;
 
@@ -1552,8 +1566,7 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 	// set is like: suffix:baidu.com
 	ctx->route_state =
 		(ctx->h_dport == 53 &&
-		 (_l4proto_type == L4ProtoType_UDP ||
-		  _l4proto_type == L4ProtoType_TCP))
+		 (_l4proto_type & (L4ProtoType_UDP | L4ProtoType_TCP)))
 		? ROUTE_STATE_DNS_QUERY
 		: 0;
 
@@ -1880,6 +1893,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	struct tcphdr tcph = pkt->tcph;
 	struct udphdr udph = pkt->udph;
 	__u8 l4proto = pkt->l4proto;
+	__u32 l4_payload_offset = pkt->l4_payload_offset;
 	// listener_l4proto available via pkt->listener_l4proto
 
 	if (l4proto == IPPROTO_ICMPV6)
@@ -1993,9 +2007,8 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		route_flag[0] = L4ProtoType_TCP;
 	} else {
 		route_flag[0] = L4ProtoType_UDP;
-		if (is_utp(skb, l4proto, 0)) {
-			route_flag[0] |= (1 << 2);
-		}
+		if (is_utp(skb, l4proto, l4_payload_offset))
+			route_flag[0] |= L4ProtoType_uTP;
 	}
 	if (protocol == bpf_htons(ETH_P_IP))
 		route_flag[1] = IpVersionType_4;
@@ -2582,6 +2595,8 @@ static __always_inline int _update_map_elem_by_cookie(const __u64 cookie,
 	ret = get_pid_pname(val);
 	if (ret)
 		return ret;
+
+	val->last_seen_ns = bpf_ktime_get_ns();
 
 	// Update map.
 	ret = bpf_map_update_elem(&cookie_pid_map, &cookie, val, BPF_ANY);
