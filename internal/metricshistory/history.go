@@ -494,6 +494,7 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	bw.Reset(w)
 	defer func() {
 		_ = bw.Flush()
+		bw.Reset(io.Discard)
 		streamWriterPool.Put(bw)
 	}()
 	for _, f := range files[start:] {
@@ -767,7 +768,10 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 
 	br := streamReaderPool.Get().(*bufio.Reader)
 	br.Reset(f)
-	defer streamReaderPool.Put(br)
+	defer func() {
+		br.Reset(nil)
+		streamReaderPool.Put(br)
+	}()
 
 	scratch := streamScratchPool.Get().(*streamScratch)
 	defer streamScratchPool.Put(scratch)
@@ -839,14 +843,20 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 		case !writing:
 			// Nothing wanted from this file.
 		default:
-			rowBuf, spans = appendSampleRow(rowBuf, spans, line, keep)
-			if rowBuf == nil {
-				goto nextLine // unparseable timestamp
-			}
-			ts, _ := parseIntBytes(rowBuf[:bytes.IndexByte(rowBuf, ' ')])
-			if ts < fromUnix {
+			ts, ok := parseLeadingTimestamp(line)
+			if !ok || ts < fromUnix {
 				goto nextLine
 			}
+			if names == nil {
+				if _, err := w.Write(line); err != nil {
+					return err
+				}
+				if err := w.WriteByte('\n'); err != nil {
+					return err
+				}
+				goto nextLine
+			}
+			rowBuf, spans = appendSampleRow(rowBuf, spans, line, keep)
 			if _, err := w.Write(rowBuf); err != nil {
 				return err
 			}
@@ -858,11 +868,32 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 	}
 }
 
+// parseLeadingTimestamp parses only the first whitespace-delimited token of a
+// sample line so out-of-window rows are skipped without tokenizing every column.
+func parseLeadingTimestamp(line []byte) (int64, bool) {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	start := i
+	for i < len(line) && line[i] != ' ' && line[i] != '\t' {
+		i++
+	}
+	if i == start {
+		return 0, false
+	}
+	ts, err := parseIntBytes(line[start:i])
+	if err != nil {
+		return 0, false
+	}
+	return ts, true
+}
+
 // span is one whitespace-separated field of a sample line.
 type span struct{ start, end int }
 
 // appendSampleRow renders "<ts> <kept columns...>" into dst (reused across lines).
-// It returns nil when the line has no parseable timestamp.
+// Caller has already validated the leading timestamp via parseLeadingTimestamp.
 func appendSampleRow(dst []byte, spans []span, line []byte, keep []int) ([]byte, []span) {
 	spans = spans[:0]
 	i := 0
@@ -878,12 +909,6 @@ func appendSampleRow(dst []byte, spans []span, line []byte, keep []int) ([]byte,
 			i++
 		}
 		spans = append(spans, span{start, i})
-	}
-	if len(spans) == 0 {
-		return nil, spans
-	}
-	if _, err := parseIntBytes(line[spans[0].start:spans[0].end]); err != nil {
-		return nil, spans
 	}
 	dst = dst[:0]
 	dst = append(dst, line[spans[0].start:spans[0].end]...)

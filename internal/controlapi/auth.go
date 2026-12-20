@@ -107,7 +107,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			"too many login attempts; retry later")
 		return
 	}
-	if !constEq(body.Token, s.cfg.Token) {
+	if !s.matchToken(body.Token) {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "bad token")
 		return
 	}

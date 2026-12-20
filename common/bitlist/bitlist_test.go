@@ -88,3 +88,38 @@ func TestBitList19(t *testing.T) {
 		t.Fatal(fmt.Errorf("expect 0b%019b, got 0b%019b", 0b0000000000000000000, v))
 	}
 }
+
+func TestBitListWordSetAllWidths(t *testing.T) {
+	for _, width := range []int{1, 2, 5, 6, 7, 8, 15, 16, 17, 19, 31, 32, 48, 63, 64} {
+		const count = 40
+		bm := NewCompactBitListWithCap(width, count)
+		var mask uint64
+		if width == 64 {
+			mask = ^uint64(0)
+		} else {
+			mask = (uint64(1) << width) - 1
+		}
+		want := make([]uint64, count)
+		for i := range count {
+			v := (uint64(i)*0x9e3779b97f4a7c15 ^ uint64(width)) & mask
+			want[i] = v
+			bm.Append(v)
+		}
+		for i, w := range want {
+			if got := bm.Get(i); got != w {
+				t.Fatalf("width=%d i=%d: got %#x, want %#x", width, i, got, w)
+			}
+		}
+		// Overwrite even indices in reverse order to verify mask clearing.
+		for i := count - 2; i >= 0; i -= 2 {
+			v := (^want[i]) & mask
+			want[i] = v
+			bm.Set(i, v)
+		}
+		for i, w := range want {
+			if got := bm.Get(i); got != w {
+				t.Fatalf("width=%d overwrite i=%d: got %#x, want %#x", width, i, got, w)
+			}
+		}
+	}
+}

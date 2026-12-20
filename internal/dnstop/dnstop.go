@@ -38,6 +38,7 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,8 +75,10 @@ const (
 	// never blocks: when a queue is full the name is dropped and counted, because
 	// making a DNS answer wait for a dashboard table is not a trade one makes on
 	// a router. Rejects are far rarer, so their queue is smaller.
-	doneBuffer   = 1024
-	rejectBuffer = 256
+	doneBuffer      = 1024
+	doneShards      = 16
+	doneShardBuffer = doneBuffer / doneShards
+	rejectBuffer    = 256
 	// batchSize is how many queued names the aggregator folds before taking the
 	// table lock: one lock per batch instead of one per query.
 	batchSize = 256
@@ -148,14 +151,73 @@ func (r *Report) Release() {
 	if r == nil || r.pool == nil {
 		return
 	}
-	*r.pool = r.Domains[:0]
+	clear(*r.pool)
+	*r.pool = (*r.pool)[:0]
 	ReportPool.Put(r.pool)
 	r.pool = nil
 	r.Domains = nil
 }
 
+// slotCount pairs a bucket start timestamp with its counters. It contains no
+// pointers, so []slotCount is allocated as noscan (zero GC pointer scanning).
+type slotCount struct {
+	slot int64
+	Count
+}
+
 type entry struct {
-	slots map[int64]Count // slot start -> counters
+	slots []slotCount // kept sorted ascending by slot
+}
+
+func (e *entry) add(slot, queries, rejected int64) {
+	n := len(e.slots)
+	if n == 0 {
+		e.slots = append(e.slots, slotCount{slot: slot, Count: Count{Queries: queries, Rejected: rejected}})
+		return
+	}
+	last := &e.slots[n-1]
+	if last.slot == slot {
+		last.Queries += queries
+		last.Rejected += rejected
+		return
+	}
+	if slot > last.slot {
+		e.slots = append(e.slots, slotCount{slot: slot, Count: Count{Queries: queries, Rejected: rejected}})
+		return
+	}
+	idx := n - 2
+	for idx >= 0 && e.slots[idx].slot > slot {
+		idx--
+	}
+	if idx >= 0 && e.slots[idx].slot == slot {
+		e.slots[idx].Queries += queries
+		e.slots[idx].Rejected += rejected
+		return
+	}
+	pos := idx + 1
+	e.slots = append(e.slots, slotCount{})
+	copy(e.slots[pos+1:], e.slots[pos:])
+	e.slots[pos] = slotCount{slot: slot, Count: Count{Queries: queries, Rejected: rejected}}
+}
+
+func (e *entry) set(slot int64, c Count) {
+	n := len(e.slots)
+	if n == 0 || slot > e.slots[n-1].slot {
+		e.slots = append(e.slots, slotCount{slot: slot, Count: c})
+		return
+	}
+	idx := n - 1
+	for idx >= 0 && e.slots[idx].slot > slot {
+		idx--
+	}
+	if idx >= 0 && e.slots[idx].slot == slot {
+		e.slots[idx].Count = c
+		return
+	}
+	pos := idx + 1
+	e.slots = append(e.slots, slotCount{})
+	copy(e.slots[pos+1:], e.slots[pos:])
+	e.slots[pos] = slotCount{slot: slot, Count: c}
 }
 
 // pruneRow is one candidate during a prune pass.
@@ -165,15 +227,15 @@ type pruneRow struct {
 }
 
 // entryPool recycles rows: a client that sprays new names creates and evicts
-// entries constantly, and the map inside each one is the expensive part.
+// entries constantly; recycling reuses the small []slotCount backing array.
 var entryPool = sync.Pool{
-	New: func() any { return &entry{slots: make(map[int64]Count, 2)} },
+	New: func() any { return &entry{slots: make([]slotCount, 0, 2)} },
 }
 
 func newEntry() *entry { return entryPool.Get().(*entry) }
 
 func releaseEntry(e *entry) {
-	clear(e.slots)
+	e.slots = e.slots[:0]
 	entryPool.Put(e)
 }
 
@@ -185,12 +247,13 @@ type Recorder struct {
 	tmpPath string
 
 	// The queues are the only thing the DNS path touches: a non-blocking send of
-	// a bare name. The hour a name lands in is taken when the batch is folded,
-	// not when it was queued: the buckets are an hour wide and the queue is
-	// normally drained within microseconds.
-	doneQueue   chan string
-	rejectQueue chan string
-	dropped     atomic.Int64
+	// a bare name. doneQueues is sharded across doneShards channels so high-QPS
+	// DNS workers do not serialize on a single hchan.lock.
+	doneQueues      [doneShards]chan string
+	doneWake        chan struct{}
+	doneWakePending atomic.Bool
+	rejectQueue     chan string
+	dropped         atomic.Int64
 
 	// The aggregator goroutine is the only writer of the table; readers of the
 	// API take RLock. Nothing here is reached from the query path.
@@ -205,10 +268,9 @@ type Recorder struct {
 
 	// Scratch owned by the writer goroutine: the encoder reuses them so a flush
 	// does not allocate per row.
-	enc    []byte
-	keys   []string
-	starts []int64
-	rows   []pruneRow
+	enc  []byte
+	keys []string
+	rows []pruneRow
 
 	running  bool // set by Start; tests use the synchronous recorder
 	stop     chan struct{}
@@ -249,13 +311,16 @@ func newRecorder(dir string) (*Recorder, error) {
 	r := &Recorder{
 		path:        filepath.Join(dir, fileName),
 		tmpPath:     filepath.Join(dir, fileName+".tmp"),
-		doneQueue:   make(chan string, doneBuffer),
+		doneWake:    make(chan struct{}, 1),
 		rejectQueue: make(chan string, rejectBuffer),
 		entries:     make(map[string]*entry, MaxDomains),
 		rollup:      make(map[string]string, 256),
 		slot:        slotStart(time.Now()),
 		stop:        make(chan struct{}),
 		done:        make(chan struct{}),
+	}
+	for i := range r.doneQueues {
+		r.doneQueues[i] = make(chan string, doneShardBuffer)
 	}
 	if err := r.load(); err != nil {
 		log.Warnf("dns top: %v", err)
@@ -297,7 +362,7 @@ func (r *Recorder) Close() {
 // blocking the answer.
 func ObserveDone(qname string) {
 	if r := current.Load(); r != nil {
-		r.enqueue(r.doneQueue, qname)
+		r.enqueueDone(qname)
 	}
 }
 
@@ -307,6 +372,24 @@ func ObserveDone(qname string) {
 func ObserveReject(qname string) {
 	if r := current.Load(); r != nil {
 		r.enqueue(r.rejectQueue, qname)
+	}
+}
+
+func (r *Recorder) enqueueDone(qname string) {
+	// math/rand/v2 uses per-M thread-local state (no shared atomics or locks),
+	// spreading 128+ DNS workers evenly across doneShards channels even when
+	// all workers query the exact same domain.
+	shard := rand.Uint64() & (doneShards - 1)
+	select {
+	case r.doneQueues[shard] <- qname:
+		if !r.doneWakePending.Load() && r.doneWakePending.CompareAndSwap(false, true) {
+			select {
+			case r.doneWake <- struct{}{}:
+			default:
+			}
+		}
+	default:
+		r.dropped.Add(1)
 	}
 }
 
@@ -352,10 +435,7 @@ func (r *Recorder) countLocked(key string, slot int64, queries, rejected int64) 
 		e = newEntry()
 		r.entries[key] = e
 	}
-	c := e.slots[slot]
-	c.Queries += queries
-	c.Rejected += rejected
-	e.slots[slot] = c
+	e.add(slot, queries, rejected)
 }
 
 // advanceLocked moves to a new slot and drops what fell out of the window.
@@ -366,9 +446,16 @@ func (r *Recorder) advanceLocked(slot int64) {
 	r.slot = slot
 	oldest := slot - int64(Slots-1)*int64(Bucket/time.Second)
 	for key, e := range r.entries {
-		for s := range e.slots {
-			if s < oldest {
-				delete(e.slots, s)
+		drop := 0
+		for drop < len(e.slots) && e.slots[drop].slot < oldest {
+			drop++
+		}
+		if drop > 0 {
+			if drop == len(e.slots) {
+				e.slots = e.slots[:0]
+			} else {
+				n := copy(e.slots, e.slots[drop:])
+				e.slots = e.slots[:n]
 			}
 		}
 		if len(e.slots) == 0 {
@@ -388,13 +475,14 @@ func (r *Recorder) pruneLocked() {
 			continue
 		}
 		var total int64
-		for _, c := range e.slots {
-			total += c.Queries + c.Rejected
+		for _, sc := range e.slots {
+			total += sc.Queries + sc.Rejected
 		}
 		rows = append(rows, pruneRow{key: key, total: total})
 	}
-	r.rows = rows
 	if len(rows) <= MaxDomains {
+		clear(rows)
+		r.rows = rows[:0]
 		return
 	}
 	// slices.SortFunc instead of sort.Slice: the latter goes through reflection
@@ -412,15 +500,14 @@ func (r *Recorder) pruneLocked() {
 	}
 	for _, item := range rows[MaxDomains:] {
 		e := r.entries[item.key]
-		for s, c := range e.slots {
-			oc := other.slots[s]
-			oc.Queries += c.Queries
-			oc.Rejected += c.Rejected
-			other.slots[s] = oc
+		for _, sc := range e.slots {
+			other.add(sc.slot, sc.Queries, sc.Rejected)
 		}
 		delete(r.entries, item.key)
 		releaseEntry(e)
 	}
+	clear(rows)
+	r.rows = rows[:0]
 	r.truncated = true
 	r.version++
 }
@@ -510,10 +597,10 @@ func (r *Recorder) Snapshot(window time.Duration, top int) Report {
 			continue
 		}
 		var c Count
-		for s, v := range e.slots {
-			if s >= from && s <= cur {
-				c.Queries += v.Queries
-				c.Rejected += v.Rejected
+		for _, sc := range e.slots {
+			if sc.slot >= from && sc.slot <= cur {
+				c.Queries += sc.Queries
+				c.Rejected += sc.Rejected
 			}
 		}
 		if c.Queries == 0 && c.Rejected == 0 {
@@ -524,6 +611,7 @@ func (r *Recorder) Snapshot(window time.Duration, top int) Report {
 			Name: key, Queries: c.Queries, Rejected: c.Rejected,
 		})
 	}
+	*bufp = domains
 	report.Domains = domains
 	// Shares are of everything counted in the window, including the evicted
 	// bucket, so a truncated table still shows the right proportions.
@@ -557,16 +645,26 @@ func (r *Recorder) sumLocked(key string, from, cur int64) Count {
 		return Count{}
 	}
 	var c Count
-	for s, v := range e.slots {
-		if s >= from && s <= cur {
-			c.Queries += v.Queries
-			c.Rejected += v.Rejected
+	for _, sc := range e.slots {
+		if sc.slot >= from && sc.slot <= cur {
+			c.Queries += sc.Queries
+			c.Rejected += sc.Rejected
 		}
 	}
 	return c
 }
 
 // --- persistence ---
+
+func (r *Recorder) drainDoneShards(buf []string) []string {
+	for i := range r.doneQueues {
+		buf = r.take(r.doneQueues[i], buf)
+		if len(buf) >= cap(buf) {
+			return buf
+		}
+	}
+	return buf
+}
 
 func (r *Recorder) run() {
 	defer close(r.done)
@@ -579,7 +677,7 @@ func (r *Recorder) run() {
 		case <-r.stop:
 			// Fold what the DNS path already queued before the last write.
 			for {
-				doneBuf = r.take(r.doneQueue, doneBuf[:0])
+				doneBuf = r.drainDoneShards(doneBuf[:0])
 				rejBuf = r.take(r.rejectQueue, rejBuf[:0])
 				if len(doneBuf) == 0 && len(rejBuf) == 0 {
 					break
@@ -587,6 +685,8 @@ func (r *Recorder) run() {
 				now := time.Now()
 				r.apply(doneBuf, false, now)
 				r.apply(rejBuf, true, now)
+				clear(doneBuf)
+				clear(rejBuf)
 			}
 			if err := r.flush(); err != nil {
 				log.Warnf("dns top: %v", err)
@@ -596,14 +696,30 @@ func (r *Recorder) run() {
 			if err := r.flush(); err != nil {
 				r.warn(err)
 			}
-		case q := <-r.doneQueue:
-			doneBuf = append(doneBuf[:0], q)
-			doneBuf = r.take(r.doneQueue, doneBuf)
-			r.apply(doneBuf, false, time.Now())
+		case <-r.doneWake:
+			for {
+				// Clear pending before scanning all shards so concurrent
+				// producers cannot miss a wakeup.
+				r.doneWakePending.Store(false)
+				drainedAny := false
+				for {
+					doneBuf = r.drainDoneShards(doneBuf[:0])
+					if len(doneBuf) == 0 {
+						break
+					}
+					drainedAny = true
+					r.apply(doneBuf, false, time.Now())
+					clear(doneBuf)
+				}
+				if !drainedAny {
+					break
+				}
+			}
 		case q := <-r.rejectQueue:
 			rejBuf = append(rejBuf[:0], q)
 			rejBuf = r.take(r.rejectQueue, rejBuf)
 			r.apply(rejBuf, true, time.Now())
+			clear(rejBuf)
 		}
 	}
 }
@@ -628,7 +744,7 @@ func (r *Recorder) drain() {
 	doneBuf := make([]string, 0, batchSize)
 	rejBuf := make([]string, 0, batchSize)
 	for {
-		doneBuf = r.take(r.doneQueue, doneBuf[:0])
+		doneBuf = r.drainDoneShards(doneBuf[:0])
 		rejBuf = r.take(r.rejectQueue, rejBuf[:0])
 		if len(doneBuf) == 0 && len(rejBuf) == 0 {
 			return
@@ -702,33 +818,26 @@ func (r *Recorder) encodeLocked(buf []byte) []byte {
 	}
 	buf = append(buf, "\n#format kind<TAB>key<TAB>slot_start:queries:rejected[;...]\n"...)
 
-	starts := r.starts[:0]
 	for _, key := range keys {
 		e := r.entries[key]
 		if len(e.slots) == 0 {
 			continue
 		}
-		starts = starts[:0]
-		for s := range e.slots {
-			starts = append(starts, s)
-		}
-		slices.Sort(starts)
 		buf = append(buf, kindOf(key)...)
 		buf = append(buf, '\t')
 		buf = append(buf, key...)
-		for _, s := range starts {
-			c := e.slots[s]
+		for _, sc := range e.slots {
 			buf = append(buf, '\t')
-			buf = strconv.AppendInt(buf, s, 10)
+			buf = strconv.AppendInt(buf, sc.slot, 10)
 			buf = append(buf, ':')
-			buf = strconv.AppendInt(buf, c.Queries, 10)
+			buf = strconv.AppendInt(buf, sc.Queries, 10)
 			buf = append(buf, ':')
-			buf = strconv.AppendInt(buf, c.Rejected, 10)
+			buf = strconv.AppendInt(buf, sc.Rejected, 10)
 		}
 		buf = append(buf, '\n')
 	}
-	r.keys = keys
-	r.starts = starts
+	clear(keys)
+	r.keys = keys[:0]
 	return buf
 }
 
@@ -828,7 +937,7 @@ func (r *Recorder) load() error {
 			if !ok || slot < oldest || slot > nowSlot {
 				continue
 			}
-			e.slots[slot] = counts
+			e.set(slot, counts)
 		}
 		if len(e.slots) > 0 {
 			r.entries[string(key)] = e

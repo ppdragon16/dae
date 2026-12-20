@@ -47,13 +47,18 @@ func (m *Marshaller) Bytes() []byte {
 	return m.buf.Bytes()
 }
 
+const marshalSpaces = "                                                                "
+
 func (m *Marshaller) writeLine(depth int, line string) {
-	if depth < 0 {
-		depth = 0
+	if n := depth * m.IndentSpace; n > 0 {
+		for n > len(marshalSpaces) {
+			m.buf.WriteString(marshalSpaces)
+			n -= len(marshalSpaces)
+		}
+		m.buf.WriteString(marshalSpaces[:n])
 	}
-	m.buf.Write(bytes.Repeat([]byte{' '}, depth*m.IndentSpace))
 	m.buf.WriteString(line)
-	m.buf.WriteString("\n")
+	m.buf.WriteByte('\n')
 }
 
 func (m *Marshaller) marshalStringList(from reflect.Value, depth int, keyable bool) (err error) {

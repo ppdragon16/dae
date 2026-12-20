@@ -13,8 +13,70 @@ import (
 	"strings"
 
 	log "github.com/sirupsen/logrus"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
+
+// entryMatchesCode scans a serialized GeoIP or GeoSite message for field 1
+// (country_code) without unmarshaling any other fields.
+func entryMatchesCode(entry []byte, code string, codeASCII bool) bool {
+	b := entry
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return false
+		}
+		b = b[n:]
+		if num == 1 && typ == protowire.BytesType {
+			val, n := protowire.ConsumeBytes(b)
+			if n < 0 {
+				return false
+			}
+			if codeASCII {
+				return equalFoldASCII(val, code)
+			}
+			return strings.EqualFold(string(val), code)
+		}
+		n = protowire.ConsumeFieldValue(num, typ, b)
+		if n < 0 {
+			return false
+		}
+		b = b[n:]
+	}
+	return false
+}
+
+// findEntryInList streams through a serialized GeoIPList or GeoSiteList and
+// returns the raw bytes of the first entry whose country_code matches code,
+// avoiding full-list protobuf AST allocation.
+func findEntryInList(listBytes []byte, code string) ([]byte, bool, error) {
+	codeASCII := isASCII(code)
+	b := listBytes
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return nil, false, protowire.ParseError(n)
+		}
+		b = b[n:]
+		if num == 1 && typ == protowire.BytesType {
+			entry, n := protowire.ConsumeBytes(b)
+			if n < 0 {
+				return nil, false, protowire.ParseError(n)
+			}
+			b = b[n:]
+			if entryMatchesCode(entry, code, codeASCII) {
+				return entry, true, nil
+			}
+			continue
+		}
+		n = protowire.ConsumeFieldValue(num, typ, b)
+		if n < 0 {
+			return nil, false, protowire.ParseError(n)
+		}
+		b = b[n:]
+	}
+	return nil, false, nil
+}
 
 func UnmarshalGeoIp(filepath, code string) (*GeoIP, error) {
 	geoipBytes, err := Decode(filepath, code)
@@ -35,18 +97,20 @@ func UnmarshalGeoIp(filepath, code string) (*GeoIP, error) {
 			return nil, fmt.Errorf("geoip file %v is too large (%d bytes)", filepath, fi.Size())
 		}
 		log.Warnln("failed to decode geoip file: ", filepath, ", fallback to the original ReadFile method")
-		geoipBytes, err = os.ReadFile(filepath)
+		listBytes, err := os.ReadFile(filepath)
 		if err != nil {
 			return nil, err
 		}
-		var geoipList GeoIPList
-		if err := proto.Unmarshal(geoipBytes, &geoipList); err != nil {
+		entry, found, err := findEntryInList(listBytes, code)
+		if err != nil {
 			return nil, err
 		}
-		for _, geoip := range geoipList.GetEntry() {
-			if strings.EqualFold(code, geoip.GetCountryCode()) {
-				return geoip, nil
+		if found {
+			var geoip GeoIP
+			if err := proto.Unmarshal(entry, &geoip); err != nil {
+				return nil, err
 			}
+			return &geoip, nil
 		}
 
 	default:
@@ -75,18 +139,20 @@ func UnmarshalGeoSite(filepath, code string) (*GeoSite, error) {
 			return nil, fmt.Errorf("geosite file %v is too large (%d bytes)", filepath, fi.Size())
 		}
 		log.Warnln("failed to decode geoip file: ", filepath, ", fallback to the original ReadFile method")
-		geositeBytes, err = os.ReadFile(filepath)
+		listBytes, err := os.ReadFile(filepath)
 		if err != nil {
 			return nil, err
 		}
-		var geositeList GeoSiteList
-		if err := proto.Unmarshal(geositeBytes, &geositeList); err != nil {
+		entry, found, err := findEntryInList(listBytes, code)
+		if err != nil {
 			return nil, err
 		}
-		for _, geosite := range geositeList.GetEntry() {
-			if strings.EqualFold(code, geosite.GetCountryCode()) {
-				return geosite, nil
+		if found {
+			var geosite GeoSite
+			if err := proto.Unmarshal(entry, &geosite); err != nil {
+				return nil, err
 			}
+			return &geosite, nil
 		}
 
 	default:

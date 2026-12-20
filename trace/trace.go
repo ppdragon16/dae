@@ -6,7 +6,7 @@
 package trace
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -224,12 +224,62 @@ func attachBpfToTargets(objs *bpfObjects, targets map[string]int) (links []link.
 	return links, nil
 }
 
+type traceEvent struct {
+	Pc          uint64
+	Skb         uint64
+	SecondParam uint64
+	Mark        uint32
+	Netns       uint32
+	Ifindex     uint32
+	Pid         uint32
+	Ifname      [16]uint8
+	Pname       [32]uint8
+	Saddr       [16]byte
+	Daddr       [16]byte
+	Sport       uint16
+	Dport       uint16
+	L3Proto     uint16
+	L4Proto     uint8
+	TcpFlags    uint8
+	PayloadLen  uint16
+}
+
+const traceEventSize = 130
+
+// decodeTraceEvent decodes raw ringbuf sample bytes into event without reflection.
+func decodeTraceEvent(raw []byte, event *traceEvent) bool {
+	if len(raw) < traceEventSize {
+		return false
+	}
+	event.Pc = nativeEndian.Uint64(raw[0:8])
+	event.Skb = nativeEndian.Uint64(raw[8:16])
+	event.SecondParam = nativeEndian.Uint64(raw[16:24])
+	event.Mark = nativeEndian.Uint32(raw[24:28])
+	event.Netns = nativeEndian.Uint32(raw[28:32])
+	event.Ifindex = nativeEndian.Uint32(raw[32:36])
+	event.Pid = nativeEndian.Uint32(raw[36:40])
+	copy(event.Ifname[:], raw[40:56])
+	copy(event.Pname[:], raw[56:88])
+	copy(event.Saddr[:], raw[88:104])
+	copy(event.Daddr[:], raw[104:120])
+	event.Sport = nativeEndian.Uint16(raw[120:122])
+	event.Dport = nativeEndian.Uint16(raw[122:124])
+	event.L3Proto = nativeEndian.Uint16(raw[124:126])
+	event.L4Proto = raw[126]
+	event.TcpFlags = raw[127]
+	event.PayloadLen = nativeEndian.Uint16(raw[128:130])
+	return true
+}
+
 func handleEvents(ctx context.Context, objs *bpfObjects, outputFile string, kfreeSkbReasons map[uint64]string, dropOnly bool) (err error) {
-	writer, err := os.Create(outputFile)
+	file, err := os.Create(outputFile)
 	if err != nil {
 		return
 	}
-	defer writer.Close()
+	defer file.Close()
+
+	writer := bufio.NewWriterSize(file, 32<<10)
+	defer writer.Flush()
 
 	eventsReader, err := ringbuf.NewReader(objs.Events)
 	if err != nil {
@@ -242,30 +292,18 @@ func handleEvents(ctx context.Context, objs *bpfObjects, outputFile string, kfre
 		eventsReader.Close()
 	}()
 
-	type bpfEvent struct {
-		Pc          uint64
-		Skb         uint64
-		SecondParam uint64
-		Mark        uint32
-		Netns       uint32
-		Ifindex     uint32
-		Pid         uint32
-		Ifname      [16]uint8
-		Pname       [32]uint8
-		Saddr       [16]byte
-		Daddr       [16]byte
-		Sport       uint16
-		Dport       uint16
-		L3Proto     uint16
-		L4Proto     uint8
-		TcpFlags    uint8
-		PayloadLen  uint16
-	}
+	const (
+		maxTrackedSkbs  = 4096
+		maxEventsPerSkb = 256
+	)
 
-	skb2events := make(map[uint64][]bpfEvent)
-	// a map to save slices of bpfEvent of the Skb
+	skb2events := make(map[uint64][]traceEvent)
+	// a map to save slices of traceEvent of the Skb
 	skb2symNames := make(map[uint64][]string)
 	// a map to save slices of function name called with the Skb
+	var skbOrder []uint64
+	skbOrderHead := 0
+
 	for {
 		rec, err := eventsReader.Read()
 		if err != nil {
@@ -276,27 +314,41 @@ func handleEvents(ctx context.Context, objs *bpfObjects, outputFile string, kfre
 			continue
 		}
 
-		var event bpfEvent
-		if err = binary.Read(bytes.NewBuffer(rec.RawSample), nativeEndian, &event); err != nil {
-			log.Debugf("failed to parse ringbuf event: %+v", err)
+		var event traceEvent
+		if !decodeTraceEvent(rec.RawSample, &event) {
+			log.Debugf("failed to parse ringbuf event: short sample (%d bytes)", len(rec.RawSample))
 			continue
 		}
-		if skb2events[event.Skb] == nil {
-			skb2events[event.Skb] = []bpfEvent{}
+
+		if _, exists := skb2events[event.Skb]; !exists {
+			// Bound in-flight SKB maps in case termination events were dropped.
+			for len(skb2events) >= maxTrackedSkbs && skbOrderHead < len(skbOrder) {
+				oldest := skbOrder[skbOrderHead]
+				skbOrderHead++
+				delete(skb2events, oldest)
+				delete(skb2symNames, oldest)
+			}
+			if skbOrderHead > 1024 && skbOrderHead*2 >= len(skbOrder) {
+				n := copy(skbOrder, skbOrder[skbOrderHead:])
+				skbOrder = skbOrder[:n]
+				skbOrderHead = 0
+			}
+			skbOrder = append(skbOrder, event.Skb)
 		}
-		skb2events[event.Skb] = append(skb2events[event.Skb], event)
 
 		sym := NearestSymbol(event.Pc)
-		if skb2symNames[event.Skb] == nil {
-			skb2symNames[event.Skb] = []string{}
+		if len(skb2events[event.Skb]) < maxEventsPerSkb {
+			skb2events[event.Skb] = append(skb2events[event.Skb], event)
+			skb2symNames[event.Skb] = append(skb2symNames[event.Skb], sym.Name)
 		}
-		skb2symNames[event.Skb] = append(skb2symNames[event.Skb], sym.Name)
+
 		switch sym.Name {
 		case "__kfree_skb", "kfree_skbmem":
 			// most skb end in the call of kfree_skbmem
-			if !dropOnly || slices.Contains(skb2symNames[event.Skb], "kfree_skb_reason") {
+			symNames := skb2symNames[event.Skb]
+			if !dropOnly || slices.Contains(symNames, "kfree_skb_reason") {
 				// trace dropOnly with drop reason or all skb
-				for _, skb_ev := range skb2events[event.Skb] {
+				for i, skb_ev := range skb2events[event.Skb] {
 					fmt.Fprintf(writer, "%x mark=%x netns=%010d if=%d(%s) proc=%d(%s) ", skb_ev.Skb, skb_ev.Mark, skb_ev.Netns, skb_ev.Ifindex, TrimNull(string(skb_ev.Ifname[:])), skb_ev.Pid, TrimNull(string(skb_ev.Pname[:])))
 					if event.L3Proto == syscall.ETH_P_IP {
 						fmt.Fprintf(writer, "%s:%d > %s:%d ", net.IP(skb_ev.Saddr[:4]).String(), Ntohs(skb_ev.Sport), net.IP(skb_ev.Daddr[:4]).String(), Ntohs(skb_ev.Dport))
@@ -307,12 +359,15 @@ func handleEvents(ctx context.Context, objs *bpfObjects, outputFile string, kfre
 						fmt.Fprintf(writer, "tcp_flags=%s ", TcpFlags(skb_ev.TcpFlags))
 					}
 					fmt.Fprintf(writer, "payload_len=%d ", event.PayloadLen)
-					sym := NearestSymbol(skb_ev.Pc)
-					fmt.Fprintf(writer, "%s", sym.Name)
-					if sym.Name == "kfree_skb_reason" {
+					symName := symNames[i]
+					fmt.Fprintf(writer, "%s", symName)
+					if symName == "kfree_skb_reason" {
 						fmt.Fprintf(writer, "(%s)", kfreeSkbReasons[skb_ev.SecondParam])
 					}
-					fmt.Fprintf(writer, "\n")
+					_ = writer.WriteByte('\n')
+				}
+				if writer.Buffered() >= 16<<10 {
+					_ = writer.Flush()
 				}
 			}
 			delete(skb2events, event.Skb)

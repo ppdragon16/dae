@@ -6,6 +6,7 @@ package controlapi
 
 import (
 	"bufio"
+	"bytes"
 	"net"
 	"net/http"
 	"net/netip"
@@ -207,7 +208,7 @@ func readDHCPLeases(path string) []Lease {
 	defer f.Close()
 	var out []Lease
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	sc.Buffer(nil, 1<<20)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 4 {
@@ -254,9 +255,17 @@ func readStaticHosts(path string) []StaticHost {
 	return parseEthers(data)
 }
 
+var uciConfigPrefix = []byte("config ")
+
 func looksLikeUCI(data []byte) bool {
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "config ") {
+	for len(data) > 0 {
+		var line []byte
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			line, data = data[:i], data[i+1:]
+		} else {
+			line, data = data, nil
+		}
+		if bytes.HasPrefix(bytes.TrimSpace(line), uciConfigPrefix) {
 			return true
 		}
 	}
@@ -267,12 +276,18 @@ func looksLikeUCI(data []byte) bool {
 // here (the MAC alone already reaches the panels), so they are skipped.
 func parseEthers(data []byte) []StaticHost {
 	var out []StaticHost
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	for len(data) > 0 {
+		var raw []byte
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			raw, data = data[:i], data[i+1:]
+		} else {
+			raw, data = data, nil
+		}
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 || raw[0] == '#' {
 			continue
 		}
-		fields := strings.Fields(line)
+		fields := strings.Fields(string(raw))
 		if len(fields) < 2 {
 			continue
 		}
@@ -306,12 +321,18 @@ func parseUCIHosts(data []byte) []StaticHost {
 		cur = StaticHost{}
 		inHost = false
 	}
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
+	for len(data) > 0 {
+		var raw []byte
+		if i := bytes.IndexByte(data, '\n'); i >= 0 {
+			raw, data = data[:i], data[i+1:]
+		} else {
+			raw, data = data, nil
+		}
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 || raw[0] == '#' {
 			continue
 		}
-		fields := strings.Fields(line)
+		fields := strings.Fields(string(raw))
 		switch {
 		// Anonymous sections are written "config host" (two fields), named ones
 		// "config host 'name'" -- accept both, and close the block on any other
@@ -377,7 +398,7 @@ func readCustomClients(path string) []CustomClient {
 	defer f.Close()
 	var out []CustomClient
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	sc.Buffer(nil, 1<<20)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -482,10 +503,12 @@ func (r *clientsResolver) Names() map[string]ClientName {
 // this host has learned. Bounded by clientsSeenMax and clientsSeenTTL.
 func (r *clientsResolver) remember(fresh []Neighbour) []Neighbour {
 	now := time.Now()
+	var unremembered []Neighbour
 	for _, n := range fresh {
 		ip := normAddr(n.IP)
 		mac := normMAC(n.MAC)
 		if ip == "" || mac == "" {
+			unremembered = append(unremembered, n)
 			continue
 		}
 		if _, ok := r.seen[ip]; !ok {
@@ -494,14 +517,17 @@ func (r *clientsResolver) remember(fresh []Neighbour) []Neighbour {
 		r.seen[ip] = mac
 		r.seenAt[ip] = now
 	}
-	for len(r.seenFIFO) > clientsSeenMax {
-		old := r.seenFIFO[0]
-		r.seenFIFO = r.seenFIFO[1:]
-		delete(r.seen, old)
-		delete(r.seenAt, old)
+	if drop := len(r.seenFIFO) - clientsSeenMax; drop > 0 {
+		for _, old := range r.seenFIFO[:drop] {
+			delete(r.seen, old)
+			delete(r.seenAt, old)
+		}
+		n := copy(r.seenFIFO, r.seenFIFO[drop:])
+		clear(r.seenFIFO[n:])
+		r.seenFIFO = r.seenFIFO[:n]
 	}
-	out := make([]Neighbour, 0, len(fresh)+len(r.seen))
-	out = append(out, fresh...)
+	out := make([]Neighbour, 0, len(unremembered)+len(r.seen))
+	out = append(out, unremembered...)
 	for ip, mac := range r.seen {
 		if now.Sub(r.seenAt[ip]) > clientsSeenTTL {
 			continue

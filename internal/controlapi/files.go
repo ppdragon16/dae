@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -144,6 +143,9 @@ var (
 		b := make([]byte, 0, 32<<10)
 		return &b
 	}}
+	logPageBufPool = sync.Pool{New: func() any {
+		return new(bytes.Buffer)
+	}}
 )
 
 // newLogScanner builds a scanner over r that borrows its buffer from the pool;
@@ -187,55 +189,77 @@ func (f *FilesImpl) LogReadFrom(offset, max int64) ([]byte, error) {
 }
 
 // TailLogStream writes the last n lines of the log file to w as plain text
-// with constant memory: pass 1 counts lines (no per-line allocations), the
-// file is rewound, and pass 2 skips to the tail and streams the rest. The
-// output is one copy of the requested lines -- no intermediate join, no JSON
-// escaping -- which matters on the router (GOMEMLIMIT=64MiB) when the panel
-// pulls multi-megabyte tails.
+// with constant memory: it scans backwards from EOF in pooled 32 KiB chunks to
+// locate the n-th newline, then streams from that offset via io.CopyBuffer.
 func (f *FilesImpl) TailLogStream(w io.Writer, lines int) error {
+	if lines <= 0 {
+		return nil
+	}
 	file, err := os.Open(f.logPath)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 
-	total := 0
-	sc, release := newLogScanner(file)
-	for sc.Scan() {
-		total++
-	}
-	err = sc.Err()
-	release()
+	st, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	skip := total - lines
-	if skip < 0 {
-		skip = 0
+	size := st.Size()
+	if size == 0 {
+		return nil
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+
+	bp := logBufPool.Get().(*[]byte)
+	buf := (*bp)[:cap(*bp)]
+	defer logBufPool.Put(bp)
+
+	var last [1]byte
+	if _, err := file.ReadAt(last[:], size-1); err != nil {
 		return err
 	}
-	sc, release = newLogScanner(file)
-	defer release()
-	i := 0
-	wrote := false
-	for sc.Scan() {
-		i++
-		if i <= skip {
-			continue
+	hasTrailingNL := last[0] == '\n'
+
+	// Start searching before any trailing newline so the final line terminator
+	// does not count as an extra empty line.
+	pos := size
+	if hasTrailingNL {
+		pos--
+	}
+	start := int64(0)
+	found := 0
+	for pos > 0 && found < lines {
+		from := pos - int64(len(buf))
+		if from < 0 {
+			from = 0
 		}
-		if wrote {
-			if _, err := w.Write(newlineBytes); err != nil {
-				return err
-			}
-		}
-		if _, err := w.Write(sc.Bytes()); err != nil {
+		n := int(pos - from)
+		if _, err := file.ReadAt(buf[:n], from); err != nil {
 			return err
 		}
-		wrote = true
+		sub := buf[:n]
+		for len(sub) > 0 {
+			i := bytes.LastIndexByte(sub, '\n')
+			if i < 0 {
+				break
+			}
+			found++
+			if found == lines {
+				start = from + int64(i) + 1
+				break
+			}
+			sub = sub[:i]
+		}
+		pos = from
 	}
-	if wrote {
+
+	if _, err := file.Seek(start, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := io.CopyBuffer(w, io.LimitReader(file, size-start), buf); err != nil {
+		return err
+	}
+	if !hasTrailingNL && size > start {
 		_, err = w.Write(newlineBytes)
 		return err
 	}
@@ -247,30 +271,29 @@ func (f *FilesImpl) TailLogStream(w io.Writer, lines int) error {
 const logEventsMaxLines = 20000
 const logEventsMaxBytes = 8 << 20
 
-// matchLogLines runs one scan of the bounded events window. from/to select
-// a half-open range of match ordinals (0-based, to<=from = no upper bound);
-// when w is non-nil the selected lines are streamed to it as-is, when out is
-// non-nil they are collected, and when both are nil the pass only counts.
-// Filtering runs on the scanner's bytes, so counting never allocates per
-// line. The returned total counts every match in the window.
 // LineMatcher decides whether one raw log line passes a LogFilter. Build it
-// once per request: the query is lowered and the level regex compiled a single
+// once per request: the query is lowered and the level needle prepared a single
 // time. Both the paged endpoint and the streaming follow use it, so "what
 // matches" has exactly one definition.
 type LineMatcher struct {
-	levelRe *regexp.Regexp
-	lowered []byte
+	levelNeedle   []byte // "level=" + filter.Level
+	levelEndsWord bool   // whether levelNeedle ends on a \w byte
+	lowered       []byte // strings.ToLower(filter.Query)
+}
+
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 // NewLineMatcher compiles a filter into a reusable per-line predicate.
 func NewLineMatcher(filter LogFilter) (*LineMatcher, error) {
 	m := &LineMatcher{}
 	if filter.Level != "" {
-		re, err := regexp.Compile(`level=(` + regexp.QuoteMeta(filter.Level) + `)\b`)
-		if err != nil {
-			return nil, err
-		}
-		m.levelRe = re
+		needle := make([]byte, len("level=")+len(filter.Level))
+		copy(needle, "level=")
+		copy(needle[len("level="):], filter.Level)
+		m.levelNeedle = needle
+		m.levelEndsWord = isWordByte(needle[len(needle)-1])
 	}
 	if filter.Query != "" {
 		m.lowered = []byte(strings.ToLower(filter.Query))
@@ -283,10 +306,27 @@ func (m *LineMatcher) Match(line []byte) bool {
 	if m == nil {
 		return true
 	}
-	if m.levelRe != nil && !m.levelRe.Match(line) {
-		return false
+	if len(m.levelNeedle) > 0 {
+		rem := line
+		matched := false
+		for {
+			idx := bytes.Index(rem, m.levelNeedle)
+			if idx < 0 {
+				break
+			}
+			end := idx + len(m.levelNeedle)
+			nextIsWord := end < len(rem) && isWordByte(rem[end])
+			if m.levelEndsWord != nextIsWord {
+				matched = true
+				break
+			}
+			rem = rem[idx+1:]
+		}
+		if !matched {
+			return false
+		}
 	}
-	if m.lowered != nil && !containsFoldASCII(line, m.lowered) {
+	if m.lowered != nil && !containsFoldASCIILower(line, m.lowered) {
 		return false
 	}
 	return true
@@ -295,7 +335,7 @@ func (m *LineMatcher) Match(line []byte) bool {
 // completeTailLen returns how many bytes from start to EOF make up whole lines.
 // A log whose last line has not been terminated yet counts up to the previous
 // newline, so readers never see a half-written record.
-func completeTailLen(file *os.File, size, start int64) int64 {
+func completeTailLen(file *os.File, size, start int64, buf []byte) int64 {
 	if size <= start {
 		return 0
 	}
@@ -305,8 +345,10 @@ func completeTailLen(file *os.File, size, start int64) int64 {
 		return size - start
 	}
 	// Walk backwards for the last newline (at most a line's worth of bytes).
-	const chunk = 4096
-	buf := make([]byte, chunk)
+	chunk := int64(len(buf))
+	if chunk > 4096 {
+		chunk = 4096
+	}
 	end := size - 1
 	for end >= start {
 		from := end - chunk + 1
@@ -337,14 +379,18 @@ func logEventsWindow(file *os.File, size, maxBytes int64, maxLines int) (start, 
 	if size > maxBytes {
 		floor = size - maxBytes
 	}
-	tailLen := completeTailLen(file, size, floor)
+
+	bp := logBufPool.Get().(*[]byte)
+	buf := (*bp)[:cap(*bp)]
+	defer logBufPool.Put(bp)
+
+	tailLen := completeTailLen(file, size, floor, buf)
 	if tailLen <= 0 {
 		return floor, 0
 	}
 	endOffset := floor + tailLen // exclusive; byte at endOffset-1 is '\n'
 
-	const chunk = 32 << 10
-	buf := make([]byte, chunk)
+	chunk := int64(len(buf))
 	newlines := 0
 	earliestNL := int64(-1)
 	pos := endOffset
@@ -357,16 +403,20 @@ func logEventsWindow(file *os.File, size, maxBytes int64, maxLines int) (start, 
 		if _, err := file.ReadAt(buf[:n], from); err != nil {
 			return floor, 0
 		}
-		for i := n - 1; i >= 0; i-- {
-			if buf[i] == '\n' {
-				newlines++
-				nlOff := from + int64(i)
-				earliestNL = nlOff
-				if newlines > maxLines {
-					start = nlOff + 1
-					return start, endOffset - start
-				}
+		sub := buf[:n]
+		for len(sub) > 0 {
+			i := bytes.LastIndexByte(sub, '\n')
+			if i < 0 {
+				break
 			}
+			newlines++
+			nlOff := from + int64(i)
+			earliestNL = nlOff
+			if newlines > maxLines {
+				start = nlOff + 1
+				return start, endOffset - start
+			}
+			sub = sub[:i]
 		}
 		pos = from
 	}
@@ -440,16 +490,119 @@ func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, o
 	return total, sc.Err()
 }
 
+// containsFoldASCIILower reports whether pre-lowercased needle b appears in a,
+// treating A-Z in a as lowercase. Uses a first-byte fast skip (SIMD IndexByte
+// for non-letters) and avoids redundant lowercasing of b.
+func containsFoldASCIILower(a, b []byte) bool {
+	blen := len(b)
+	if blen == 0 {
+		return true
+	}
+	if len(a) < blen {
+		return false
+	}
+	b0 := b[0]
+	limit := len(a) - blen
+	if b0 < 'a' || b0 > 'z' {
+		for i := 0; i <= limit; {
+			off := bytes.IndexByte(a[i:limit+1], b0)
+			if off < 0 {
+				return false
+			}
+			i += off
+			ok := true
+			for j := 1; j < blen; j++ {
+				ca := a[i+j]
+				if ca >= 'A' && ca <= 'Z' {
+					ca += 'a' - 'A'
+				}
+				if ca != b[j] {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+			i++
+		}
+		return false
+	}
+	b0Upper := b0 - ('a' - 'A')
+	for i := 0; i <= limit; i++ {
+		c := a[i]
+		if c != b0 && c != b0Upper {
+			continue
+		}
+		ok := true
+		for j := 1; j < blen; j++ {
+			ca := a[i+j]
+			if ca >= 'A' && ca <= 'Z' {
+				ca += 'a' - 'A'
+			}
+			if ca != b[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 // containsFoldASCII reports whether b appears in a, treating A-Z as their
 // lowercase forms. Allocation-free on the no-match path.
 func containsFoldASCII(a, b []byte) bool {
-	if len(b) == 0 {
+	blen := len(b)
+	if blen == 0 {
 		return true
 	}
-	n := len(a) - len(b)
-	for i := 0; i <= n; i++ {
+	if len(a) < blen {
+		return false
+	}
+	b0 := b[0]
+	if b0 >= 'A' && b0 <= 'Z' {
+		b0 += 'a' - 'A'
+	}
+	limit := len(a) - blen
+	if b0 < 'a' || b0 > 'z' {
+		for i := 0; i <= limit; {
+			off := bytes.IndexByte(a[i:limit+1], b0)
+			if off < 0 {
+				return false
+			}
+			i += off
+			ok := true
+			for j := 1; j < blen; j++ {
+				ca, cb := a[i+j], b[j]
+				if ca >= 'A' && ca <= 'Z' {
+					ca += 'a' - 'A'
+				}
+				if cb >= 'A' && cb <= 'Z' {
+					cb += 'a' - 'A'
+				}
+				if ca != cb {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+			i++
+		}
+		return false
+	}
+	b0Upper := b0 - ('a' - 'A')
+	for i := 0; i <= limit; i++ {
+		c := a[i]
+		if c != b0 && c != b0Upper {
+			continue
+		}
 		ok := true
-		for j := 0; j < len(b); j++ {
+		for j := 1; j < blen; j++ {
 			ca, cb := a[i+j], b[j]
 			if ca >= 'A' && ca <= 'Z' {
 				ca += 'a' - 'A'
@@ -469,22 +622,37 @@ func containsFoldASCII(a, b []byte) bool {
 	return false
 }
 
-// LogEvents scans the log tail (bounded to keep the request cheap), filters
-// by level and substring, and returns one page. total is the number of
-// matched lines within the scanned window.
+// pageRange computes the unclamped [start, end) match ordinal range for filter.
+func pageRange(filter LogFilter) (int, int) {
+	perPage := filter.PerPage
+	if perPage <= 0 {
+		perPage = 50
+	}
+	page := filter.Page
+	if page < 1 {
+		page = 1
+	}
+	start := (page - 1) * perPage
+	return start, start + perPage
+}
+
+// LogEvents scans the log tail once, filters by level and substring, and
+// returns the requested page together with the total match count in the window.
 func (f *FilesImpl) LogEvents(filter LogFilter) ([]LogEvent, int, error) {
-	total, err := f.matchLogLines(filter, 0, 0, nil, nil)
+	start, end := pageRange(filter)
+	var out []LogEvent
+	total, err := f.matchLogLines(filter, start, end, nil, &out)
 	if err != nil {
 		return nil, 0, err
 	}
-	start, end := pageWindow(filter, total)
-	var out []LogEvent
-	if start < end {
-		if _, err := f.matchLogLines(filter, start, end, nil, &out); err != nil {
-			return nil, 0, err
-		}
-	}
 	return out, total, nil
+}
+
+// LogEventsPageSinglePass counts all matching lines in the bounded window while
+// buffering the requested page into dst in a single file scan.
+func (f *FilesImpl) LogEventsPageSinglePass(filter LogFilter, dst *bytes.Buffer) (int, error) {
+	start, end := pageRange(filter)
+	return f.matchLogLines(filter, start, end, dst, nil)
 }
 
 // LogEventsCount returns the number of matching lines in the bounded window

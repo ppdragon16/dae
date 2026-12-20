@@ -52,7 +52,7 @@ func TestRollup(t *testing.T) {
 
 // queueDone / queueReject enqueue one outcome. Tests call drain() (or rely on the
 // aggregator) before reading a snapshot.
-func (r *Recorder) queueDone(qname string) { r.enqueue(r.doneQueue, qname) }
+func (r *Recorder) queueDone(qname string) { r.enqueueDone(qname) }
 
 func (r *Recorder) queueReject(qname string) { r.enqueue(r.rejectQueue, qname) }
 

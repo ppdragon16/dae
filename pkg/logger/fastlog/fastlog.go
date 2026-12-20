@@ -12,10 +12,16 @@ package fastlog
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 )
+
+type tsEntry struct {
+	unix int64
+	buf  [15]byte // len("Jan 02 15:04:05") == 15
+}
 
 // Logger is a zero-allocation structured logger for high-frequency events.
 // All methods are safe for concurrent use.
@@ -23,9 +29,8 @@ type Logger struct {
 	mu  sync.Mutex // serializes writes to out
 	out io.Writer
 
-	tsMu   sync.RWMutex
-	tsUnix int64  // unix second of cached timestamp
-	tsBuf  []byte // pre-formatted timestamp bytes
+	tsCache atomic.Pointer[tsEntry]
+	tsMu    sync.Mutex // serializes once-per-second timestamp refresh
 }
 
 var std *Logger
@@ -33,7 +38,10 @@ var std *Logger
 // Configure initializes the global fast-log singleton.
 // It should be called once during startup from SetLogger.
 func Configure(out io.Writer) {
-	std = &Logger{out: &ByteValidator{W: out}}
+	if _, ok := out.(*ByteValidator); !ok {
+		out = &ByteValidator{W: out}
+	}
+	std = &Logger{out: out}
 }
 
 // Enabled reports whether a Log* call would emit anything: the fast logger
@@ -48,29 +56,25 @@ func Enabled() bool {
 }
 
 // getTs returns a cached timestamp as []byte.
-// time.Time.Format is called at most once per second.
+// time.Time.AppendFormat is called at most once per second.
 func (l *Logger) getTs() []byte {
 	now := time.Now()
 	unix := now.Unix()
 
-	l.tsMu.RLock()
-	if l.tsUnix == unix && len(l.tsBuf) > 0 {
-		b := l.tsBuf
-		l.tsMu.RUnlock()
-		return b
+	if e := l.tsCache.Load(); e != nil && e.unix == unix {
+		return e.buf[:]
 	}
-	l.tsMu.RUnlock()
 
 	l.tsMu.Lock()
 	defer l.tsMu.Unlock()
 	// Double-check after acquiring write lock.
-	if l.tsUnix == unix && len(l.tsBuf) > 0 {
-		return l.tsBuf
+	if e := l.tsCache.Load(); e != nil && e.unix == unix {
+		return e.buf[:]
 	}
-	s := now.Format("Jan 02 15:04:05")
-	l.tsBuf = []byte(s)
-	l.tsUnix = unix
-	return l.tsBuf
+	e := &tsEntry{unix: unix}
+	now.AppendFormat(e.buf[:0], "Jan 02 15:04:05")
+	l.tsCache.Store(e)
+	return e.buf[:]
 }
 
 // writeBuf writes the buffer to the output. It acquires the write lock

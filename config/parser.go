@@ -94,6 +94,21 @@ func ParamParser(to reflect.Value, section *config_parser.Section, ignoreType []
 		ignoreTypeSet[typ] = struct{}{}
 	}
 
+	// Cache "Rules" field lookup outside the item loop.
+	var (
+		rulesField   *[]*config_parser.RoutingRule
+		rulesFieldOK bool
+		rulesTagErr  error
+	)
+	if sf, ok := tot.FieldByName("Rules"); ok && sf.Type == reflect.TypeFor[[]*config_parser.RoutingRule]() {
+		if sf.Tag.Get("mapstructure") != "_" {
+			rulesTagErr = fmt.Errorf("a []*RoutingRule field \"Rules\" with mapstructure:\"_\" is required in struct %v to parse section", tot.String())
+		} else {
+			rulesField = to.FieldByIndex(sf.Index).Addr().Interface().(*[]*config_parser.RoutingRule)
+			rulesFieldOK = true
+		}
+	}
+
 	// Parse section.
 	for _, item := range section.Items {
 		switch itemVal := item.Value.(type) {
@@ -172,15 +187,13 @@ func ParamParser(to reflect.Value, section *config_parser.Section, ignoreType []
 			field.Set = true
 		case *config_parser.RoutingRule:
 			// Assign. "to" should have field "Rules".
-			structField, ok := to.Type().FieldByName("Rules")
-			if !ok || structField.Type != reflect.TypeFor[[]*config_parser.RoutingRule]() {
+			if !rulesFieldOK {
+				if rulesTagErr != nil {
+					return rulesTagErr
+				}
 				return fmt.Errorf("cannot use routing rule in this context: %v", itemVal.String(true, false, false))
 			}
-			if structField.Tag.Get("mapstructure") != "_" {
-				return fmt.Errorf("a []*RoutingRule field \"Rules\" with mapstructure:\"_\" is required in struct %v to parse section", to.Type().String())
-			}
-			field := to.FieldByName("Rules")
-			field.Set(reflect.Append(field, reflect.ValueOf(itemVal)))
+			*rulesField = append(*rulesField, itemVal)
 		default:
 			if _, ignore := ignoreTypeSet[reflect.TypeOf(itemVal)]; !ignore {
 				return fmt.Errorf("unexpected type %v: %v", item.Type.String(), item.String(false, false))

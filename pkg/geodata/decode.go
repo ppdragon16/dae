@@ -30,23 +30,172 @@ var (
 // corrupted or hostile .dat file cannot request a huge allocation.
 const maxGeoEntryLength = 1 << 28 // 256 MiB
 
-func emitBytes(f io.ReadSeeker, code string) ([]byte, error) {
-	count := 1
-	isInner := false
-	tempContainer := make([]byte, 0, 5)
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
 
-	var result []byte
-	var advancedN uint64 = 1
-	var geoDataVarintLength, codeVarintLength, varintLenByteLen uint64 = 0, 0, 0
+func equalFoldASCII(b []byte, s string) bool {
+	if len(b) != len(s) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		cb := b[i]
+		cs := s[i]
+		if cb == cs {
+			continue
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if cs >= 'A' && cs <= 'Z' {
+			cs += 'a' - 'A'
+		}
+		if cb != cs {
+			return false
+		}
+	}
+	return true
+}
 
-Loop:
+func emitBytesReaderAt(ra io.ReaderAt, code string) ([]byte, error) {
+	codeASCII := isASCII(code)
+	var hdr [64]byte
+	var off int64
+
 	for {
-		container := make([]byte, advancedN)
-		_, err := io.ReadFull(f, container)
-		if err == io.EOF {
-			if len(tempContainer) != 0 {
-				return nil, errInvalidGeodataVarintLength
+		n, err := ra.ReadAt(hdr[:], off)
+		if n == 0 {
+			if err == io.EOF {
+				return nil, errCodeNotFound
 			}
+			return nil, errFailedToReadBytes
+		}
+		if err != nil && err != io.EOF {
+			return nil, errFailedToReadBytes
+		}
+		buf := hdr[:n]
+
+		// Outer field 1 tag: (1 << 3) | 2 = 0x0a.
+		if buf[0] != 0x0a {
+			return nil, errInvalidGeodataFile
+		}
+		geoDataLen, outerVarintLen := protowire.ConsumeVarint(buf[1:])
+		if outerVarintLen < 0 || geoDataLen > maxGeoEntryLength {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		entryRel := 1 + outerVarintLen
+		entryStart := off + int64(entryRel)
+		if geoDataLen == 0 {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		// Inner field 1 tag: 0x0a.
+		if entryRel >= len(buf) {
+			return nil, errFailedToReadExpectedLenBytes
+		}
+		if buf[entryRel] != 0x0a {
+			return nil, errInvalidGeodataFile
+		}
+		codeLen, codeVarintLen := protowire.ConsumeVarint(buf[entryRel+1:])
+		if codeVarintLen < 0 || codeLen > maxGeoEntryLength {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		headerLen := 1 + uint64(codeVarintLen) + codeLen
+		if geoDataLen < headerLen {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		codeRel := entryRel + 1 + codeVarintLen
+		codeStart := entryStart + 1 + int64(codeVarintLen)
+
+		matched := false
+		if !codeASCII || codeLen == uint64(len(code)) {
+			var codeBytes []byte
+			if uint64(codeRel)+codeLen <= uint64(len(buf)) {
+				codeBytes = buf[codeRel : uint64(codeRel)+codeLen]
+			} else {
+				codeBytes = make([]byte, codeLen)
+				cn, cerr := ra.ReadAt(codeBytes, codeStart)
+				if uint64(cn) < codeLen {
+					if cerr == io.EOF || cerr == io.ErrUnexpectedEOF {
+						return nil, errFailedToReadExpectedLenBytes
+					}
+					return nil, errFailedToReadBytes
+				}
+			}
+			if codeASCII {
+				matched = equalFoldASCII(codeBytes, code)
+			} else {
+				matched = strings.EqualFold(string(codeBytes), code)
+			}
+		}
+
+		if matched {
+			result := make([]byte, geoDataLen)
+			if uint64(entryRel)+geoDataLen <= uint64(len(buf)) {
+				copy(result, buf[entryRel:uint64(entryRel)+geoDataLen])
+				return result, nil
+			}
+			rn, rerr := ra.ReadAt(result, entryStart)
+			if uint64(rn) < geoDataLen {
+				if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+					return nil, errFailedToReadExpectedLenBytes
+				}
+				return nil, errFailedToReadBytes
+			}
+			return result, nil
+		}
+
+		off = entryStart + int64(geoDataLen)
+	}
+}
+
+func readVarintFromReader(r io.Reader, scratch *[binary.MaxVarintLen64]byte) (uint64, int, error) {
+	for i := 0; i < binary.MaxVarintLen64; i++ {
+		_, err := io.ReadFull(r, scratch[i:i+1])
+		if err != nil {
+			if err == io.EOF {
+				if i == 0 {
+					return 0, 0, errFailedToReadExpectedLenBytes
+				}
+				return 0, 0, errInvalidGeodataVarintLength
+			}
+			if err == io.ErrUnexpectedEOF {
+				return 0, 0, errFailedToReadExpectedLenBytes
+			}
+			return 0, 0, errFailedToReadBytes
+		}
+		if scratch[i] <= 127 {
+			v, n := protowire.ConsumeVarint(scratch[:i+1])
+			if n < 0 {
+				return 0, 0, errInvalidGeodataVarintLength
+			}
+			return v, n, nil
+		}
+	}
+	return 0, 0, errInvalidGeodataVarintLength
+}
+
+func emitBytes(f io.ReadSeeker, code string) ([]byte, error) {
+	if ra, ok := f.(io.ReaderAt); ok {
+		return emitBytesReaderAt(ra, code)
+	}
+
+	codeASCII := isASCII(code)
+	var tagBuf [1]byte
+	var varintBuf [binary.MaxVarintLen64]byte
+	var codeStack [64]byte
+
+	for {
+		_, err := io.ReadFull(f, tagBuf[:])
+		if err == io.EOF {
 			return nil, errCodeNotFound
 		}
 		if err == io.ErrUnexpectedEOF {
@@ -55,71 +204,81 @@ Loop:
 		if err != nil {
 			return nil, errFailedToReadBytes
 		}
+		if tagBuf[0] != 0x0a {
+			return nil, errInvalidGeodataFile
+		}
 
-		switch count {
-		case 1, 3: // data type ((field_number << 3) | wire_type)
-			if container[0] != 10 { // byte `0A` equals to `10` in decimal
-				return nil, errInvalidGeodataFile
+		geoDataLen, _, err := readVarintFromReader(f, &varintBuf)
+		if err != nil {
+			return nil, err
+		}
+		if geoDataLen == 0 || geoDataLen > maxGeoEntryLength {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		_, err = io.ReadFull(f, tagBuf[:])
+		if err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil, errFailedToReadExpectedLenBytes
 			}
-			advancedN = 1
-			count++
-		case 2, 4: // data length
-			tempContainer = append(tempContainer, container...)
-			if len(tempContainer) > binary.MaxVarintLen64 {
-				return nil, errInvalidGeodataVarintLength
+			return nil, errFailedToReadBytes
+		}
+		if tagBuf[0] != 0x0a {
+			return nil, errInvalidGeodataFile
+		}
+
+		codeLen, codeVarintLen, err := readVarintFromReader(f, &varintBuf)
+		if err != nil {
+			return nil, err
+		}
+		if codeLen > maxGeoEntryLength {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		headerLen := 1 + uint64(codeVarintLen) + codeLen
+		if geoDataLen < headerLen {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		var codeBytes []byte
+		if codeLen <= uint64(len(codeStack)) {
+			codeBytes = codeStack[:codeLen]
+		} else {
+			codeBytes = make([]byte, codeLen)
+		}
+		_, err = io.ReadFull(f, codeBytes)
+		if err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil, errFailedToReadExpectedLenBytes
 			}
-			if container[0] > 127 { // max one-byte-length byte `7F`(0FFF FFFF) equals to `127` in decimal
-				advancedN = 1
-				goto Loop
+			return nil, errFailedToReadBytes
+		}
+
+		matched := false
+		if codeASCII {
+			matched = equalFoldASCII(codeBytes, code)
+		} else {
+			matched = strings.EqualFold(string(codeBytes), code)
+		}
+
+		if matched {
+			if _, err := f.Seek(-int64(headerLen), io.SeekCurrent); err != nil {
+				return nil, errFailedToReadBytes
 			}
-			lenVarint, n := protowire.ConsumeVarint(tempContainer)
-			if n < 0 {
-				return nil, errInvalidGeodataVarintLength
-			}
-			tempContainer = nil
-			if !isInner {
-				isInner = true
-				geoDataVarintLength = lenVarint
-				if geoDataVarintLength > maxGeoEntryLength {
-					return nil, errInvalidGeodataVarintLength
+			result := make([]byte, geoDataLen)
+			if _, err := io.ReadFull(f, result); err != nil {
+				if err == io.EOF || err == io.ErrUnexpectedEOF {
+					return nil, errFailedToReadExpectedLenBytes
 				}
-				advancedN = 1
-			} else {
-				isInner = false
-				codeVarintLength = lenVarint
-				if codeVarintLength > maxGeoEntryLength {
-					return nil, errInvalidGeodataVarintLength
-				}
-				varintLenByteLen = uint64(n)
-				advancedN = codeVarintLength
+				return nil, errFailedToReadBytes
 			}
-			count++
-		case 5: // data value
-			headerLen := 1 + varintLenByteLen + codeVarintLength
-			if geoDataVarintLength < headerLen {
-				return nil, errInvalidGeodataVarintLength
-			}
-			if strings.EqualFold(string(container), code) {
-				count++
-				offset := -int64(headerLen)
-				if _, err := f.Seek(offset, io.SeekCurrent); err != nil {
-					return nil, errFailedToReadBytes
-				}
-				advancedN = geoDataVarintLength // the number of bytes to be read in next round
-			} else {
-				count = 1
-				offset := int64(geoDataVarintLength - headerLen)
-				if _, err := f.Seek(offset, io.SeekCurrent); err != nil {
-					return nil, errFailedToReadBytes
-				}
-				advancedN = 1 // the next round will be the start of another GeoIPList or GeoSiteList
-			}
-		case 6: // matched GeoIP or GeoSite varint
-			result = container
-			break Loop
+			return result, nil
+		}
+
+		if _, err := f.Seek(int64(geoDataLen-headerLen), io.SeekCurrent); err != nil {
+			return nil, errFailedToReadBytes
 		}
 	}
-	return result, nil
 }
 
 func Decode(filename, code string) ([]byte, error) {
@@ -129,7 +288,7 @@ func Decode(filename, code string) ([]byte, error) {
 	}
 	defer f.Close()
 
-	geoBytes, err := emitBytes(f, code)
+	geoBytes, err := emitBytesReaderAt(f, code)
 	if err != nil {
 		return nil, err
 	}

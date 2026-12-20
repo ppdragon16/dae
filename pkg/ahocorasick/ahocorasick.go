@@ -64,43 +64,52 @@ var table = [256]byte{
 
 const N = 41
 
-// validChars is the inverse of table: alphabet index -> byte.
-var validChars = [N]byte{
-	'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
-	'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
-	'-', '.', '^', '$',
-	'1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '_',
-}
-
 func IsValidChar(b byte) bool {
 	return table[b] > 0 || b == 'a'
 }
 
-// edge is a single transition: input char -> child node index.
-type edge struct {
+// dfaMaxStates is the state-count threshold below which Matcher compiles into
+// a complete next-state int16 DFA (82 B/state, 0 pointers, 1 array load/byte).
+// Above this threshold it compiles into a zero-pointer flat CSR automaton
+// (~14 B/state, 0 pointers).
+const dfaMaxStates = 4096
+
+// buildEdge is a temporary transition used only during construction.
+type buildEdge struct {
 	char byte
 	next int32
 }
 
-// node is a compact AC state. Node 0 is the root.
-type node struct {
+// buildNode is a temporary trie state discarded once the final automaton is built.
+type buildNode struct {
 	output   bool
-	fail     int32  // fail-state index (0 = root)
-	suffix   int32  // longest output-suffix index (0 = none/root)
-	children []edge // sparse, no particular order
+	fail     int32
+	children []buildEdge
 }
 
-// Matcher is a compact Aho-Corasick automaton.
+// Matcher is a zero-pointer Aho-Corasick automaton.
+//
+// Small/medium keyword sets (<= dfaMaxStates states) use a dense []int16 DFA
+// where match transitions are encoded as -1. Large sets use flat CSR arrays
+// with sorted per-state edges, fail links, and a match bitset. Both forms
+// contain zero GC-scanned pointers.
 type Matcher struct {
-	trie []node
-	// fails is a flat dense goto table: fails[n*N + c] = the state to move to
-	// from node n on char c after following the fail chain (root if none).
-	fails []int32
+	rootMatch bool
+
+	// Small/medium automaton (<= dfaMaxStates): dfa[state*N + charIdx] is the
+	// next state index, or -1 when the transition enters a match state.
+	dfa []int16
+
+	// Large automaton (> dfaMaxStates): zero-pointer flat CSR representation.
+	childStart []int32
+	edgeChars  []byte
+	edgeNext   []int32
+	fail       []int32
+	match      []uint64
 }
 
-// findChild returns the child index of n on char c, or -1 if none.
-func (m *Matcher) findChild(n int32, c byte) int32 {
-	for _, e := range m.trie[n].children {
+func findBuildChild(nodes []buildNode, n int32, c byte) int32 {
+	for _, e := range nodes[n].children {
 		if e.char == c {
 			return e.next
 		}
@@ -108,113 +117,213 @@ func (m *Matcher) findChild(n int32, c byte) int32 {
 	return -1
 }
 
-func (m *Matcher) buildTrie(dictionary [][]byte) error {
-	max := 1
+func (m *Matcher) build(dictionary [][]byte) error {
+	maxStates := 1
 	for _, blice := range dictionary {
-		max += len(blice)
+		maxStates += len(blice)
 	}
-	m.trie = make([]node, 0, max)
-	m.trie = append(m.trie, node{}) // root = 0
+	nodes := make([]buildNode, 1, maxStates) // root = 0
 
-	// Build the trie.
+	// Build temporary trie.
 	for _, blice := range dictionary {
 		n := int32(0)
 		for _, b := range blice {
 			if !IsValidChar(b) {
 				return fmt.Errorf("char out of range: %c", b)
 			}
-			next := m.findChild(n, b)
+			next := findBuildChild(nodes, n, b)
 			if next < 0 {
-				next = int32(len(m.trie))
-				m.trie = append(m.trie, node{})
-				m.trie[n].children = append(m.trie[n].children, edge{char: b, next: next})
+				next = int32(len(nodes))
+				nodes = append(nodes, buildNode{})
+				nodes[n].children = append(nodes[n].children, buildEdge{char: b, next: next})
 			}
 			n = next
 		}
-		m.trie[n].output = true
+		nodes[n].output = true
 	}
 
-	// BFS to compute fail and suffix (output) links.
-	queue := make([]int32, 0, len(m.trie))
-	for _, e := range m.trie[0].children {
-		m.trie[e.next].fail = 0 // root
+	numStates := len(nodes)
+	isMatch := make([]bool, numStates)
+	isMatch[0] = nodes[0].output
+	m.rootMatch = nodes[0].output
+
+	// BFS to compute fail links and propagate match flags along fail chains.
+	queue := make([]int32, 0, numStates)
+	for _, e := range nodes[0].children {
+		nodes[e.next].fail = 0
+		isMatch[e.next] = nodes[e.next].output || isMatch[0]
 		queue = append(queue, e.next)
 	}
-	for len(queue) > 0 {
-		n := queue[0]
-		queue = queue[1:]
-		for _, e := range m.trie[n].children {
+	for head := 0; head < len(queue); head++ {
+		n := queue[head]
+		for _, e := range nodes[n].children {
 			c := e.next
-			// fail(c) = goto(fail(n), e.char): walk fail chain of n until a
-			// node with a child on e.char, else root.
-			f := m.trie[n].fail
-			for f != 0 && m.findChild(f, e.char) < 0 {
-				f = m.trie[f].fail
+			f := nodes[n].fail
+			for f != 0 && findBuildChild(nodes, f, e.char) < 0 {
+				f = nodes[f].fail
 			}
-			if child := m.findChild(f, e.char); child >= 0 {
-				m.trie[c].fail = child
+			if child := findBuildChild(nodes, f, e.char); child >= 0 {
+				nodes[c].fail = child
 			} else {
-				m.trie[c].fail = 0
+				nodes[c].fail = 0
 			}
-			// suffix(c) = fail(c) if output else suffix(fail(c)).
-			fc := m.trie[c].fail
-			if m.trie[fc].output {
-				m.trie[c].suffix = fc
-			} else {
-				m.trie[c].suffix = m.trie[fc].suffix
-			}
+			isMatch[c] = nodes[c].output || isMatch[nodes[c].fail]
 			queue = append(queue, c)
 		}
 	}
 
-	// Precompute the dense goto table.
-	m.fails = make([]int32, len(m.trie)*N)
-	for i := range m.trie {
-		for c, ch := range validChars {
-			n := int32(i)
-			for n != 0 && m.findChild(n, ch) < 0 {
-				n = m.trie[n].fail
+	if numStates <= dfaMaxStates {
+		// Complete next-state DFA via O(numStates * N) BFS DP.
+		dfa := make([]int16, numStates*N)
+		for _, e := range nodes[0].children {
+			cIdx := int(table[e.char])
+			if isMatch[e.next] {
+				dfa[cIdx] = -1
+			} else {
+				dfa[cIdx] = int16(e.next)
 			}
-			m.fails[i*N+c] = n
+		}
+		for _, s := range queue {
+			f := int(nodes[s].fail)
+			base := int(s) * N
+			copy(dfa[base:base+N], dfa[f*N:f*N+N])
+			for _, e := range nodes[s].children {
+				cIdx := int(table[e.char])
+				if isMatch[e.next] {
+					dfa[base+cIdx] = -1
+				} else {
+					dfa[base+cIdx] = int16(e.next)
+				}
+			}
+		}
+		m.dfa = dfa
+		return nil
+	}
+
+	// Large automaton: flatten into zero-pointer CSR arrays.
+	totalEdges := numStates - 1
+	childStart := make([]int32, numStates+1)
+	edgeChars := make([]byte, totalEdges)
+	edgeNext := make([]int32, totalEdges)
+	fail := make([]int32, numStates)
+	match := make([]uint64, (numStates+63)/64)
+
+	pos := 0
+	for s := 0; s < numStates; s++ {
+		childStart[s] = int32(pos)
+		fail[s] = nodes[s].fail
+		if isMatch[s] {
+			match[s>>6] |= 1 << uint(s&63)
+		}
+		children := nodes[s].children
+		// Sort children by byte so lookup can early-exit or binary-search.
+		for i := 1; i < len(children); i++ {
+			key := children[i]
+			j := i - 1
+			for j >= 0 && children[j].char > key.char {
+				children[j+1] = children[j]
+				j--
+			}
+			children[j+1] = key
+		}
+		for _, e := range children {
+			edgeChars[pos] = e.char
+			edgeNext[pos] = e.next
+			pos++
 		}
 	}
+	childStart[numStates] = int32(pos)
+
+	m.childStart = childStart
+	m.edgeChars = edgeChars
+	m.edgeNext = edgeNext
+	m.fail = fail
+	m.match = match
 	return nil
 }
 
 // NewMatcher creates a Matcher used to match against a set of blices.
 func NewMatcher(dictionary [][]byte) (m *Matcher, err error) {
 	m = new(Matcher)
-	if err = m.buildTrie(dictionary); err != nil {
+	if err = m.build(dictionary); err != nil {
 		return nil, err
 	}
 	return m, nil
 }
 
+func (m *Matcher) findChildCSR(n int32, b byte) int32 {
+	lo := m.childStart[n]
+	hi := m.childStart[n+1]
+	if hi-lo <= 8 {
+		for i := lo; i < hi; i++ {
+			c := m.edgeChars[i]
+			if c == b {
+				return m.edgeNext[i]
+			}
+			if c > b {
+				return -1
+			}
+		}
+		return -1
+	}
+	for lo < hi {
+		mid := int32(uint32(lo+hi) >> 1)
+		c := m.edgeChars[mid]
+		if c < b {
+			lo = mid + 1
+		} else if c > b {
+			hi = mid
+		} else {
+			return m.edgeNext[mid]
+		}
+	}
+	return -1
+}
+
 // Contains returns true if any dictionary blice is a substring of in.
 //
 // Unlike the original v2rayA/ahocorasick-domain, bytes outside the valid
-// alphabet are NOT collapsed to 'a'. The original's `child[table[b]]` lookup
-// mapped any invalid byte to index 0 ('a'), which could yield a false
-// positive. This version compares the actual byte and simply does not match
-// on invalid bytes — consistent with Trie.HasSuffix, which also rejects them.
+// alphabet are NOT collapsed to 'a'. Invalid bytes reset the automaton to the
+// root state — consistent with Trie.HasSuffix, which also rejects them.
 func (m *Matcher) Contains(in []byte) bool {
+	if m.rootMatch {
+		return true
+	}
+	if dfa := m.dfa; len(dfa) > 0 {
+		n := int32(0)
+		for _, b := range in {
+			c := table[b]
+			if c == 0 && b != 'a' {
+				n = 0
+				continue
+			}
+			next := dfa[int(n)*N+int(c)]
+			if next < 0 {
+				return true
+			}
+			n = int32(next)
+		}
+		return false
+	}
+
 	n := int32(0)
 	for _, b := range in {
 		if !IsValidChar(b) {
 			n = 0
 			continue
 		}
-		if n != 0 {
-			n = m.fails[int(n)*N+int(table[b])]
-		}
-		if f := m.findChild(n, b); f >= 0 {
-			n = f
-			if m.trie[f].output {
-				return true
+		for {
+			if next := m.findChildCSR(n, b); next >= 0 {
+				n = next
+				if (m.match[n>>6] & (1 << uint(n&63))) != 0 {
+					return true
+				}
+				break
 			}
-			if m.trie[f].suffix != 0 {
-				return true
+			if n == 0 {
+				break
 			}
+			n = m.fail[n]
 		}
 	}
 	return false

@@ -38,6 +38,13 @@ var ErrUIDirNotDirectory = errors.New("api.ui_dir is not a directory")
 //   - unknown paths get a plain 404, not a directory listing.
 func (s *Server) registerUI(mux *http.ServeMux) {
 	root := s.cfg.UIDir
+	realRoot, realRootErr := filepath.EvalSymlinks(root)
+	checkWithin := func(path string) bool {
+		if realRootErr == nil {
+			return isPathWithinRealRoot(realRoot, path)
+		}
+		return isPathWithinRoot(root, path)
+	}
 	mux.HandleFunc("GET /ui", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
 	})
@@ -59,7 +66,7 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 		full := filepath.Join(root, filepath.FromSlash(name))
 		// Guard against symlinks inside the directory pointing outward: serve
 		// only files whose resolved location is still under root.
-		if !isPathWithinRoot(root, full) {
+		if !checkWithin(full) {
 			http.Error(w, "invalid path", http.StatusBadRequest)
 			return
 		}
@@ -72,7 +79,7 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 				http.ServeFile(w, r, full) // FileServer's directory listing
 				return
 			}
-			if !isPathWithinRoot(root, indexPath) {
+			if !checkWithin(indexPath) {
 				http.Error(w, "invalid path", http.StatusBadRequest)
 				return
 			}
@@ -89,6 +96,14 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 		}
 		http.ServeFile(w, r, full)
 	})
+}
+
+func isPathWithinRealRoot(realRoot, path string) bool {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return true // nonexistent paths fall through to 404 handling
+	}
+	return within(realRoot, real)
 }
 
 // isPathWithinRoot checks that if path exists and resolves through symlinks,

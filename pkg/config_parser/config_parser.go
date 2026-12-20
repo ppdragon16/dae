@@ -52,10 +52,9 @@ func isIdentifierText(s string) bool {
 //
 // Token text is compared rather than token types: the generated constants are
 // unexported and their numbering is an artifact of the grammar.
-func checkSyntax(lexer antlr.Lexer, errorListener *ConsoleErrorListener) error {
+func checkSyntax(tokens []antlr.Token, errorListener *ConsoleErrorListener) error {
 	prev := ""
-	for {
-		t := lexer.NextToken()
+	for _, t := range tokens {
 		if t.GetTokenType() == antlr.TokenEOF {
 			break
 		}
@@ -87,18 +86,16 @@ func Parse(in string) (sections []*Section, err error) {
 			err = fmt.Errorf("failed to parse config: unexpected parser state: %v", r)
 		}
 	}()
-	scanLexer := dae_config.Newdae_configLexer(antlr.NewInputStream(in))
-	scanLexer.RemoveErrorListeners()
-	syntaxListener := NewConsoleErrorListener()
-	scanLexer.AddErrorListener(syntaxListener)
-	if err := checkSyntax(scanLexer, syntaxListener); err != nil {
-		return nil, err
-	}
 	errorListener := NewConsoleErrorListener()
 	lexer := dae_config.Newdae_configLexer(antlr.NewInputStream(in))
 	lexer.RemoveErrorListeners()
 	lexer.AddErrorListener(errorListener)
 	input := antlr.NewCommonTokenStream(lexer, 0)
+	input.Fill()
+	if err := checkSyntax(input.GetAllTokens(), errorListener); err != nil {
+		return nil, err
+	}
+	input.Seek(0)
 
 	parser := dae_config.Newdae_configParser(input)
 	parser.RemoveErrorListeners()

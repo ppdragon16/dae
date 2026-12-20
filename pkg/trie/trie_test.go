@@ -376,3 +376,52 @@ func TestEmptyTrieLookupMethods(t *testing.T) {
 		t.Error("HasSuffix matched on an empty trie")
 	}
 }
+
+func TestTrieV4FastPathEdgeCases(t *testing.T) {
+	// 1. ::/0 matches all IPv4 and IPv6
+	trAll6, err := NewTrieFromPrefixes([]netip.Prefix{netip.MustParsePrefix("::/0")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trAll6.v4Ready || !trAll6.v4AlwaysMatch {
+		t.Fatalf("expected v4AlwaysMatch for ::/0")
+	}
+	if !trAll6.HasPrefixAddr(netip.MustParseAddr("1.2.3.4").As16()) {
+		t.Fatal("::/0 should match IPv4")
+	}
+
+	// 2. 0.0.0.0/0 matches all IPv4, not arbitrary IPv6
+	trAll4, err := NewTrieFromPrefixes([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trAll4.v4Ready || !trAll4.v4AlwaysMatch {
+		t.Fatalf("expected v4AlwaysMatch for 0.0.0.0/0")
+	}
+	if !trAll4.HasPrefixAddr(netip.MustParseAddr("8.8.8.8").As16()) {
+		t.Fatal("0.0.0.0/0 should match IPv4")
+	}
+	if trAll4.HasPrefixAddr(netip.MustParseAddr("2001:db8::1").As16()) {
+		t.Fatal("0.0.0.0/0 should not match 2001:db8::1")
+	}
+
+	// 3. IPv6-only trie -> v4NodeId == -1
+	trV6Only, err := NewTrieFromPrefixes([]netip.Prefix{netip.MustParsePrefix("2001:db8::/32")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trV6Only.v4Ready || trV6Only.v4NodeId != -1 {
+		t.Fatalf("expected v4NodeId=-1 for IPv6-only trie, got %d", trV6Only.v4NodeId)
+	}
+	if trV6Only.HasPrefixAddr(netip.MustParseAddr("1.2.3.4").As16()) {
+		t.Fatal("IPv6-only trie matched IPv4")
+	}
+	if !trV6Only.HasPrefixAddr(netip.MustParseAddr("2001:db8::1").As16()) {
+		t.Fatal("IPv6-only trie missed 2001:db8::1")
+	}
+
+	// 4. Verify 1-bit label packing for CIDR trie
+	if got := labelBitSize(ValidCidrChars); got != 1 {
+		t.Fatalf("labelBitSize(ValidCidrChars) = %d, want 1", got)
+	}
+}

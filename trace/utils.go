@@ -27,24 +27,31 @@ func TrimNull(s string) string {
 }
 
 func TcpFlags(data uint8) string {
-	flags := []string{}
+	var buf [6]byte
+	n := 0
 	if data&0b00100000 != 0 {
-		flags = append(flags, "U")
+		buf[n] = 'U'
+		n++
 	}
 	if data&0b00010000 != 0 {
-		flags = append(flags, ".")
+		buf[n] = '.'
+		n++
 	}
 	if data&0b00001000 != 0 {
-		flags = append(flags, "P")
+		buf[n] = 'P'
+		n++
 	}
 	if data&0b00000100 != 0 {
-		flags = append(flags, "R")
+		buf[n] = 'R'
+		n++
 	}
 	if data&0b00000010 != 0 {
-		flags = append(flags, "S")
+		buf[n] = 'S'
+		n++
 	}
 	if data&0b00000001 != 0 {
-		flags = append(flags, "F")
+		buf[n] = 'F'
+		n++
 	}
-	return strings.Join(flags, "")
+	return string(buf[:n])
 }

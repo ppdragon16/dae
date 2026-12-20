@@ -68,7 +68,8 @@ func LogSniffTimeout(
 		return
 	}
 
-	buf := pool.GetBuffer(512)[:0]
+	base := pool.GetBuffer(512)
+	buf := base[:0]
 
 	buf = appendTs(buf, std.getTs())
 	buf = appendLvl(buf)
@@ -88,5 +89,5 @@ func LogSniffTimeout(
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	pool.PutBuffer(buf)
+	pool.PutBuffer(base)
 }

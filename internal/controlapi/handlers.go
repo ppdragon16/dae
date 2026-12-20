@@ -584,6 +584,7 @@ func (s *Server) streamLogEvents(w http.ResponseWriter, r *http.Request, filter 
 	const maxPerTick = 4 << 20
 	const maxCarry = 1 << 20
 	var carry []byte
+	var lines []string
 
 	for {
 		select {
@@ -625,19 +626,31 @@ func (s *Server) streamLogEvents(w http.ResponseWriter, r *http.Request, filter 
 			}
 			continue
 		}
-		var lines []string
-		for _, line := range bytes.Split(buf[:idx], newlineBytes) {
-			if len(line) == 0 || !matcher.Match(line) {
-				continue
+		clear(lines)
+		lines = lines[:0]
+		rem := buf[:idx]
+		for {
+			nl := bytes.IndexByte(rem, '\n')
+			var line []byte
+			if nl < 0 {
+				line = rem
+			} else {
+				line = rem[:nl]
 			}
-			lines = append(lines, string(line))
+			if len(line) > 0 && matcher.Match(line) {
+				lines = append(lines, string(line))
+			}
+			if nl < 0 {
+				break
+			}
+			rem = rem[nl+1:]
 		}
 		// Copy the trailing partial line only AFTER reading buf[:idx]: buf and
 		// carry can share the same backing array when carry had spare capacity.
-		if rem := buf[idx+1:]; len(rem) > maxCarry {
+		if tail := buf[idx+1:]; len(tail) > maxCarry {
 			carry = carry[:0]
 		} else {
-			carry = append(carry[:0], rem...)
+			carry = append(carry[:0], tail...)
 		}
 		if len(lines) > 0 {
 			if err := st.send(map[string]any{"type": "append", "lines": lines}); err != nil {
@@ -727,6 +740,7 @@ func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
 	const maxPerTick = 4 << 20
 	const maxCarry = 1 << 20
 	var carry []byte
+	var lines []string
 
 	for {
 		select {
@@ -766,14 +780,29 @@ func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
 		idx := bytes.LastIndexByte(buf, '\n')
 		if idx < 0 {
 			if len(buf) > maxCarry {
-				buf = buf[:0]
+				carry = carry[:0]
+			} else {
+				carry = append(carry[:0], buf...)
 			}
-			carry = append([]byte(nil), buf...)
 			continue
 		}
-		body := buf[:idx]
-		carry = append([]byte(nil), buf[idx+1:]...)
-		lines := strings.Split(string(body), "\n")
+		clear(lines)
+		lines = lines[:0]
+		rem := buf[:idx]
+		for {
+			nl := bytes.IndexByte(rem, '\n')
+			if nl < 0 {
+				lines = append(lines, string(rem))
+				break
+			}
+			lines = append(lines, string(rem[:nl]))
+			rem = rem[nl+1:]
+		}
+		if tail := buf[idx+1:]; len(tail) > maxCarry {
+			carry = carry[:0]
+		} else {
+			carry = append(carry[:0], tail...)
+		}
 		if err := st.send(map[string]any{"type": "append", "lines": lines}); err != nil {
 			return
 		}
@@ -828,8 +857,36 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 	// metadata in headers (constant memory, no per-line allocations).
 	// ?format=json keeps the structured envelope (bounded by the page size).
 	if r.URL.Query().Get("format") != "json" {
-		// Count first (allocation-free) so the pagination headers are sent
-		// before any body byte, then stream just the requested page.
+		if sp, ok := s.files.(interface {
+			LogEventsPageSinglePass(filter LogFilter, dst *bytes.Buffer) (int, error)
+		}); ok {
+			buf := logPageBufPool.Get().(*bytes.Buffer)
+			buf.Reset()
+			defer func() {
+				// Avoid retaining oversized page buffers in the pool.
+				if buf.Cap() <= 1<<20 {
+					buf.Reset()
+					logPageBufPool.Put(buf)
+				}
+			}()
+			total, err := sp.LogEventsPageSinglePass(filter, buf)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("X-Total-Matched", strconv.Itoa(total))
+			w.Header().Set("X-Page", strconv.Itoa(page))
+			w.Header().Set("X-Per-Page", strconv.Itoa(perPage))
+			w.WriteHeader(http.StatusOK)
+			if buf.Len() > 0 {
+				if _, err := w.Write(buf.Bytes()); err != nil {
+					logrus.WithError(err).Error("control api: /api/log/events body truncated")
+				}
+			}
+			return
+		}
+		// Fallback for custom Files implementations (e.g. mocks in tests).
 		total, err := s.files.LogEventsCount(filter)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "read_failed", err.Error())
@@ -840,8 +897,6 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Page", strconv.Itoa(page))
 		w.Header().Set("X-Per-Page", strconv.Itoa(perPage))
 		w.WriteHeader(http.StatusOK)
-		// The headers are out, so a scan failure can only truncate the body; log it
-		// instead of swallowing it, otherwise the panel just shows fewer lines.
 		if err := s.files.LogEventsPage(w, filter, total); err != nil {
 			logrus.WithError(err).Error("control api: /api/log/events body truncated")
 		}
@@ -1242,6 +1297,8 @@ func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-ticker.C:
 		}
+		clear(changes)
+		clear(added)
 		changes, added, removed = changes[:0], added[:0], removed[:0]
 		changes, added, removed = differ.Next(changes, added, removed)
 		line = append(line[:0], `{"type":"delta"`...)

@@ -13,10 +13,10 @@ func TestNearestSymbolHighBitUint64NoOverflow(t *testing.T) {
 	// Include addresses whose difference exceeds math.MaxInt64 so int(x.Addr - addr)
 	// overflows and breaks binary search if subtraction is used instead of cmp.Compare.
 	kallsyms = []Symbol{
-		{Type: "T", Name: "low_sym", Addr: 0x0000000000001000},
-		{Type: "T", Name: "kern_text_start", Addr: 0xffffffff81000000},
-		{Type: "T", Name: "kern_func_a", Addr: 0xffffffff81001000},
-		{Type: "T", Name: "kern_mod_b", Addr: 0xffffffffc0000000},
+		{Name: "low_sym", Addr: 0x0000000000001000},
+		{Name: "kern_text_start", Addr: 0xffffffff81000000},
+		{Name: "kern_func_a", Addr: 0xffffffff81001000},
+		{Name: "kern_mod_b", Addr: 0xffffffffc0000000},
 	}
 
 	cases := []struct {

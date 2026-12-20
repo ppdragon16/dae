@@ -138,3 +138,51 @@ func TestContainsInvalidCharsNoFalsePositive(t *testing.T) {
 		}
 	}
 }
+
+func TestContainsLargeCSR(t *testing.T) {
+	// Build a dictionary exceeding dfaMaxStates (4096) to exercise the CSR backend.
+	rng := rand.New(rand.NewSource(999))
+	const valid = "abcdefghijklmnopqrstuvwxyz-.^$0123456789_"
+	const mixed = valid + "ABCDEFGHIJKLMNOPQRSTUVWXYZ/ \x00!@#"
+
+	keywords := make([][]byte, 600)
+	for i := range keywords {
+		b := make([]byte, 10+rng.Intn(6))
+		for j := range b {
+			b[j] = valid[rng.Intn(len(valid))]
+		}
+		keywords[i] = b
+	}
+	// Also include short overlapping patterns to exercise fail/suffix links.
+	keywords = append(keywords, []byte("abcdef"), []byte("cde"), []byte("google.a"))
+
+	m, err := NewMatcher(keywords)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.dfa) != 0 || len(m.childStart) <= dfaMaxStates {
+		t.Fatalf("expected CSR backend (>%d states), got dfa=%d states=%d", dfaMaxStates, len(m.dfa), len(m.childStart)-1)
+	}
+
+	// Verify positive matches for every keyword embedded in noise.
+	for i, kw := range keywords {
+		in := append(append([]byte("XX"), kw...), []byte("YY")...)
+		if !m.Contains(in) {
+			t.Fatalf("keyword %d (%q) not matched in CSR mode", i, kw)
+		}
+	}
+	// Invalid byte must reset state.
+	if m.Contains([]byte("google.X")) || m.Contains([]byte("google.\x00a")) {
+		t.Fatal("invalid byte caused false positive in CSR mode")
+	}
+	// Random queries against brute-force.
+	for range 300 {
+		in := make([]byte, rng.Intn(40))
+		for i := range in {
+			in[i] = mixed[rng.Intn(len(mixed))]
+		}
+		if got, want := m.Contains(in), bruteContains(keywords, in); got != want {
+			t.Fatalf("CSR Contains(%q) = %v, want %v", in, got, want)
+		}
+	}
+}

@@ -233,20 +233,30 @@ func isSafeByte(b uint8) bool {
 
 // ---- quoting ----
 
+var safeUnquotedTable = func() (t [256]bool) {
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = true
+	}
+	t['-'] = true
+	t['.'] = true
+	return t
+}()
+
 // needsQuote returns true if val contains characters that would break
-// the key=value log format (spaces, special characters, etc.).
-// Uses rune iteration so multi-byte UTF-8 characters (e.g. CJK) are
-// handled correctly — they will be quoted.
+// the key=value log format (spaces, special characters, non-ASCII, etc.).
 // Mirrors prefixed.TextFormatter.needsQuoting (formatter.go:290-303).
 func needsQuote(s string) bool {
 	if len(s) == 0 {
 		return true
 	}
-	for _, ch := range s {
-		if !((ch >= 'a' && ch <= 'z') ||
-			(ch >= 'A' && ch <= 'Z') ||
-			(ch >= '0' && ch <= '9') ||
-			ch == '-' || ch == '.') {
+	for i := 0; i < len(s); i++ {
+		if !safeUnquotedTable[s[i]] {
 			return true
 		}
 	}

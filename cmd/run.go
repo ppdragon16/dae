@@ -451,6 +451,7 @@ loop:
 		}
 	}
 	stopControlAPIServer()
+	startPprofServer(0)
 }
 
 func exit(c *control.ControlPlane) {
@@ -494,8 +495,21 @@ func startPprofServer(port uint16) {
 	}
 	pprofServer = &http.Server{Addr: fmt.Sprintf(":%d", port)}
 	go pprofServer.ListenAndServe()
-	runtime.SetBlockProfileRate(1)
-	runtime.SetMutexProfileFraction(1)
+
+	blockRate := 0
+	if v := os.Getenv("DAE_PPROF_BLOCK_RATE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			blockRate = n
+		}
+	}
+	mutexFraction := 0
+	if v := os.Getenv("DAE_PPROF_MUTEX_FRACTION"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			mutexFraction = n
+		}
+	}
+	runtime.SetBlockProfileRate(blockRate)
+	runtime.SetMutexProfileFraction(mutexFraction)
 }
 
 func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string) (c *control.ControlPlane, err error) {

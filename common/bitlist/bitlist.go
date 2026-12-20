@@ -10,13 +10,11 @@ import (
 	"math/bits"
 
 	"github.com/daeuniverse/dae/pkg/anybuffer"
-	"github.com/daeuniverse/outbound/common"
 )
 
 // CompactBitList allows your units to be of arbitrary bit size.
 type CompactBitList struct {
 	unitBitSize int
-	size        int
 	b           *anybuffer.Buffer[uint16]
 	unitNum     int
 }
@@ -24,8 +22,20 @@ type CompactBitList struct {
 func NewCompactBitList(unitBitSize int) *CompactBitList {
 	return &CompactBitList{
 		unitBitSize: unitBitSize,
-		size:        0,
 		b:           anybuffer.NewBuffer[uint16](8),
+	}
+}
+
+// NewCompactBitListWithCap creates a CompactBitList pre-sized to hold unitCap
+// units without reallocation.
+func NewCompactBitListWithCap(unitBitSize, unitCap int) *CompactBitList {
+	wordCap := 8
+	if unitCap > 0 {
+		wordCap = max(1, (unitCap*unitBitSize+15)/16)
+	}
+	return &CompactBitList{
+		unitBitSize: unitBitSize,
+		b:           anybuffer.NewBuffer[uint16](wordCap),
 	}
 }
 
@@ -42,39 +52,35 @@ func (m *CompactBitList) Reserve(unitNum int) {
 	}
 }
 
-// Set function is not optimized yet.
+// Set writes the unitBitSize-bit value v at unit index iUnit using word-level
+// bitmask writes rather than per-bit loops.
 func (m *CompactBitList) Set(iUnit int, v uint64) {
 	if bits.Len64(v) > m.unitBitSize {
 		panic(fmt.Sprintf("value %v exceeds unit bit size", v))
 	}
 	m.growByUnitIndex(iUnit)
 	b := m.b.Slice()
-	i := iUnit * m.unitBitSize / 16
-	j := iUnit * m.unitBitSize % 16
-	for unitToTravel := m.unitBitSize; unitToTravel > 0; unitToTravel -= 16 {
-		k := 0
-		for ; k < unitToTravel && j+k < 16; k++ {
-			b[i] &= ^(1 << (k + j)) // clear bit.
-			val := uint16((v & (1 << k)) << j)
-			b[i] |= val // set bit.
-		}
-		// Now unitBitSize is traveled and we should break the loop,
-		// OR we did not travel the byte and we need to travel the next byte.
-		if k >= unitToTravel {
+	bitPos := iUnit * m.unitBitSize
+	i := bitPos >> 4
+	j := bitPos & 15
+	rem := m.unitBitSize
+	for rem > 0 {
+		avail := 16 - j
+		if rem <= avail {
+			mask := uint16((uint32(1)<<rem - 1) << j)
+			b[i] = (b[i] &^ mask) | (uint16(v) << j)
 			break
 		}
+		mask := uint16(0xffff) << j
+		b[i] = (b[i] &^ mask) | (uint16(v) << j)
+		v >>= avail
+		rem -= avail
 		i++
-		bakJ := j
-		j = k
-		for ; k < unitToTravel && k < 16; k++ {
-			b[i] &= ^(1 << (k - j)) // clear bit.
-			val := uint16((v & (1 << k)) >> j)
-			b[i] |= val // set bit.
-		}
-		v >>= 16
-		j = (bakJ + 16) % 16
+		j = 0
 	}
-	m.unitNum = common.Max(m.unitNum, iUnit+1)
+	if iUnit+1 > m.unitNum {
+		m.unitNum = iUnit + 1
+	}
 }
 
 func (m *CompactBitList) Get(iUnit int) (v uint64) {
@@ -150,6 +156,9 @@ func (m *CompactBitList) growByUnitIndex(i int) {
 }
 
 func (m *CompactBitList) Tighten() {
+	if m.b.Cap() == m.b.Len() {
+		return
+	}
 	a := make([]uint16, m.b.Len())
 	copy(a, m.b.Slice())
 	m.b = anybuffer.NewBufferFrom(a)

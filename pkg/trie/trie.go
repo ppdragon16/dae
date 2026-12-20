@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"math/bits"
 	"net/netip"
-	"slices"
 	"sort"
 
 	"github.com/daeuniverse/dae/common/bitlist"
@@ -92,6 +91,19 @@ type Trie struct {
 	labels              *bitlist.CompactBitList
 
 	chars *ValidChars
+
+	// Pre-walked 96-bit ::ffff:0:0/96 prefix state for ValidCidrChars tries.
+	v4Ready       bool
+	v4AlwaysMatch bool
+	v4NodeId      int
+	v4BmIdx       int
+}
+
+func labelBitSize(chars *ValidChars) int {
+	if chars == nil || chars.Size() <= 1 {
+		return 1
+	}
+	return max(1, bits.Len(uint(chars.Size()-1)))
 }
 
 // bin8[c] holds the 8-bit binary expansion of byte c, most significant bit
@@ -137,10 +149,10 @@ func Prefix2bin128(prefix netip.Prefix) (bin128 string) {
 }
 
 func NewTrieFromPrefixes(cidrs []netip.Prefix) (*Trie, error) {
-	var keys []string
+	keys := make([]string, len(cidrs))
 	// Convert netip.Prefix -> '0' '1' string
-	for _, prefix := range cidrs {
-		keys = append(keys, Prefix2bin128(prefix))
+	for i, prefix := range cidrs {
+		keys[i] = Prefix2bin128(prefix)
 	}
 	t, err := NewTrie(keys, ValidCidrChars)
 	if err != nil {
@@ -198,56 +210,68 @@ func NewTrie(keys []string, chars *ValidChars) (*Trie, error) {
 
 	ss := &Trie{
 		chars:       chars,
-		labels:      bitlist.NewCompactBitList(bits.Len(uint(chars.Size()))),
+		labels:      bitlist.NewCompactBitListWithCap(labelBitSize(chars), numNodes-1),
 		leaves:      make([]uint64, 0, (numNodes+63)/64),
 		labelBitmap: make([]uint64, 0, (2*numNodes+63)/64),
 	}
-	ss.labels.Reserve(numNodes - 1)
 	lIdx := 0
 
-	type qElt struct{ s, e, col int }
+	// Level-by-level ping-pong BFS queues: each level has at most len(keys)
+	// disjoint intervals, bounding transient queue RAM by O(len(keys)) instead
+	// of O(numNodes).
+	type qElt struct{ s, e, col int32 }
 
-	queue := make([]qElt, 0, numNodes)
-	queue = append(queue, qElt{0, len(keys), 0})
+	initCap := min(len(keys), 64)
+	cur := make([]qElt, 1, initCap)
+	cur[0] = qElt{0, int32(len(keys)), 0}
+	next := make([]qElt, 0, initCap)
 
-	for i := 0; i < len(queue); i++ {
-		elt := queue[i]
-
-		if elt.col == len(keys[elt.s]) {
-			// a leaf node
-			elt.s++
-			setBit(&ss.leaves, i, 1)
-		}
-
-		for j := elt.s; j < elt.e; {
-
-			frm := j
-
-			for ; j < elt.e && keys[j][elt.col] == keys[frm][elt.col]; j++ {
+	nodeID := 0
+	for len(cur) > 0 {
+		next = next[:0]
+		for _, elt := range cur {
+			if int(elt.col) == len(keys[elt.s]) {
+				// a leaf node
+				elt.s++
+				setBit(&ss.leaves, nodeID, 1)
 			}
 
-			queue = append(queue, qElt{frm, j, elt.col + 1})
-			ss.labels.Append(uint64(chars.table[keys[frm][elt.col]]))
-			setBit(&ss.labelBitmap, lIdx, 0)
-			lIdx++
-		}
+			for j := elt.s; j < elt.e; {
+				frm := j
+				ch := keys[frm][elt.col]
 
-		setBit(&ss.labelBitmap, lIdx, 1)
-		lIdx++
+				for ; j < elt.e && keys[j][elt.col] == ch; j++ {
+				}
+
+				next = append(next, qElt{frm, j, elt.col + 1})
+				ss.labels.Append(uint64(chars.table[ch]))
+				setBit(&ss.labelBitmap, lIdx, 0)
+				lIdx++
+			}
+
+			setBit(&ss.labelBitmap, lIdx, 1)
+			lIdx++
+			nodeID++
+		}
+		cur, next = next, cur
 	}
 
 	ss.init()
 
-	// Tighten.
+	// Tighten only when backing capacity exceeds length.
 	ss.labels.Tighten()
 
-	leaves := make([]uint64, len(ss.leaves))
-	copy(leaves, ss.leaves)
-	ss.leaves = leaves
+	if cap(ss.leaves) > len(ss.leaves) {
+		leaves := make([]uint64, len(ss.leaves))
+		copy(leaves, ss.leaves)
+		ss.leaves = leaves
+	}
 
-	labelBitmap := make([]uint64, len(ss.labelBitmap))
-	copy(labelBitmap, ss.labelBitmap)
-	ss.labelBitmap = labelBitmap
+	if cap(ss.labelBitmap) > len(ss.labelBitmap) {
+		labelBitmap := make([]uint64, len(ss.labelBitmap))
+		copy(labelBitmap, ss.labelBitmap)
+		ss.labelBitmap = labelBitmap
+	}
 
 	ss.ranks = ss.ranks[:len(ss.ranks):len(ss.ranks)]
 	ss.selects = ss.selects[:len(ss.selects):len(ss.selects)]
@@ -264,7 +288,48 @@ func (ss *Trie) HasPrefixAddr(ip [16]byte) bool {
 		return false
 	}
 
-	nodeId, bmIdx := 0, 0
+	nodeId, bmIdx, startBit := 0, 0, 0
+	if ss.v4Ready {
+		if ip[10] == 0xff && ip[11] == 0xff &&
+			(ip[0]|ip[1]|ip[2]|ip[3]|ip[4]|ip[5]|ip[6]|ip[7]|ip[8]|ip[9]) == 0 {
+			if ss.v4AlwaysMatch {
+				return true
+			}
+			if ss.v4NodeId < 0 {
+				return false
+			}
+			nodeId = ss.v4NodeId
+			bmIdx = ss.v4BmIdx
+			startBit = 96
+		}
+
+		labelsRaw := ss.labels.Raw()
+		for i := startBit; i < 128; i++ {
+			if (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0 {
+				return true
+			}
+
+			bit := (ip[i>>3] >> (7 - (i & 7))) & 1
+
+			for ; ; bmIdx++ {
+				if (ss.labelBitmap[bmIdx>>6] & (1 << uint(bmIdx&63))) != 0 {
+					// no more labels in this node
+					return false
+				}
+
+				off := bmIdx - nodeId
+				if byte((labelsRaw[off>>4]>>uint(off&15))&1) == bit {
+					break
+				}
+			}
+
+			// go to next level
+			nodeId = countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
+			bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
+		}
+
+		return (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0
+	}
 
 	for i := range 128 {
 		if (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0 {
@@ -346,16 +411,16 @@ func (ss *Trie) HasSuffix(word []byte) bool {
 		return false
 	}
 
-	// Determine label bit size.
-	// We cannot access ss.labels.unitBitSize directly as it is private, but it is derived from chars.Size().
-	unitBitSize := bits.Len(uint(ss.chars.Size()))
+	// Determine label bit size from chars.
+	unitBitSize := labelBitSize(ss.chars)
 
 	nodeId, bmIdx := 0, 0
 	labelsRaw := ss.labels.Raw()
 
 	// Fast path for domain trie (6-bit labels) without branching inside loop
 	if unitBitSize == 6 {
-		for _, c := range slices.Backward(word) {
+		for i := len(word) - 1; i >= 0; i-- {
+			c := word[i]
 			if (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0 {
 				return true
 			}
@@ -395,7 +460,8 @@ func (ss *Trie) HasSuffix(word []byte) bool {
 	}
 
 	// Generic Path
-	for _, c := range slices.Backward(word) {
+	for i := len(word) - 1; i >= 0; i-- {
+		c := word[i]
 		if (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0 {
 			return true
 		}
@@ -438,20 +504,70 @@ func getBit(bm []uint64, i int) uint64 {
 
 // init builds pre-calculated cache to speed up rank() and select()
 func (ss *Trie) init() {
-	ss.ranks = []int32{0}
-	for i := 0; i < len(ss.labelBitmap); i++ {
-		n := bits.OnesCount64(ss.labelBitmap[i])
-		ss.ranks = append(ss.ranks, ss.ranks[len(ss.ranks)-1]+int32(n))
+	nWords := len(ss.labelBitmap)
+	ss.ranks = make([]int32, nWords+1)
+	var total int32
+	for i, w := range ss.labelBitmap {
+		total += int32(bits.OnesCount64(w))
+		ss.ranks[i+1] = total
 	}
 
-	ss.selects = []int32{}
-	n := 0
-	for i := 0; i < len(ss.labelBitmap)<<6; i++ {
-		z := int(ss.labelBitmap[i>>6]>>uint(i&63)) & 1
-		if z == 1 && n&63 == 0 {
-			ss.selects = append(ss.selects, int32(i))
+	nSelects := (int(total) + 63) / 64
+	ss.selects = make([]int32, 0, nSelects)
+	nextTarget := 0
+	seen := 0
+	for wIdx, w := range ss.labelBitmap {
+		c := bits.OnesCount64(w)
+		for nextTarget < seen+c {
+			ss.selects = append(ss.selects, int32(wIdx<<6+select64(w, nextTarget-seen)))
+			nextTarget += 64
 		}
-		n += z
+		seen += c
+	}
+
+	// For binary CIDR tries, pre-walk the 96-bit ::ffff:0:0/96 prefix once at
+	// build time so IPv4 lookups skip 96 levels of rank/select traversal.
+	if ss.chars == ValidCidrChars && len(ss.leaves) > 0 {
+		ss.v4Ready = true
+		nodeId, bmIdx := 0, 0
+		labelsRaw := ss.labels.Raw()
+		matchedAll := false
+		dead := false
+		for i := range 96 {
+			if (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0 {
+				matchedAll = true
+				break
+			}
+			var bit byte
+			if i >= 80 {
+				bit = 1
+			}
+			found := false
+			for ; ; bmIdx++ {
+				if (ss.labelBitmap[bmIdx>>6] & (1 << uint(bmIdx&63))) != 0 {
+					break
+				}
+				off := bmIdx - nodeId
+				if byte((labelsRaw[off>>4]>>uint(off&15))&1) == bit {
+					found = true
+					break
+				}
+			}
+			if !found {
+				dead = true
+				break
+			}
+			nodeId = countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
+			bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
+		}
+		if matchedAll || (!dead && (ss.leaves[nodeId>>6]&(1<<uint(nodeId&63))) != 0) {
+			ss.v4AlwaysMatch = true
+		} else if dead {
+			ss.v4NodeId = -1
+		} else {
+			ss.v4NodeId = nodeId
+			ss.v4BmIdx = bmIdx
+		}
 	}
 }
 

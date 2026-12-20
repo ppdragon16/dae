@@ -36,15 +36,14 @@ const maxInt = int(^uint(0) >> 1)
 // so immediate changes to the slice will affect the result of future reads.
 func (b *Buffer[T]) Slice() []T { return b.buf }
 
-// Len returns the number of bytes of the unread portion of the buffer;
-// b.Len() == len(b.Slice()).
-func (b *Buffer[T]) Len() int { return len(b.buf) - 0 }
+// Len returns the number of elements in the buffer; b.Len() == len(b.Slice()).
+func (b *Buffer[T]) Len() int { return len(b.buf) }
 
-// Cap returns the capacity of the buffer's underlying byte slice, that is, the
+// Cap returns the capacity of the buffer's underlying slice, that is, the
 // total space allocated for the buffer's data.
 func (b *Buffer[T]) Cap() int { return cap(b.buf) }
 
-// Truncate discards all but the first n unread bytes from the buffer
+// Truncate discards all but the first n elements from the buffer
 // but continues to use the same allocated storage.
 // It panics if n is negative or greater than the length of the buffer.
 func (b *Buffer[T]) Truncate(n int) {
@@ -52,10 +51,10 @@ func (b *Buffer[T]) Truncate(n int) {
 		b.Reset()
 		return
 	}
-	if n < 0 || n > b.Len() {
+	if n < 0 || n > len(b.buf) {
 		panic("bytes.Buffer: truncation out of range")
 	}
-	b.buf = b.buf[:0+n]
+	b.buf = b.buf[:n]
 }
 
 // Reset resets the buffer to be empty,
@@ -65,9 +64,9 @@ func (b *Buffer[T]) Reset() {
 	b.buf = b.buf[:0]
 }
 
-// tryGrowByReslice is a inlineable version of grow for the fast-case where the
+// tryGrowByReslice is an inlineable version of grow for the fast-case where the
 // internal buffer only needs to be resliced.
-// It returns the index where bytes should be written and whether it succeeded.
+// It returns the index where elements should be written and whether it succeeded.
 func (b *Buffer[T]) tryGrowByReslice(n int) (int, bool) {
 	if l := len(b.buf); n <= cap(b.buf)-l {
 		b.buf = b.buf[:l+n]
@@ -76,11 +75,11 @@ func (b *Buffer[T]) tryGrowByReslice(n int) (int, bool) {
 	return 0, false
 }
 
-// grow grows the buffer to guarantee space for n more bytes.
-// It returns the index where bytes should be written.
+// grow grows the buffer to guarantee space for n more elements.
+// It returns the index where elements should be written.
 // If the buffer can't grow it will panic with ErrTooLarge.
 func (b *Buffer[T]) grow(n int) int {
-	m := b.Len()
+	m := len(b.buf)
 	// Try to grow by means of a reslice.
 	if i, ok := b.tryGrowByReslice(n); ok {
 		return i
@@ -90,21 +89,13 @@ func (b *Buffer[T]) grow(n int) int {
 		return 0
 	}
 	c := cap(b.buf)
-	if n <= c/2-m {
-		// We can slide things down instead of allocating a new
-		// slice. We only need m+n <= c to slide, but
-		// we instead let capacity get twice as large so we
-		// don't spend all our time copying.
-	} else if c > maxInt-c-n {
+	if c > maxInt-c-n {
 		panic(ErrTooLarge)
-	} else {
-		// Not enough space anywhere, we need to allocate.
-		buf := makeSlice[T](2*c + n)
-		copy(buf, b.buf)
-		b.buf = buf
 	}
-	// Restore len(b.buf).
-	b.buf = b.buf[:m+n]
+	// Not enough space, allocate a larger backing slice.
+	buf := makeSlice[T](2*c + n)
+	copy(buf, b.buf)
+	b.buf = buf[:m+n]
 	return m
 }
 

@@ -359,11 +359,12 @@ type Config struct {
 
 // Server is the control API HTTP server.
 type Server struct {
-	cfg     Config
-	plane   Plane
-	ops     Ops
-	files   Files
-	clients *clientsResolver // address -> name for the panels
+	cfg       Config
+	tokenHash [32]byte // precomputed sha256.Sum256([]byte(cfg.Token))
+	plane     Plane
+	ops       Ops
+	files     Files
+	clients   *clientsResolver // address -> name for the panels
 
 	// endpoints is the static "METHOD /path" listing served by /api/status.
 	// The route table never changes after construction, so it is built once
@@ -399,7 +400,13 @@ func New(cfg Config, plane Plane, ops Ops, files Files) *Server {
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:0"
 	}
-	s := &Server{cfg: cfg, plane: plane, ops: ops, files: files}
+	s := &Server{
+		cfg:       cfg,
+		tokenHash: sha256.Sum256([]byte(cfg.Token)),
+		plane:     plane,
+		ops:       ops,
+		files:     files,
+	}
 	if cfg.Clients == nil {
 		s.clients = newClientsResolver(cfg.ClientsLeases, cfg.ClientsHosts, cfg.ClientsFile)
 	}
@@ -502,19 +509,26 @@ func (s *Server) auth(next http.Handler) http.Handler {
 func (s *Server) tokenOk(r *http.Request) bool {
 	auth := r.Header.Get("Authorization")
 	const prefix = "Bearer "
-	if strings.HasPrefix(auth, prefix) && constEq(auth[len(prefix):], s.cfg.Token) {
+	if strings.HasPrefix(auth, prefix) && s.matchToken(auth[len(prefix):]) {
 		return true
 	}
-	if cookie, err := r.Cookie(AuthCookieName); err == nil && constEq(cookie.Value, s.cfg.Token) {
+	if cookie, err := r.Cookie(AuthCookieName); err == nil && s.matchToken(cookie.Value) {
 		return true
 	}
 	// Parsing the query allocates a map; dashboards authenticate with the
 	// cookie, and plain polls carry no query at all, so only pay when the raw
 	// string could actually name a token.
 	if raw := r.URL.RawQuery; strings.Contains(raw, "token=") {
-		return constEq(r.URL.Query().Get("token"), s.cfg.Token)
+		return s.matchToken(r.URL.Query().Get("token"))
 	}
 	return false
+}
+
+// matchToken compares candidate against the server's precomputed SHA-256 token
+// digest in constant time without rehashing s.cfg.Token on every request.
+func (s *Server) matchToken(candidate string) bool {
+	h := sha256.Sum256([]byte(candidate))
+	return subtle.ConstantTimeCompare(h[:], s.tokenHash[:]) == 1
 }
 
 // constEq compares two secrets in constant time without leaking length,

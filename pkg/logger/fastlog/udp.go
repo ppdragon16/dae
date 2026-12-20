@@ -21,7 +21,8 @@ func LogUdpReply(src, from netip.AddrPort) {
 		return
 	}
 
-	buf := pool.GetBuffer(512)[:0]
+	base := pool.GetBuffer(512)
+	buf := base[:0]
 	ts := std.getTs()
 
 	// Header: time + level
@@ -38,5 +39,5 @@ func LogUdpReply(src, from netip.AddrPort) {
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	pool.PutBuffer(buf)
+	pool.PutBuffer(base)
 }
