@@ -372,6 +372,7 @@ func NewControlPlane(
 		Programs: ProgramOptions,
 	}
 	var bpf *bpfState
+	var ownedBpf *bpfState
 	if _bpf != nil {
 		if s, ok := _bpf.(*bpfState); ok {
 			bpf = s
@@ -394,9 +395,10 @@ func NewControlPlane(
 			}
 			return nil, err
 		}
+		ownedBpf = bpf
 		initCleanup = append(initCleanup, func() {
-			if bpf != nil {
-				_ = bpf.Close()
+			if ownedBpf != nil {
+				_ = ownedBpf.Close()
 			}
 		})
 	}
@@ -421,8 +423,8 @@ func NewControlPlane(
 		&kernelVersion,
 		_bpf != nil,
 	)
-	// core now owns bpf (and closes it only when !isReload); avoid double-close.
-	bpf = nil
+	// core now owns bpf (and closes it only when !isReload); disarm ownedBpf to avoid double-close.
+	ownedBpf = nil
 	initCleanup = append(initCleanup, func() {
 		// Flip back.
 		core.Flip()
