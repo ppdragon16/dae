@@ -7,13 +7,16 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 // cannedConn serves a fixed byte slice through Read and discards writes, so a
@@ -88,5 +91,182 @@ func TestDnsManagerReadTCPKeepsFullResponse(t *testing.T) {
 	}
 	if !bytes.Equal(got, resp) {
 		t.Fatal("payload mismatch")
+	}
+}
+
+// TestDnsManagerConcurrentStreamWritesNoInterleaveOrDataMutation verifies that
+// concurrent Resolve calls on a stream DnsManager serialize their 2-byte length
+// prefix + payload writes (preventing frame interleaving on non-writev conns
+// like TLS or proxy streams) and never mutate the caller's shared query slice.
+func TestDnsManagerConcurrentStreamWritesNoInterleaveOrDataMutation(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+
+	// Echo server reading RFC 1035 2-byte length-prefixed DNS frames. Any
+	// interleaved length/payload write corrupts msgLen and fails the test.
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		var lenBuf [2]byte
+		for {
+			if _, err := io.ReadFull(server, lenBuf[:]); err != nil {
+				return
+			}
+			msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+			if msgLen != 32 {
+				t.Errorf("corrupted stream frame length: got %d, want 32", msgLen)
+				return
+			}
+			msg := make([]byte, msgLen)
+			if _, err := io.ReadFull(server, msg); err != nil {
+				return
+			}
+			// Mark QR response bit and echo back with length prefix.
+			msg[2] |= 0x80
+			out := make([]byte, 2+msgLen)
+			binary.BigEndian.PutUint16(out[:2], uint16(msgLen))
+			copy(out[2:], msg)
+			if _, err := server.Write(out); err != nil {
+				return
+			}
+		}
+	}()
+
+	mgr := NewDnsManager(client, true, "test")
+	defer func() {
+		_ = mgr.Close()
+		<-srvDone
+	}()
+
+	sharedQuery := make([]byte, 32)
+	binary.BigEndian.PutUint16(sharedQuery[:2], 0xBEEF)
+	copy(sharedQuery[12:], "example.test")
+
+	const workers = 32
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			resp, err := mgr.Resolve(ctx, sharedQuery)
+			if err != nil {
+				t.Errorf("Resolve failed: %v", err)
+				return
+			}
+			if len(resp) != len(sharedQuery) || resp[2]&0x80 == 0 {
+				t.Errorf("unexpected response: len=%d qr=%v", len(resp), len(resp) >= 3 && resp[2]&0x80 != 0)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := binary.BigEndian.Uint16(sharedQuery[:2]); got != 0xBEEF {
+		t.Fatalf("caller query transaction id mutated: got %#x, want 0xBEEF", got)
+	}
+}
+
+// TestDoTcpAndUdpDoesNotRaceCallerData verifies that DoTcpAndUdp.ForwardDNS
+// copies data synchronously before spawning the racing TCP and UDP goroutines,
+// so recycling and overwriting the caller's pooled buffer immediately upon
+// ForwardDNS return causes no data race or UAF in the losing goroutine.
+func TestDoTcpAndUdpDoesNotRaceCallerData(t *testing.T) {
+	serveEcho := func(conn net.Conn, stream bool, delay time.Duration) {
+		defer conn.Close()
+		buf := make([]byte, 256)
+		for {
+			var msg []byte
+			if stream {
+				var lenBuf [2]byte
+				if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+					return
+				}
+				n := int(binary.BigEndian.Uint16(lenBuf[:]))
+				msg = make([]byte, n)
+				if _, err := io.ReadFull(conn, msg); err != nil {
+					return
+				}
+			} else {
+				n, err := conn.Read(buf)
+				if err != nil {
+					return
+				}
+				msg = append([]byte(nil), buf[:n]...)
+			}
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			msg[2] |= 0x80
+			if stream {
+				out := make([]byte, 2+len(msg))
+				binary.BigEndian.PutUint16(out[:2], uint16(len(msg)))
+				copy(out[2:], msg)
+				if _, err := conn.Write(out); err != nil {
+					return
+				}
+			} else {
+				if _, err := conn.Write(msg); err != nil {
+					return
+				}
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		tcpDelay time.Duration
+		udpDelay time.Duration
+	}{
+		{name: "udp_wins_fast", tcpDelay: 25 * time.Millisecond, udpDelay: 0},
+		{name: "tcp_wins_fast", tcpDelay: 0, udpDelay: 25 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tcpC, tcpS := net.Pipe()
+			udpC, udpS := net.Pipe()
+			go serveEcho(tcpS, true, tc.tcpDelay)
+			go serveEcho(udpS, false, tc.udpDelay)
+
+			doTcp := &DoTcpOrUdp{
+				network:    "tcp",
+				ttl:        time.Minute,
+				mu:         make([]sync.Mutex, 1),
+				dnsManager: []*DnsManager{NewDnsManager(tcpC, true, "tcp")},
+			}
+			doUdp := &DoTcpOrUdp{
+				network:    "udp",
+				ttl:        time.Minute,
+				mu:         make([]sync.Mutex, 1),
+				dnsManager: []*DnsManager{NewDnsManager(udpC, false, "udp")},
+			}
+			defer doTcp.Close()
+			defer doUdp.Close()
+
+			fwd := &DoTcpAndUdp{doTcp: doTcp, doUdp: doUdp}
+
+			for range 8 {
+				q := pool.GetBuffer(24)
+				binary.BigEndian.PutUint16(q[:2], 0x4242)
+				copy(q[2:], "0123456789abcdef012345")
+
+				resp, err := fwd.ForwardDNS(q)
+				if err != nil {
+					pool.PutBuffer(q)
+					t.Fatalf("ForwardDNS: %v", err)
+				}
+				if len(resp) != 24 {
+					pool.PutBuffer(q)
+					t.Fatalf("resp len = %d, want 24", len(resp))
+				}
+				// Immediately clobber and return caller buffer; under -race
+				// this catches any losing goroutine still touching q.
+				for i := range q {
+					q[i] = 0xFF
+				}
+				pool.PutBuffer(q)
+			}
+			// Let the slower leg finish before closing managers.
+			time.Sleep(40 * time.Millisecond)
+		})
 	}
 }

@@ -132,6 +132,7 @@ func AsTrace(err error, format string, args ...any) error {
 type DnsManager struct {
 	conn    net.Conn
 	mu      sync.Mutex
+	writeMu sync.Mutex
 	recvMap map[uint16]chan []byte
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -253,17 +254,12 @@ func (m *DnsManager) IsClosed() bool {
 	return m.ctx.Err() != nil
 }
 
-func writeData(conn net.Conn, data []byte, isStream bool) error {
-	if isStream {
-		var head [2]byte
-		binary.BigEndian.PutUint16(head[:], uint16(len(data)))
-		v := net.Buffers{head[:], data}
-		_, err := v.WriteTo(conn)
-		return err
-	} else {
-		_, err := conn.Write(data)
-		return err
-	}
+func (m *DnsManager) writeFrame(wireBuf []byte) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	_ = m.conn.SetWriteDeadline(time.Now().Add(defaultDNSAttemptDeadline))
+	_, err := m.conn.Write(wireBuf)
+	return err
 }
 
 var recvChannelPool = sync.Pool{
@@ -302,7 +298,12 @@ func claimDnsIdLocked(recvMap map[uint16]chan []byte) uint16 {
 }
 
 func (m *DnsManager) Resolve(ctx context.Context, data []byte) ([]byte, error) {
-	origMsgId := dnsId(data)
+	if len(data) < 2 {
+		return nil, errors.New("dns query too short")
+	}
+	if m.stream && len(data) > consts.DnsMaxMessageSize {
+		return nil, errors.New("dns query too large for stream framing")
+	}
 
 	recvCh := recvChannelPool.Get().(chan []byte)
 	m.mu.Lock()
@@ -315,9 +316,21 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) ([]byte, error) {
 	m.recvMap[newId] = recvCh
 	m.mu.Unlock()
 
-	// Only stamp the claimed id onto the wire buffer after it is owned, so a
-	// concurrent Resolve on a shared buffer never sees a half-claimed id.
-	dnsIdSet(data, newId)
+	// Build the wire frame in a dedicated pooled buffer so we never mutate the
+	// caller's shared query slice and so stream writes coalesce the 2-byte
+	// length prefix and payload into one write under m.writeMu.
+	var wireBuf []byte
+	if m.stream {
+		wireBuf = pool.GetBuffer(len(data) + 2)
+		binary.BigEndian.PutUint16(wireBuf[0:2], uint16(len(data)))
+		copy(wireBuf[2:], data)
+		dnsIdSet(wireBuf[2:], newId)
+	} else {
+		wireBuf = pool.GetBuffer(len(data))
+		copy(wireBuf, data)
+		dnsIdSet(wireBuf, newId)
+	}
+	defer pool.PutBuffer(wireBuf)
 
 	var timer *time.Timer
 	defer func() {
@@ -340,15 +353,13 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) ([]byte, error) {
 		default:
 		}
 		recvChannelPool.Put(recvCh)
-		dnsIdSet(data, origMsgId)
 	}()
 
 	for range dnsRetryCount {
-		m.conn.SetWriteDeadline(time.Now().Add(defaultDNSAttemptDeadline))
-		if err := writeData(m.conn, data, m.stream); err != nil {
+		if err := m.writeFrame(wireBuf); err != nil {
 			return nil, err
 		}
-		m.conn.SetReadDeadline(time.Now().Add(defaultDNSAttemptDeadline))
+		_ = m.conn.SetReadDeadline(time.Now().Add(defaultDNSAttemptDeadline))
 		if timer == nil {
 			timer = resolveTimerPool.Get().(*time.Timer)
 		}

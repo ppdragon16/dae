@@ -510,8 +510,12 @@ func (d *DoTcpOrUdp) closeDnsManagers() (err error) {
 		d.mu[i].Unlock()
 	}
 	if count > 0 {
+		dialerName := ""
+		if d.dialArgument.Dialer != nil {
+			dialerName = d.dialArgument.Dialer.Name
+		}
 		log.Infof("Closed %d %s dns managers, dialer: %s, target: %v",
-			count, d.network, d.dialArgument.Dialer.Name, d.dialArgument.Target)
+			count, d.network, dialerName, d.dialArgument.Target)
 	}
 	return
 }
@@ -568,20 +572,25 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 	tcpCtx, tcpCancel := context.WithCancel(deadlineCtx)
 	defer tcpCancel()
 
+	// Copy data synchronously before spawning either goroutine: whichever leg
+	// wins first lets our caller recycle data immediately, while the losing leg
+	// may still be dialing or writing.
+	tcpData := pool.GetBuffer(len(data))
+	copy(tcpData, data)
 	go func() {
-		r, err := d.doTcp.forwardDnsWithContext(tcpCtx, data)
+		defer pool.PutBuffer(tcpData)
+		r, err := d.doTcp.forwardDnsWithContext(tcpCtx, tcpData)
 		resCh <- dnsResult{true, r, err}
 	}()
 
 	if canUseUdp {
+		udpData := pool.GetBuffer(len(data))
+		copy(udpData, data)
 		go func() {
+			defer pool.PutBuffer(udpData)
 			var r []byte
 			var e error
-			// Copy data here becauase data could have been recycled while waiting for udp dns timeout.
-			dataCopy := pool.GetBuffer(len(data))
-			defer pool.PutBuffer(dataCopy)
-			copy(dataCopy, data)
-			if r, e = d.doUdp.forwardDnsWithContext(deadlineCtx, dataCopy); e != nil {
+			if r, e = d.doUdp.forwardDnsWithContext(deadlineCtx, udpData); e != nil {
 				// The TCP-success cancel is not a UDP failure.
 				if !errors.Is(e, context.Canceled) {
 					d.maybeSuspendUdp()

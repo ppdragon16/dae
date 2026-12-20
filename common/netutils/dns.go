@@ -170,41 +170,30 @@ func readResolveStream(stream io.ReadWriter, lenBuf []byte, respBuf []byte) (res
 }
 
 func ResolveUDP(conn net.Conn, data []byte, respBuf []byte) (resp []byte, err error) {
-	deadline := time.Now().Add(resolveUdpRetryInterval * resolveUdpRetryCount)
-	conn.SetReadDeadline(deadline)
+	return resolveUDPWithRetry(conn, data, respBuf, resolveUdpRetryInterval, resolveUdpRetryCount)
+}
 
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
-
-	recvCh := make(chan error, 1)
-	var n int
-	go func() {
-		// Wait for response.
-		var rErr error
-		n, rErr = conn.Read(respBuf)
-		recvCh <- rErr
-	}()
-
-	ticker := time.NewTicker(resolveUdpRetryInterval)
-	defer ticker.Stop()
-
-	for range resolveUdpRetryCount {
-		_, err = conn.Write(data)
-		if err != nil {
+func resolveUDPWithRetry(conn net.Conn, data []byte, respBuf []byte, retryInterval time.Duration, retries int) (resp []byte, err error) {
+	// Run write and read synchronously per attempt instead of spawning a reader
+	// goroutine that borrows respBuf: on write error or timeout ResolveUDP
+	// must never return while a background Read still writes into the caller's
+	// pooled buffer.
+	for range retries {
+		deadline := time.Now().Add(retryInterval)
+		_ = conn.SetWriteDeadline(deadline)
+		if _, err = conn.Write(data); err != nil {
 			return nil, common.Wrap(err, "udp write error")
 		}
-
-		select {
-		case err = <-recvCh:
-			if err == nil {
-				return respBuf[:n], nil
-			}
-			return nil, err
-		case <-ticker.C:
-			continue
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		_ = conn.SetReadDeadline(deadline)
+		n, rErr := conn.Read(respBuf)
+		if rErr == nil {
+			return respBuf[:n], nil
 		}
+		var netErr net.Error
+		if errors.As(rErr, &netErr) && netErr.Timeout() {
+			continue
+		}
+		return nil, rErr
 	}
 
 	return nil, errors.New("dns lookup timeout")
