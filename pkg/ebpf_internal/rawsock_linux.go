@@ -25,6 +25,7 @@ func OpenRawSock(index int) (int, error) {
 		Protocol: Htons(syscall.ETH_P_ALL),
 	}
 	if err := syscall.Bind(sock, &sll); err != nil {
+		_ = syscall.Close(sock)
 		return 0, err
 	}
 	return sock, nil

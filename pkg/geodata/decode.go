@@ -42,18 +42,18 @@ func emitBytes(f io.ReadSeeker, code string) ([]byte, error) {
 Loop:
 	for {
 		container := make([]byte, advancedN)
-		bytesRead, err := f.Read(container)
+		_, err := io.ReadFull(f, container)
 		if err == io.EOF {
 			if len(tempContainer) != 0 {
 				return nil, errInvalidGeodataVarintLength
 			}
 			return nil, errCodeNotFound
 		}
+		if err == io.ErrUnexpectedEOF {
+			return nil, errFailedToReadExpectedLenBytes
+		}
 		if err != nil {
 			return nil, errFailedToReadBytes
-		}
-		if bytesRead != len(container) {
-			return nil, errFailedToReadExpectedLenBytes
 		}
 
 		switch count {
@@ -95,16 +95,24 @@ Loop:
 			}
 			count++
 		case 5: // data value
+			headerLen := 1 + varintLenByteLen + codeVarintLength
+			if geoDataVarintLength < headerLen {
+				return nil, errInvalidGeodataVarintLength
+			}
 			if strings.EqualFold(string(container), code) {
 				count++
-				offset := -(1 + int64(varintLenByteLen) + int64(codeVarintLength))
-				f.Seek(offset, 1)               // back to the start of GeoIP or GeoSite varint
+				offset := -int64(headerLen)
+				if _, err := f.Seek(offset, io.SeekCurrent); err != nil {
+					return nil, errFailedToReadBytes
+				}
 				advancedN = geoDataVarintLength // the number of bytes to be read in next round
 			} else {
 				count = 1
-				offset := int64(geoDataVarintLength) - int64(codeVarintLength) - int64(varintLenByteLen) - 1
-				f.Seek(offset, 1) // skip the unmatched GeoIP or GeoSite varint
-				advancedN = 1     // the next round will be the start of another GeoIPList or GeoSiteList
+				offset := int64(geoDataVarintLength - headerLen)
+				if _, err := f.Seek(offset, io.SeekCurrent); err != nil {
+					return nil, errFailedToReadBytes
+				}
+				advancedN = 1 // the next round will be the start of another GeoIPList or GeoSiteList
 			}
 		case 6: // matched GeoIP or GeoSite varint
 			result = container

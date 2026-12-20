@@ -244,7 +244,7 @@ func (r *Recorder) Run(ctx context.Context) {
 	}
 }
 
-// Close stops the recorder and closes the open file.
+// Close flushes pending samples, stops the recorder, and closes the open file.
 func (r *Recorder) Close() error {
 	if r == nil {
 		return nil
@@ -255,7 +255,12 @@ func (r *Recorder) Close() error {
 		return nil
 	}
 	r.closed = true
-	return r.closeFileLocked()
+	flushErr := r.flushLocked()
+	closeErr := r.closeFileLocked()
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
 }
 
 // --- sampling ---

@@ -32,6 +32,7 @@ func ReadKallsyms() {
 	if err != nil {
 		log.Fatalf("failed to open /proc/kallsyms: %v", err)
 	}
+	defer file.Close()
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := scanner.Text()

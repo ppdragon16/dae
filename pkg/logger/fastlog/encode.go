@@ -37,9 +37,7 @@ func appendStr(buf []byte, key, val string) []byte {
 	buf = append(buf, key...)
 	buf = append(buf, '=')
 	if needsQuote(val) {
-		buf = append(buf, '"')
-		buf = append(buf, val...)
-		buf = append(buf, '"')
+		buf = strconv.AppendQuote(buf, val)
 	} else {
 		buf = append(buf, val...)
 	}
@@ -180,13 +178,39 @@ func appendPnameField(buf []byte, pname [16]uint8) []byte {
 		}
 	}
 	buf = append(buf, " pname="...)
-	if needsQ {
-		buf = append(buf, '"')
+	if !needsQ {
+		return append(buf, pname[:end]...)
 	}
-	buf = append(buf, pname[:end]...)
-	if needsQ {
-		buf = append(buf, '"')
+	return appendQuotedBytes(buf, pname[:end])
+}
+
+// appendQuotedBytes appends b wrapped in double quotes with quotes,
+// backslashes, and control characters escaped (preventing log injection)
+// without allocating.
+func appendQuotedBytes(buf, b []byte) []byte {
+	const hexDigits = "0123456789abcdef"
+	buf = append(buf, '"')
+	for _, c := range b {
+		switch c {
+		case '"':
+			buf = append(buf, '\\', '"')
+		case '\\':
+			buf = append(buf, '\\', '\\')
+		case '\n':
+			buf = append(buf, '\\', 'n')
+		case '\r':
+			buf = append(buf, '\\', 'r')
+		case '\t':
+			buf = append(buf, '\\', 't')
+		default:
+			if c < 0x20 || c == 0x7f {
+				buf = append(buf, '\\', 'x', hexDigits[c>>4], hexDigits[c&0x0f])
+			} else {
+				buf = append(buf, c)
+			}
+		}
 	}
+	buf = append(buf, '"')
 	return buf
 }
 

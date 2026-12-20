@@ -488,6 +488,8 @@ func startPprofServer(port uint16) {
 	}
 
 	if port == 0 {
+		runtime.SetBlockProfileRate(0)
+		runtime.SetMutexProfileFraction(0)
 		return
 	}
 	pprofServer = &http.Server{Addr: fmt.Sprintf(":%d", port)}

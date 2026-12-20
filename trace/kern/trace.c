@@ -170,7 +170,9 @@ set_tuple(struct tuple *tpl, struct sk_buff *skb)
 		BPF_CORE_READ_INTO(&tpl->daddr, ip6, daddr);
 		tpl->l4_proto = BPF_CORE_READ(ip6, nexthdr);
 		tpl->l3_proto = ETH_P_IPV6;
-		l3_total_len = bpf_ntohs(BPF_CORE_READ(ip6, payload_len));
+		// IPv6 payload_len excludes the 40-byte base IPv6 header, whereas
+		// l3_hdr_len (l4_off - l3_off) includes it.
+		l3_total_len = bpf_ntohs(BPF_CORE_READ(ip6, payload_len)) + sizeof(struct ipv6hdr);
 	}
 	u16 l3_hdr_len = l4_off - l3_off;
 
@@ -182,7 +184,8 @@ set_tuple(struct tuple *tpl, struct sk_buff *skb)
 		bpf_probe_read_kernel(&tpl->tcp_flags, sizeof(tpl->tcp_flags),
 				    (void *)tcp + offsetof(struct tcphdr, ack_seq) + 5);
 		l4_hdr_len = BPF_CORE_READ_BITFIELD_PROBED(tcp, doff) * 4;
-		tpl->payload_len = l3_total_len - l3_hdr_len - l4_hdr_len;
+		tpl->payload_len = l3_total_len >= l3_hdr_len + l4_hdr_len ?
+			l3_total_len - l3_hdr_len - l4_hdr_len : 0;
 	} else if (tpl->l4_proto == IPPROTO_UDP) {
 		struct udphdr *udp = (struct udphdr *) (skb_head + l4_off);
 		tpl->sport= BPF_CORE_READ(udp, source);

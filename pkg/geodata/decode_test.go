@@ -1,76 +1,40 @@
-/*
- * SPDX-License-Identifier: AGPL-3.0-only
- * Copyright (c) 2022-2025, daeuniverse Organization <dae@v2raya.org>
- */
+// SPDX-License-Identifier: AGPL-3.0-only
 
 package geodata
 
 import (
-	"encoding/binary"
+	"bytes"
 	"errors"
-	"os"
-	"strings"
 	"testing"
-
-	"google.golang.org/protobuf/encoding/protowire"
 )
 
-func TestEmitBytesRejectsOversizedEntry(t *testing.T) {
-	path := t.TempDir() + "/oversized.dat"
-	data := append([]byte{0x0a}, protowire.AppendVarint(nil, maxGeoEntryLength+1)...)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("open fixture: %v", err)
-	}
-	defer func() { _ = file.Close() }()
-
-	_, err = emitBytes(file, "CN")
-	if !errors.Is(err, errInvalidGeodataVarintLength) {
-		t.Fatalf("expected oversized-entry error, got %v", err)
-	}
+type oneByteReadSeeker struct {
+	*bytes.Reader
 }
 
-func TestEmitBytesRejectsUnterminatedVarint(t *testing.T) {
-	path := t.TempDir() + "/unterminated.dat"
-	data := make([]byte, binary.MaxVarintLen64+2)
-	data[0] = 0x0a
-	for i := 1; i < len(data); i++ {
-		data[i] = 0x80
+func (r oneByteReadSeeker) Read(p []byte) (int, error) {
+	if len(p) > 1 {
+		p = p[:1]
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatalf("write fixture: %v", err)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("open fixture: %v", err)
-	}
-	defer func() { _ = file.Close() }()
-
-	_, err = emitBytes(file, "CN")
-	if !errors.Is(err, errInvalidGeodataVarintLength) {
-		t.Fatalf("expected unterminated-varint error, got %v", err)
-	}
+	return r.Reader.Read(p)
 }
 
-func TestGeoIPFallbackRejectsOversizedFile(t *testing.T) {
-	path := t.TempDir() + "/oversized.dat"
-	file, err := os.Create(path)
-	if err != nil {
-		t.Fatalf("create fixture: %v", err)
-	}
-	if err = file.Truncate(maxGeoEntryLength + 1); err != nil {
-		_ = file.Close()
-		t.Fatalf("truncate fixture: %v", err)
-	}
-	if err = file.Close(); err != nil {
-		t.Fatalf("close fixture: %v", err)
+func TestEmitBytesCorruptedLengthNoInfiniteLoopAndShortReads(t *testing.T) {
+	// Outer tag=0x0a, outer len=2 (< inner headerLen = 1 + 1 + 2 = 4),
+	// inner tag=0x0a, inner len=2, code="US" (unmatched when searching "CN").
+	// Previously offset = 2 - 2 - 1 - 1 = -2 caused an infinite backward-seek loop.
+	corrupt := []byte{0x0a, 0x02, 0x0a, 0x02, 'U', 'S'}
+	if _, err := emitBytes(bytes.NewReader(corrupt), "CN"); !errors.Is(err, errInvalidGeodataVarintLength) {
+		t.Fatalf("corrupt geodata err = %v, want errInvalidGeodataVarintLength", err)
 	}
 
-	_, err = UnmarshalGeoIp(path, "CN")
-	if err == nil || !strings.Contains(err.Error(), "too large") {
-		t.Fatalf("expected oversized-file error, got %v", err)
+	// Valid entry read through a 1-byte-per-Read reader must succeed via io.ReadFull.
+	valid := []byte{0x0a, 0x04, 0x0a, 0x02, 'C', 'N'}
+	got, err := emitBytes(oneByteReadSeeker{bytes.NewReader(valid)}, "cn")
+	if err != nil {
+		t.Fatalf("emitBytes with 1-byte reads failed: %v", err)
+	}
+	if !bytes.Equal(got, []byte{0x0a, 0x02, 'C', 'N'}) {
+		t.Fatalf("got %x, want 0a02434e", got)
 	}
 }

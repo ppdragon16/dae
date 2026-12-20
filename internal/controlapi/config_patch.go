@@ -115,28 +115,48 @@ func matchBrace(s string, i int) (int, error) {
 }
 
 // findTopBlock returns the body range [start, end) of the first top-level
-// `name { ... }` block.
+// `name { ... }` block. Nested blocks and substring identifier matches (such as
+// `my_group {` when searching for `group`) are skipped cleanly.
 func findTopBlock(s, name string) (start, end int, err error) {
 	for pos := 0; pos < len(s); {
 		pos = skipSpaceAndComments(s, pos)
 		if pos >= len(s) {
 			break
 		}
-		if !strings.HasPrefix(s[pos:], name) ||
-			(pos+len(name) < len(s) && isWordChar(s[pos+len(name)])) {
+		if s[pos] == '\'' || s[pos] == '"' {
+			pos = skipQuoted(s, pos)
+			continue
+		}
+		if s[pos] == '{' {
+			blockEnd, err := matchBrace(s, pos)
+			if err != nil {
+				return 0, 0, err
+			}
+			pos = blockEnd + 1
+			continue
+		}
+		wordStart := pos
+		for pos < len(s) && isWordChar(s[pos]) {
+			pos++
+		}
+		if pos == wordStart {
 			pos++
 			continue
 		}
-		p := skipSpaceAndComments(s, pos+len(name))
-		if p >= len(s) || s[p] != '{' {
-			pos = p
+		word := s[wordStart:pos]
+		p := skipSpaceAndComments(s, pos)
+		if p < len(s) && s[p] == '{' {
+			blockEnd, err := matchBrace(s, p)
+			if err != nil {
+				return 0, 0, err
+			}
+			if word == name {
+				return p + 1, blockEnd, nil
+			}
+			pos = blockEnd + 1
 			continue
 		}
-		blockEnd, err := matchBrace(s, p)
-		if err != nil {
-			return 0, 0, err
-		}
-		return p + 1, blockEnd, nil
+		pos = p
 	}
 	return 0, 0, syntaxErrorf("%q section not found", name)
 }
@@ -192,6 +212,7 @@ type param struct {
 	keyStart         int // offset of the key
 	valStart, valEnd int // value range, trimmed of surrounding spaces
 	lineStart        int // offset of the line's indentation
+	lineEnd          int // offset just past the trailing newline (or len(body))
 }
 
 // bodyParams splits a block body into params, one per line. Values that continue
@@ -269,11 +290,15 @@ func bodyParams(body string) []param {
 		for valEnd > valStart && (body[valEnd-1] == ' ' || body[valEnd-1] == '\t' || body[valEnd-1] == '\r') {
 			valEnd--
 		}
-		out = append(out, param{key: key, keyStart: keyStart, valStart: valStart, valEnd: valEnd, lineStart: lineStart})
 		// Advance to the next line.
 		for p < len(body) && body[p] != '\n' {
 			p++
 		}
+		lineEnd := p
+		if lineEnd < len(body) {
+			lineEnd++
+		}
+		out = append(out, param{key: key, keyStart: keyStart, valStart: valStart, valEnd: valEnd, lineStart: lineStart, lineEnd: lineEnd})
 		i = p + 1
 	}
 	return out
@@ -348,11 +373,21 @@ func PatchRedirect(text, group, target string, expect *string) (string, error) {
 		if err := expectOK(expect, bareValue(old)); err != nil {
 			return "", &ConflictError{Area: "redirect", Current: bareValue(old), Expected: derefExpect(expect)}
 		}
+		if target == "" {
+			// Clearing a redirect removes the `redirect:` line rather than
+			// writing an invalid empty `redirect: \n`.
+			patched := body[:p.lineStart] + body[p.lineEnd:]
+			return text[:start] + patched + text[end:], nil
+		}
 		patched := body[:p.valStart] + quoteLike(old, target) + body[p.valEnd:]
 		return text[:start] + patched + text[end:], nil
 	}
 	if err := expectOK(expect, ""); err != nil {
 		return "", &ConflictError{Area: "redirect", Current: "", Expected: derefExpect(expect)}
+	}
+	if target == "" {
+		// Already has no redirect; nothing to insert.
+		return text, nil
 	}
 	// No redirect param yet: insert one as the first line of the block, using
 	// the indentation of the block's existing content.

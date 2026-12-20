@@ -166,6 +166,9 @@ func (m *Marshaller) marshalLeaf(key string, from reflect.Value, depth int, anno
 		// Do not marshal zero value.
 		return nil
 	}
+	if !from.IsValid() || (from.Kind() == reflect.Interface && from.IsNil()) {
+		return nil
+	}
 	switch from.Kind() {
 	case reflect.Slice:
 		if from.Len() == 0 {
@@ -231,18 +234,23 @@ func (m *Marshaller) marshalLeaf(key string, from reflect.Value, depth int, anno
 				m.writeLine(depth, key+":"+strconv.Quote(v.String()))
 				return nil
 			}
-			// Maps of structs (e.g. dns.static) marshal as named blocks:
-			// key { ... } with sorted keys for deterministic output.
+			// Maps of structs (e.g. dns.static) marshal as an enclosing
+			// `key { entry { ... } }` block with sorted keys for deterministic output.
 			if v := reflect.ValueOf(from.Interface()); v.Kind() == reflect.Map {
+				if v.Len() == 0 {
+					return nil
+				}
+				m.writeLine(depth, key+" {")
 				keys := v.MapKeys()
 				sort.Slice(keys, func(i, j int) bool { return keys[i].String() < keys[j].String() })
 				for _, k := range keys {
-					m.writeLine(depth, fmt.Sprintf("%v", k.Interface())+" {")
-					if err = m.marshalParam(v.MapIndex(k), depth+1); err != nil {
+					m.writeLine(depth+1, fmt.Sprintf("%v", k.Interface())+" {")
+					if err = m.marshalParam(v.MapIndex(k), depth+2); err != nil {
 						return err
 					}
-					m.writeLine(depth, "}")
+					m.writeLine(depth+1, "}")
 				}
+				m.writeLine(depth, "}")
 				return nil
 			}
 			return fmt.Errorf("unknown leaf type: %T", val)

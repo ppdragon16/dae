@@ -939,6 +939,9 @@ func (f *FilesImpl) FindSectionFile(section string) (name string, content []byte
 	var found []string
 	var foundContent []byte
 	for _, cf := range files {
+		if !cf.Included {
+			continue
+		}
 		b, err := f.ReadConfigFile(cf.Name)
 		if err != nil {
 			continue
@@ -969,6 +972,9 @@ func (f *FilesImpl) FindGroupFile(group string) (name string, content []byte, er
 	var found []string
 	var foundContent []byte
 	for _, cf := range files {
+		if !cf.Included {
+			continue
+		}
 		b, err := f.ReadConfigFile(cf.Name)
 		if err != nil {
 			continue

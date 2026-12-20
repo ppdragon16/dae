@@ -1746,7 +1746,7 @@ func TestPriorityPersistRefusesMovedLine(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.dae")
 	log := filepath.Join(dir, "dae.log")
-	_ = os.WriteFile(cfg, []byte("global {\n  log_level: info\n}\n"), 0640)
+	_ = os.WriteFile(cfg, []byte("include {\n  config.d/*.dae\n}\nglobal {\n  log_level: info\n}\n"), 0640)
 	_ = os.WriteFile(log, nil, 0640)
 	if err := os.MkdirAll(filepath.Join(dir, "config.d"), 0755); err != nil {
 		t.Fatal(err)

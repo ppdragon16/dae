@@ -59,25 +59,28 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 		full := filepath.Join(root, filepath.FromSlash(name))
 		// Guard against symlinks inside the directory pointing outward: serve
 		// only files whose resolved location is still under root.
-		if real, err := filepath.EvalSymlinks(full); err == nil {
-			if realRoot, err := filepath.EvalSymlinks(root); err == nil && !within(realRoot, real) {
-				http.Error(w, "invalid path", http.StatusBadRequest)
-				return
-			}
+		if !isPathWithinRoot(root, full) {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
 		}
 		// A directory serves its index.html when there is one, and falls back
 		// to FileServer's listing otherwise: a layout without an index.html
 		// would 404 on the root page if the name were hard-coded.
 		if st, err := os.Stat(full); err == nil && st.IsDir() {
-			if _, err := os.Stat(filepath.Join(full, "index.html")); err != nil {
+			indexPath := filepath.Join(full, "index.html")
+			if _, err := os.Stat(indexPath); err != nil {
 				http.ServeFile(w, r, full) // FileServer's directory listing
+				return
+			}
+			if !isPathWithinRoot(root, indexPath) {
+				http.Error(w, "invalid path", http.StatusBadRequest)
 				return
 			}
 			if !strings.HasSuffix(r.URL.Path, "/") {
 				http.Redirect(w, r, r.URL.Path+"/", http.StatusTemporaryRedirect)
 				return
 			}
-			http.ServeFile(w, r, filepath.Join(full, "index.html"))
+			http.ServeFile(w, r, indexPath)
 			return
 		}
 		if _, err := os.Stat(full); err != nil {
@@ -86,6 +89,20 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 		}
 		http.ServeFile(w, r, full)
 	})
+}
+
+// isPathWithinRoot checks that if path exists and resolves through symlinks,
+// its resolved location stays inside the resolved root directory.
+func isPathWithinRoot(root, path string) bool {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return true // nonexistent paths fall through to 404 handling
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	return within(realRoot, real)
 }
 
 // within reports whether path stays inside dir (both already resolved).
