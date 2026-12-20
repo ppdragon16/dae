@@ -183,7 +183,14 @@
        既保证括号对齐, 又不会为了对齐白留一截空白 */
     td.pair .n { display: inline-block; min-width: 1ch; text-align: right; }
     td.pair.iu .n { min-width: var(--nw-iu, 1ch); }
+    td.pair.l1 .n { min-width: var(--nw-l1, 1ch); }
+    td.pair.l2 .n { min-width: var(--nw-l2, 1ch); }
     td.pair.oc .n { min-width: var(--nw-oc, 1ch); }
+    td.pair .s { color: var(--muted); }
+    td.pair .c { display: inline-block; min-width: 1ch; text-align: right; color: var(--grey); }
+    td.pair.l1 .c { min-width: var(--cw-l1, 1ch); }
+    td.pair.l2 .c { min-width: var(--cw-l2, 1ch); }
+    td.pair.oc .c { min-width: var(--cw-oc, 1ch); }
     td.pair .u { display: inline-block; margin-left: .3ch; color: var(--grey); }
     td.pair .n.hot { color: var(--orange); font-weight: 600; }
     td.pair .u.warn { color: var(--orange); }
@@ -304,14 +311,22 @@
     // tabular-nums 让数字本身等宽, 千分位不会把括号挤歪。
     function pairCell(count, bytes, opts) {
       const o = opts || {};
-      let attrs = '';
-      if (o.tap) {
-        attrs = o.l1 != null
-          ? ` data-l1="${o.l1}" data-l2="${o.l2 || 0}" data-l1-bytes="${o.l1Bytes || 0}" data-l2-bytes="${o.l2Bytes || 0}" data-name="${o.name || ''}"`
-          : ` data-gets="${o.gets || 0}" data-puts="${o.puts || 0}" data-name="${o.name || ''}"`;
-      }
+      const attrs = o.tap
+        ? ` data-gets="${o.gets || 0}" data-puts="${o.puts || 0}" data-name="${o.name || ''}"`
+        : '';
       return '<td class="pair fit ' + (o.col || '') + (o.tap ? ' tap' : '') + '"' + attrs + '>' +
         '<span class="n' + (count > 0 ? ' hot' : '') + '">' + fmt(count) + '</span>' +
+        '<span class="u">(' + fmtBytesHuman(bytes) + ')</span></td>';
+    }
+
+    // "个数 / 上限 (字节数)": 用于 L1 cache / L2 cache / QUIC 缓存列
+    function capPairCell(count, cap, bytes, opts) {
+      const o = opts || {};
+      const capText = cap == null ? '—' : fmt(cap);
+      return '<td class="pair fit ' + (o.col || '') + '">' +
+        '<span class="n' + (count > 0 ? ' hot' : '') + '">' + fmt(count) + '</span>' +
+        '<span class="s"> / </span>' +
+        '<span class="c">' + capText + '</span>' +
         '<span class="u">(' + fmtBytesHuman(bytes) + ')</span></td>';
     }
 
@@ -349,20 +364,6 @@
         const pair = e.target.closest('td.pair.tap');
         if (pair) {
           e.stopPropagation();
-          if (pair.getAttribute('data-l1') !== null) {
-            const l1 = Number(pair.getAttribute('data-l1')) || 0;
-            const l2 = Number(pair.getAttribute('data-l2')) || 0;
-            const l1b = Number(pair.getAttribute('data-l1-bytes')) || 0;
-            const l2b = Number(pair.getAttribute('data-l2-bytes')) || 0;
-            togglePopup(pair, () => ({
-              head: headOf(pair),
-              rows: [
-                ['L1', `${fmt(l1)} (${fmtBytesHuman(l1b)})`],
-                ['L2', `${fmt(l2)} (${fmtBytesHuman(l2b)})`],
-              ],
-            }));
-            return;
-          }
           togglePopup(pair, () => ({
             head: headOf(pair),
             rows: [['gets', num(pair, 'data-gets')], ['puts', num(pair, 'data-puts')]],
@@ -458,16 +459,21 @@
           <div class="table-wrap">
           <table>
             <thead><tr>
-              <th>${t('buffer.col.class')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.cap')}</th>
+              <th>${t('buffer.col.class')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.l1Cache')}</th><th>${t('buffer.col.l2Cache')}</th>
               <th>${t('buffer.col.hitPct')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.demoted')}</th>
             </tr></thead>
             <tbody></tbody>
           </table>
           </div>`;
         // 汇总行: 与各档位同一套口径 (在用 = gets-puts-abandoned 按档位钳 0)
+        const l1Of = p => (p.l1_occupancy != null ? (p.l1_occupancy || 0) : 0);
+        const l2Of = p => (p.l1_occupancy != null ? (p.l2_occupancy || 0) : (p.occupancy || 0));
+        const l1CapOf = p => (p.l1_occupancy != null ? (p.l1_cap || 0) : null);
         const sum = pools.reduce((a, p) => {
           const size = classSize(p.class);
           const n = inUseOf(p.gets, p.puts, p.abandoned);
+          const l1 = l1Of(p);
+          const l2 = l2Of(p);
           a.gets += p.gets || 0;
           a.puts += p.puts || 0;
           a.ring += p.ring_hit || 0;
@@ -476,50 +482,44 @@
           a.demoted += p.demoted || 0;
           a.inUse += n;
           a.inUseBytes += n * size;
-          a.occ += p.occupancy || 0;
-          a.bytes += p.bytes || 0;
-          if (p.l1_occupancy != null) {
-            a.hasL1 = true;
-            a.l1 += p.l1_occupancy || 0;
-            a.l2 += p.l2_occupancy || 0;
-            a.l1Bytes += (p.l1_occupancy || 0) * size;
-            a.l2Bytes += (p.l2_occupancy || 0) * size;
-          }
+          a.l1 += l1;
+          a.l2 += l2;
+          a.l1Bytes += l1 * size;
+          a.l2Bytes += l2 * size;
           return a;
-        }, { gets: 0, puts: 0, ring: 0, pool: 0, alloc: 0, demoted: 0, inUse: 0, inUseBytes: 0, occ: 0, bytes: 0, hasL1: false, l1: 0, l2: 0, l1Bytes: 0, l2Bytes: 0 });
+        }, { gets: 0, puts: 0, ring: 0, pool: 0, alloc: 0, demoted: 0, inUse: 0, inUseBytes: 0, l1: 0, l2: 0, l1Bytes: 0, l2Bytes: 0 });
         const nwInUse = maxDigits([...visible.map(p => inUseOf(p.gets, p.puts, p.abandoned)), sum.inUse]);
-        const nwCached = maxDigits([...visible.map(p => p.occupancy), sum.occ]);
+        const nwL1 = maxDigits([...visible.map(l1Of), sum.l1]);
+        const cwL1 = maxDigits(visible.map(p => l1CapOf(p) ?? 0));
+        const nwL2 = maxDigits([...visible.map(l2Of), sum.l2]);
+        const cwL2 = maxDigits(visible.map(p => p.max || 0));
         card.querySelector('table').setAttribute('style',
-          `--nw-iu:${nwInUse}ch;--nw-oc:${nwCached}ch`);
+          `--nw-iu:${nwInUse}ch;--nw-l1:${nwL1}ch;--cw-l1:${cwL1}ch;--nw-l2:${nwL2}ch;--cw-l2:${cwL2}ch`);
         const tbody = card.querySelector('tbody');
         visible.forEach(p => {
           const tr = document.createElement('tr');
           const inUse = inUseOf(p.gets, p.puts, p.abandoned);
           const size = classSize(p.class);
-          const ocOpts = p.l1_occupancy != null
-            ? { col: 'oc', tap: true, l1: p.l1_occupancy, l2: p.l2_occupancy || 0, l1Bytes: p.l1_occupancy * size, l2Bytes: (p.l2_occupancy || 0) * size, name: p.class }
-            : { col: 'oc' };
+          const l1 = l1Of(p);
+          const l2 = l2Of(p);
           tr.innerHTML = `
             <td>${p.class}</td>
             ${pairCell(inUse, inUse * size, { col: 'iu', tap: true, gets: p.gets, puts: p.puts, name: p.class })}
-            ${pairCell(p.occupancy, p.bytes, ocOpts)}
-            <td>${fmt(p.max)}</td>
+            ${capPairCell(l1, l1CapOf(p), l1 * size, { col: 'l1' })}
+            ${capPairCell(l2, p.max || 0, l2 * size, { col: 'l2' })}
             ${hitCell(p.ring_hit || 0, p.pool_hit || 0, p.gets, p.class)}
             <td>${fmt(p.alloc)}</td>
             <td class="pair demoted">${p.demoted ? `<span class="warn">${fmt(p.demoted)}</span>` : '0'}</td>`;
           tbody.appendChild(tr);
         });
-        // 表尾合计行 (原来单独一张 Total 卡, 挪进表里更好对照)
+        // 表尾合计行 (各档位的上限不可比, 合计行只显示总数与字节)
         const totalRow = document.createElement('tr');
         totalRow.className = 'total-row';
-        const sumOcOpts = sum.hasL1
-          ? { col: 'oc', tap: true, l1: sum.l1, l2: sum.l2, l1Bytes: sum.l1Bytes, l2Bytes: sum.l2Bytes, name: t('buffer.total') }
-          : { col: 'oc' };
         totalRow.innerHTML = `
           <td>${t('buffer.total')}</td>
           ${pairCell(sum.inUse, sum.inUseBytes, { col: 'iu', tap: true, gets: sum.gets, puts: sum.puts, name: t('buffer.total') })}
-          ${pairCell(sum.occ, sum.bytes, sumOcOpts)}
-          <td class="dim">—</td>
+          ${pairCell(sum.l1, sum.l1Bytes, { col: 'l1' })}
+          ${pairCell(sum.l2, sum.l2Bytes, { col: 'l2' })}
           ${hitCell(sum.ring, sum.pool, sum.gets, t('buffer.total'))}
           <td>${fmt(sum.alloc)}</td>
           <td class="pair demoted">${sum.demoted ? `<span class="warn">${fmt(sum.demoted)}</span>` : '0'}</td>`;
@@ -547,7 +547,7 @@
           <div class="table-wrap">
           <table>
             <thead><tr>
-              <th>${t('buffer.col.name')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th><th>${t('buffer.col.cap')}</th>
+              <th>${t('buffer.col.name')}</th><th>${t('buffer.col.inUse')}</th><th>${t('buffer.col.occupancy')}</th>
               <th>${t('buffer.col.hitPct')}</th><th>${t('buffer.col.alloc')}</th><th>${t('buffer.col.demoted')}</th>
             </tr></thead>
             <tbody></tbody>
@@ -555,8 +555,9 @@
           </div>`;
         const nwInUse = maxDigits(quic.map(q => inUseOf((q.stats || {}).Gets, (q.stats || {}).Puts)));
         const nwCached = maxDigits(quic.map(q => (q.stats || {}).Occupancy));
+        const cwCached = maxDigits(quic.map(q => (q.stats || {}).Max));
         card.querySelector('table').setAttribute('style',
-          `--nw-iu:${nwInUse}ch;--nw-oc:${nwCached}ch`);
+          `--nw-iu:${nwInUse}ch;--nw-oc:${nwCached}ch;--cw-oc:${cwCached}ch`);
         const tbody = card.querySelector('tbody');
         quic.forEach(q => {
           const st = q.stats || {};
@@ -565,8 +566,7 @@
           tr.innerHTML = `
             <td>${q.name}</td>
             ${pairCell(inUse, inUse * (st.ByteSize || 0), { col: 'iu', tap: true, gets: st.Gets, puts: st.Puts, name: q.name })}
-            ${pairCell(st.Occupancy, (st.Occupancy || 0) * (st.ByteSize || 0), { col: 'oc' })}
-            <td>${fmt(st.Max)}</td>
+            ${capPairCell(st.Occupancy || 0, st.Max || 0, (st.Occupancy || 0) * (st.ByteSize || 0), { col: 'oc' })}
             ${hitCell(st.RingHit || 0, st.PoolHit || 0, st.Gets, q.name)}
             <td>${fmt(st.Alloc)}</td>
             <td class="pair demoted">${st.Demoted ? `<span class="warn">${fmt(st.Demoted)}</span>` : '0'}</td>`;

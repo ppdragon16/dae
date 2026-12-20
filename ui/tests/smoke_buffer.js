@@ -61,8 +61,8 @@ const DATA = {
   retained: { buffers: 2535, bytes: 8524340, userspace_bytes: 8450624, quic_bytes: 73716 },
   total: { gets: 8072659, puts: 8066071, ring_hit: 7000000, pool_hit: 44000, alloc: 78772, demoted: 23339, occupancy: 2491 },
   pools: [
-    { class: '4096B', gets: 23568, puts: 18606, ring_hit: 18602, pool_hit: 0, alloc: 4966, demoted: 0, occupancy: 4, max: 128, bytes: 16384 },
-    { class: '16B', gets: 40174, puts: 43930, ring_hit: 0, pool_hit: 39997, alloc: 177, demoted: 0, occupancy: 0, max: 32, bytes: 0 },
+    { class: '4096B', gets: 23568, puts: 18606, ring_hit: 18602, pool_hit: 0, alloc: 4966, demoted: 0, occupancy: 4, l1_occupancy: 1, l2_occupancy: 3, l1_cap: 128, max: 128, bytes: 16384 },
+    { class: '16B', gets: 40174, puts: 43930, ring_hit: 0, pool_hit: 39997, alloc: 177, demoted: 0, occupancy: 0, l1_occupancy: 0, l2_occupancy: 0, l1_cap: 0, max: 32, bytes: 0 },
   ],
   quic: [
     { name: 'quic_buffer', stats: { Gets: 1213276, Puts: 1213252, RingHit: 1211205, PoolHit: 79, Alloc: 1992, Demoted: 2044, Occupancy: 3, Max: 4096, ByteSize: 1492 } },
@@ -115,29 +115,29 @@ eq('In use 数值', /4,986/.test(summaryHtml) && /19\.4 MiB/.test(summaryHtml), 
   eq('两栏都有中转/QUIC 拆分', parts.length, 4);
 }
 
-// ---- 中转表: 档位 | 在用 | 缓存 | 上限 | 命中% | alloc | 降级 (7 列) ----
-const poolHtml = cards[2].innerHTML;
+// ---- 中转表: 档位 | 在用 | L1 cache | L2 cache | 命中% | alloc | 降级 (7 列, 已删 cap 列) ----
+const poolHtml = cards[1].innerHTML;
 const inUseAt = poolHtml.indexOf(t('buffer.col.inUse'));
-const occAt = poolHtml.indexOf(t('buffer.col.occupancy'));
-const capAt = poolHtml.indexOf(t('buffer.col.cap'));
+const l1At = poolHtml.indexOf(t('buffer.col.l1Cache'));
+const l2At = poolHtml.indexOf(t('buffer.col.l2Cache'));
 const hitAt = poolHtml.indexOf(t('buffer.col.hitPct'));
-eq('列序: 在用 < 缓存 < 上限 < 命中%', inUseAt > 0 && occAt > inUseAt && capAt > occAt && hitAt > capAt, true);
+eq('列序: 在用 < L1 cache < L2 cache < 命中%', inUseAt > 0 && l1At > inUseAt && l2At > l1At && hitAt > l2At, true);
 // ring/pool 原始计数不再单独成列 (点击命中%看弹窗)
 eq('不再有 ring/pool 列', poolHtml.includes(t('buffer.col.ringHit')) || poolHtml.includes(t('buffer.col.poolHit')), false);
 const poolRows = cards[1].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
 eq('表头 7 列 -> 行 7 列 (含表尾 Total)', [poolRows[0].length, poolRows[1].length, poolRows[2].length], [7, 7, 7]);
 eq('4 KiB 在用 (个数+字节)', poolRows[0][1], '4,962(19.4 MiB)');
-eq('4 KiB 缓存 (个数+字节)', poolRows[0][2], '4(16.0 KiB)');
-eq('4 KiB 上限', poolRows[0][3], '128');
+eq('4 KiB L1 cache (count / cap (bytes))', poolRows[0][2], '1 / 128(4.00 KiB)');
+eq('4 KiB L2 cache (count / cap (bytes))', poolRows[0][3], '3 / 128(12.0 KiB)');
 eq('第 5 列是命中率', poolRows[0][4], '78.9%');
 eq('4 KiB alloc / 降级 分两列', [poolRows[0][5], poolRows[0][6]], ['4,966', '0']);
 eq('puts>gets 的在用显示 0', poolRows[1][1], '0(0 B)');
+eq('16B L1 / L2 cache', [poolRows[1][2], poolRows[1][3]], ['0 / 0(0 B)', '0 / 32(0 B)']);
 eq('16B 命中率在第 5 列', poolRows[1][4], '99.6%');
-// 表尾 Total 行: 各列分别合计 (在用 4,966+0=4,966 / 缓存 4 / 命中 18,602+39,997 / 39,997+23,568+40,174)
+// 表尾 Total 行: 各列分别合计 (上限不可比, Total 行只显示总数与字节)
 eq('Total 行首格', poolRows[2][0], t('buffer.total'));
 eq('Total 在用合计', poolRows[2][1], '4,962(19.4 MiB)');
-eq('Total 缓存合计', poolRows[2][2], '4(16.0 KiB)');
-eq('Total 上限不合计', poolRows[2][3], '—');
+eq('Total L1 / L2 cache 合计', [poolRows[2][2], poolRows[2][3]], ['1(4.00 KiB)', '3(12.0 KiB)']);
 eq('Total 命中率', poolRows[2][4], '91.9%');
 eq('Total alloc / demoted', [poolRows[2][5], poolRows[2][6]], ['5,143', '0']);
 eq('Total 是最后一行', cards[1].querySelector('tbody').children[2].className, 'total-row');
@@ -147,8 +147,8 @@ eq('Total 是最后一行', cards[1].querySelector('tbody').children[2].classNam
   const tbody = cards[1].querySelector('tbody');
   const rowHtml = tbody.children[0].innerHTML;
   eq('在用格子可点', /<td class="pair fit iu tap"/.test(rowHtml), true);
-  eq('在用/缓存列按内容收紧', /<td class="pair fit oc"/.test(rowHtml), true);
-  eq('列宽由数据决定 (合计行也计入)', cards[1].querySelector('table').getAttribute('style'), '--nw-iu:5ch;--nw-oc:1ch');
+  eq('L1/L2 cache 列按内容收紧', /<td class="pair fit l1"/.test(rowHtml) && /<td class="pair fit l2"/.test(rowHtml), true);
+  eq('列宽由数据决定 (合计行也计入)', cards[1].querySelector('table').getAttribute('style'), '--nw-iu:5ch;--nw-l1:1ch;--cw-l1:3ch;--nw-l2:1ch;--cw-l2:3ch');
   eq('命中% 格子可点', /<td class="hitcell tap .*data-ring="18602" data-pool="0"/.test(rowHtml), true);
 
   const handlers = tbody._handlers.click;
@@ -168,16 +168,15 @@ eq('Total 是最后一行', cards[1].querySelector('tbody').children[2].classNam
   eq('命中% 弹出 ring/pool', [popupText().includes('ring hit'), popupText().includes('18,602'), popupText().includes('pool hit')], [true, true, true]);
 }
 
-// ---- QUIC 表: 同样的 7 列, 首列是名称 ----
+// ---- QUIC 表: 6 列 (缓存列合并了 cap: count / cap (bytes)) ----
 const quicHtml = cards[2].innerHTML;
-eq('QUIC 表头 7 列', (quicHtml.match(/<th>/g) || []).length, 7);
+eq('QUIC 表头 6 列', (quicHtml.match(/<th>/g) || []).length, 6);
 const quicRows = cards[2].querySelector('tbody').children.map(r => cellsOf(r.innerHTML));
 eq('QUIC 首列是名称', quicRows[0][0], 'quic_buffer');
 eq('QUIC 在用 (个数+字节)', quicRows[0][1], '24(35.0 KiB)');
-eq('QUIC 缓存 (个数+字节)', quicRows[0][2], '3(4.37 KiB)');
-eq('QUIC 上限', quicRows[0][3], '4,096');
-eq('QUIC 第 5 列是命中率', quicRows[0][4], '99.8%');
-eq('QUIC alloc / 降级 分两列', [quicRows[0][5], quicRows[0][6]], ['1,992', '2,044']);
+eq('QUIC 缓存 (count / cap (bytes))', quicRows[0][2], '3 / 4,096(4.37 KiB)');
+eq('QUIC 第 4 列是命中率', quicRows[0][3], '99.8%');
+eq('QUIC alloc / 降级 分两列', [quicRows[0][4], quicRows[0][5]], ['1,992', '2,044']);
 
 // 窄屏不要把 table 撑到固定宽度: 列宽按内容自适应, 再窄就停在最小宽度,
 // 由 .table-wrap 横向滚动 (以前有 min-width: 720px, 窗口缩到阈值时列会突然变宽)
@@ -227,14 +226,14 @@ eq('QUIC alloc / 降级 分两列', [quicRows[0][5], quicRows[0][6]], ['1,992', 
   eq('.card-head h3 撑开让抓手靠右', /\.card-head h3\s*\{[^}]*flex:\s*1 1 auto/.test(html), true);
 }
 
-// ---- 新字段: 半档位 (6144B)、L1/L2 缓存弹窗、总预算显示 ----
+// ---- 新字段: 半档位 (6144B)、L1/L2 cache 拆分列、总预算显示 ----
 {
   const DATA2 = {
     retained: { buffers: 10, bytes: 61440, userspace_bytes: 61440, quic_bytes: 0 },
     budget: { total_bytes: 16 * 1024 * 1024, reserved_bytes: 65536, actual_bytes: 61440 },
     total: { gets: 20, puts: 20, ring_hit: 18, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6 },
     pools: [
-      { class: '6144B', gets: 20, puts: 20, ring_hit: 18, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6, max: 32, bytes: 61440 },
+      { class: '6144B', gets: 20, puts: 20, ring_hit: 18, pool_hit: 0, alloc: 2, demoted: 0, occupancy: 10, l1_occupancy: 4, l2_occupancy: 6, l1_cap: 128, max: 32, bytes: 61440 },
     ],
     quic: [],
   };
@@ -243,23 +242,12 @@ eq('QUIC alloc / 降级 分两列', [quicRows[0][5], quicRows[0][6]], ['1,992', 
   const c1 = gid['main'].children[1];
   eq('汇总卡显示预算', c0.innerHTML.includes(t('buffer.budgetPart', { v: '16.0 MiB' })), true);
   const tbody = c1.querySelector('tbody');
-  const row0Html = tbody.children[0].innerHTML;
-  eq('半档位 6144B 精确展示', cellsOf(row0Html)[0], '6144B');
-  eq('带 L1/L2 的缓存格子可点', /<td class="pair fit oc tap"[^>]*data-l1="4" data-l2="6"/.test(row0Html), true);
-  const popupText = () => {
-    const pop = (doc.body.children || []).filter(c => c.id === 'client-popup').pop();
-    const textOf = (el) => (el.textContent || '') + (el.children || []).map(textOf).join('');
-    return pop ? textOf(pop) : '';
-  };
-  const ocTd = {
-    getAttribute: (k) => ({
-      'data-name': '6144B', 'data-l1': '4', 'data-l2': '6',
-      'data-l1-bytes': String(4 * 6144), 'data-l2-bytes': String(6 * 6144),
-    }[k] ?? null),
-  };
-  tbody._handlers.click({ target: { closest: (sel) => (sel === 'td.pair.tap' ? ocTd : null) }, stopPropagation() {} });
-  const pop = popupText();
-  eq('缓存格子弹出 L1/L2 拆分', [pop.includes('L1'), pop.includes('24.0 KiB'), pop.includes('L2'), pop.includes('36.0 KiB')], [true, true, true, true]);
+  const row0 = cellsOf(tbody.children[0].innerHTML);
+  const totRow = cellsOf(tbody.children[1].innerHTML);
+  eq('半档位 6144B 精确展示', row0[0], '6144B');
+  eq('6144B L1 cache (count / cap (bytes))', row0[2], '4 / 128(24.0 KiB)');
+  eq('6144B L2 cache (count / cap (bytes))', row0[3], '6 / 32(36.0 KiB)');
+  eq('Total 行 L1 / L2 cache 合计', [totRow[2], totRow[3]], ['4(24.0 KiB)', '6(36.0 KiB)']);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

@@ -353,7 +353,8 @@
     'buffer.col.hitPct': '命中%',
     'buffer.col.inUse': '在用',
     'buffer.col.occupancy': '缓存',
-    'buffer.col.cap': '上限',
+    'buffer.col.l1Cache': 'L1 cache',
+    'buffer.col.l2Cache': 'L2 cache',
     'buffer.col.alloc': 'alloc',
     'buffer.col.demoted': '降级',
 
@@ -724,7 +725,8 @@
     'buffer.col.hitPct': 'hit%',
     'buffer.col.inUse': 'in use',
     'buffer.col.occupancy': 'cached',
-    'buffer.col.cap': 'cap',
+    'buffer.col.l1Cache': 'L1 cache',
+    'buffer.col.l2Cache': 'L2 cache',
     'buffer.col.alloc': 'alloc',
     'buffer.col.demoted': 'demoted',
 
