@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/outbound/netproxy"
 )
 
@@ -112,7 +113,7 @@ func TestUdpEndpointReadBufferGrowsAfterShortBufferDrop(t *testing.T) {
 	ue := newReplyTestEndpoint(t, conn)
 	ue.run()
 
-	want := []int{2048, 4096, 8192, 16384, 32768, 65536, 65536, 65536}
+	want := []int{consts.EthernetMtu, 4096, 8192, 16384, 32768, 65536, 65536, 65536}
 	if len(conn.sizes) != len(want) {
 		t.Fatalf("reads = %v, want sizes %v", conn.sizes, want)
 	}
@@ -137,7 +138,7 @@ func TestUdpEndpointReadBufferShrinksAfterSmallReplies(t *testing.T) {
 	ue := newReplyTestEndpoint(t, conn)
 	ue.run()
 
-	// Six drops grow the buffer 2048 -> 65536 (reads 1..6). Then each block of
+	// Six drops grow the buffer 1500 -> 65536 (reads 1..6). Then each block of
 	// udpReadShrinkAfter small replies shrinks it one step.
 	if len(conn.sizes) != len(steps)+1 {
 		t.Fatalf("reads = %d, want %d (sizes: %v)", len(conn.sizes), len(steps)+1, conn.sizes)

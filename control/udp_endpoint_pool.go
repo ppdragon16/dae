@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -73,8 +74,9 @@ type ReadPacketFunc func(buf []byte) (int, netip.AddrPort, error)
 
 const (
 	// udpReadSize is the reply buffer an endpoint starts with: one MTU's worth
-	// of payload, which covers the overwhelming majority of datagrams.
-	udpReadSize = 2048
+	// of payload (pooled in outbound/pool's 1536B class), which covers the
+	// overwhelming majority of datagrams including QUIC.
+	udpReadSize = consts.EthernetMtu
 	// udpMaxReadSize is the largest buffer a reply can need: a UDP datagram's
 	// length field is 16 bits, so no reply is larger.
 	udpMaxReadSize = 64 << 10
@@ -87,9 +89,13 @@ const (
 
 // udpReadSizeAfterDrop returns the buffer size to use after the transport
 // dropped a datagram as oversized. The datagram's size is not reported, so the
-// buffer grows one step: jumping straight to udpMaxReadSize would pin 64 KiB on
-// every flow that ever carried a single large reply.
+// buffer grows one step (1500 -> 4096 -> 8192 -> ... -> 65536): jumping
+// straight to udpMaxReadSize would pin 64 KiB on every flow that ever carried
+// a single large reply.
 func udpReadSizeAfterDrop(size int) int {
+	if size <= udpReadSize {
+		return 4096
+	}
 	if size >= udpMaxReadSize {
 		return udpMaxReadSize
 	}
@@ -97,10 +103,10 @@ func udpReadSizeAfterDrop(size int) int {
 }
 
 // udpReadSizeAfterShrinkStep returns the buffer size one step toward
-// udpReadSize, so a flow that is back to small replies releases the memory a
-// past large datagram made it hold.
+// udpReadSize (65536 -> ... -> 4096 -> 1500), so a flow that is back to small
+// replies releases the memory a past large datagram made it hold.
 func udpReadSizeAfterShrinkStep(size int) int {
-	if size <= udpReadSize {
+	if size <= 4096 {
 		return udpReadSize
 	}
 	return max(size>>1, udpReadSize)
