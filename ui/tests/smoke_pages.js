@@ -175,7 +175,7 @@ eq('排行顺序(数据层)', ordered, ['d1', 'd2']);
   const rec = { ys: [], labels: [] };
   const ctxStub = {
     scale() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fill() {},
-    fillText(t, x) { if (x === 2) rec.labels.push(t); },
+    fillText(t, x) { if (x === 298) rec.labels.push(t); },   // 纵轴刻度在右边 (w=300 -> x=298)
     set strokeStyle(v) {}, set fillStyle(v) {}, set lineWidth(v) {}, set font(v) {}, set textAlign(v) {},
   };
   const canvas = el('canvas');

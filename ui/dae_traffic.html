@@ -324,22 +324,27 @@
       const norm = v => (useLog
         ? (Math.log(Math.max(v, floor)) - Math.log(floor)) / Math.max(1e-9, Math.log(peak) - Math.log(floor))
         : v / peak);
+      // 和别的折线图一样: 纵轴刻度在右边 (右对齐), 图形区不再画当前值 ——
+      // 当前流量在指标条那张卡里已经显示了, 写图里反而会压住曲线.
+      const padL = 2, padR = 54, padT = 2, padB = 14;
+      const plotW = Math.max(10, w - padL - padR);
+      const plotH = Math.max(10, h - padT - padB);
       const grid = 4;
       ctx.strokeStyle = cssVar('--grid-line');
       ctx.fillStyle = cssVar('--muted');
       ctx.font = '10px -apple-system';
-      ctx.textAlign = 'left';
+      ctx.textAlign = 'right';
       for (let i = 0; i <= grid; i++) {
-        const y = (h - 14) * i / grid + 2;
+        const y = padT + plotH * i / grid;
         const frac = (grid - i) / grid;   // 0 = 底部, 1 = 顶部
         const val = useLog
           ? Math.exp(Math.log(floor) + frac * (Math.log(peak) - Math.log(floor)))
           : peak * frac;
         ctx.beginPath();
-        ctx.moveTo(34, y);
-        ctx.lineTo(w, y);
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + plotW, y);
         ctx.stroke();
-        ctx.fillText(fmtRate(val), 2, y + 8);
+        ctx.fillText(fmtRate(val), w - 2, y + 8);
       }
 
       const draw = (series, color) => {
@@ -348,21 +353,15 @@
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         const n = series.length;
-        const x0 = 34;
         for (let i = 0; i < n; i++) {
-          const x = x0 + (w - x0) * i / (MAX_POINTS - 1);
-          const y = (h - 14) * (1 - norm(series[i])) + 2;
+          const x = padL + plotW * i / (MAX_POINTS - 1);
+          const y = padT + plotH * (1 - norm(series[i]));
           i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
         }
         ctx.stroke();
       };
       draw(history.up, cssVar('--primary-color'));
       draw(history.down, cssVar('--green'));
-
-      ctx.fillStyle = cssVar('--primary-color');
-      ctx.fillText('↑ ' + fmtRate(history.up[history.up.length - 1] || 0), 40, 12);
-      ctx.fillStyle = cssVar('--green');
-      ctx.fillText('↓ ' + fmtRate(history.down[history.down.length - 1] || 0), 130, 12);
     }
 
     // /api/traffic 只给累计字节; 速率是两次采样的差值 / 实际间隔秒数,
