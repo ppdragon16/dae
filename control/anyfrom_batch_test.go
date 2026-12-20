@@ -136,6 +136,49 @@ func TestAnyfromSendBatchDoesNotWriteReusedFD(t *testing.T) {
 	}
 }
 
+// TestAnyfromSinglePendingBatchPreservesOrdering pins the pending flag for a
+// one-entry timed batch. A direct WriteToAddrPort after singleWriteCount expires
+// must first flush that lone pending datagram; otherwise scheduling delay of the
+// 10ms timer can put the direct datagram ahead of it.
+func TestAnyfromSinglePendingBatchPreservesOrdering(t *testing.T) {
+	af, peer := newAnyfromOnLoopback(t)
+	defer af.Close()
+	dst := peer.peer.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	batch := pool.GetBuffer(16)
+	batch = append(batch[:0], "batch"...)
+	if _, err := af.BatchWriteToAddrPort(batch, dst); err != nil {
+		t.Fatalf("BatchWriteToAddrPort: %v", err)
+	}
+	if !af.sBufPending.Load() {
+		t.Fatal("single-entry batch did not mark sBufPending; a direct write can overtake it")
+	}
+
+	// Force WriteToAddrPort onto the direct path while the single-entry batch
+	// is still pending. With the flag set, it flushes the batch first.
+	af.singleWriteCount.Store(0)
+	af.lastWriteNano.Store(0)
+	direct := pool.GetBuffer(16)
+	direct = append(direct[:0], "direct"...)
+	if _, err := af.WriteToAddrPort(direct, dst); err != nil {
+		t.Fatalf("WriteToAddrPort: %v", err)
+	}
+
+	buf := make([]byte, 16)
+	_ = peer.peer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got := make([]string, 0, 2)
+	for range 2 {
+		n, _, err := peer.peer.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("read datagram: %v", err)
+		}
+		got = append(got, string(buf[:n]))
+	}
+	if got[0] != "batch" || got[1] != "direct" {
+		t.Fatalf("receive order = %v, want [batch direct]", got)
+	}
+}
+
 // TestAnyfromCloseRaceWithConcurrentWrites hammers concurrent batched/timed
 // writes against Close() under -race to verify no panic, no out-of-bounds
 // fastBuf index, and clean net.ErrClosed once closed.

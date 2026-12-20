@@ -357,6 +357,10 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 		af.sBuf.reqs[idx] = sendReq{data: data, dst: dst}
 	}
 	af.sBuf.count++
+	// Any queued datagram makes the pending fast-path check true, including
+	// the single-entry batch below. Otherwise a direct WriteToAddrPort issued
+	// after a scheduling-delayed timer could overtake this lone batch.
+	af.sBufPending.Store(true)
 
 	if af.sBuf.count == 1 {
 		// First request in the batch: arm the flush timer.
@@ -371,8 +375,6 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 			af.sBuf.timer.Reset(time.Hour) // effectively stop the timer
 		}
 		af.flushLocked()
-	} else {
-		af.sBufPending.Store(true)
 	}
 
 	af.sBuf.mu.Unlock()
@@ -632,6 +634,7 @@ func (af *Anyfrom) releaseSendBuf() {
 		af.sBuf.reqs[i] = sendReq{}
 	}
 	af.sBuf.count = 0
+	af.sBufPending.Store(false)
 }
 
 func (af *Anyfrom) Close() error {
