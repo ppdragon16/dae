@@ -106,7 +106,12 @@ const sniffHeadBytes = 16
 // no peer data at all, a TLS record that never completed, a stalled header
 // block -- instead of only that it timed out.
 func (s *Sniffer) SniffProgress() (n int, head []byte) {
-	if s == nil || s.buf == nil {
+	if s == nil {
+		return 0, nil
+	}
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	if s.buf == nil {
 		return 0, nil
 	}
 	b := s.buf.Bytes()
@@ -264,7 +269,10 @@ func (s *Sniffer) Read(p []byte) (n int, err error) {
 // IsDrained reports whether the sniffer has consumed all buffered sniff data
 // and is now just a pass-through to the underlying reader.
 func (s *Sniffer) IsDrained() bool {
-	return s.buf == nil
+	s.readMu.Lock()
+	drained := s.buf == nil
+	s.readMu.Unlock()
+	return drained
 }
 
 func (s *Sniffer) Close() (err error) {

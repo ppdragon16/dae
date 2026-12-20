@@ -85,6 +85,21 @@ var parityWrapperCases = []parityWrapperCase{
 		// relayDirection takes its read-deadline fallback instead.
 		reason: "half-close is impossible without a CloseWriter inner; the relay's ok-form fallback covers it",
 	},
+	{
+		name: "WatchOnlyConnSniffer (CloseWriter-capable inner)",
+		build: func(stub *parityStubConn) net.Conn {
+			return sniffing.NewWatchOnlyConnSniffer(stub, time.Second, nil)
+		},
+		requireCloseWriter: true,
+	},
+	{
+		name: "WatchOnlyConnSniffer (plain inner)",
+		build: func(stub *parityStubConn) net.Conn {
+			return sniffing.NewWatchOnlyConnSniffer(&parityPlainConn{Conn: stub.Conn}, time.Second, nil)
+		},
+		requireCloseWriter: false,
+		reason:             "half-close is impossible without a CloseWriter inner; the relay's ok-form fallback covers it",
+	},
 }
 
 func TestWrapperCapabilityParity(t *testing.T) {

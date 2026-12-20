@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
@@ -24,7 +25,7 @@ type ConnSnifferInterface interface {
 
 type ConnSniffer struct {
 	net.Conn
-	*Sniffer
+	sniffer atomic.Pointer[Sniffer]
 }
 
 type ConnSnifferCloseWriter struct {
@@ -37,9 +38,9 @@ func (c *ConnSnifferCloseWriter) CloseWrite() error {
 
 func NewConnSniffer(conn net.Conn, timeout time.Duration) ConnSnifferInterface {
 	s := &ConnSniffer{
-		Conn:    conn,
-		Sniffer: NewStreamSniffer(conn, timeout),
+		Conn: conn,
 	}
+	s.sniffer.Store(NewStreamSniffer(conn, timeout))
 	if _, ok := conn.(netproxy.CloseWriter); ok {
 		return &ConnSnifferCloseWriter{
 			ConnSniffer: s,
@@ -48,10 +49,19 @@ func NewConnSniffer(conn net.Conn, timeout time.Duration) ConnSnifferInterface {
 	return s
 }
 
+func (s *ConnSniffer) SniffTcp() (string, error) {
+	if sniffer := s.sniffer.Load(); sniffer != nil {
+		return sniffer.SniffTcp()
+	}
+	return "", ErrNotApplicable
+}
+
+func (s *ConnSniffer) SniffProgress() (int, []byte) {
+	return s.sniffer.Load().SniffProgress()
+}
+
 func (s *ConnSniffer) Read(p []byte) (n int, err error) {
-	// Snapshot the sniffer pointer once to avoid racing with Close() which
-	// may nil it out concurrently.
-	sniffer := s.Sniffer
+	sniffer := s.sniffer.Load()
 	if sniffer == nil {
 		return s.Conn.Read(p)
 	}
@@ -60,19 +70,33 @@ func (s *ConnSniffer) Read(p []byte) (n int, err error) {
 	// useless pass-through — detach it so subsequent reads hit s.Conn
 	// directly without overhead.
 	if sniffer.IsDrained() {
-		sniffer.Close()
-		s.Sniffer = nil
+		if s.sniffer.CompareAndSwap(sniffer, nil) {
+			_ = sniffer.Close()
+		}
 	}
 	return
 }
 
 func (s *ConnSniffer) Close() error {
-	// Snapshot the sniffer pointer once to avoid racing with Read() which
-	// may nil it out concurrently (causing a nil-pointer dereference).
-	if sniffer := s.Sniffer; sniffer != nil {
+	if sniffer := s.sniffer.Swap(nil); sniffer != nil {
+		// Close the underlying conn first so any blocked sniffer.Read returns
+		// and releases sniffer.readMu before sniffer.Close acquires it.
 		return errors.Join(s.Conn.Close(), sniffer.Close())
 	}
 	return s.Conn.Close()
+}
+
+type WatchOnlyConnSnifferInterface interface {
+	net.Conn
+	Release()
+}
+
+type WatchOnlyConnSnifferCloseWriter struct {
+	*WatchOnlyConnSniffer
+}
+
+func (c *WatchOnlyConnSnifferCloseWriter) CloseWrite() error {
+	return c.Conn.(netproxy.CloseWriter).CloseWrite()
 }
 
 // WatchOnlyConnSniffer relays the connection untouched and classifies the
@@ -93,7 +117,7 @@ type WatchOnlyConnSniffer struct {
 // classifies the stream on its reads. When the underlay supports a
 // half-close, the returned conn keeps that capability (a wrapper that faked
 // CloseWrite would tell the relay the peer received a FIN it never got).
-func NewWatchOnlyConnSniffer(conn net.Conn, timeout time.Duration, onDomain func(domain string)) *WatchOnlyConnSniffer {
+func NewWatchOnlyConnSniffer(conn net.Conn, timeout time.Duration, onDomain func(domain string)) WatchOnlyConnSnifferInterface {
 	w := &WatchOnlyConnSniffer{
 		Conn:     conn,
 		sniffer:  NewStreamSniffer(conn, timeout),
@@ -101,6 +125,11 @@ func NewWatchOnlyConnSniffer(conn net.Conn, timeout time.Duration, onDomain func
 	}
 	if w.onDomain == nil {
 		w.onDomain = func(string) {}
+	}
+	if _, ok := conn.(netproxy.CloseWriter); ok {
+		return &WatchOnlyConnSnifferCloseWriter{
+			WatchOnlyConnSniffer: w,
+		}
 	}
 	return w
 }

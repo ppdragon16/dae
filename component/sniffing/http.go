@@ -26,10 +26,10 @@ var (
 // 9ea4fd28.)
 const sniffHTTPMaxBufferedSize = 64 << 10
 
-// needMoreOrCap asks for more data, unless the unfinished header block is
-// already past the buffered-size cap and the sniff must give up instead.
+// needMoreOrCap asks for more data, unless the unfinished header block has
+// reached the buffered-size cap and the sniff must give up instead.
 func needMoreOrCap(data []byte) (string, error) {
-	if len(data) > sniffHTTPMaxBufferedSize {
+	if len(data) >= sniffHTTPMaxBufferedSize {
 		return "", ErrNotFound
 	}
 	return "", ErrNeedMore

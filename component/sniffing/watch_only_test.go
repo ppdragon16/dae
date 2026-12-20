@@ -31,7 +31,7 @@ func (c *scriptedConn) SetWriteDeadline(time.Time) error { return nil }
 
 // relayThrough plays the stream through the WatchOnlyConnSniffer's Read --
 // the same path the relay uses -- and returns what the relay would forward.
-func relayThrough(t *testing.T, w *WatchOnlyConnSniffer, stream []byte, chunk int) []byte {
+func relayThrough(t *testing.T, w WatchOnlyConnSnifferInterface, stream []byte, chunk int) []byte {
 	t.Helper()
 	p := make([]byte, chunk)
 	var out []byte
@@ -100,14 +100,13 @@ func TestWatchOnlyReportsEmptyOnJunk(t *testing.T) {
 // TestWatchOnlyCloseBeforeDataFiresOnce pins that a connection closed before
 // any data still reports (empty domain), exactly once.
 func TestWatchOnlyCloseBeforeDataFiresOnce(t *testing.T) {
-	w := NewWatchOnlyConnSniffer(&scriptedConn{data: nil}, 300*time.Millisecond, nil)
 	count := 0
-	w.onDomain = func(domain string) {
+	w := NewWatchOnlyConnSniffer(&scriptedConn{data: nil}, 300*time.Millisecond, func(domain string) {
 		count++
 		if domain != "" {
 			t.Fatalf("domain = %q", domain)
 		}
-	}
+	})
 
 	if err := w.Close(); err != nil {
 		t.Fatalf("close: %v", err)
@@ -117,5 +116,63 @@ func TestWatchOnlyCloseBeforeDataFiresOnce(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("onDomain called %d times, want 1", count)
+	}
+}
+
+// TestWatchOnlyDecidesAtExactHTTPBufferCap verifies that an HTTP stream hitting
+// exactly sniffHTTPMaxBufferedSize without a Host header reaches a terminal
+// verdict immediately instead of rescanning 64 KiB on every subsequent Read.
+func TestWatchOnlyDecidesAtExactHTTPBufferCap(t *testing.T) {
+	prefix := []byte("GET /path HTTP/1.1\r\nX-Pad: ")
+	exactCap := append(prefix, bytes.Repeat([]byte{'a'}, sniffHTTPMaxBufferedSize-len(prefix))...)
+	if len(exactCap) != sniffHTTPMaxBufferedSize {
+		t.Fatalf("setup len = %d, want %d", len(exactCap), sniffHTTPMaxBufferedSize)
+	}
+	// Extra trailing bytes verify the sniffer already detached at exactCap.
+	stream := append(exactCap, bytes.Repeat([]byte{'b'}, 4096)...)
+
+	fired := make(chan string, 1)
+	w := NewWatchOnlyConnSniffer(&scriptedConn{data: stream}, 300*time.Millisecond, func(domain string) {
+		fired <- domain
+	})
+
+	got := relayThrough(t, w, stream, 4096)
+	if !bytes.Equal(got, stream) {
+		t.Fatalf("relayed %d bytes, want %d", len(got), len(stream))
+	}
+	select {
+	case domain := <-fired:
+		if domain != "" {
+			t.Fatalf("domain = %q, want empty", domain)
+		}
+	default:
+		t.Fatal("onDomain never fired at exact 64 KiB cap")
+	}
+}
+
+// TestConnSnifferConcurrentReadClose exercises concurrent Read and Close on
+// ConnSniffer to catch data races on the sniffer pointer and Sniffer.buf.
+func TestConnSnifferConcurrentReadClose(t *testing.T) {
+	for i := 0; i < 64; i++ {
+		c1, c2 := net.Pipe()
+		cs := NewConnSniffer(c2, 50*time.Millisecond)
+		go func() {
+			_, _ = c1.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\nhello"))
+			_ = c1.Close()
+		}()
+		_, _ = cs.SniffTcp()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			buf := make([]byte, 16)
+			for {
+				if _, err := cs.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+		_ = cs.Close()
+		<-done
 	}
 }

@@ -59,9 +59,17 @@ func TestSniffHttpNeedsMoreUntilHeaderBlockEnds(t *testing.T) {
 // bites where accumulation would continue — an oversized-but-parseable header
 // block still resolves its Host.
 func TestSniffHttpGivesUpAtBufferCap(t *testing.T) {
-	head := append([]byte("GET /path HTTP/1.1\r\nX-Pad: "), bytes.Repeat([]byte{'a'}, sniffHTTPMaxBufferedSize)...)
-	sniffer := NewPacketSniffer(head)
+	prefix := []byte("GET /path HTTP/1.1\r\nX-Pad: ")
+	exact := append(prefix, bytes.Repeat([]byte{'a'}, sniffHTTPMaxBufferedSize-len(prefix))...)
+	sniffer := NewPacketSniffer(exact)
 	_, err := sniffer.SniffHttp()
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err at exact cap (%d) = %v, want ErrNotFound", len(exact), err)
+	}
+
+	head := append([]byte("GET /path HTTP/1.1\r\nX-Pad: "), bytes.Repeat([]byte{'a'}, sniffHTTPMaxBufferedSize)...)
+	sniffer = NewPacketSniffer(head)
+	_, err = sniffer.SniffHttp()
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound past the buffered-size cap", err)
 	}
