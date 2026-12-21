@@ -2227,6 +2227,9 @@ func (c *ControlPlane) reparseDynamicSections() (groups []config.Group, nodes, s
 			if err := config.SectionParser(reflect.ValueOf(&groups), sec); err != nil {
 				return nil, nil, nil, nil, fmt.Errorf("failed to parse group section: %w", err)
 			}
+			if err := config.PatchGroupCheckIntervals(groups); err != nil {
+				return nil, nil, nil, nil, fmt.Errorf("invalid group check_interval: %w", err)
+			}
 		case "node":
 			if err := config.SectionParser(reflect.ValueOf(&nodes), sec); err != nil {
 				return nil, nil, nil, nil, fmt.Errorf("failed to parse node section: %w", err)

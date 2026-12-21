@@ -17,7 +17,10 @@ import (
 
 const SysctlPrefixPath = "/proc/sys/"
 
-var sysctl *SysctlManager
+var (
+	sysctlMu sync.Mutex
+	sysctl   *SysctlManager
+)
 
 type SysctlManager struct {
 	mux          sync.Mutex
@@ -26,6 +29,11 @@ type SysctlManager struct {
 }
 
 func InitSysctlManager() (err error) {
+	sysctlMu.Lock()
+	defer sysctlMu.Unlock()
+	if sysctl != nil {
+		return nil
+	}
 	sysctl, err = NewSysctlManager()
 	return err
 }
@@ -87,11 +95,11 @@ func (s *SysctlManager) Keyf(format string, a ...any) SysctlKey {
 }
 
 func (k SysctlKey) Get() (value string, err error) {
-	return sysctl.get(string(k))
+	return GetSysctlManager().get(string(k))
 }
 
 func (k SysctlKey) Set(value string, watch bool) (err error) {
-	return sysctl.set(string(k), value, watch)
+	return GetSysctlManager().set(string(k), value, watch)
 }
 
 func (s *SysctlManager) get(path string) (value string, err error) {
@@ -115,9 +123,16 @@ func (s *SysctlManager) set(path string, value string, watch bool) (err error) {
 }
 
 func (s *SysctlManager) Close() error {
+	sysctlMu.Lock()
+	if sysctl == s {
+		sysctl = nil
+	}
+	sysctlMu.Unlock()
 	return s.watcher.Close()
 }
 
 func GetSysctlManager() *SysctlManager {
+	sysctlMu.Lock()
+	defer sysctlMu.Unlock()
 	return sysctl
 }

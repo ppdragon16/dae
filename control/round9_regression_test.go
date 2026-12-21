@@ -41,3 +41,18 @@ func TestUpdateSubscriptionsAbortsWhenControlPlaneClosed(t *testing.T) {
 		t.Fatalf("UpdateSubscriptions on closed plane = %v, want context.Canceled", err)
 	}
 }
+
+func TestInitSysctlManagerIsSingleton(t *testing.T) {
+	if err := InitSysctlManager(); err != nil {
+		t.Fatalf("first InitSysctlManager: %v", err)
+	}
+	first := GetSysctlManager()
+	defer first.Close()
+
+	if err := InitSysctlManager(); err != nil {
+		t.Fatalf("second InitSysctlManager: %v", err)
+	}
+	if second := GetSysctlManager(); second != first {
+		t.Fatalf("InitSysctlManager created a duplicate SysctlManager instead of reusing singleton")
+	}
+}

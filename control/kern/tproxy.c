@@ -1189,12 +1189,13 @@ parse_packet(struct __sk_buff *skb, __u32 link_h_len,
 
 	int ret = parse_transport(skb, link_h_len, ctx);
 
-	if (ret < 0)
+	// Non-zero returns (errors, ARP/ICMPv4/IGMP/other L4, non-initial IP
+	// fragments) are handled immediately by do_tproxy without inspecting *out.
+	if (ret != 0)
 		return ret;
 	if (ctx->l4proto == IPPROTO_ICMPV6)
 		return 1;
 
-	// PARSE_FRAGMENT still populates the IP tuple for callers.
 	__builtin_memset(out, 0, sizeof(*out));
 	out->ethh = ctx->ethh;
 	out->tcph = ctx->tcph;

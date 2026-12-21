@@ -323,6 +323,23 @@ func quoteLike(old, newVal string) string {
 	return newVal
 }
 
+// needsPriorityQuoting reports whether spec contains characters (such as
+// spaces, commas, semicolons, or parentheses in conditional latency specs)
+// that must be quoted inside a `[priority: ...]` annotation to parse cleanly.
+func needsPriorityQuoting(spec string) bool {
+	if spec == "" {
+		return true
+	}
+	for i := 0; i < len(spec); i++ {
+		c := spec[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // ConflictError reports that the value in the file is not what the caller
 // expected: somebody edited the config after the panel read it. Handlers map it to
 // 409 so the panel can tell the user to reload instead of silently overwriting.
@@ -541,7 +558,11 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 				patched := body[:f.valStart] + newVal + body[f.valEnd:]
 				return text[:start] + patched + text[end:], nil
 			}
-			newInner := inner[:vStart] + quoteLike(old, spec) + inner[vEnd:]
+			rendered := quoteLike(old, spec)
+			if rendered == spec && needsPriorityQuoting(spec) {
+				rendered = "'" + spec + "'"
+			}
+			newInner := inner[:vStart] + rendered + inner[vEnd:]
 			newVal := val[:span[0]] + newInner + val[span[1]:]
 			patched := body[:f.valStart] + newVal + body[f.valEnd:]
 			return text[:start] + patched + text[end:], nil

@@ -991,7 +991,10 @@ func (f *FilesImpl) ReadConfigFile(name string) ([]byte, error) {
 func (f *FilesImpl) WriteConfigFile(name string, content []byte) error {
 	f.writeMu.Lock()
 	defer f.writeMu.Unlock()
+	return f.writeConfigFileLocked(name, content)
+}
 
+func (f *FilesImpl) writeConfigFileLocked(name string, content []byte) error {
 	path, cf, err := f.resolveConfigFile(name)
 	if err != nil {
 		return err
@@ -1097,6 +1100,9 @@ func (f *FilesImpl) FindGroupFile(group string) (name string, content []byte, er
 // config that no longer parses). The file is re-read first so a concurrent
 // change is never clobbered by a stale buffer.
 func (f *FilesImpl) PatchConfigFile(name string, edit func(content string) (string, error)) error {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+
 	old, err := f.ReadConfigFile(name)
 	if err != nil {
 		return err
@@ -1108,7 +1114,7 @@ func (f *FilesImpl) PatchConfigFile(name string, edit func(content string) (stri
 	if patched == string(old) {
 		return nil
 	}
-	return f.WriteConfigFile(name, []byte(patched))
+	return f.writeConfigFileLocked(name, []byte(patched))
 }
 
 // installConfigFile atomically replaces path: a temp file in the same directory,

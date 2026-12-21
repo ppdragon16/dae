@@ -76,20 +76,26 @@ func patchCheckInterval(params *Config) error {
 		}).Warnln("check_interval is below the 2s floor; clamping to it")
 		params.Global.CheckInterval = minCheckInterval
 	}
-	for i := range params.Group {
+	return PatchGroupCheckIntervals(params.Group)
+}
+
+// PatchGroupCheckIntervals validates and clamps group check_interval overrides
+// to the same 2s floor enforced during initial config loading.
+func PatchGroupCheckIntervals(groups []Group) error {
+	for i := range groups {
 		// Zero means inherit the validated global interval.
-		if params.Group[i].CheckInterval < 0 {
+		if groups[i].CheckInterval < 0 {
 			return fmt.Errorf(
 				"group %q check_interval must not be negative (got \"%v\")",
-				params.Group[i].Name, params.Group[i].CheckInterval)
+				groups[i].Name, groups[i].CheckInterval)
 		}
-		if params.Group[i].CheckInterval != 0 && params.Group[i].CheckInterval < minCheckInterval {
+		if groups[i].CheckInterval != 0 && groups[i].CheckInterval < minCheckInterval {
 			log.WithFields(log.Fields{
-				"group":      params.Group[i].Name,
-				"configured": params.Group[i].CheckInterval,
+				"group":      groups[i].Name,
+				"configured": groups[i].CheckInterval,
 				"minimum":    minCheckInterval,
 			}).Warnln("group check_interval is below the 2s floor; clamping to it")
-			params.Group[i].CheckInterval = minCheckInterval
+			groups[i].CheckInterval = minCheckInterval
 		}
 	}
 	return nil
