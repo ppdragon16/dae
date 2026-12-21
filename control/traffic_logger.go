@@ -87,9 +87,10 @@ func (t *TrafficLogger) flush() {
 		return
 	}
 
+	ts := time.Now().Format("2006-01-02 15:04:05")
 	for key, bytes := range t.records {
 		t.writer.Write([]string{
-			time.Now().Format("2006-01-02 15:04:05"),
+			ts,
 			key.Src,
 			key.Dst,
 			key.Dir,

@@ -1988,11 +1988,8 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		return TC_ACT_PIPE;
 	}
 
-	// Use parsed packet fields.
-	struct ethhdr ethh = pkt->ethh;
-	struct tuples tuples = pkt->tuples;
-	struct tcphdr tcph = pkt->tcph;
-	struct udphdr udph = pkt->udph;
+	// Read parsed packet fields directly from per-CPU pkt_scratch_map instead
+	// of copying ~90B (ethh/tuples/tcph/udph) onto the BPF stack on every packet.
 	__u8 l4proto = pkt->l4proto;
 	__u32 l4_payload_offset = pkt->l4_payload_offset;
 	// listener_l4proto available via pkt->listener_l4proto
@@ -2005,7 +2002,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	u16 protocol = skb->protocol;
 	u32 ifindex = skb->ifindex;
 
-	bool isdns = tuples.five.dport == bpf_htons(53) && (l4proto == IPPROTO_UDP || l4proto == IPPROTO_TCP);
+	bool isdns = pkt->tuples.five.dport == bpf_htons(53) && (l4proto == IPPROTO_UDP || l4proto == IPPROTO_TCP);
 	struct routing_result *routing_result = NULL;
 
 	// DNS stays reachable in every crash mode: the control plane cannot answer
@@ -2017,14 +2014,14 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	if (crashed && crash_behavior == CRASH_BEHAVIOR_BLOCK)
 		return TC_ACT_SHOT;
 
-	if (l4proto == IPPROTO_TCP && !(tcph.syn && !tcph.ack)) {
+	if (l4proto == IPPROTO_TCP && !(pkt->tcph.syn && !pkt->tcph.ack)) {
 		// Established TCP Connection.
-		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &tuples.five);
+		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &pkt->tuples.five);
 
 		if (routing_result) {
 			touch_last_seen_at(&routing_result->last_seen_ns,
 					   get_now_ns(&now_ns));
-			if (tcph.fin || tcph.rst)
+			if (pkt->tcph.fin || pkt->tcph.rst)
 				routing_result->state = STATE_CLOSING;
 			if (routing_result->outbound == OUTBOUND_DIRECT)
 				goto direct;
@@ -2044,7 +2041,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 
 	struct tuples_key udp_tuples_key;
 	if (l4proto == IPPROTO_UDP) {
-		udp_tuples_key = tuples.five;
+		udp_tuples_key = pkt->tuples.five;
 		// Fast-path: per-flow full-5-tuple lookup. LAN clients share one
 		// entry per client IP for DNS (sport=0), so all queries from the
 		// same client get one verdict. WAN-egress traffic keeps its real
@@ -2091,12 +2088,12 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	__be32 mac_be[4] = {
 		0,
 		0,
-		bpf_htonl(((__u32)ethh.h_source[0] << 8) |
-			  (__u32)ethh.h_source[1]),
-		bpf_htonl(((__u32)ethh.h_source[2] << 24) |
-			  ((__u32)ethh.h_source[3] << 16) |
-			  ((__u32)ethh.h_source[4] << 8) |
-			  (__u32)ethh.h_source[5]),
+		bpf_htonl(((__u32)pkt->ethh.h_source[0] << 8) |
+			  (__u32)pkt->ethh.h_source[1]),
+		bpf_htonl(((__u32)pkt->ethh.h_source[2] << 24) |
+			  ((__u32)pkt->ethh.h_source[3] << 16) |
+			  ((__u32)pkt->ethh.h_source[4] << 8) |
+			  (__u32)pkt->ethh.h_source[5]),
 	};
 
 	if (l4proto == IPPROTO_TCP) {
@@ -2115,16 +2112,16 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 				 pid_pname->pname,
 				 TASK_COMM_LEN);
 	}
-	route_flag[6] = tuples.dscp;
+	route_flag[6] = pkt->tuples.dscp;
 	route_flag[7] = ifindex;
 	route_flag[8] = is_wan ? 1 : 0;
 
 	// Route.
 	__s64 s64_ret = route(route_flag,
-			      l4proto == IPPROTO_TCP ? (const void *)&tcph :
-						      (const void *)&udph,
-			      tuples.five.sip.u6_addr32,
-			      tuples.five.dip.u6_addr32,
+			      l4proto == IPPROTO_TCP ? (const void *)&pkt->tcph :
+						      (const void *)&pkt->udph,
+			      pkt->tuples.five.sip.u6_addr32,
+			      pkt->tuples.five.dip.u6_addr32,
 			      mac_be);
 
 	if (s64_ret < 0) {
@@ -2139,9 +2136,9 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	routing_result->outbound = s64_ret;
 	routing_result->mark = s64_ret >> 8;
 	routing_result->must = (s64_ret >> 40) & 1;
-	routing_result->dscp = tuples.dscp;
+	routing_result->dscp = pkt->tuples.dscp;
 	routing_result->ifindex = ifindex;
-	__builtin_memcpy(routing_result->mac, ethh.h_source,
+	__builtin_memcpy(routing_result->mac, pkt->ethh.h_source,
 			 sizeof(routing_result->mac));
 	if (pid_pname) {
 		// Preserve the local process identity for userspace re-routing
@@ -2154,7 +2151,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		// Record the SYN sequence number so a later pure SYN can tell a
 		// retransmit/duplicate of this connection (same ISN) from a new
 		// connection reusing the 4-tuple (different ISN).
-		routing_result->syn_seq = tcph.seq;
+		routing_result->syn_seq = pkt->tcph.seq;
 	}
 	routing_result->last_seen_ns = get_now_ns(&now_ns);
 
@@ -2179,22 +2176,22 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	if (is_wan) {
 		if (l4proto == IPPROTO_TCP) {
 			bpf_printk("tcp(wan): outbound: %u, target: %pI6:%u",
-				   routing_result->outbound, tuples.five.dip.u6_addr32,
-				bpf_ntohs(tuples.five.dport));
+				   routing_result->outbound, pkt->tuples.five.dip.u6_addr32,
+				bpf_ntohs(pkt->tuples.five.dport));
 		} else {
 			bpf_printk("udp(wan): outbound: %u, target: %pI6:%u",
-				   routing_result->outbound, tuples.five.dip.u6_addr32,
-				bpf_ntohs(tuples.five.dport));
+				   routing_result->outbound, pkt->tuples.five.dip.u6_addr32,
+				bpf_ntohs(pkt->tuples.five.dport));
 		}
 	} else {
 		if (l4proto == IPPROTO_TCP) {
 			bpf_printk("tcp(lan): outbound: %u, target: %pI6:%u",
-				   routing_result->outbound, tuples.five.dip.u6_addr32,
-				bpf_ntohs(tuples.five.dport));
+				   routing_result->outbound, pkt->tuples.five.dip.u6_addr32,
+				bpf_ntohs(pkt->tuples.five.dport));
 		} else {
 			bpf_printk("udp(lan): outbound: %u, target: %pI6:%u",
-				   routing_result->outbound, tuples.five.dip.u6_addr32,
-				bpf_ntohs(tuples.five.dport));
+				   routing_result->outbound, pkt->tuples.five.dip.u6_addr32,
+				bpf_ntohs(pkt->tuples.five.dport));
 		}
 	}
 #endif
@@ -2208,7 +2205,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		if (l4proto == IPPROTO_TCP && routing_result->mark != 0) {
 			// Marked TCP direct route, must be saved to map for subsequent packets.
 			long update_ret = bpf_map_update_elem(&routing_tuples_map,
-							      &tuples.five,
+							      &pkt->tuples.five,
 							      routing_result,
 							      BPF_ANY);
 
@@ -2227,10 +2224,10 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 			// delayed duplicate of the old connection, and an ACTIVE entry is
 			// protected from an illegal mid-stream SYN.
 			struct routing_result *old =
-				bpf_map_lookup_elem(&routing_tuples_map, &tuples.five);
+				bpf_map_lookup_elem(&routing_tuples_map, &pkt->tuples.five);
 			if (old && old->state != STATE_ACTIVE &&
-			    old->syn_seq != tcph.seq)
-				bpf_map_delete_elem(&routing_tuples_map, &tuples.five);
+			    old->syn_seq != pkt->tcph.seq)
+				bpf_map_delete_elem(&routing_tuples_map, &pkt->tuples.five);
 		}
 		goto direct;
 	case OUTBOUND_BLOCK:
@@ -2263,7 +2260,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	// TCP proxy traffic should be saved.
 	if (l4proto == IPPROTO_TCP) {
 		long update_ret = bpf_map_update_elem(&routing_tuples_map,
-						      &tuples.five, routing_result,
+						      &pkt->tuples.five, routing_result,
 						      BPF_ANY);
 
 		if (update_ret) {
@@ -2285,7 +2282,7 @@ control_plane:
 	skb->cb[1] = pkt->listener_l4proto;
 	if (prep_redirect_to_control_plane(skb,
 					   (link_h_len << 1) | (is_wan ? 1 : 0),
-					   &tuples, &ethh, now_ns))
+					   &pkt->tuples, &pkt->ethh, now_ns))
 		return TC_ACT_SHOT;
 	// lan_ingress is a tc ingress hook where bpf_redirect_peer is valid;
 	// wan_egress is a tc egress hook where it is not.
