@@ -317,6 +317,30 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   eq('按 MAC 过滤', mod.els().tbody.children.length, 1);
   eq('留下的是那个 MAC', mod.els().tbody.children[0].children[1]._conn.id, 12);
 
+  // 多关键字 (空格分隔) = AND: 每个关键字都要命中某个字段
+  clientStub2 = (src) => (String(src).includes('2408::7') ? { addr: '', mac: 'c0:1c:6a:79:06:11', name: 'Pixel-9-Pro-XL' } : { addr: '', mac: '', name: '' });
+  search.value = 'pixel tcp6';
+  search.oninput();
+  mod.render();
+  eq('多关键字 AND: 设备名 + 协议', mod.els().tbody.children.length, 1);
+  eq('多关键字 AND 留下 id 11', mod.els().tbody.children[0].children[1]._conn.id, 11);
+  search.value = 'pixel tcp4';
+  search.oninput();
+  mod.render();
+  eq('多关键字 AND: 有一个不命中就没了', mod.els().tbody.children.length, 0);
+  search.value = '  tcp4   e4:3a  ';
+  search.oninput();
+  mod.render();
+  eq('多关键字: 多余空格 / 首尾空格不影响', [mod.els().tbody.children.length, mod.els().tbody.children[0].children[1]._conn.id], [1, 12]);
+  search.value = 'e4:3a b.example';
+  search.oninput();
+  mod.render();
+  eq('多关键字 AND: MAC + 域名', [mod.els().tbody.children.length, mod.els().tbody.children[0].children[1]._conn.id], [1, 12]);
+  search.value = 'tcp deb';
+  search.oninput();
+  mod.render();
+  eq('多关键字 AND: 一个关键字谁都不含就没了', mod.els().tbody.children.length, 0);
+
   search.value = '';
   search.oninput();
 }

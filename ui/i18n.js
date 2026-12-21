@@ -170,7 +170,7 @@
     'raw.matches': '{pos}/{total} 处 · {lines} 行',
 
     // ---- 连接页 ----
-    'conn.searchPlaceholder': '过滤: 域名 / IP / 设备名 / MAC / 出口 / 拨号器…',
+    'conn.searchPlaceholder': '过滤: 域名 / IP / 设备名 / MAC / 出口 / 拨号器…（空格分隔多个关键字 = 且）',
     'conn.showClosed': '显示已关闭',
     'conn.closedAgo': '已关闭 {t}',
     'conn.closedCount': '{n} 条已关闭',
@@ -545,7 +545,7 @@
     'raw.invalidRegex': 'Invalid regex',
     'raw.matches': '{pos}/{total} matches · {lines} lines',
 
-    'conn.searchPlaceholder': 'Filter: domain / IP / device / MAC / outbound / dialer…',
+    'conn.searchPlaceholder': 'Filter: domain / IP / device / MAC / outbound / dialer… (space-separated = AND)',
     'conn.showClosed': 'Show closed',
     'conn.closedAgo': 'closed {t} ago',
     'conn.closedCount': '{n} closed',

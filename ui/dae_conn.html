@@ -335,20 +335,30 @@
       } catch (_) {}
     }
 
+    // 搜索词按空白拆成多个关键字, 全部命中才算匹配 (AND): "tcp deb12 btf"
+    // = 协议 tcp 且 src/设备名包含 deb12 且 dialer 包含 btf. 每个关键字仍可在
+    // 任意一个字段里命中.
+    let searchTerms = [];
+    function setSearch(v) {
+      searchTerm = v;
+      searchTerms = String(v || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
+    }
+
     const matches = c => {
-      const t = searchTerm.toLowerCase();
-      if (!t) return true;
+      if (!searchTerms.length) return true;
       // 设备名 / MAC 也参与过滤 (名字是渲染时才算出来的, 不在行数据里)
       const info = describeClient(c.src, c.mac);
-      const client = (info.name || info.mac || '').toLowerCase();
-      return client.includes(t) ||
-        (c.mac || '').toLowerCase().includes(t) ||
-        (c.domain || '').toLowerCase().includes(t) ||
-        (c.dst || '').toLowerCase().includes(t) ||
-        (c.src || '').toLowerCase().includes(t) ||
-        (c.outbound || '').toLowerCase().includes(t) ||
-        (c.dialer || '').toLowerCase().includes(t) ||
-        (c.network || '').toLowerCase().includes(t); // "tcp" / "udp"
+      const hay = [
+        (info.name || info.mac || '').toLowerCase(),
+        (c.mac || '').toLowerCase(),
+        (c.domain || '').toLowerCase(),
+        (c.dst || '').toLowerCase(),
+        (c.src || '').toLowerCase(),
+        (c.outbound || '').toLowerCase(),
+        (c.dialer || '').toLowerCase(),
+        (c.network || '').toLowerCase(), // "tcp" / "udp"
+      ];
+      return searchTerms.every(k => hay.some(v => v.includes(k)));
     };
 
     function ensureLayout() {
@@ -422,7 +432,7 @@
       search.type = 'search';
       search.placeholder = t('conn.searchPlaceholder');
       search.value = searchTerm;
-      search.oninput = () => { searchTerm = search.value; render(); };
+      search.oninput = () => { setSearch(search.value); render(); };
       bar.appendChild(search);
 
       const btn = document.createElement('button');
