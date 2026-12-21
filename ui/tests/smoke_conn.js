@@ -128,7 +128,7 @@ const apiMod = new Function('window','document','fetch','localStorage','location
   win.I18N);
 
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME',
-  'apiJSON','apiText','apiStream','clientLabel','describeClient','loadClients','clientPopup','lookupIPOf','onPageVisible',
+  'alert','api','apiJSON','apiText','apiStream','clientLabel','describeClient','loadClients','clientPopup','lookupIPOf','onPageVisible',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','EXPLAIN','midEllipsis','textPopup','dstPopup','splitHostPort',
   inline + `return { render, ensureLayout, refreshTrend, renderTrend, load, setBlocks: v => { trendBlocks = v; },
     hidden: () => [...hiddenGroup], els: () => connEls,
@@ -151,8 +151,11 @@ const EXPLAIN = {
   fail(sub, msg) { explainOpens.push({ failed: msg, sub }); },
   close() {},
 };
+let apiStub = async () => ({ ok: true, status: 200, json: async () => ({ status: 'closed' }) });
+const alerts = [];
+const alertStub = (m) => { alerts.push(String(m)); };
 const pageArgs = [win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
-  apiJSON, apiText, apiStream, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
+  alertStub, (url, opts) => apiStub(url, opts), apiJSON, apiText, apiStream, (h) => clientStub(h), (h, mac) => clientStub2(h, mac),
   () => { clientsLoaded++; return Promise.resolve({}); },
   (el, cell, mac) => { popups.push([cell, mac]); },
   (txt) => (/^\[?[0-9a-f:.]+\]?:?\d*$/.test(String(txt)) && String(txt).indexOf(':') > 0 ? String(txt).replace(/^\[/, '').split(']')[0].split(':')[0] : ''),
@@ -193,7 +196,7 @@ mod.setConns([
 mod.render();
 const connTable = mod.els();
 eq('表格有 2 行', connTable.tbody.children.length, 2);
-eq('每行 8 个单元格', connTable.tbody.children[0].children.length, 8);
+eq('每行 9 个单元格 (第 9 格是关闭按钮)', connTable.tbody.children[0].children.length, 9);
 const rowsBefore = connTable.tbody.children.slice();
 mod.render();
 eq('数据不变时行对象复用', connTable.tbody.children[0] === rowsBefore[0], true);
@@ -714,6 +717,72 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   eq('趋势卡: 抓手进时间范围行 (cards.js 候选顺序)', /querySelector\('\.range-bar'\) \|\| card\.querySelector\('\.hd'\)/.test(fs.readFileSync(UI + '/cards.js', 'utf8')), true);
   eq('趋势卡: 折叠按钮方向同其它卡 (展开 ▴ / 折叠 ▾)', /btn\.textContent = trendFolded \? '▾' : '▴'/.test(html) &&
      !/'▸'/.test(html), true);
+}
+
+// ---- 单条关闭: 第一次点变"确认?" (3 秒内), 再点才真的 DELETE; 关闭后行置灰 ----
+{
+  const calls = [];
+  mod.setShowClosed(true);
+  apiStub = async (url, opts) => {
+    calls.push([String(url), opts && opts.method]);
+    return { ok: true, status: 200, json: async () => ({ status: 'closed' }) };
+  };
+  mod.setConns([
+    { id: 51, network: 'tcp4', src: '192.168.16.10:1000', dst: 'a.example:443', domain: 'a.example',
+      outbound: 'p', dialer: 'd', up: 10, down: 20, start_unix_ms: 0, mac: '' },
+  ]);
+  mod.render();
+  const row = mod.els().rows.get(51);
+  eq('行有单条关闭按钮 (✕)', [!!row.closeBtn, row.closeBtn.textContent], [true, '✕']);
+  row.closeBtn._click({ stopPropagation() {} });
+  eq('第一次点只进入确认态, 不发请求', [calls.length, row.closeBtn.textContent], [0, win.I18N.t('conn.closeConfirm')]);
+  eq('确认态加 armed 类', row.closeBtn.classList.contains('armed'), true);
+  row.closeBtn._click({ stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 0));
+  eq('第二次点发 DELETE /api/connections/51', calls, [['/api/connections/51', 'DELETE']]);
+  eq('关闭后立刻本地标成已关闭 (行还在, 置灰)', [mod.els().rows.has(51), row.closed], [true, true]);
+  eq('关闭后的行不再显示关闭按钮', row.closeBtn.style.display, 'none');
+  eq('关闭的行被移出存活列表', mod.conns().map(c => c.id), []);
+
+  // 3 秒窗口过期后恢复 ✕
+  apiStub = async () => ({ ok: true, status: 200, json: async () => ({}) });
+  mod.setConns([
+    { id: 52, network: 'tcp4', src: '192.168.16.10:1001', dst: 'b.example:443', domain: 'b.example',
+      outbound: 'p', dialer: 'd', up: 0, down: 0, start_unix_ms: 0, mac: '' },
+  ]);
+  mod.render();
+  const row2 = mod.els().rows.get(52);
+  row2.closeBtn._click({ stopPropagation() {} });
+  eq('第二行进入确认态', row2.closeBtn.textContent, win.I18N.t('conn.closeConfirm'));
+  row2.armUntil = 0;                     // 模拟 3 秒窗口过期
+  mod.render();
+  eq('窗口过期后恢复 ✕', [row2.closeBtn.textContent, row2.closeBtn.classList.contains('armed')], ['✕', false]);
+
+  // 409: 还没建立 -> 行还在, 不算关闭, 给提示
+  alerts.length = 0;
+  apiStub = async () => ({ ok: false, status: 409, json: async () => ({ error: 'not_established', message: 'x' }) });
+  row2.closeBtn._click({ stopPropagation() {} });
+  row2.closeBtn._click({ stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 0));
+  eq('409 后行还在 (没被当成已关闭)', [mod.els().rows.has(52), row2.closed], [true, false]);
+  eq('409 给出"尚未建立"提示', alerts, [win.I18N.t('conn.closeNotEstablished')]);
+
+  // 404: 已经没了, 当作已关闭
+  apiStub = async () => ({ ok: false, status: 404, json: async () => ({ error: 'not_found', message: 'no such connection' }) });
+  row2.closeBtn._click({ stopPropagation() {} });
+  row2.closeBtn._click({ stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 0));
+  eq('404 当作已关闭 (行置灰)', [mod.els().rows.has(52), row2.closed], [true, true]);
+
+  mod.setConns([]);
+  mod.render();
+  apiStub = async () => ({ ok: true, status: 200, json: async () => ({}) });
+
+  const html = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
+  eq('单条关闭用 DELETE /api/connections/<id>', /api\('\/api\/connections\/' \+ encodeURIComponent\(c\.id\), \{ method: 'DELETE' \}\)/.test(html), true);
+  eq('关闭按钮在操作列 + 窄屏 sticky 右侧 + 二次确认 3 秒', /\.close-one \{[^}]*cursor: pointer/.test(html) &&
+     /th\.act, td\.act \{[^}]*position: sticky[^}]*right: 0/.test(html) &&
+     /CLOSE_ARM_MS = 3000/.test(html) && /row\.armUntil/.test(html), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

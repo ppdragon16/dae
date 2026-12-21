@@ -233,6 +233,37 @@
       text-decoration: underline dotted;
       text-underline-offset: 2px;
     }
+    /* 单条关闭: 最右一列窄列 "操作", 放一个 ✕ 按钮. 窄屏表格横向滚动时这一列
+       固定在右边 (position: sticky right), 不用滑到最右也能点到. 桌面低对比,
+       行 hover 才变红; 第一次点变成红色 "确认?" (3 秒内再点才真的关). */
+    th.act, td.act {
+      position: sticky;
+      right: 0;
+      z-index: 1;
+      padding-left: 2px;
+      padding-right: 2px;
+      text-align: center;
+      background: var(--card-bg);
+      box-shadow: inset 1px 0 0 var(--divider-color);
+    }
+    thead th.act { z-index: 2; box-shadow: inset 1px 0 0 var(--divider-color), inset 0 -1px 0 var(--divider-color); }
+    td.act { overflow: visible; }
+    tr.closed-row td.act { opacity: 1; }   /* 已关闭的行不显示按钮, 背景要挡得住滚过去的字 */
+    .close-one {
+      border: 1px solid transparent;
+      background: none;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1;
+      padding: 4px 5px;
+      min-width: 26px;
+      border-radius: 6px;
+      cursor: pointer;
+      opacity: .55;
+    }
+    tbody tr:hover .close-one { opacity: 1; color: var(--red); border-color: var(--divider-color); }
+    .close-one:hover, .close-one.armed { opacity: 1; color: var(--red); border-color: var(--red); }
+    .close-one:disabled { opacity: .3; cursor: default; }
     /* 最近关闭的连接: 数据是关闭时的终值, 置灰表示"不再更新" */
     tr.closed-row td { opacity: .55; }
     tr.closed-row td.closed-age { color: var(--grey); font-style: italic; }
@@ -323,6 +354,7 @@
     // 整表拉一次: 拿上一秒的 id 集合和新的一份做差, 消失的就是刚关闭的。
     // 关闭后字节数是终值, 留住 60 秒没有一致性问题。
     const CLOSED_TTL = 60000;
+    const CLOSE_ARM_MS = 3000;   // 单条关闭的"再点一次确认"窗口
     const CLOSED_KEY = 'dae.connShowClosed';
     let closedConns = new Map();     // id -> { c, at }  (c 是关闭前最后一份数据)
     let prevConns = new Map();       // 上一秒的 id -> 连接
@@ -407,13 +439,14 @@
         <table>
           <colgroup>
             <col style="width:6%">   <!-- 网络 -->
-            <col style="width:20%">  <!-- 来源 -->
-            <col style="width:25%">  <!-- 目标 (固定) -->
+            <col style="width:19%">  <!-- 来源 -->
+            <col style="width:23%">  <!-- 目标 (固定) -->
             <col style="width:9%">   <!-- 出口 -->
             <col style="width:12%">  <!-- 拨号器 -->
             <col style="width:9%">   <!-- ↑ -->
-            <col style="width:10%">  <!-- ↓ -->
-            <col style="width:9%">   <!-- 时长 -->
+            <col style="width:9%">   <!-- ↓ -->
+            <col style="width:8%">   <!-- 时长 -->
+            <col style="width:5%">   <!-- 操作 (单条关闭) -->
           </colgroup>
           <thead><tr>
             <th data-sort="net">${t('conn.col.network')}</th>
@@ -424,6 +457,7 @@
             <th data-sort="up" style="text-align:right">↑</th>
             <th data-sort="down" style="text-align:right">↓</th>
             <th data-sort="age">${t('conn.col.age')}</th>
+            <th class="act">${t('conn.col.actions')}</th>
           </tr></thead>
           <tbody></tbody>
         </table></div>`;
@@ -536,15 +570,16 @@
       }
     }
 
-    // 一行 8 个单元格只建一次, 之后只改文本
+    // 一行 9 个单元格只建一次, 之后只改文本 (第 9 格是"操作"列的关闭按钮)
     function buildRow() {
       const tr = document.createElement('tr');
       const cells = [];
-      for (let i = 0; i < 8; i++) {
+      for (let i = 0; i < 9; i++) {
         const td = document.createElement('td');
         if (i === 2) td.className = 'dst';
         if (i === 3) td.className = 'out';
         if (i === 5 || i === 6) td.className = 'num';
+        if (i === 8) td.className = 'act';
         tr.appendChild(td);
         cells.push(td);
       }
@@ -580,7 +615,90 @@
           sub: explainSubtitle(c),
         });
       });
-      return { tr: tr, cells: cells };
+      // 第 9 格: 单条关闭按钮. 点击行为只在 buildRow 里绑一次, 数据每次从 row.conn 取.
+      const actCell = cells[8];
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'close-one';
+      closeBtn.textContent = '✕';
+      const row = {
+        tr: tr, cells: cells, closeBtn: closeBtn,
+        conn: null, closed: false, closing: false, armUntil: 0, armTimer: 0,
+      };
+      closeBtn.addEventListener('click', (e) => {
+        if (e && e.stopPropagation) e.stopPropagation();
+        const c = row.conn;
+        if (!c || row.closed || row.closing) return;
+        const now = Date.now();
+        if (row.armUntil && now < row.armUntil) {
+          row.armUntil = 0;
+          if (row.armTimer) { clearTimeout(row.armTimer); row.armTimer = 0; }
+          paintClose(row);
+          closeOne(row, c);
+          return;
+        }
+        // 第一次点: 变成红色 "确认?" —— 3 秒内不点就自己恢复
+        row.armUntil = now + CLOSE_ARM_MS;
+        paintClose(row);
+        if (row.armTimer) clearTimeout(row.armTimer);
+        row.armTimer = setTimeout(() => {
+          row.armTimer = 0;
+          row.armUntil = 0;
+          paintClose(row);
+        }, CLOSE_ARM_MS);
+      });
+      actCell.appendChild(closeBtn);
+      return row;
+    }
+
+    // 关闭按钮的状态: 平时 ✕, 点过一次后 3 秒内显示红色 "确认?"; 已关闭的行隐藏.
+    function paintClose(row) {
+      const btn = row && row.closeBtn;
+      if (!btn) return;
+      if (row.closed) {
+        btn.style.display = 'none';
+        return;
+      }
+      btn.style.display = '';
+      const armed = !!row.armUntil && Date.now() < row.armUntil;
+      btn.classList.toggle('armed', armed);
+      btn.textContent = armed ? t('conn.closeConfirm') : '✕';
+      const title = armed ? t('conn.closeConfirmTitle') : t('conn.closeOneTitle');
+      btn.title = title;
+      btn.setAttribute('aria-label', title);
+    }
+
+    // 单条关闭: DELETE /api/connections/<id>. 成功后本地先标成"已关闭" (下一秒的
+    // snapshot/delta 本来也会把它移进 closedConns), 这一行立刻置灰并挪到已关闭区.
+    function markClosedNow(c) {
+      const now = Date.now();
+      closedConns.set(c.id, { c: c, at: now, expireAt: now + CLOSED_TTL });
+      allConnections = allConnections.filter(x => x.id !== c.id);
+      prevConns.delete(c.id);
+      render();
+    }
+
+    async function closeOne(row, c) {
+      if (row.closing) return;
+      row.closing = true;
+      if (row.closeBtn) row.closeBtn.disabled = true;
+      try {
+        const res = await api('/api/connections/' + encodeURIComponent(c.id), { method: 'DELETE' });
+        if (res.status === 404) { markClosedNow(c); return; }   // 已经没了 = 当作已关闭
+        if (res.status === 409) { alert(t('conn.closeNotEstablished')); return; }
+        if (!res.ok) {
+          let msg = 'HTTP ' + res.status;
+          try { const b = await res.json(); if (b && b.message) msg = b.message; } catch (_) {}
+          alert(t('conn.closeOneFailed', { msg: msg }));
+          return;
+        }
+        markClosedNow(c);
+      } catch (e) {
+        alert(t('conn.closeOneFailed', { msg: (e && e.message) || String(e) }));
+      } finally {
+        row.closing = false;
+        if (row.closeBtn) row.closeBtn.disabled = false;
+      }
     }
 
     function updateRow(row, c, closedAt) {
@@ -625,6 +743,9 @@
         age.classList.remove('closed-age');
         row.tr.classList.remove('closed-row');
       }
+      row.conn = c;
+      row.closed = !!closedAt;
+      paintClose(row);
     }
 
     // ---- 路由解释: 把这一行交给 /api/explain, 弹窗由 explain.js 显示 ----
