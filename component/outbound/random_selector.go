@@ -133,11 +133,13 @@ func (s *RandomSelector) NotifyStatusChange(dialer *dialer.Dialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.updateDialerAliveState(dialer, dialer.Alive())
+	if dialer != nil {
+		s.updateDialerAliveState(dialer, dialer.Alive())
 
-	latency, hasLatency := s.getLatencyData(dialer)
-	if hasLatency {
-		s.dialerToLatency[dialer] = latency
+		latency, hasLatency := s.getLatencyData(dialer)
+		if hasLatency {
+			s.dialerToLatency[dialer] = latency
+		}
 	}
 
 	for i := range 4 {

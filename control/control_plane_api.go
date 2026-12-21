@@ -53,11 +53,17 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 	if err != nil {
 		return err
 	}
+	if fromIdx == consts.OutboundDirect || fromIdx == consts.OutboundBlock {
+		return fmt.Errorf("cannot redirect from reserved outbound %q", from)
+	}
 	var toIdx consts.OutboundIndex
 	if to != "" {
 		toIdx, err = OutboundIndexByName(c.outboundGroups(), to)
 		if err != nil {
 			return err
+		}
+		if fromIdx == toIdx {
+			return fmt.Errorf("cannot redirect outbound %q to itself", from)
 		}
 	}
 	c.muOutboundRedirects.Lock()
@@ -84,8 +90,11 @@ func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
 			continue
 		}
 		g := controlapi.OutboundPriorities{Outbound: dg.Name, Dialers: nil}
-		for _, d := range dg.Dialers {
+		for _, d := range dg.DialersSnapshot() {
 			anno := dg.GetAnnotation(d)
+			if anno == nil {
+				continue
+			}
 			cond := ""
 			if len(anno.ConditionalPriority) > 0 {
 				var sb strings.Builder
@@ -179,6 +188,9 @@ func (c *ControlPlane) SetPriority(outboundName, dialerName, subtag, priority st
 		return (dialerName == "" || strings.Contains(d.Name, dialerName)) &&
 			(subtag == "" || d.SubscriptionTag == subtag)
 	}, pri, condPris, !clearing)
+	if matched > 0 {
+		group.NotifyStatusChange(nil)
+	}
 	return matched, nil
 }
 
@@ -216,8 +228,9 @@ func (c *ControlPlane) ResolvePriorityOwner(outboundName, dialerName, subtag str
 	if group == nil {
 		return 0, 0, "", fmt.Errorf("outbound '%s' not found", outboundName)
 	}
+	dialers := group.DialersSnapshot()
 	lineIndex = -1
-	for _, d := range group.Dialers {
+	for _, d := range dialers {
 		// Same matching rules as SetPriority: substring on the name, exact on
 		// the subscription tag.
 		if dialerName != "" && !strings.Contains(d.Name, dialerName) {
@@ -231,15 +244,18 @@ func (c *ControlPlane) ResolvePriorityOwner(outboundName, dialerName, subtag str
 			continue
 		}
 		if lineIndex < 0 {
-			lineIndex = line
 			anno := group.GetAnnotation(d)
+			if anno == nil {
+				continue
+			}
+			lineIndex = line
 			spec = FormatPrioritySpec(anno.Priority, anno.ConditionalPriority)
 		}
 	}
 	if lineIndex < 0 {
 		return 0, 0, "", fmt.Errorf("no config filter line owns dialer %q in outbound %q", dialerName, outboundName)
 	}
-	for _, d := range group.Dialers {
+	for _, d := range dialers {
 		if line, ok := group.AnnotationLine(d); ok && line == lineIndex {
 			dialersOnLine++
 		}

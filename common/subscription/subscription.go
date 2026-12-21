@@ -202,6 +202,18 @@ func ResolveSubscription(client *http.Client, subscriptionDir string, subscripti
 	)
 
 	persistToFile := false
+	tryPersistedFallback := func(reason string, cause error) ([]byte, error) {
+		log.Warnf("failed to fetch/parse subscription '%s' (%s: %v), try to read from file", tag, reason, cause)
+		u.Host = "persist.d/" + tag + ".sub"
+		u.Path = ""
+		fb, ferr := ResolveFile(u, subscriptionDir)
+		if ferr != nil {
+			return nil, cause
+		}
+		// Reading from the persisted cache: do not re-persist it below.
+		persistToFile = false
+		return fb, nil
+	}
 
 	switch u.Scheme {
 	case "file":
@@ -222,27 +234,34 @@ func ResolveSubscription(client *http.Client, subscriptionDir string, subscripti
 		return "", nil, err
 	}
 	req.Header.Set("User-Agent", fmt.Sprintf("dae/%v (like v2rayA/1.0 WebRequestHelper) (like v2rayN/1.0 WebRequestHelper)", config.Version))
+
 	resp, err = client.Do(req)
 	if err != nil {
 		if persistToFile {
-			log.Warnf("failed to fetch subscription '%s', try to read from file", tag)
-			u.Host = "persist.d/" + tag + ".sub"
-			u.Path = ""
-			b, err = ResolveFile(u, subscriptionDir)
-
+			b, err = tryPersistedFallback("request failed", err)
 			if err != nil {
 				return "", nil, err
 			}
-			// Reading from the persisted cache: do not re-persist it below.
-			persistToFile = false
 			goto resolve
 		}
-
 		return "", nil, err
 	}
-	defer resp.Body.Close()
-	b, err = readAllCapped(resp.Body, subscription)
+	func() {
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			err = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+			return
+		}
+		b, err = readAllCapped(resp.Body, subscription)
+	}()
 	if err != nil {
+		if persistToFile {
+			b, err = tryPersistedFallback("invalid HTTP response", err)
+			if err != nil {
+				return "", nil, err
+			}
+			goto resolve
+		}
 		return "", nil, err
 	}
 
@@ -255,15 +274,27 @@ resolve:
 	if nodes, err = ResolveSubscriptionAsSIP008(b); err == nil {
 		log.Debugln("Resolve as sip008")
 		if len(nodes) == 0 {
-			return "", nil, fmt.Errorf("subscription resolved to 0 nodes")
+			err = fmt.Errorf("subscription resolved to 0 nodes")
 		}
 	} else {
 		log.Traceln(err)
 		log.Debugln("Resolve as base64")
 		nodes = ResolveSubscriptionAsBase64(b)
 		if len(nodes) == 0 {
-			return "", nil, fmt.Errorf("subscription resolved to 0 nodes")
+			err = fmt.Errorf("subscription resolved to 0 nodes")
+		} else {
+			err = nil
 		}
+	}
+	if err != nil {
+		if persistToFile {
+			b, err = tryPersistedFallback("empty/unparseable response", err)
+			if err != nil {
+				return "", nil, err
+			}
+			goto resolve
+		}
+		return "", nil, err
 	}
 
 	// Only now, with a non-empty node list in hand, is it safe to persist the

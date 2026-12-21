@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -47,6 +48,11 @@ type bpfState struct {
 	// writes complete; any activation failure is terminal because kernel state
 	// may be partially written.
 	activeLpmTrieCount uint32
+
+	// routingGen is incremented before each BuildKernspace writes RoutingMap so
+	// stale ifname callbacks from a superseded routing table become instant
+	// no-ops even before their unregister handles run.
+	routingGen atomic.Uint64
 }
 
 func (r _bpfPortRange) Encode() (b [16]byte) {

@@ -8,6 +8,7 @@ package control
 import (
 	"encoding/binary"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -19,8 +20,9 @@ type RoutingMatcher struct {
 	lpmMatcher    []*trie.Trie
 	domainMatcher routing.DomainMatcher // All domain matchSets use one DomainMatcher.
 
-	matches []bpfMatchSet
-	cleanup func()
+	matches      []bpfMatchSet
+	ifindexAtoms map[uint32]*atomic.Uint32
+	cleanup      func()
 }
 
 // SetCleanup attaches a release hook (such as unregistering InterfaceManager
@@ -204,7 +206,14 @@ func (m *RoutingMatcher) match(
 				goodSubrule = true
 			}
 		case consts.MatchType_IfIndex:
-			if ifindex == binary.LittleEndian.Uint32(match.Value[:]) {
+			expected := binary.LittleEndian.Uint32(match.Value[:])
+			if a := m.ifindexAtoms[uint32(i)]; a != nil {
+				expected = a.Load()
+				if trace != nil {
+					binary.LittleEndian.PutUint32(step.Value[:], expected)
+				}
+			}
+			if ifindex == expected {
 				goodSubrule = true
 			}
 		case consts.MatchType_Dscp:

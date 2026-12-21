@@ -61,19 +61,31 @@ func (s *FixedSelector) updateAliveState(dialer *dialer.Dialer, alive bool) {
 	s.alive = alive
 }
 
-func (s *FixedSelector) NotifyStatusChange(dialer *dialer.Dialer) {
+func (s *FixedSelector) NotifyStatusChange(d *dialer.Dialer) {
 	dialers := s.dialerGroup.dialersSnapshot()
 	if s.dialerGroup.selectionPolicy.FixedIndex >= len(dialers) {
-		return
-	}
-	if dialer == dialers[s.dialerGroup.selectionPolicy.FixedIndex] {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		alive := dialer.Alive()
-		s.updateAliveState(dialer, alive)
+		s.alive = false
+		s.latency = 0
 		for i := range 4 {
 			networkType := common.IndexToNetworkType(i)
-			s.handleAliveStateChange(alive && dialer.Supported(i), networkType)
+			s.handleAliveStateChange(false, networkType)
+		}
+		return
+	}
+	target := dialers[s.dialerGroup.selectionPolicy.FixedIndex]
+	if d == nil || d == target {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		alive := target.Alive()
+		if lat, ok := target.LastLatency(s.dialerGroup); ok {
+			s.latency = lat
+		}
+		s.updateAliveState(target, alive)
+		for i := range 4 {
+			networkType := common.IndexToNetworkType(i)
+			s.handleAliveStateChange(alive && target.Supported(i), networkType)
 		}
 	}
 }
@@ -98,7 +110,10 @@ func (s *FixedSelector) PrintLatencies(networkType *common.NetworkType, logfn fu
 			}
 			var latencyStr string
 			if dialer.NeedAliveState() {
-				latencyStr = common.ShowDuration(s.latency)
+				s.mu.Lock()
+				lat := s.latency
+				s.mu.Unlock()
+				latencyStr = common.ShowDuration(lat)
 			} else {
 				latencyStr = "Always Alive"
 			}

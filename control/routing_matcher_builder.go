@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/daeuniverse/dae/component"
 	"github.com/daeuniverse/dae/pkg/trie"
@@ -29,6 +30,7 @@ type ifnameBinding struct {
 	ifname string
 	index  uint32
 	set    bpfMatchSet
+	atom   *atomic.Uint32
 }
 
 type RoutingMatcherBuilder struct {
@@ -37,6 +39,7 @@ type RoutingMatcherBuilder struct {
 	bpf                *bpfState
 	rules              []bpfMatchSet
 	ifnameBindings     []ifnameBinding
+	ifindexAtoms       map[uint32]*atomic.Uint32
 	ifnameUnregisters  []func()
 	simulatedLpmTries  [][]netip.Prefix
 	simulatedDomainSet []routing.DomainSet
@@ -331,16 +334,25 @@ func (b *RoutingMatcherBuilder) addIfName(f *config_parser.Function, values []st
 			Mark:     outbound.Mark,
 			Must:     outbound.Must,
 		}
+		var initIfindex uint32
 		if link, lerr := netlink.LinkByName(value); lerr == nil {
-			binary.LittleEndian.PutUint32(set.Value[:], uint32(link.Attrs().Index))
+			initIfindex = uint32(link.Attrs().Index)
+			binary.LittleEndian.PutUint32(set.Value[:], initIfindex)
 		}
 		index := uint32(len(b.rules))
+		atom := &atomic.Uint32{}
+		atom.Store(initIfindex)
+		if b.ifindexAtoms == nil {
+			b.ifindexAtoms = make(map[uint32]*atomic.Uint32)
+		}
+		b.ifindexAtoms[index] = atom
 		// Defer InterfaceManager registration and live BPF updates until
 		// BuildKernspace so candidate construction has zero kernel side effects.
 		b.ifnameBindings = append(b.ifnameBindings, ifnameBinding{
 			ifname: value,
 			index:  index,
 			set:    set,
+			atom:   atom,
 		})
 		b.rules = append(b.rules, set)
 	}
@@ -421,6 +433,9 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	if b.rules[len(b.rules)-1].Type != uint8(consts.MatchType_Fallback) {
 		return fmt.Errorf("fallback rule MUST be the last")
 	}
+	// Fence stale ifname callbacks from the previous routing table before
+	// overwriting RoutingMap.
+	gen := b.bpf.routingGen.Add(1)
 	routingsLen := uint32(len(b.rules))
 	routingsKeys := common.ARangeU32(routingsLen)
 	if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys, b.rules, &ebpf.BatchOptions{
@@ -444,20 +459,37 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 		for _, binding := range b.ifnameBindings {
 			index := binding.index
 			set := binding.set
+			atom := binding.atom
 			bpfState := b.bpf
 			initlinkCallback := func(link netlink.Link) {
+				if bpfState.routingGen.Load() != gen {
+					return
+				}
+				ifidx := uint32(link.Attrs().Index)
+				if atom != nil {
+					atom.Store(ifidx)
+				}
 				s := set
-				binary.LittleEndian.PutUint32(s.Value[:], uint32(link.Attrs().Index))
+				binary.LittleEndian.PutUint32(s.Value[:], ifidx)
 				if uerr := bpfState.RoutingMap.Update(index, s, ebpf.UpdateAny); uerr != nil {
 					log.Errorf("Update failed: %v", uerr)
 				}
 			}
 			newlinkCallback := func(link netlink.Link) {
+				if bpfState.routingGen.Load() != gen {
+					return
+				}
 				log.Warnf("New link creation of '%v' is detected. Re-fetching ifindex for it.", link.Attrs().Name)
 				initlinkCallback(link)
 			}
 			dellinkCallback := func(link netlink.Link) {
+				if bpfState.routingGen.Load() != gen {
+					return
+				}
 				log.Warnf("Link deletion of '%v' is detected. Re-fetching ifindex once it is re-created.", link.Attrs().Name)
+				if atom != nil {
+					atom.Store(0)
+				}
 				s := set
 				binary.LittleEndian.PutUint32(s.Value[:], uint32(0))
 				if uerr := bpfState.RoutingMap.Update(index, s, ebpf.UpdateAny); uerr != nil {
@@ -538,5 +570,6 @@ func (b *RoutingMatcherBuilder) BuildUserspace() (matcher *RoutingMatcher, err e
 		lpmMatcher:    lpmMatcher,
 		domainMatcher: domainMatcher,
 		matches:       b.rules,
+		ifindexAtoms:  b.ifindexAtoms,
 	}, nil
 }

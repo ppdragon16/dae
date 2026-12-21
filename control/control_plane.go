@@ -1982,7 +1982,10 @@ func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, fo
 	}
 	var routingCand *routingUpdateCandidate
 	var dnsCand *dnsUpdateCandidate
-	defer func() { routingCand.release() }()
+	defer func() {
+		routingCand.release()
+		dnsCand.release()
+	}()
 	if layout.groupSetChanged {
 		log.Infoln("[update-sub] group set changed; validating routing/DNS references...")
 		routingCand, dnsCand, err = c.validateTopologyReferences(layout)
@@ -2276,6 +2279,7 @@ func (c *ControlPlane) UpdateDns() error {
 	if err != nil {
 		return err
 	}
+	defer cand.release()
 	return c.applyDnsCandidate(cand)
 }
 
@@ -2331,6 +2335,13 @@ type dnsUpdateCandidate struct {
 	ready          *upstreamReadyCollector
 }
 
+func (cand *dnsUpdateCandidate) release() {
+	if cand != nil && cand.upstream != nil {
+		cand.upstream.Release()
+		cand.upstream = nil
+	}
+}
+
 func (c *ControlPlane) buildDnsCandidate(dnsCfg *config.Dns, outboundName2Id map[string]uint8) (*dnsUpdateCandidate, error) {
 	fixedDomainTtl, err := ParseFixedDomainTtl(dnsCfg.FixedDomainTtl)
 	if err != nil {
@@ -2352,6 +2363,7 @@ func (c *ControlPlane) buildDnsCandidate(dnsCfg *config.Dns, outboundName2Id map
 		return nil, fmt.Errorf("building DNS upstream routing failed: %w", err)
 	}
 	if err := dnsUpstream.CheckUpstreamsFormat(); err != nil {
+		dnsUpstream.Release()
 		return nil, fmt.Errorf("DNS upstream format check failed: %w", err)
 	}
 	return &dnsUpdateCandidate{
@@ -2402,8 +2414,11 @@ func (c *ControlPlane) applyDnsCandidate(cand *dnsUpdateCandidate) error {
 		SniffVerifyMode:   c.runtimeConfig().sniffVerifyMode,
 	})
 	if err != nil {
+		cand.release()
 		return fmt.Errorf("building new DnsController: %w", err)
 	}
+	// Ownership of cand.upstream transferred to newController.
+	cand.upstream = nil
 
 	// Transfer domain and response cache state BEFORE publishing newController
 	// so concurrent DNS workers never observe a half-initialized controller
@@ -2869,6 +2884,9 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 	}
 	if tl := c.trafficLogger.Swap(nil); tl != nil {
 		tl.Close()
+	}
+	if rm := c.routingMatcher.Swap(nil); rm != nil {
+		rm.Release()
 	}
 
 	// Stop janitor before cancel (so BPF maps are still valid during cleanup).

@@ -280,11 +280,15 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.updateDialerAliveState(d, d.Alive())
+	var hasLatency bool
+	if d != nil {
+		s.updateDialerAliveState(d, d.Alive())
 
-	latency, hasLatency := s.getLatencyData(d)
-	if hasLatency {
-		s.dialerToLatency[d] = latency
+		var latency time.Duration
+		latency, hasLatency = s.getLatencyData(d)
+		if hasLatency {
+			s.dialerToLatency[d] = latency
+		}
 	}
 	var oncePrintLatencies sync.Once
 	dialersBuf := dialerSlicePool.Get().([]*dialer.Dialer)
@@ -302,7 +306,9 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 		if len(aliveDialers) > 0 {
 			newDialer = aliveDialers[0]
 		}
-		s.logCheckLatency(aliveDialers, d, networkType)
+		if d != nil {
+			s.logCheckLatency(aliveDialers, d, networkType)
+		}
 		if oldDialer != newDialer {
 			oldInGroup := s.dialerGroup.HasDialer(oldDialer)
 			switch {
@@ -323,9 +329,10 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 				newLatency := s.getSortingLatency(newDialer)
 				oldPriority := s.dialerGroup.GetPriority(oldDialer, oldLatency)
 				newPriority := s.dialerGroup.GetPriority(newDialer, newLatency)
+				allowLatencySwitch := hasLatency || (d == nil && s.dialerToLatency[newDialer] > 0)
 				switch {
 				case newPriority > oldPriority,
-					newPriority == oldPriority && hasLatency && newLatency < oldLatency-s.checkTolerance():
+					newPriority == oldPriority && allowLatencySwitch && newLatency < oldLatency-s.checkTolerance():
 					s.networkIndexToDialer[i].Store(newDialer)
 					s.logDialerSelection(oldDialer, newDialer, networkType)
 					if log.IsLevelEnabled(log.WarnLevel) {

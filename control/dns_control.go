@@ -164,11 +164,16 @@ type DnsController struct {
 	// Serialized FIFO queue for eBPF domain lookup map updates (add/remove/clear)
 	// so concurrent insertions and time-wheel evictions never reorder relative
 	// to coreIpDomainCache mutations.
-	lookupOpMu     sync.Mutex
-	lookupOps      []lookupCacheOp
-	lookupOpClosed bool
-	lookupOpWake   chan struct{}
-	lookupOpDone   chan struct{}
+	// lookupCacheMu serializes ReplayDomainBitmaps (clear + lookupOpClear) and
+	// TransferDomainState against concurrent updateLookupCache writers so adds
+	// cannot slip between Clear and lookupOpClear or target a transferred cache.
+	lookupCacheMu          sync.RWMutex
+	domainStateTransferred atomic.Bool
+	lookupOpMu             sync.Mutex
+	lookupOps              []lookupCacheOp
+	lookupOpClosed         bool
+	lookupOpWake           chan struct{}
+	lookupOpDone           chan struct{}
 
 	singleFlightGroup common.SingleFlight[HashKey, []byte, singleFlightParam] // Key: Hash by qname + ip + *outbound
 }
@@ -1726,9 +1731,15 @@ func (c *DnsController) updateLookupCache(qname string, domainBitmap []uint32, i
 	if len(ips) == 0 {
 		return nil
 	}
-	if c.coreIpDomainCache == nil {
-		// The controller is being torn down (update-dns swapped it out); caching
-		// into a dead controller is pointless and must not panic a live request.
+	if c.domainStateTransferred.Load() || c.coreIpDomainCache == nil {
+		// The controller is being torn down or already transferred its domain
+		// state to a successor (update-dns); skip caching and eBPF adds so
+		// domainStates refcounts cannot leak.
+		return nil
+	}
+	c.lookupCacheMu.RLock()
+	defer c.lookupCacheMu.RUnlock()
+	if c.domainStateTransferred.Load() {
 		return nil
 	}
 	lookupTTL := max(ttl, c.minSniffingTtl)
@@ -2307,7 +2318,10 @@ func (c *DnsController) UpdateStaticEntry(name string, entry *config.DnsStaticEn
 func (c *DnsController) ReplayDomainBitmaps(matchBitmap func(fqdn string, bitmap []uint32)) {
 	// Clear the derived (ip, bitmap) state: the in-userspace cache, the per-IP
 	// eBPF state, the metric, and the bitmap intern table (patterns are tied
-	// to the routing rules, which just changed).
+	// to the routing rules, which just changed). Hold lookupCacheMu across
+	// Clear + lookupOpClear so concurrent updateLookupCache cannot interleave
+	// an add between the userspace clear and the eBPF clear.
+	c.lookupCacheMu.Lock()
 	c.coreIpDomainCache.Clear()
 	common.Metrics.CoreIpDomainBitmap.Reset()
 	common.Metrics.CoreBitmapCount.Reset()
@@ -2317,6 +2331,7 @@ func (c *DnsController) ReplayDomainBitmaps(matchBitmap func(fqdn string, bitmap
 	if c.clearLookupCache != nil {
 		c.enqueueLookupOp(lookupCacheOp{kind: lookupOpClear})
 	}
+	c.lookupCacheMu.Unlock()
 
 	// Rebuild by scanning the raw DNS responses.
 	c.dnsCache.Range(func(_ HashKey, cache *dnsCache, ttl time.Duration) bool {
@@ -2352,6 +2367,9 @@ func (c *DnsController) TransferDomainState(dst *DnsController) {
 	if c.coreIpDomainCache == nil {
 		return
 	}
+	c.lookupCacheMu.Lock()
+	defer c.lookupCacheMu.Unlock()
+	c.domainStateTransferred.Store(true)
 	// Transfer all coreIpDomainCache entries.
 	c.coreIpDomainCache.Range(func(key HashKey, v coreIpDomainCacheValue, ttl time.Duration) bool {
 		dst.coreIpDomainCache.SaveWithTTL(key, v, ttl)

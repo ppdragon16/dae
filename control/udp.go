@@ -282,7 +282,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 		unregisterConnection(connID)
 	}
 
-	if !sniffingResult.ignored {
+	if !ue.IsClosed() && !sniffingResult.ignored {
 		for _, d := range sniffingResult.pending {
 			if _, err := ue.WriteTo(d, dst); err != nil {
 				log.Warnf("write pending data: %v", err)
@@ -290,10 +290,11 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 		}
 	}
 
-	// If the endpoint was already aborted while flushing pending datagrams
-	// (e.g. via AbortConns or connection API close), clean up without
-	// publishing a dead endpoint into the pool.
-	if ue.IsClosed() {
+	// If the endpoint was already aborted during registration or while
+	// flushing pending datagrams (e.g. dialer closed, AbortConns, or
+	// connection API close), clean up without publishing a dead endpoint.
+	if ue.IsClosed() || dialOption.Dialer.Closed() {
+		_ = ue.Close()
 		if ue.afPool != nil {
 			ue.afPool.Recycle(ue.Dst, ue.af)
 		}

@@ -408,7 +408,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// away), not because of an upstream/network failure. We do NOT bump
 	// ErrorCount or call ReportUnavailable — the connectivity check
 	// already did both when the dialer transitioned alive -> not-alive.
-	if dialOption.Dialer.NeedAliveState() && !dialOption.Dialer.Alive() {
+	if dialOption.Dialer.Closed() || (dialOption.Dialer.NeedAliveState() && !dialOption.Dialer.Alive()) {
 		rConn.Close()
 		lConnRelay.Close()
 		return common.Errf("conn discarded due to dialer %q (outbound=%q) became not-alive",

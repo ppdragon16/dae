@@ -83,7 +83,7 @@ func newControlPlaneCore(
 		kernelVersion: kernelVersion,
 		flip:          coreFlip,
 		isReload:      isReload,
-		bpfEjected:    false,
+		bpfEjected:    isReload,
 		ifmgr:         ifmgr,
 		domainStates:  make(map[netip.Addr]*domainState),
 		closed:        closed,
@@ -885,7 +885,9 @@ func (c *controlPlaneCore) BatchRemoveDomain(ip netip.Addr, domainBitmap *[32]ui
 
 // EjectBpf will resect bpf from destroying life-cycle of control plane core.
 func (c *controlPlaneCore) EjectBpf() *bpfState {
-	if !c.bpfEjected && !c.isReload {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.bpfEjected && len(c.deferFuncs) > 0 {
 		c.deferFuncs = c.deferFuncs[1:]
 	}
 	c.bpfEjected = true
@@ -894,6 +896,8 @@ func (c *controlPlaneCore) EjectBpf() *bpfState {
 
 // InjectBpf will inject bpf back.
 func (c *controlPlaneCore) InjectBpf(bpf *bpfState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.bpfEjected {
 		c.bpfEjected = false
 		c.deferFuncs = append([]func() error{bpf.Close}, c.deferFuncs...)

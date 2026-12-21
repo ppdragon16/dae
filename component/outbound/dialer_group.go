@@ -38,6 +38,7 @@ type DialerGroup struct {
 	// dialersSnapshot) avoid RWMutex readerCount cache-line contention.
 	dialersSnap     atomic.Pointer[[]*dialer.Dialer]
 	annotationsSnap atomic.Pointer[map[*dialer.Dialer]*dialer.Annotation]
+	closed          atomic.Bool
 
 	mu sync.RWMutex
 }
@@ -92,13 +93,26 @@ func NewDialerGroup(
 	return g
 }
 
-// Close unregisters the group from its dialers (called when the plane is torn
-// down).
+// Close unregisters the group from its dialers and clears cached selector
+// state so any in-flight Select() exits immediately instead of looping on dead
+// dialers (called when the plane is torn down).
 func (g *DialerGroup) Close() error {
-	for _, d := range g.dialersSnapshot() {
+	g.closed.Store(true)
+	dialers := g.dialersSnapshot()
+	for _, d := range dialers {
 		d.UnregisterDialerGroup(g)
 	}
+	if g.selector != nil && len(dialers) > 0 {
+		g.selector.RemoveDialers(dialers)
+	}
 	return nil
+}
+
+// DialersSnapshot returns the current dialer slice lock-free. ReplaceDialers
+// always publishes a fresh slice, so callers may iterate it safely without
+// holding g.mu.
+func (g *DialerGroup) DialersSnapshot() []*dialer.Dialer {
+	return g.dialersSnapshot()
 }
 
 // dialersSnapshot returns the current slice header lock-free via dialersSnap.
@@ -234,9 +248,17 @@ func (g *DialerGroup) ReplaceDialers(
 		g.selector.RemoveDialers(leaving)
 	}
 
-	// Seed selector with current dialer state.
-	for _, d := range finalDialers {
-		g.NotifyStatusChange(d)
+	// Seed selector with current dialer state. When the group shrank to zero
+	// dialers, still notify the selector with nil so aliveChangeCallback
+	// reports false to eBPF for all four network types.
+	if len(finalDialers) == 0 {
+		if g.selector != nil {
+			g.NotifyStatusChange(nil)
+		}
+	} else {
+		for _, d := range finalDialers {
+			g.NotifyStatusChange(d)
+		}
 	}
 
 	return discarded
@@ -370,23 +392,38 @@ func (g *DialerGroup) SelectFallbackIpVersion(networkType *common.NetworkType, s
 	return
 }
 
-func (g *DialerGroup) Select(networkType *common.NetworkType) (dialer *dialer.Dialer, err error) {
-	if len(g.dialersSnapshot()) == 0 {
+func (g *DialerGroup) Select(networkType *common.NetworkType) (d *dialer.Dialer, err error) {
+	if g.closed.Load() {
+		return nil, ErrNoAliveDialer
+	}
+	dialers := g.dialersSnapshot()
+	if len(dialers) == 0 {
 		return nil, ErrNoDialer
 	}
 
-select_dialer:
-	dialer = g.selector.Select(networkType)
-	if dialer == nil {
-		return nil, ErrNoAliveDialer
+	var prev *dialer.Dialer
+	maxAttempts := len(dialers) + 1
+	for range maxAttempts {
+		if g.closed.Load() {
+			return nil, ErrNoAliveDialer
+		}
+		d = g.selector.Select(networkType)
+		if d == nil {
+			return nil, ErrNoAliveDialer
+		}
+		if d.Alive() {
+			return d, nil
+		}
+		d.ReportUnavailable()
+		if d == prev {
+			return nil, ErrNoAliveDialer
+		}
+		prev = d
+		if !g.HasDialer(d) {
+			g.selector.RemoveDialers([]*dialer.Dialer{d})
+		}
 	}
-
-	if !dialer.Alive() {
-		dialer.ReportUnavailable()
-		goto select_dialer
-	}
-
-	return dialer, nil
+	return nil, ErrNoAliveDialer
 }
 
 func (g *DialerGroup) PrintLatency() {

@@ -233,6 +233,7 @@ type DoQ struct {
 	dns.Upstream
 	dialArgument dialArgument
 	mu           sync.RWMutex
+	closed       bool
 	conn         quic.Connection
 }
 
@@ -268,6 +269,10 @@ func (d *DoQ) createConnection(ctx context.Context) (quic.EarlyConnection, error
 
 func (d *DoQ) getConnection(ctx context.Context) (quic.Connection, error) {
 	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return nil, net.ErrClosed
+	}
 	if d.conn != nil && d.conn.Context().Err() == nil {
 		defer d.mu.RUnlock()
 		return d.conn, nil
@@ -277,6 +282,9 @@ func (d *DoQ) getConnection(ctx context.Context) (quic.Connection, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	if d.closed {
+		return nil, net.ErrClosed
+	}
 	if d.conn != nil && d.conn.Context().Err() == nil {
 		return d.conn, nil
 	}
@@ -343,6 +351,7 @@ func (d *DoQ) closeConnIfMatch(target quic.Connection) {
 
 func (d *DoQ) Close() error {
 	d.mu.Lock()
+	d.closed = true
 	conn := d.conn
 	d.conn = nil
 	d.mu.Unlock()
@@ -465,6 +474,7 @@ type DoTcpOrUdp struct {
 	mu           []sync.Mutex
 	next         int32
 	active       int32
+	closed       atomic.Bool
 	timer        *time.Timer
 	timerMu      sync.Mutex
 	ttl          time.Duration
@@ -498,8 +508,11 @@ func (d *DoTcpOrUdp) ForwardDNS(data []byte) (resp []byte, err error) {
 	// Retry once on net.ErrClosed which may happen when race condition between DnsManager's Resolve() and read().
 	maxRetries := 1
 	for i := 0; i <= maxRetries; i++ {
+		if d.closed.Load() {
+			return nil, net.ErrClosed
+		}
 		resp, err = d.forwardDnsWithContext(ctx, data)
-		if !errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+		if !errors.Is(err, net.ErrClosed) || d.closed.Load() || ctx.Err() != nil {
 			break
 		}
 	}
@@ -507,6 +520,9 @@ func (d *DoTcpOrUdp) ForwardDNS(data []byte) (resp []byte, err error) {
 }
 
 func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]byte, error) {
+	if d.closed.Load() {
+		return nil, net.ErrClosed
+	}
 	if len(d.mu) == 0 || len(d.dnsManager) < len(d.mu) {
 		return nil, errors.New("dns forwarder pool is empty")
 	}
@@ -515,11 +531,15 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 	}
 	if atomic.SwapInt32(&d.active, 1) == 0 {
 		d.timerMu.Lock()
-		if d.timer == nil {
+		if !d.closed.Load() && d.timer == nil {
 			var t *time.Timer
 			t = time.AfterFunc(d.ttl, func() {
 				d.timerMu.Lock()
 				defer d.timerMu.Unlock()
+				if d.closed.Load() {
+					d.timer = nil
+					return
+				}
 				if atomic.SwapInt32(&d.active, 0) == 0 {
 					d.closeDnsManagers()
 					d.timer = nil
@@ -534,6 +554,10 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 	index := atomic.LoadInt32(&d.next)
 	atomic.CompareAndSwapInt32(&d.next, index, (index+1)%int32(len(d.mu)))
 	d.mu[index].Lock()
+	if d.closed.Load() {
+		d.mu[index].Unlock()
+		return nil, net.ErrClosed
+	}
 	if d.dnsManager[index] == nil || d.dnsManager[index].IsClosed() {
 		ctxTimeout, cancel := context.WithTimeout(ctx, consts.DefaultDialTimeout)
 		conn, err := d.dialArgument.Dialer.DialContext(ctxTimeout, d.network, d.dialArgument.Target.String())
@@ -541,6 +565,11 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 		if err != nil {
 			d.mu[index].Unlock()
 			return nil, err
+		}
+		if d.closed.Load() {
+			d.mu[index].Unlock()
+			_ = conn.Close()
+			return nil, net.ErrClosed
 		}
 		d.dnsManager[index] = NewDnsManager(conn, d.network == "tcp", d.dialArgument.Dialer.Name)
 	}
@@ -552,8 +581,9 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 	if isClosed {
 		mgr.Close()
 	} else if isNetError && !isTimeout {
-		// Close dns managers & timer in case of network errors (should be from writting data), e.g. WAN IP changed.
-		d.Close()
+		// Reset pooled dns managers & timer on transient network errors
+		// (e.g. WAN IP changed) without permanently closing the forwarder.
+		d.reset()
 	}
 	return resp, err
 }
@@ -582,7 +612,7 @@ func (d *DoTcpOrUdp) closeDnsManagers() (err error) {
 	return
 }
 
-func (d *DoTcpOrUdp) Close() (err error) {
+func (d *DoTcpOrUdp) reset() (err error) {
 	d.timerMu.Lock()
 	if d.timer != nil {
 		d.timer.Stop()
@@ -591,6 +621,11 @@ func (d *DoTcpOrUdp) Close() (err error) {
 	d.timerMu.Unlock()
 	atomic.StoreInt32(&d.active, 0)
 	return d.closeDnsManagers()
+}
+
+func (d *DoTcpOrUdp) Close() (err error) {
+	d.closed.Store(true)
+	return d.reset()
 }
 
 type DoTcpAndUdp struct {

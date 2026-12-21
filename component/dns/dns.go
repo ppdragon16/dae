@@ -100,6 +100,11 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		},
 		staticEntries: make(map[string]*config.DnsStaticEntry, len(dns.Static)),
 	}
+	defer func() {
+		if err != nil && s != nil {
+			s.Release()
+		}
+	}()
 	// Optimize local copies of the routing rules. The caller keeps the parsed
 	// config as its applied-config snapshot, so mutating dns.Routing here would
 	// replace the compact source rules with expanded GeoIP/GeoSite AST and

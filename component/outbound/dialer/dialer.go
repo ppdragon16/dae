@@ -365,8 +365,18 @@ func (d *Dialer) Close() error {
 // duration of DefaultTCPIdleTimeout, or until the client happens to close).
 func (d *Dialer) RegisterConn(lConn, rConn net.Conn) {
 	d.activeConnsMu.Lock()
-	defer d.activeConnsMu.Unlock()
+	if d.closed.Load() {
+		d.activeConnsMu.Unlock()
+		if lConn != nil {
+			_ = lConn.Close()
+		}
+		if rConn != nil {
+			_ = rConn.Close()
+		}
+		return
+	}
 	d.activeConns[rConn] = lConn
+	d.activeConnsMu.Unlock()
 }
 
 // UnregisterConn unregisters a connection from this dialer.
@@ -470,8 +480,15 @@ func (d *Dialer) AbortConns() {
 // raced with a natural close is harmless.
 func (d *Dialer) RegisterUdpEndpoint(ue io.Closer) (unregister func()) {
 	d.udpEndpointsMu.Lock()
-	defer d.udpEndpointsMu.Unlock()
+	if d.closed.Load() {
+		d.udpEndpointsMu.Unlock()
+		if ue != nil {
+			_ = ue.Close()
+		}
+		return func() {}
+	}
 	d.udpEndpoints[ue] = struct{}{}
+	d.udpEndpointsMu.Unlock()
 	return func() {
 		d.udpEndpointsMu.Lock()
 		delete(d.udpEndpoints, ue)
