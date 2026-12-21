@@ -8,8 +8,6 @@ package fastlog
 import (
 	"net/netip"
 	"time"
-
-	"github.com/daeuniverse/outbound/pool"
 )
 
 // SniffTimeoutCause classifies what a sniffing timeout saw. The mapping is
@@ -68,7 +66,7 @@ func LogSniffTimeout(
 		return
 	}
 
-	base := pool.GetBuffer(512)
+	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
 
 	buf = appendTs(buf, std.getTs())
@@ -89,5 +87,5 @@ func LogSniffTimeout(
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	pool.PutBuffer(base)
+	logBufPool.Put(base)
 }

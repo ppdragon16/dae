@@ -7,8 +7,6 @@ package fastlog
 
 import (
 	"net/netip"
-
-	"github.com/daeuniverse/outbound/pool"
 )
 
 // LogDnsResponse writes a DNS response log line. All parameters are raw
@@ -39,7 +37,7 @@ func LogDnsResponse(
 		return
 	}
 
-	base := pool.GetBuffer(512)
+	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
 	ts := std.getTs()
 
@@ -96,9 +94,7 @@ func LogDnsResponse(
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	// base, not buf: a line longer than 512 bytes makes append reallocate and
-	// buf then points at an unpooled array, which PutBuffer would drop.
-	pool.PutBuffer(base)
+	logBufPool.Put(base)
 }
 
 // rcodeNames indexes DNS response codes 0-15; rcode is a 4-bit header field,
@@ -141,7 +137,7 @@ func LogDnsUpgrade(
 		ips = ips[:maxLoggedIps]
 	}
 
-	base := pool.GetBuffer(512)
+	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
 	ts := std.getTs()
 
@@ -187,7 +183,5 @@ func LogDnsUpgrade(
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	// base, not buf: a line longer than 512 bytes makes append reallocate and
-	// buf then points at an unpooled array, which PutBuffer would drop.
-	pool.PutBuffer(base)
+	logBufPool.Put(base)
 }

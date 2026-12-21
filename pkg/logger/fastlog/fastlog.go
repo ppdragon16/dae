@@ -35,6 +35,14 @@ type Logger struct {
 
 var std *Logger
 
+// logBufPool holds per-P reusable 512B formatting arrays so high-frequency
+// info logging avoids outbound/pool's global classPool mutex contention.
+var logBufPool = sync.Pool{
+	New: func() any {
+		return new([512]byte)
+	},
+}
+
 // Configure initializes the global fast-log singleton.
 // It should be called once during startup from SetLogger.
 func Configure(out io.Writer) {

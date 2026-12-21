@@ -8,8 +8,6 @@ package fastlog
 import (
 	"net/netip"
 	"strconv"
-
-	"github.com/daeuniverse/outbound/pool"
 )
 
 // LogDial writes a connection-dial log line. All parameters are raw types;
@@ -38,7 +36,7 @@ func LogDial(
 		return
 	}
 
-	base := pool.GetBuffer(512)
+	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
 	ts := std.getTs()
 
@@ -105,7 +103,5 @@ func LogDial(
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	// base, not buf: a line longer than 512 bytes makes append reallocate and
-	// buf then points at an unpooled array, which PutBuffer would drop.
-	pool.PutBuffer(base)
+	logBufPool.Put(base)
 }

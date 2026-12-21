@@ -7,8 +7,6 @@ package fastlog
 
 import (
 	"net/netip"
-
-	"github.com/daeuniverse/outbound/pool"
 )
 
 // LogUdpReply writes a UDP packet reply log line.
@@ -21,7 +19,7 @@ func LogUdpReply(src, from netip.AddrPort) {
 		return
 	}
 
-	base := pool.GetBuffer(512)
+	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
 	ts := std.getTs()
 
@@ -39,5 +37,5 @@ func LogUdpReply(src, from netip.AddrPort) {
 	buf = append(buf, '\n')
 
 	std.writeBuf(buf)
-	pool.PutBuffer(base)
+	logBufPool.Put(base)
 }

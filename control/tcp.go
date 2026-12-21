@@ -65,7 +65,9 @@ func (c *ControlPlane) handleTcpDns(
 	// goroutine and fd forever (Slowloris).
 	_ = lConn.SetReadDeadline(time.Now().Add(TCPDNSReadTimeout))
 	// Read dns request
-	if err = binary.Read(lConn, binary.BigEndian, &length); err == nil {
+	var lenBuf [2]byte
+	if _, err = io.ReadFull(lConn, lenBuf[:]); err == nil {
+		length = binary.BigEndian.Uint16(lenBuf[:])
 		if length < 12 {
 			_ = lConn.SetReadDeadline(time.Time{})
 			if log.IsLevelEnabled(log.DebugLevel) {
@@ -124,12 +126,24 @@ func (c *ControlPlane) handleTcpDns(
 	dnsIdSet(dataToWrite, id)
 	// A client that fills the kernel send buffer and then stops reading
 	// while holding the connection open would block Write forever, pinning
-	// this goroutine and its fd. Bound the response write explicitly.
+	// this goroutine and its fd. Bound the response write explicitly and
+	// coalesce the 2-byte length prefix + payload into a single TCP write.
 	_ = lConn.SetWriteDeadline(time.Now().Add(TCPDNSWriteTimeout))
-	if err = binary.Write(lConn, binary.BigEndian, uint16(len(dataToWrite))); err == nil {
-		if _, err = lConn.Write(dataToWrite); err == nil {
-			return nil
-		}
+	frameLen := 2 + len(dataToWrite)
+	if frameLen <= 514 {
+		var frame [514]byte
+		binary.BigEndian.PutUint16(frame[:2], uint16(len(dataToWrite)))
+		copy(frame[2:], dataToWrite)
+		_, err = lConn.Write(frame[:frameLen])
+	} else {
+		frame := pool.GetBuffer(frameLen)
+		binary.BigEndian.PutUint16(frame[:2], uint16(len(dataToWrite)))
+		copy(frame[2:], dataToWrite)
+		_, err = lConn.Write(frame)
+		pool.PutBuffer(frame)
+	}
+	if err == nil {
+		return nil
 	}
 	_ = lConn.SetWriteDeadline(time.Time{})
 	return err
