@@ -306,12 +306,18 @@
     const inUseOf = (gets, puts, abandoned) => Math.max(0, (gets || 0) - (puts || 0) - (abandoned || 0));
     const classSize = name => parseInt(name, 10) || 0;
 
-    // 档位列显示: "4096B" 这种字节数, >= 1024 时按项目的二进制单位显示
-    // (CHART.fmtBytes: "4.00 KiB" / "1.50 KiB"), 小于 1024 原样 ("16B").
+    // >= 1024 的数用紧凑单位 ("1K"/"1.5K"/"4K"/"2M"), 基于 chart.js 的二进制格式化
+    // (不自己拼十进制单位, 过 units 审计).
+    const compactSize = n => fmtBytesHuman(n)
+      .replace(' KiB', 'K').replace(' MiB', 'M').replace(' GiB', 'G').replace(' TiB', 'T')
+      .replace(/\.?0+(?=[KMGT]$)/, '');
+    // 档位列显示: "4096B" 这种字节数, >= 1024 时显示成紧凑单位, 小于 1024 原样.
     const fmtClass = name => {
       const n = classSize(name);
-      return n >= 1024 ? fmtBytesHuman(n) : String(name);
+      return n >= 1024 ? compactSize(n) : String(name);
     };
+    // 上限 (cap): 数量 >= 1024 也压缩 (2,048 -> 2K), 小的原样 (64).
+    const fmtCap = n => (n >= 1024 ? compactSize(n) : fmt(n));
 
     // "个数 (字节数)": 个数放定宽右对齐的盒子里, 字节数紧跟其后 —— 每行的 "("
     // 都从同一个位置开始, 于是天然上下对齐 (不用给整列定宽, 也不怕字节数长短)。
@@ -329,12 +335,14 @@
     // "个数 / 上限 (字节数)": 用于 L1 cache / L2 cache / QUIC 缓存列
     function capPairCell(count, cap, bytes, opts) {
       const o = opts || {};
-      const capText = cap == null ? '—' : fmt(cap);
+      const capText = cap == null ? '—' : fmtCap(cap);
+      // 字节数跟着个数 (和"在用"列一样, 字节的开始位置靠定宽的个数盒对齐),
+      // "/ 上限" 放后面: "560(840 KiB) / 1,024"
       return '<td class="pair fit ' + (o.col || '') + '">' +
         '<span class="n' + (count > 0 ? ' hot' : '') + '">' + fmt(count) + '</span>' +
+        '<span class="u">(' + fmtBytesHuman(bytes) + ')</span>' +
         '<span class="s"> / </span>' +
-        '<span class="c">' + capText + '</span>' +
-        '<span class="u">(' + fmtBytesHuman(bytes) + ')</span></td>';
+        '<span class="c">' + capText + '</span></td>';
     }
 
     // 一列里最宽的数字 (字符数): 用来给 .n 定宽, 括号才能对齐又不浪费宽度
@@ -349,6 +357,9 @@
 
     function maxDigits(values) {
       return values.reduce((n, v) => Math.max(n, fmt(v).length), 1);
+    }
+    function maxLen(values) {
+      return values.reduce((n, v) => Math.max(n, String(v).length), 1);
     }
 
     // 命中率单元格: 低了标黄; 中转池点开看 L1 hit / L2 hit / Pool hit, QUIC 池看 ring hit / pool hit
@@ -519,9 +530,9 @@
         }, { gets: 0, puts: 0, l1Hit: 0, l2Hit: 0, pool: 0, alloc: 0, demoted: 0, inUse: 0, inUseBytes: 0, l1: 0, l2: 0, l1Bytes: 0, l2Bytes: 0 });
         const nwInUse = maxDigits([...visible.map(p => inUseOf(p.gets, p.puts, p.abandoned)), sum.inUse]);
         const nwL1 = maxDigits([...visible.map(l1Of), sum.l1]);
-        const cwL1 = maxDigits(visible.map(p => l1CapOf(p) ?? 0));
+        const cwL1 = maxLen(visible.map(p => fmtCap(l1CapOf(p) ?? 0)));
         const nwL2 = maxDigits([...visible.map(l2Of), sum.l2]);
-        const cwL2 = maxDigits(visible.map(p => p.max || 0));
+        const cwL2 = maxLen(visible.map(p => fmtCap(p.max || 0)));
         card.querySelector('table').setAttribute('style',
           `--nw-iu:${nwInUse}ch;--nw-l1:${nwL1}ch;--cw-l1:${cwL1}ch;--nw-l2:${nwL2}ch;--cw-l2:${cwL2}ch`);
         const tbody = card.querySelector('tbody');
@@ -584,7 +595,7 @@
           </div>`;
         const nwInUse = maxDigits(quic.map(q => inUseOf((q.stats || {}).Gets, (q.stats || {}).Puts)));
         const nwCached = maxDigits(quic.map(q => (q.stats || {}).Occupancy));
-        const cwCached = maxDigits(quic.map(q => (q.stats || {}).Max));
+        const cwCached = maxLen(quic.map(q => fmtCap((q.stats || {}).Max ?? 0)));
         card.querySelector('table').setAttribute('style',
           `--nw-iu:${nwInUse}ch;--nw-oc:${nwCached}ch;--cw-oc:${cwCached}ch`);
         const tbody = card.querySelector('tbody');
