@@ -296,9 +296,10 @@ loop:
 				logger.SetLogger(newConf.Global.LogLevel, disableTimestamp, nil)
 
 				// Wait for any in-flight async hot-update goroutine (update-sub,
-				// update-dns, update-routing) to finish before ejecting BPF and
-				// swapping the control plane/config snapshot.
+				// update-dns, update-routing) and stop the periodic subscription
+				// auto-updater before ejecting BPF and swapping the control plane.
 				asyncUpdateWg.Wait()
+				c.StopAutoUpdateSubscriptions()
 
 				// New control plane.
 				obj := c.EjectBpf()
@@ -317,6 +318,7 @@ loop:
 						// EjectBpf only detached the close-defer, so hand the BPF
 						// state back or the plane would never close it.
 						c.InjectBpf(obj)
+						c.StartAutoUpdateSubscriptions()
 						std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to roll back configuration; keeping the running control plane"))
 						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
 						continue

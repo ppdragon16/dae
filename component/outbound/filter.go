@@ -8,6 +8,7 @@ package outbound
 import (
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -298,11 +299,8 @@ nextDialerLoop:
 			if nextHopInfo != nil {
 				nextHopInfo.selected = true
 			}
-			d, err := s.createDialerIfNeeded(nodeInfo)
-			if err != nil {
-				log.Infof("failed to create dialer for node %v: %v", nodeInfo.Link, err)
-				continue
-			}
+			var d *dialer.Dialer
+			var err error
 			if nextHopInfo != nil {
 				property := *nodeInfo.Property
 				property.Name = fmt.Sprintf("%s->%s", nodeInfo.Property.Name, nextHopInfo.Property.Name)
@@ -313,7 +311,7 @@ nextDialerLoop:
 				if nextHopNodeInfo, ok = s.nodeInfosMap[property]; !ok {
 					nextHopNodeInfo = &NodeInfo{
 						Property: &property,
-						Dialers:  append(nodeInfo.Dialers, nextHopInfo.Dialers...),
+						Dialers:  slices.Concat(nodeInfo.Dialers, nextHopInfo.Dialers),
 						Link:     fmt.Sprintf("%s->%s", nodeInfo.Link, nextHopInfo.Link),
 					}
 					s.nodeInfosMap[property] = nextHopNodeInfo
@@ -321,6 +319,12 @@ nextDialerLoop:
 				d, err = s.createDialerIfNeeded(nextHopNodeInfo)
 				if err != nil {
 					log.Infof("failed to create dialer for node %v: %v", nextHopNodeInfo.Link, err)
+					continue
+				}
+			} else {
+				d, err = s.createDialerIfNeeded(nodeInfo)
+				if err != nil {
+					log.Infof("failed to create dialer for node %v: %v", nodeInfo.Link, err)
 					continue
 				}
 			}
@@ -340,12 +344,10 @@ nextDialerLoop:
 				if nextHopInfo != nil {
 					nextHopInfo.selected = true
 				}
-				// Create dialer if it hasn't been created yet
-				d, err := s.createDialerIfNeeded(nodeInfo)
-				if err != nil {
-					log.Infof("failed to create dialer for node %v: %v", nodeInfo.Link, err)
-					continue nextDialerLoop
-				}
+				// Create dialer if it hasn't been created yet (skip standalone
+				// first-hop wrapper when chaining with next_hop to avoid leaking it).
+				var d *dialer.Dialer
+				var err error
 				if nextHopInfo != nil {
 					property := *nodeInfo.Property
 					property.Name = fmt.Sprintf("%s->%s", nodeInfo.Property.Name, nextHopInfo.Property.Name)
@@ -356,7 +358,7 @@ nextDialerLoop:
 					if nextHopNodeInfo, ok = s.nodeInfosMap[property]; !ok {
 						nextHopNodeInfo = &NodeInfo{
 							Property: &property,
-							Dialers:  append(nodeInfo.Dialers, nextHopInfo.Dialers...),
+							Dialers:  slices.Concat(nodeInfo.Dialers, nextHopInfo.Dialers),
 							Link:     fmt.Sprintf("%s->%s", nodeInfo.Link, nextHopInfo.Link),
 						}
 						s.nodeInfosMap[property] = nextHopNodeInfo
@@ -364,6 +366,12 @@ nextDialerLoop:
 					d, err = s.createDialerIfNeeded(nextHopNodeInfo)
 					if err != nil {
 						log.Infof("failed to create dialer for node %v: %v", nextHopNodeInfo.Link, err)
+						continue nextDialerLoop
+					}
+				} else {
+					d, err = s.createDialerIfNeeded(nodeInfo)
+					if err != nil {
+						log.Infof("failed to create dialer for node %v: %v", nodeInfo.Link, err)
 						continue nextDialerLoop
 					}
 				}

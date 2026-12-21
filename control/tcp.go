@@ -175,9 +175,9 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	}
 
 	// Get tuples and outbound.
-	src := lConn.RemoteAddr().(*net.TCPAddr).AddrPort()
+	src := common.ConvergeAddrPort(lConn.RemoteAddr().(*net.TCPAddr).AddrPort())
 	dstTcpAddr := lConn.LocalAddr().(*net.TCPAddr)
-	dst := dstTcpAddr.AddrPort()
+	dst := common.ConvergeAddrPort(dstTcpAddr.AddrPort())
 	istcpdns := dstTcpAddr.Port == 53
 
 	// Control API connection table: register with an id and fill in the
@@ -218,8 +218,6 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 
 	defer c.core.closeRoutingTuplesEntry(src, dst, 6 /* IPPROTO_TCP */)
 
-	src = common.ConvergeAddrPort(src)
-	dst = common.ConvergeAddrPort(dst)
 	if istcpdns {
 		return c.handleTcpDns(lConn, src, dst, routingResult)
 	}

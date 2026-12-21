@@ -8,6 +8,7 @@ package subscription
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -170,10 +171,22 @@ func ResolveFile(u *url.URL, configDir string) (b []byte, err error) {
 // ResolveAllSubscriptions resolves all manual nodes and subscriptions into a
 // tag->nodeList mapping. Manual nodes are added under the empty tag "".
 func ResolveAllSubscriptions(client *http.Client, subscriptionDir string, nodes []string, subscriptions []string) (tagToNodeList map[string][]string) {
+	return ResolveAllSubscriptionsContext(context.Background(), client, subscriptionDir, nodes, subscriptions)
+}
+
+// ResolveAllSubscriptionsContext is ResolveAllSubscriptions bound to ctx so
+// reloads and shutdowns can cancel in-flight HTTP subscription fetches promptly.
+func ResolveAllSubscriptionsContext(ctx context.Context, client *http.Client, subscriptionDir string, nodes []string, subscriptions []string) (tagToNodeList map[string][]string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	tagToNodeList = make(map[string][]string)
 	tagToNodeList[""] = append(tagToNodeList[""], nodes...)
 	for _, sub := range subscriptions {
-		tag, nodes, err := ResolveSubscription(client, subscriptionDir, sub)
+		if ctx.Err() != nil {
+			break
+		}
+		tag, nodes, err := ResolveSubscriptionContext(ctx, client, subscriptionDir, sub)
 		if err != nil {
 			log.Warnf("failed to resolve subscription %q: %v", sub, err)
 			continue
@@ -186,6 +199,13 @@ func ResolveAllSubscriptions(client *http.Client, subscriptionDir string, nodes 
 }
 
 func ResolveSubscription(client *http.Client, subscriptionDir string, subscription string) (tag string, nodes []string, err error) {
+	return ResolveSubscriptionContext(context.Background(), client, subscriptionDir, subscription)
+}
+
+func ResolveSubscriptionContext(ctx context.Context, client *http.Client, subscriptionDir string, subscription string) (tag string, nodes []string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	/// Get tag.
 	tag, subscription = common.GetTagFromLinkLikePlaintext(subscription)
 
@@ -229,7 +249,7 @@ func ResolveSubscription(client *http.Client, subscriptionDir string, subscripti
 		persistToFile = true
 		subscription = strings.Replace(subscription, "-file", "", 1)
 	}
-	req, err = http.NewRequest("GET", subscription, nil)
+	req, err = http.NewRequestWithContext(ctx, "GET", subscription, nil)
 	if err != nil {
 		return "", nil, err
 	}
@@ -237,6 +257,9 @@ func ResolveSubscription(client *http.Client, subscriptionDir string, subscripti
 
 	resp, err = client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
 		if persistToFile {
 			b, err = tryPersistedFallback("request failed", err)
 			if err != nil {

@@ -567,6 +567,7 @@ enum route_state_flags {
 	ROUTE_STATE_MUST         = BIT(2),
 	ROUTE_STATE_DNS_QUERY    = BIT(3),
 	ROUTE_STATE_DOMAIN_BUMP  = BIT(4), // dae_ppdn: domain_bump_map hit → need control plane
+	ROUTE_STATE_SUBRULE_BUMP = BIT(5), // dae_ppdn: current subrule hit domain_bump_map (ambiguous)
 };
 
 struct route_ctx {
@@ -1333,8 +1334,7 @@ static __always_inline int route_match_domain_set(struct route_ctx *ctx,
 			ctx->domain_bump_cached = true;
 		}
 		if ((ctx->domain_bump_word_bits >> (index % 32)) & 1) {
-			ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
-			ctx->route_state |= ROUTE_STATE_DOMAIN_BUMP;
+			ctx->route_state |= ROUTE_STATE_SUBRULE_BUMP;
 		}
 	}
 	return 0;
@@ -1470,12 +1470,19 @@ route_finalize_match(struct route_ctx *ctx, const struct match_set *match_set)
 #endif
 	if (match_outbound != OUTBOUND_LOGICAL_OR) {
 		// This match_set reaches the end of subrule.
-		if (!!(ctx->route_state & ROUTE_STATE_GOOD_SUBRULE) == match_not)
+		if (!(ctx->route_state & ROUTE_STATE_GOOD_SUBRULE) &&
+		    (ctx->route_state & ROUTE_STATE_SUBRULE_BUMP)) {
+			// Shared IP hit domain_bump_map without a definite OR hit:
+			// subrule is ambiguous for both positive and negated rules,
+			// so defer to userspace sniffing unless another subrule fails.
+			ctx->route_state |= ROUTE_STATE_DOMAIN_BUMP;
+		} else if (!!(ctx->route_state & ROUTE_STATE_GOOD_SUBRULE) == match_not) {
 			// This subrule does not hit.
 			ctx->route_state |= ROUTE_STATE_BAD_RULE;
+		}
 
-		// Reset good_subrule.
-		ctx->route_state &= ~ROUTE_STATE_GOOD_SUBRULE;
+		// Reset per-subrule state.
+		ctx->route_state &= ~(ROUTE_STATE_GOOD_SUBRULE | ROUTE_STATE_SUBRULE_BUMP);
 	}
 #ifdef __DEBUG_ROUTING
 	bpf_printk("_bad_rule: %d", !!(ctx->route_state & ROUTE_STATE_BAD_RULE));

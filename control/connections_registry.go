@@ -371,7 +371,7 @@ func filterMatches(filter controlapi.ConnectionCloseFilter, e *connectionEntry) 
 	if filter.Src != "" {
 		if e.srcAddr.IsValid() {
 			if want, err := netip.ParseAddr(filter.Src); err == nil {
-				if e.srcAddr.Addr() != want {
+				if e.srcAddr.Addr().Unmap() != want.Unmap() {
 					return false
 				}
 			} else if !srcMatches(e.srcAddr.String(), filter.Src) {
@@ -387,7 +387,10 @@ func filterMatches(filter controlapi.ConnectionCloseFilter, e *connectionEntry) 
 // srcMatches compares the host part of "ip:port" (or "[v6]:port") with addr.
 func srcMatches(entrySrc, addr string) bool {
 	if ap, err := netip.ParseAddrPort(entrySrc); err == nil {
-		return ap.Addr().String() == addr
+		if want, err := netip.ParseAddr(addr); err == nil {
+			return ap.Addr().Unmap() == want.Unmap()
+		}
+		return ap.Addr().Unmap().String() == addr
 	}
 	// Fall back to a prefix check so a malformed registry value still matches
 	// its own address rather than never matching at all.

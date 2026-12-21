@@ -418,15 +418,21 @@ func (o *DatReaderOptimizer) Optimize(rules []*config_parser.RoutingRule) ([]*co
 				case "geoip":
 					params, err = o.loadGeoIp("geoip", param.Val)
 				case "mmdb":
-					fields := strings.SplitN(param.Val, "=", 2)
-					params, err = o.loadMMDB("geoip", strings.ToLower(fields[0]), strings.ToLower(fields[1]))
+					field, val, ok := strings.Cut(param.Val, "=")
+					if !ok || field == "" || val == "" {
+						return nil, fmt.Errorf("invalid mmdb parameter %q: expected key=value", param.Val)
+					}
+					params, err = o.loadMMDB("geoip", strings.ToLower(field), strings.ToLower(val))
 				case "ext":
-					fields := strings.SplitN(param.Val, ":", 2)
+					file, tag, ok := strings.Cut(param.Val, ":")
+					if !ok || file == "" || tag == "" {
+						return nil, fmt.Errorf("invalid ext parameter %q: expected file:tag", param.Val)
+					}
 					switch f.Name {
 					case consts.Function_Domain, consts.Function_QName:
-						params, err = o.loadGeoSite(fields[0], fields[1])
+						params, err = o.loadGeoSite(file, tag)
 					case consts.Function_Ip:
-						params, err = o.loadGeoIp(fields[0], fields[1])
+						params, err = o.loadGeoIp(file, tag)
 					default:
 						return nil, fmt.Errorf("unsupported extension file extraction in function %v", f.Name)
 					}

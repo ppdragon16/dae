@@ -223,6 +223,13 @@ type ControlPlane struct {
 	// reload and again by the deferred shutdown path.
 	closeOnce sync.Once
 	closeErr  error
+	closed    atomic.Bool
+
+	// autoSubMu serializes starting/stopping the autoUpdateSubscriptions loop
+	// across hot reloads (rollback-safe) and Close().
+	autoSubMu     sync.Mutex
+	autoSubCancel context.CancelFunc
+	autoSubDone   chan struct{}
 
 	// Subscription update support.
 	cfgFile string
@@ -536,6 +543,12 @@ func NewControlPlane(
 	// Close every group and deduplicated dialer created during NewControlPlane
 	// if initialization fails before succeeded = true (prevents leaking 2*N
 	// connectivity-check goroutines and underlying proxy sessions on reload error).
+	trackedDialers := make(map[*dialer.Dialer]struct{})
+	trackDialer := func(d *dialer.Dialer) {
+		if d != nil {
+			trackedDialers[d] = struct{}{}
+		}
+	}
 	initCleanup = append(initCleanup, func() {
 		seen := make(map[*dialer.Dialer]struct{})
 		closeDialer := func(d *dialer.Dialer) {
@@ -557,6 +570,9 @@ func NewControlPlane(
 				closeDialer(d)
 			}
 		}
+		for d := range trackedDialers {
+			closeDialer(d)
+		}
 		closeDialer(direct)
 		closeDialer(block)
 	})
@@ -572,7 +588,7 @@ func NewControlPlane(
 	dialerSet := outbound.NewDialerSetFromLinks(option, tagToNodeList)
 	groupNameRedirects := make(map[string]string)
 	for _, group := range groups {
-		members, err := buildOutboundGroupMembers(group, dialerSet, option, direct, nil)
+		members, err := buildOutboundGroupMembers(group, dialerSet, option, direct, trackDialer)
 		if err != nil {
 			return nil, err
 		}
@@ -592,6 +608,26 @@ func NewControlPlane(
 			filterLines[group.Name] = members.filterLines
 		}
 		outbounds = append(outbounds, dialerGroup)
+	}
+	// Close any base dialer wrapper that was cloned for a check-override group
+	// and is not referenced by any live group, so its underlyingRefs count does
+	// not remain pinned >= 1 forever.
+	inUseDialers := make(map[*dialer.Dialer]struct{}, len(trackedDialers)+2)
+	inUseDialers[direct] = struct{}{}
+	inUseDialers[block] = struct{}{}
+	for _, g := range outbounds {
+		if g == nil {
+			continue
+		}
+		for _, d := range g.DialersSnapshot() {
+			inUseDialers[d] = struct{}{}
+		}
+	}
+	for d := range trackedDialers {
+		if _, ok := inUseDialers[d]; !ok {
+			_ = d.Close()
+			delete(trackedDialers, d)
+		}
 	}
 	for fromName, toName := range groupNameRedirects {
 		fromIdx, _ := OutboundIndexByName(outbounds, fromName)
@@ -892,7 +928,7 @@ func NewControlPlane(
 	// Automatic subscription updates: the loop stays alive with a disabled timer
 	// when the interval is 0, so a later update-global can enable it without a
 	// restart.
-	go plane.autoUpdateSubscriptions(plane.ctx)
+	plane.StartAutoUpdateSubscriptions()
 
 	succeeded = true
 	return plane, nil
@@ -1887,6 +1923,47 @@ func hashParam(h *maphash.Hash, p *config_parser.Param) {
 // whose resolved state matches the last applied one is skipped by the compare
 // inside UpdateSubscriptions, so an unchanged subscription costs one fetch and
 // one parse — no dialer swap, no connectivity-check churn.
+// StartAutoUpdateSubscriptions launches the periodic subscription-update loop
+// if it is not already running and the control plane is still open.
+func (c *ControlPlane) StartAutoUpdateSubscriptions() {
+	c.autoSubMu.Lock()
+	defer c.autoSubMu.Unlock()
+	if c.closed.Load() || c.autoSubDone != nil {
+		return
+	}
+	parentCtx := c.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	subCtx, subCancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	c.autoSubCancel = subCancel
+	c.autoSubDone = done
+	go func() {
+		defer close(done)
+		c.autoUpdateSubscriptions(subCtx)
+	}()
+}
+
+// StopAutoUpdateSubscriptions cancels any in-flight automatic subscription
+// update and waits for the background loop to exit. Safe to call before
+// EjectBpf() during reload (can be resumed via StartAutoUpdateSubscriptions on
+// rollback) and idempotent during Close().
+func (c *ControlPlane) StopAutoUpdateSubscriptions() {
+	c.autoSubMu.Lock()
+	cancel := c.autoSubCancel
+	done := c.autoSubDone
+	c.autoSubCancel = nil
+	c.autoSubDone = nil
+	c.autoSubMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
 func (c *ControlPlane) autoUpdateSubscriptions(ctx context.Context) {
 	var timer *time.Timer
 	var timerC <-chan time.Time
@@ -1924,7 +2001,7 @@ func (c *ControlPlane) autoUpdateSubscriptions(ctx context.Context) {
 		case <-c.subscriptionIntervalChanged:
 			reset()
 		case <-timerC:
-			if err := c.UpdateSubscriptions(); err != nil {
+			if err := c.updateSubscriptionsContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				log.WithError(err).Errorln("[update-sub] automatic subscription update failed")
 			}
 			reset()
@@ -1933,9 +2010,13 @@ func (c *ControlPlane) autoUpdateSubscriptions(ctx context.Context) {
 }
 
 func (c *ControlPlane) UpdateSubscriptions() error {
+	return c.updateSubscriptionsContext(c.ctx)
+}
+
+func (c *ControlPlane) updateSubscriptionsContext(ctx context.Context) error {
 	c.muUpdateSub.Lock()
 	defer c.muUpdateSub.Unlock()
-	return c.updateSubscriptionsLocked(nil, false)
+	return c.updateSubscriptionsWithContextLocked(ctx, nil, false)
 }
 
 // updateSubscriptionsLocked is UpdateSubscriptions with an optional prebuilt
@@ -1943,6 +2024,16 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 // a global transport update) requires fresh wrappers even though the resolved
 // subscription state hash is unchanged. The caller must hold muUpdateSub.
 func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, force bool) error {
+	return c.updateSubscriptionsWithContextLocked(c.ctx, option, force)
+}
+
+func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context, option *dialer.GlobalOption, force bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c.closed.Load() || ctx.Err() != nil {
+		return context.Canceled
+	}
 	if c.config == nil {
 		return fmt.Errorf("control plane not initialized for subscription updates")
 	}
@@ -1979,7 +2070,10 @@ func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, fo
 	for i, s := range c.config.Sub {
 		subStrs[i] = string(s)
 	}
-	newTagToNodeList := subscription.ResolveAllSubscriptions(&client, c.subscriptionDir, nodeStrs, subStrs)
+	newTagToNodeList := subscription.ResolveAllSubscriptionsContext(ctx, &client, c.subscriptionDir, nodeStrs, subStrs)
+	if c.closed.Load() || ctx.Err() != nil {
+		return context.Canceled
+	}
 	if len(newTagToNodeList) == 0 {
 		return fmt.Errorf("no nodes resolved from any subscription")
 	}
@@ -2906,6 +3000,12 @@ func (c *ControlPlane) CloseUserspaceOnly() (err error) {
 }
 
 func (c *ControlPlane) close(keepDatapath bool) (err error) {
+	// Mark closed and stop autoUpdateSubscriptions first so no background
+	// subscription update can mutate shared eBPF maps, wipe global metrics, or
+	// spawn fresh check goroutines while or after teardown runs.
+	c.closed.Store(true)
+	c.StopAutoUpdateSubscriptions()
+
 	if rc := c.dnsRouteCache.Swap(nil); rc != nil {
 		rc.Close()
 	}
@@ -2921,6 +3021,14 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 
 	// Stop janitor before cancel (so BPF maps are still valid during cleanup).
 	c.bpfMapJanitor.Stop()
+	// Cancel context before draining muUpdateSub so any concurrent manual
+	// UpdateSubscriptions aborts its HTTP fetch promptly.
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.muUpdateSub.Lock()
+	defer c.muUpdateSub.Unlock()
+
 	// Stop reacting to datapath events; a successor installed by a hot reload
 	// keeps its own registration.
 	clearDatapathEventSink(c)
@@ -2970,7 +3078,6 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 		}
 		return true
 	})
-	c.cancel()
 	if !keepDatapath {
 		if e := c.core.Close(); e != nil {
 			if err != nil {
