@@ -536,8 +536,7 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 			t = time.AfterFunc(d.ttl, func() {
 				d.timerMu.Lock()
 				defer d.timerMu.Unlock()
-				if d.closed.Load() {
-					d.timer = nil
+				if d.closed.Load() || d.timer != t {
 					return
 				}
 				if atomic.SwapInt32(&d.active, 0) == 0 {

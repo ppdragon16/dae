@@ -2370,12 +2370,18 @@ func (c *DnsController) TransferDomainState(dst *DnsController) {
 	c.lookupCacheMu.Lock()
 	defer c.lookupCacheMu.Unlock()
 	c.domainStateTransferred.Store(true)
-	// Transfer all coreIpDomainCache entries.
+	// Stop the time wheel synchronously BEFORE snapshotting entries so no
+	// concurrent tick can evict an entry that is also copied to dst (which
+	// would trigger a double BatchRemoveDomain and underflow uint32 refcounts).
+	c.coreIpDomainCache.Close()
+	// Drain all queued BPF ops from this controller before the successor is
+	// published so old adds/removes cannot execute out of order against dst.
+	c.closeLookupWorker()
+	// Transfer all surviving coreIpDomainCache entries.
 	c.coreIpDomainCache.Range(func(key HashKey, v coreIpDomainCacheValue, ttl time.Duration) bool {
 		dst.coreIpDomainCache.SaveWithTTL(key, v, ttl)
 		return true
 	})
-	c.coreIpDomainCache.Close()
 }
 
 // TransferResponseCache hands the DNS response cache over to a successor

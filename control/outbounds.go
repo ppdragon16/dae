@@ -52,7 +52,7 @@ func (t *outboundTable) liveDialers() []*dialer.Dialer {
 		if g == nil {
 			continue
 		}
-		for _, d := range g.Dialers {
+		for _, d := range g.DialersSnapshot() {
 			if _, ok := seen[d]; ok {
 				continue
 			}
@@ -644,7 +644,7 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 		if g == nil {
 			continue
 		}
-		for _, d := range g.Dialers {
+		for _, d := range g.DialersSnapshot() {
 			if _, ok := seen[d]; ok {
 				continue
 			}

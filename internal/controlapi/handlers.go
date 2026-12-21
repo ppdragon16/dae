@@ -434,6 +434,14 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 		badJSON(w, err)
 		return
 	}
+	if outbound == "direct" || outbound == "block" {
+		writeErr(w, http.StatusBadRequest, "set_failed", fmt.Sprintf("cannot redirect from reserved outbound %q", outbound))
+		return
+	}
+	if body.To != "" && body.To == outbound {
+		writeErr(w, http.StatusBadRequest, "set_failed", fmt.Sprintf("cannot redirect outbound %q to itself", outbound))
+		return
+	}
 
 	// Persist first: a conflict must leave both the file and the runtime alone.
 	var persisted *PersistResult

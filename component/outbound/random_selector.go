@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
-	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	log "github.com/sirupsen/logrus"
@@ -95,16 +94,7 @@ func (s *RandomSelector) updateDialerAliveState(dialer *dialer.Dialer, alive boo
 }
 
 func (s *RandomSelector) getLatencyData(dialer *dialer.Dialer) (latency time.Duration, hasLatency bool) {
-	switch s.dialerGroup.selectionPolicy.Policy {
-	case consts.DialerSelectionPolicy_MinLastLatency:
-		latency, hasLatency = dialer.LastLatency(s.dialerGroup)
-	case consts.DialerSelectionPolicy_MinAverage10Latencies:
-		latency, hasLatency = dialer.AvgLatency(s.dialerGroup)
-	case consts.DialerSelectionPolicy_MinMovingAverageLatencies:
-		latency = dialer.MovingAverageLatency(s.dialerGroup)
-		hasLatency = latency > 0
-	}
-	return
+	return dialer.LastLatency(s.dialerGroup)
 }
 
 func (s *RandomSelector) getSortedHighestPriorityAliveDialers(networkType *common.NetworkType) (aliveDialers []*dialer.Dialer) {

@@ -38,7 +38,7 @@ func (c *ControlPlane) Redirects() []controlapi.RedirectEntry {
 			continue
 		}
 		entry := controlapi.RedirectEntry{Outbound: dg.Name}
-		if to, exists := c.outboundRedirects[i]; exists && t.groups[to] != nil {
+		if to, exists := c.outboundRedirects[i]; exists && int(to) < len(t.groups) && t.groups[to] != nil {
 			entry.Redirect = t.groups[to].Name
 		}
 		out = append(out, entry)

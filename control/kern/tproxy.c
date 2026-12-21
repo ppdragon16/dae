@@ -1426,7 +1426,7 @@ route_eval_match(struct route_ctx *ctx, const struct match_set *match_set,
 			ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
 		break;
 	case MatchType_IfIndex:
-		if (ifindex == match_set->ifindex)
+		if (ifindex != 0 && ifindex == match_set->ifindex)
 			ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
 		break;
 	case MatchType_Dscp:

@@ -64,9 +64,10 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	}
 	// History is process-wide (it outlives reloads) but pointless without the
 	// API to read it, so an absent api section disables both.
-	// Stop any previous history sampler; its recorder only matters once the
-	// API section confirms it is wanted.
+	// Stop any previous history sampler and DNS top recorder; they only matter
+	// once the API section confirms the Control API is enabled.
 	stopMetricsHistory()
+	dnstop.Stop()
 	if apiCfg.Listen == "" {
 		return nil
 	}
@@ -86,7 +87,6 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	}
 	history := startMetricsHistory(apiCfg)
 	// DNS top domains: process-wide too (it outlives reloads).
-	dnstop.Stop()
 	var dnsTop *dnstop.Recorder
 	if apiCfg.DnsTopDir != "" {
 		rec, err := dnstop.Start(apiCfg.DnsTopDir)

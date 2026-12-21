@@ -94,15 +94,16 @@ type NewOption struct {
 }
 
 func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *Dns, err error) {
-	s = &Dns{
+	built := &Dns{
 		upstream2Index: map[*Upstream]int{
 			nil: int(consts.DnsRequestOutboundIndex_AsIs),
 		},
 		staticEntries: make(map[string]*config.DnsStaticEntry, len(dns.Static)),
 	}
+	s = built
 	defer func() {
-		if err != nil && s != nil {
-			s.Release()
+		if err != nil {
+			built.Release()
 		}
 	}()
 	// Optimize local copies of the routing rules. The caller keeps the parsed
@@ -196,6 +197,9 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		var viaOutboundName string
 		// Example: ... -> static(nas)
 		if upstreamName == "static" {
+			if len(rule.Outbound.Params) != 1 || rule.Outbound.Params[0].Val == "" {
+				return nil, fmt.Errorf("static() requires exactly one static entry name")
+			}
 			upstreamName = rule.Outbound.Params[0].Val
 			urlKey = upstreamName
 		} else if len(rule.Outbound.Params) == 1 && rule.Outbound.Params[0].Key == consts.OutboundParam_Via {

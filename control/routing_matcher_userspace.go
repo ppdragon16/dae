@@ -213,7 +213,7 @@ func (m *RoutingMatcher) match(
 					binary.LittleEndian.PutUint32(step.Value[:], expected)
 				}
 			}
-			if ifindex == expected {
+			if ifindex != 0 && ifindex == expected {
 				goodSubrule = true
 			}
 		case consts.MatchType_Dscp:

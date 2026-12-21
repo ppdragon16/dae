@@ -533,6 +533,33 @@ func NewControlPlane(
 				FixedIndex: 0,
 			}, nil),
 	}
+	// Close every group and deduplicated dialer created during NewControlPlane
+	// if initialization fails before succeeded = true (prevents leaking 2*N
+	// connectivity-check goroutines and underlying proxy sessions on reload error).
+	initCleanup = append(initCleanup, func() {
+		seen := make(map[*dialer.Dialer]struct{})
+		closeDialer := func(d *dialer.Dialer) {
+			if d == nil {
+				return
+			}
+			if _, ok := seen[d]; ok {
+				return
+			}
+			seen[d] = struct{}{}
+			_ = d.Close()
+		}
+		for _, g := range outbounds {
+			if g == nil {
+				continue
+			}
+			_ = g.Close()
+			for _, d := range g.DialersSnapshot() {
+				closeDialer(d)
+			}
+		}
+		closeDialer(direct)
+		closeDialer(block)
+	})
 
 	// Filter out groups.
 	// FIXME: Ugly code here: reset the grpc client cache manually. Meek
@@ -586,7 +613,6 @@ func NewControlPlane(
 
 	/// Node Connectivity Check.
 	for _, g := range outbounds {
-		deferFuncs = append(deferFuncs, g.Close)
 		// Skip connectivity check for redirect groups (they use direct dialer as forwarding).
 		if _, isRedirect := groupNameRedirects[g.Name]; isRedirect {
 			continue
@@ -2672,10 +2698,12 @@ func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 		return nil, err
 	}
 	defer plan.close()
+	// Always lock muUpdateSub before commitGlobalUpdate so c.config.Global =
+	// plan.trimmed cannot race with UpdateSubscriptions reading c.config.Global.
+	c.muUpdateSub.Lock()
+	defer c.muUpdateSub.Unlock()
 	var transport *transportRebuild
 	if plan.transportChanged {
-		c.muUpdateSub.Lock()
-		defer c.muUpdateSub.Unlock()
 		transport, err = c.prepareTransportRebuild(plan.trimmed)
 		if err != nil {
 			return nil, err
@@ -2831,14 +2859,16 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 		oldRoutingMatcher.Release()
 	}
 
-	// Replay DNS domain bitmaps through the new matcher. The MatchBitmap
-	// callback reads c.routingMatcher atomically, so after the swap above it
-	// already uses the new domain matcher.
+	// Replay DNS domain bitmaps through the new matcher under muUpdateDns so a
+	// concurrent UpdateDns cannot swap and transfer an empty coreIpDomainCache
+	// mid-replay (lock order: muUpdateSub -> muUpdateRouting -> muUpdateDns).
+	c.muUpdateDns.Lock()
 	if dc := c.dnsController.Load(); dc != nil {
 		dc.ReplayDomainBitmaps(func(fqdn string, bitmap []uint32) {
 			newMatcher.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
 		})
 	}
+	c.muUpdateDns.Unlock()
 
 	// Clear routing-dependent ephemeral caches.
 	c.clearRoutingCaches()
@@ -2906,7 +2936,20 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 			}
 		}
 	}
-	for _, d := range c.outboundTable().liveDialers() {
+	table := c.outboundTable()
+	for _, g := range table.groups {
+		if g == nil {
+			continue
+		}
+		if e := g.Close(); e != nil {
+			if err != nil {
+				err = common.Errf("%w; %v", err, e)
+			} else {
+				err = e
+			}
+		}
+	}
+	for _, d := range table.liveDialers() {
 		if e := d.Close(); e != nil {
 			if err != nil {
 				err = common.Errf("%w; %v", err, e)

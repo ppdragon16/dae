@@ -199,7 +199,18 @@ func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
 		for i := 0; i < numKeys; i++ {
 			buf = append(buf, g.labelKeys[i]...)
 			buf = append(buf, '=', '"')
-			buf = append(buf, vals[i]...)
+			for j := 0; j < len(vals[i]); j++ {
+				switch vals[i][j] {
+				case '\\':
+					buf = append(buf, '\\', '\\')
+				case '"':
+					buf = append(buf, '\\', '"')
+				case '\n':
+					buf = append(buf, '\\', 'n')
+				default:
+					buf = append(buf, vals[i][j])
+				}
+			}
 			buf = append(buf, '"')
 			if i < numKeys-1 {
 				buf = append(buf, ',')
