@@ -87,10 +87,11 @@ type Dialer struct {
 
 	// Cached parsed udp_check_dns servers. Invalidated when the provider's raw
 	// list changes; the raw list is read from the provider for every check.
-	checkDNSCacheMu  sync.Mutex
-	checkDNSCacheKey string
-	checkDNSServer4  string
-	checkDNSServer6  string
+	checkDNSCacheMu    sync.Mutex
+	checkDNSCacheRaw   []string
+	checkDNSCacheValid bool
+	checkDNSServer4    string
+	checkDNSServer6    string
 
 	checkActivated bool
 	// activeConns maps rConn -> lConn for every connection pair created

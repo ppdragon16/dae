@@ -181,6 +181,7 @@ func (m *DnsManager) run() {
 				if log.IsLevelEnabled(le.Level()) {
 					log.WithError(err).Logf(le.Level(), "DnsManager closed, dialer: %v", m.dialer)
 				}
+				le.err = nil
 				leveledErrorPool.Put(le)
 			}
 			m.Close()

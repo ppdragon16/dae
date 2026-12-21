@@ -777,7 +777,9 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		__u32 pull_size = (link_h_len == ETH_HLEN ? ETH_HLEN : 0) + base_hdr;
 		__u32 linear_len = (__u32)((long)skb->data_end - (long)skb->data);
 
-		if (linear_len < pull_size && linear_len < skb->len) {
+		if (pull_size > skb->len)
+			pull_size = skb->len;
+		if (linear_len < pull_size) {
 			if (bpf_skb_pull_data(skb, pull_size))
 				return -1;
 		}
@@ -2467,7 +2469,9 @@ load_redirect_tuple_fast(struct __sk_buff *skb,
 					  : (ETH_HLEN + sizeof(struct ipv6hdr));
 		__u32 linear_len = (__u32)((long)skb->data_end - (long)skb->data);
 
-		if (linear_len < pull_size && linear_len < skb->len) {
+		if (pull_size > skb->len)
+			pull_size = skb->len;
+		if (linear_len < pull_size) {
 			if (bpf_skb_pull_data(skb, pull_size))
 				return LOAD_REDIRECT_TUPLE_FALLBACK;
 		}

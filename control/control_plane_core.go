@@ -33,11 +33,18 @@ var coreFlip = 0
 var exitHandlerClose func() error
 var dockerIfaceRe = regexp.MustCompile(`^docker\d+$`)
 
+type filterDeferKey struct {
+	linkIndex int
+	parent    uint32
+	handle    uint32
+}
+
 type controlPlaneCore struct {
 	mu sync.Mutex
 
-	deferFuncs []func() error
-	bpf        *bpfState
+	deferFuncs   []func() error
+	filterDefers map[filterDeferKey]func() error
+	bpf          *bpfState
 
 	kernelVersion *internal.Version
 
@@ -79,6 +86,7 @@ func newControlPlaneCore(
 	deferFuncs = append(deferFuncs, ifmgr.Close)
 	core := &controlPlaneCore{
 		deferFuncs:    deferFuncs,
+		filterDefers:  make(map[filterDeferKey]func() error),
 		bpf:           bpf,
 		kernelVersion: kernelVersion,
 		flip:          coreFlip,
@@ -150,13 +158,22 @@ func (c *controlPlaneCore) Close() (err error) {
 	if !c.bpfEjected {
 		stopDatapathEventConsumer()
 	}
-	// Invoke defer funcs in reverse order. Copy-drop-run: a surviving flow
-	// goroutine can keep this retired core reachable for an unbounded time
-	// (udp endpoints drain after a reload), and the closures pin what they
-	// capture -- dropping the slice before running lets the whole slice's
-	// contents be collected instead of staying rooted through this core.
+	// Invoke filter cleanup hooks before deferFuncs (ifmgr.Close / bpf.Close),
+	// then run deferFuncs in reverse order. Copy-drop-run so closures don't
+	// stay rooted through a retired core.
+	pendingFilters := c.filterDefers
+	c.filterDefers = nil
 	pending := c.deferFuncs
 	c.deferFuncs = nil
+	for _, v := range pendingFilters {
+		if e := v(); e != nil {
+			if err != nil {
+				err = common.Errf("%w; %v", err, e)
+			} else {
+				err = e
+			}
+		}
+	}
 	for _, v := range slices.Backward(pending) {
 		if e := v(); e != nil {
 			// Combine errors.
@@ -348,7 +365,7 @@ func (c *controlPlaneCore) _bindLan(ifname string) error {
 		// filter now leaves no datapath gap. (Port of upstream #1047.)
 		c.tryDeleteFlippedFilter(filterIngress)
 	}
-	c.deferFuncs = append(c.deferFuncs, func() error {
+	c.registerFilterDeferLocked(filterIngress.FilterAttrs, func() error {
 		if err := netlink.FilterDel(filterIngress); err != nil {
 			return common.Errf("FilterDel(%v:%v): %w", ifname, filterIngress.Name, err)
 		}
@@ -388,7 +405,7 @@ func (c *controlPlaneCore) _bindLan(ifname string) error {
 	if c.isReload {
 		c.tryDeleteFlippedFilter(filterEgress)
 	}
-	c.deferFuncs = append(c.deferFuncs, func() error {
+	c.registerFilterDeferLocked(filterEgress.FilterAttrs, func() error {
 		if err := netlink.FilterDel(filterEgress); err != nil {
 			return common.Errf("FilterDel(%v:%v): %w", ifname, filterEgress.Name, err)
 		}
@@ -548,7 +565,7 @@ func (c *controlPlaneCore) _bindWan(ifname string) error {
 	if c.isReload {
 		c.tryDeleteFlippedFilter(filterEgress)
 	}
-	c.deferFuncs = append(c.deferFuncs, func() error {
+	c.registerFilterDeferLocked(filterEgress.FilterAttrs, func() error {
 		if err := netlink.FilterDel(filterEgress); err != nil && !os.IsNotExist(err) {
 			return common.Errf("FilterDel(%v:%v): %w", ifname, filterEgress.Name, err)
 		}
@@ -881,6 +898,17 @@ func (c *controlPlaneCore) BatchRemoveDomain(ip netip.Addr, domainBitmap *[32]ui
 		return c.deleteDomainState(ip)
 	}
 	return c.flushDomainState(ip, s)
+}
+
+func (c *controlPlaneCore) registerFilterDeferLocked(attrs netlink.FilterAttrs, fn func() error) {
+	if c.filterDefers == nil {
+		c.filterDefers = make(map[filterDeferKey]func() error)
+	}
+	c.filterDefers[filterDeferKey{
+		linkIndex: attrs.LinkIndex,
+		parent:    attrs.Parent,
+		handle:    attrs.Handle,
+	}] = fn
 }
 
 // EjectBpf will resect bpf from destroying life-cycle of control plane core.
