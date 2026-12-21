@@ -384,7 +384,6 @@
     }
     .trend-fold:hover { background: var(--row-hover); color: var(--text-color); }
     /* 收起只隐藏图表正文: 时间范围行 (连同抓手) 保留, 折叠后卡片还能拖 */
-    .card.folded .trend-body { display: none; }
     .hd .now { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .meta { font-size: 11px; color: var(--grey); }
     .chart { display: block; width: 100%; height: 150px; overflow: visible; }
@@ -392,6 +391,8 @@
     .card:has(> .trend-body) { display: flex; flex-direction: column; }
     .card:has(> .trend-body) > .trend-body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
     .card:has(> .trend-body) .chart { flex: 1 1 auto; min-height: 110px; }
+    /* 折叠要盖过上面的 display: flex (同特异性, 放后面才赢) */
+    .card.folded .trend-body { display: none; }
     .trend-legend {
       display: flex;
       flex-wrap: wrap;

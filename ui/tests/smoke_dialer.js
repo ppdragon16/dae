@@ -452,6 +452,8 @@ setTimeout(async () => {
   eq('趋势卡: 删掉"当前时延随时间变化"文字', !/dialer\.trendNote/.test(html) && !/dialer\.trendNote/.test(fs.readFileSync(UI + '/i18n.js', 'utf8')), true);
   eq('趋势卡: 收起只隐藏正文, 时间范围行保留 (抓着不丢)', /\.card\.folded \.trend-body\s*\{[^}]*display:\s*none/.test(html) &&
      !/\.card\.folded \.range-bar/.test(html), true);
+  eq('趋势卡: 折叠规则排在 flex 规则之后 (同特异性后写覆盖 display:flex)',
+     html.indexOf('.card.folded .trend-body') > html.indexOf('.card:has(> .trend-body) > .trend-body'), true);
 
   const card = gid['trendCard'] || (gid['trendCard'] = el('div'));
   const btn = gid['trend-fold'] || (gid['trend-fold'] = el('button'));
