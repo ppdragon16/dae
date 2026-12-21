@@ -80,17 +80,18 @@ func TestControlPlaneCloseCancelsContextBeforeStoppingAutoSub(t *testing.T) {
 
 	// Queue an auto-sub goroutine behind muUpdateSub; it cannot observe its own
 	// subCtx cancellation until the manual holder releases muUpdateSub.
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
 	autoQueued := make(chan struct{})
 	autoDone := make(chan struct{})
 	cp.autoSubMu.Lock()
-	cp.autoSubCancel = func() {}
+	cp.autoSubCancel = subCancel
 	cp.autoSubDone = autoDone
 	cp.autoSubMu.Unlock()
 	go func() {
 		defer close(autoDone)
 		close(autoQueued)
-		cp.muUpdateSub.Lock()
-		cp.muUpdateSub.Unlock()
+		_ = cp.updateSubscriptionsContext(subCtx)
 	}()
 	<-autoQueued
 	time.Sleep(15 * time.Millisecond)
