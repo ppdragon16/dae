@@ -1529,10 +1529,7 @@ func (c *DnsController) useCachedResponse(
 // the entry was built from. The pooled dial argument stays with the caller.
 func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo, upstream *dns.Upstream, dialArg *dialArgument, key HashKey) {
 	rewritten, pooled := rewriteUpstreamQuery(data, c.resolveEcsPolicy(dialArg.Outbound, dialArg.Dialer))
-	p := obtainDnsRefreshParam(rewritten, queryInfo, upstream, dialArg)
-	if pooled {
-		pool.PutBuffer(rewritten)
-	}
+	p := obtainDnsRefreshParam(rewritten, pooled, queryInfo, upstream, dialArg)
 	// Randomize the upstream transaction ID on the owned refresh buffer.
 	dnsIdSet(p.data, uint16(fastrand.Intn(math.MaxUint16)))
 	go func(c *DnsController, p *dnsRefreshParam, hashKey HashKey) {
@@ -1885,11 +1882,15 @@ var dnsRefreshParamPool = sync.Pool{
 	New: func() any { return &dnsRefreshParam{} },
 }
 
-func obtainDnsRefreshParam(data []byte, qi queryInfo, upstream *dns.Upstream, dialArg *dialArgument) *dnsRefreshParam {
+func obtainDnsRefreshParam(data []byte, owned bool, qi queryInfo, upstream *dns.Upstream, dialArg *dialArgument) *dnsRefreshParam {
 	p := dnsRefreshParamPool.Get().(*dnsRefreshParam)
-	dataCopy := pool.GetBuffer(len(data))
-	copy(dataCopy, data)
-	p.data = dataCopy
+	if owned {
+		p.data = data
+	} else {
+		dataCopy := pool.GetBuffer(len(data))
+		copy(dataCopy, data)
+		p.data = dataCopy
+	}
 	p.qi = qi
 	p.upstream = upstream
 	p.dialArg = *dialArg

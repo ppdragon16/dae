@@ -741,8 +741,10 @@ func (s *StaticForwarder) parsedEntry(entry *config.DnsStaticEntry) *staticEntry
 
 // buildStaticWireResponse encodes a single-question A/AAAA (or empty-answer
 // non-TXT/non-ANY) static DNS response directly onto the wire without full
-// miekg/dns Unpack/Pack reflection and RR allocations.
-func buildStaticWireResponse(data []byte, qEnd int, qtype uint16, p *staticEntryCache) []byte {
+// miekg/dns Unpack/Pack reflection and RR allocations. When hasOPT is true, a
+// minimal RFC 6891 EDNS0 OPT record (UDP payload size 1232, version 0) is
+// appended in the additional section.
+func buildStaticWireResponse(data []byte, qEnd int, qtype uint16, hasOPT bool, p *staticEntryCache) []byte {
 	var (
 		nA    int
 		nAAAA int
@@ -753,7 +755,13 @@ func buildStaticWireResponse(data []byte, qEnd int, qtype uint16, p *staticEntry
 	case dnsmessage.TypeAAAA:
 		nAAAA = len(p.aaaa)
 	}
-	totalLen := qEnd + nA*16 + nAAAA*28
+	optLen := 0
+	arcount := uint16(0)
+	if hasOPT {
+		optLen = 11
+		arcount = 1
+	}
+	totalLen := qEnd + nA*16 + nAAAA*28 + optLen
 	resp := make([]byte, qEnd, totalLen)
 	copy(resp, data[:qEnd])
 	// Preserve ID (0..1) and RD/Opcode from flags[2], set QR=1, AA=0, TC=0, RA=1, RCODE=0.
@@ -762,7 +770,7 @@ func buildStaticWireResponse(data []byte, qEnd int, qtype uint16, p *staticEntry
 	binary.BigEndian.PutUint16(resp[4:6], 1)
 	binary.BigEndian.PutUint16(resp[6:8], uint16(nA+nAAAA))
 	binary.BigEndian.PutUint16(resp[8:10], 0)
-	binary.BigEndian.PutUint16(resp[10:12], 0)
+	binary.BigEndian.PutUint16(resp[10:12], arcount)
 
 	for i := range nA {
 		var rr [16]byte
@@ -784,6 +792,14 @@ func buildStaticWireResponse(data []byte, qEnd int, qtype uint16, p *staticEntry
 		copy(rr[12:28], p.aaaa[i][:])
 		resp = append(resp, rr[:]...)
 	}
+	if hasOPT {
+		var opt [11]byte
+		opt[0] = 0x00 // root name
+		binary.BigEndian.PutUint16(opt[1:3], dnsmessage.TypeOPT)
+		binary.BigEndian.PutUint16(opt[3:5], 1232) // UDP payload size
+		// opt[5..10] remain 0: extRcode=0, version=0, flags=0, RDLEN=0
+		resp = append(resp, opt[:]...)
+	}
 	return resp
 }
 
@@ -794,12 +810,32 @@ func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
 	}
 
 	// Fast wire path for single-question non-TXT/non-ANY queries (99.9% of
-	// static lookups: A, AAAA, HTTPS, SVCB, etc.).
-	if len(data) >= 17 && binary.BigEndian.Uint16(data[4:6]) == 1 && binary.BigEndian.Uint16(data[10:12]) == 0 {
-		if nameEnd, err := dnsSkipDomain(data, 12); err == nil && nameEnd+4 <= len(data) {
-			qtype := binary.BigEndian.Uint16(data[nameEnd : nameEnd+2])
-			if qtype != dnsmessage.TypeTXT && qtype != dnsmessage.TypeANY {
-				return buildStaticWireResponse(data, nameEnd+4, qtype, s.parsedEntry(entry)), nil
+	// static lookups: A, AAAA, HTTPS, SVCB, etc.), including standard EDNS0
+	// queries carrying a single version-0 OPT additional record.
+	if len(data) >= 17 &&
+		binary.BigEndian.Uint16(data[4:6]) == 1 &&
+		binary.BigEndian.Uint16(data[6:8]) == 0 &&
+		binary.BigEndian.Uint16(data[8:10]) == 0 {
+		arcount := binary.BigEndian.Uint16(data[10:12])
+		if arcount <= 1 {
+			if nameEnd, err := dnsSkipDomain(data, 12); err == nil && nameEnd+4 <= len(data) {
+				qEnd := nameEnd + 4
+				qtype := binary.BigEndian.Uint16(data[nameEnd : nameEnd+2])
+				if qtype != dnsmessage.TypeTXT && qtype != dnsmessage.TypeANY {
+					if arcount == 0 && qEnd == len(data) {
+						return buildStaticWireResponse(data, qEnd, qtype, false, s.parsedEntry(entry)), nil
+					}
+					if arcount == 1 &&
+						qEnd+11 <= len(data) &&
+						data[qEnd] == 0x00 &&
+						binary.BigEndian.Uint16(data[qEnd+1:qEnd+3]) == dnsmessage.TypeOPT &&
+						data[qEnd+6] == 0 {
+						rdlen := int(binary.BigEndian.Uint16(data[qEnd+9 : qEnd+11]))
+						if qEnd+11+rdlen == len(data) {
+							return buildStaticWireResponse(data, qEnd, qtype, true, s.parsedEntry(entry)), nil
+						}
+					}
+				}
 			}
 		}
 	}

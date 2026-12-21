@@ -70,6 +70,7 @@ type fastBuf struct {
 type sendBuf struct {
 	mu          sync.Mutex
 	reqs        [sendBufSlots]sendReq
+	lastDst     netip.AddrPort
 	count       int
 	closed      bool
 	flushing    bool          // true while one goroutine is draining via sendBatch
@@ -388,10 +389,11 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 	idx := af.sBuf.count
 	// If same destination as previous slot, zero the dst so
 	// sendBatch can reuse the previous sockaddr encoding.
-	if idx > 0 && af.sBuf.reqs[idx-1].dst == dst {
+	if idx > 0 && af.sBuf.lastDst == dst {
 		af.sBuf.reqs[idx] = sendReq{data: data}
 	} else {
 		af.sBuf.reqs[idx] = sendReq{data: data, dst: dst}
+		af.sBuf.lastDst = dst
 	}
 	af.sBuf.count++
 	// Any queued or in-flight batched datagram keeps sBufPending true so a
@@ -407,6 +409,7 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 		n := af.sBuf.count
 		copy(batch[:n], af.sBuf.reqs[:n])
 		clear(af.sBuf.reqs[:n])
+		af.sBuf.lastDst = netip.AddrPort{}
 		af.sBuf.count = 0
 		af.sBuf.flushing = true
 		af.sBuf.mu.Unlock()
@@ -506,6 +509,7 @@ func (af *Anyfrom) drainSendBuf(first []sendReq) {
 			n := af.sBuf.count
 			copy(batch[:n], af.sBuf.reqs[:n])
 			clear(af.sBuf.reqs[:n])
+			af.sBuf.lastDst = netip.AddrPort{}
 			af.sBuf.count = 0
 			af.sBuf.flushWanted = false
 			// Free queue space for any producer waiting on a full buffer.
@@ -549,6 +553,7 @@ func (af *Anyfrom) flushSendBuf() {
 		var batch [sendBufSlots]sendReq
 		copy(batch[:n], af.sBuf.reqs[:n])
 		clear(af.sBuf.reqs[:n])
+		af.sBuf.lastDst = netip.AddrPort{}
 		af.sBuf.count = 0
 		af.sBuf.flushing = true
 		af.sBuf.mu.Unlock()
@@ -583,6 +588,7 @@ func (af *Anyfrom) onSendBufTimer() {
 	var batch [sendBufSlots]sendReq
 	copy(batch[:n], af.sBuf.reqs[:n])
 	clear(af.sBuf.reqs[:n])
+	af.sBuf.lastDst = netip.AddrPort{}
 	af.sBuf.count = 0
 	af.sBuf.flushing = true
 	af.sBuf.mu.Unlock()
@@ -787,6 +793,7 @@ func (af *Anyfrom) releaseSendBuf() {
 		pool.PutBuffer(af.sBuf.reqs[i].data)
 		af.sBuf.reqs[i] = sendReq{}
 	}
+	af.sBuf.lastDst = netip.AddrPort{}
 	af.sBuf.count = 0
 	af.sBufPending.Store(false)
 }

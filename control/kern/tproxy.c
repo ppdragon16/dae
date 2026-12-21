@@ -765,16 +765,20 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 	__builtin_memset(udph, 0, sizeof(struct udphdr));
 
 	// Only pull header bytes when the linear head is actually shorter than
-	// Eth(14)+IPv6(40)+TCP(20) = 74 bytes (and shorter than skb->len).
-	// Avoids forcing __pskb_pull_tail() paged-frag copies on GSO/TSO SKBs
-	// whose headers are already linear. Packets with IPv4 options or IPv6
-	// extension headers beyond data_end cleanly fall back to parse_transport_slow.
-#define HEADER_PULL_SIZE 74
+	// link_h_len + IP + TCP (and shorter than skb->len). Using protocol-aware
+	// pull sizes (IPv4: 40/54B vs IPv6: 60/74B) avoids forcing
+	// __pskb_pull_tail() paged-frag copies on IPv4 GSO/TSO SKBs whose headers
+	// are already linear. Packets with IPv4 options or IPv6 extension headers
+	// beyond data_end cleanly fall back to parse_transport_slow.
 	{
+		__u32 base_hdr = (skb->protocol == bpf_htons(ETH_P_IP))
+					 ? (sizeof(struct iphdr) + sizeof(struct tcphdr))
+					 : (sizeof(struct ipv6hdr) + sizeof(struct tcphdr));
+		__u32 pull_size = (link_h_len == ETH_HLEN ? ETH_HLEN : 0) + base_hdr;
 		__u32 linear_len = (__u32)((long)skb->data_end - (long)skb->data);
 
-		if (linear_len < HEADER_PULL_SIZE && linear_len < skb->len) {
-			if (bpf_skb_pull_data(skb, HEADER_PULL_SIZE))
+		if (linear_len < pull_size && linear_len < skb->len) {
+			if (bpf_skb_pull_data(skb, pull_size))
 				return -1;
 		}
 	}
@@ -2456,13 +2460,15 @@ load_redirect_tuple_fast(struct __sk_buff *skb,
 	void *data, *data_end;
 
 	// Only pull header bytes when the linear head is shorter than
-	// ethhdr(14) + ipv6hdr(40) = 54 bytes (and shorter than skb->len).
-#define REDIRECT_PULL_SIZE (ETH_HLEN + sizeof(struct ipv6hdr))
+	// ethhdr(14) + iphdr(20)/ipv6hdr(40) (and shorter than skb->len).
 	{
+		__u32 pull_size = (skb->protocol == bpf_htons(ETH_P_IP))
+					  ? (ETH_HLEN + sizeof(struct iphdr))
+					  : (ETH_HLEN + sizeof(struct ipv6hdr));
 		__u32 linear_len = (__u32)((long)skb->data_end - (long)skb->data);
 
-		if (linear_len < REDIRECT_PULL_SIZE && linear_len < skb->len) {
-			if (bpf_skb_pull_data(skb, REDIRECT_PULL_SIZE))
+		if (linear_len < pull_size && linear_len < skb->len) {
+			if (bpf_skb_pull_data(skb, pull_size))
 				return LOAD_REDIRECT_TUPLE_FALLBACK;
 		}
 	}
