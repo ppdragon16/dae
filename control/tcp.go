@@ -173,8 +173,8 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			srcAddr: src,
 			dstAddr: dst,
 		}
-		connEntry.ID = registerConnection(connEntry)
-		defer unregisterConnection(connEntry.ID)
+		connID := registerConnection(connEntry)
+		defer unregisterConnection(connID)
 	}
 	routingResult := ObtainBpfRoutingResult()
 	defer func() {

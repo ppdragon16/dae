@@ -206,7 +206,11 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	}
 	// Create & init ue. The first datagram and the sniffed domain classify the
 	// flow for its NAT window; see udpNatTimeoutFor.
-	ue, err = DefaultUdpEndpointPool.Create(ueKey, udpConn, udpNatTimeoutFor(dialOption.Dialer, sniffingResult.domain, data))
+	// Initialize all fields and flush any pending sniffed packets before
+	// publishing ue into DefaultUdpEndpointPool so lock-free fast-path readers
+	// in handlePkt never see a partially initialized endpoint or overtake
+	// buffered handshake packets.
+	ue, err = DefaultUdpEndpointPool.newEndpoint(ueKey, udpConn, udpNatTimeoutFor(dialOption.Dialer, sniffingResult.domain, data))
 	if err != nil {
 		_ = udpConn.Close()
 		return nil, err
@@ -234,7 +238,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	ue.connEntry.dialer.Store(dialOption.Dialer)
 	ue.connEntry.setDomain(sniffingResult.domain)
 	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
-	ue.connEntry.ID = registerConnection(ue.connEntry)
+	connID := registerConnection(ue.connEntry)
 
 	LogDial(src, dst, ue.sniffedDomain, dialOption, networkType, routingResult)
 
@@ -248,11 +252,8 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 		unregisterUe()
 		// Drop the API row with the endpoint, whichever path closed it: NAT
 		// timeout, pool removal, dialer abort or the connection API.
-		unregisterConnection(ue.connEntry.ID)
+		unregisterConnection(connID)
 	}
-
-	// Receive UDP messages.
-	go ue.run()
 
 	if !sniffingResult.ignored {
 		for _, d := range sniffingResult.pending {
@@ -261,32 +262,66 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 			}
 		}
 	}
+
+	// If the endpoint was already aborted while flushing pending datagrams
+	// (e.g. via AbortConns or connection API close), clean up without
+	// publishing a dead endpoint into the pool.
+	if ue.IsClosed() {
+		if ue.afPool != nil {
+			ue.afPool.Recycle(ue.Dst, ue.af)
+		}
+		ue.runOnClose()
+		return nil, nil
+	}
+
+	// Publish before starting ue.run() so ue.run()'s RemoveIfMatch can never
+	// race ahead of store() and leave a closed endpoint stranded in the pool.
+	DefaultUdpEndpointPool.store(ueKey, ue)
+
+	// Receive UDP messages.
+	go ue.run()
+
 	return ue, nil
 }
 
-func (c *ControlPlane) handlePkt(data []byte, src, dst netip.AddrPort) (err error) {
-	ueKey := UdpEndpointKey{Src: src, Dst: dst}
+func (c *ControlPlane) getOrCreateUdpEndpoint(
+	ueKey UdpEndpointKey,
+	data []byte,
+	src, dst netip.AddrPort,
+) (*UdpEndpoint, error) {
 	l := DefaultUdpEndpointPool.UdpEndpointKeyLocker.Lock(ueKey)
 	defer l.Unlock()
 
-	// Get udp endpoint.
+	// Double-check after acquiring the per-key lock.
 	ue, ok := DefaultUdpEndpointPool.Get(ueKey)
-	// If the udp endpoint has been not alive, remove it from pool and retry
+	// If the udp endpoint has been not alive or closed, remove it from pool and retry.
 	// UDP 不是面向连接的, 在 tcp 中, 一个连接失败, 我们会重置中继它, 等待一个新的连接
 	// 在 UDP 中, l -> r继续中继到新的节点, 并在新的节点上进行 r -> l 中继
-	if ok && !ue.dialer.Alive() {
-		if log.IsLevelEnabled(log.DebugLevel) {
+	if ok && (ue.dialer == nil || !ue.dialer.Alive() || ue.IsClosed()) {
+		if ue.dialer != nil && !ue.dialer.Alive() && log.IsLevelEnabled(log.DebugLevel) {
 			log.WithFields(log.Fields{
 				"src":    RefineSourceToShow(src, dst.Addr()),
 				"dst":    dst,
 				"dialer": ue.dialer.Name,
 			}).Debugln("Old udp endpoint was not alive and removed.")
 		}
-		_ = DefaultUdpEndpointPool.Remove(ueKey)
+		DefaultUdpEndpointPool.RemoveIfMatch(ueKey, ue)
 		ok = false
 	}
 	if !ok {
-		ue, err = c.createUdpEndpoint(ueKey, data)
+		return c.createUdpEndpoint(ueKey, data)
+	}
+	return ue, nil
+}
+
+func (c *ControlPlane) handlePkt(data []byte, src, dst netip.AddrPort) (err error) {
+	ueKey := UdpEndpointKey{Src: src, Dst: dst}
+
+	// Lock-free-of-keylocker fast path for established UDP flows: all fields
+	// and pending handshake packets are initialized/flushed before publication.
+	ue, ok := DefaultUdpEndpointPool.Get(ueKey)
+	if !ok || ue.dialer == nil || !ue.dialer.Alive() || ue.IsClosed() {
+		ue, err = c.getOrCreateUdpEndpoint(ueKey, data, src, dst)
 		if ue == nil {
 			return err
 		}
@@ -312,7 +347,7 @@ func (c *ControlPlane) handlePkt(data []byte, src, dst netip.AddrPort) (err erro
 			}
 			return nil
 		}
-		DefaultUdpEndpointPool.Remove(ueKey)
+		DefaultUdpEndpointPool.RemoveIfMatch(ueKey, ue)
 		isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(err)
 		if isClosed {
 			return nil

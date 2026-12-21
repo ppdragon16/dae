@@ -27,9 +27,10 @@ type replyStep struct {
 }
 
 type scriptedReplyConn struct {
-	steps []replyStep
-	sizes []int
-	next  int
+	steps           []replyStep
+	sizes           []int
+	next            int
+	shortBufferHits int
 }
 
 func (c *scriptedReplyConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -39,7 +40,8 @@ func (c *scriptedReplyConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 	step := c.steps[c.next]
 	c.next++
-	if step.shortBuffer {
+	if step.shortBuffer || len(step.payload) > len(p) {
+		c.shortBufferHits++
 		return 0, nil, netproxy.DatagramDropped(io.ErrShortBuffer)
 	}
 	n := copy(p, step.payload)
@@ -147,6 +149,53 @@ func TestUdpEndpointReadBufferShrinksAfterSmallReplies(t *testing.T) {
 	want := 65536 >> 3 // three shrink steps after 3*udpReadShrinkAfter small replies
 	if got != want {
 		t.Fatalf("buffer after %d small replies = %d, want %d", 3*udpReadShrinkAfter, got, want)
+	}
+}
+
+// TestUdpEndpointReadBufferNoShrinkOscillation1501To2047 pins the fix for
+// 1501..2047 B replies: after a 1500 B short-buffer drop grows readSize to
+// 4096, replies in 1501..2047 B are < 4096/2 (2048) yet larger than the next
+// shrink step (1500). They must keep readSize at 4096 instead of shrinking back
+// to 1500 and dropping every 9th datagram, while <= 1500 B replies still shrink.
+func TestUdpEndpointReadBufferNoShrinkOscillation1501To2047(t *testing.T) {
+	reply1700 := make([]byte, 1700)
+	steps := make([]replyStep, 0, 21)
+	steps = append(steps, replyStep{shortBuffer: true})
+	for i := 0; i < 20; i++ {
+		steps = append(steps, replyStep{payload: reply1700})
+	}
+	conn := &scriptedReplyConn{steps: steps}
+	ue := newReplyTestEndpoint(t, conn)
+	ue.run()
+
+	if conn.shortBufferHits != 1 {
+		t.Fatalf("short-buffer drops = %d, want 1 (initial 1500B drop only; sizes=%v)", conn.shortBufferHits, conn.sizes)
+	}
+	if len(conn.sizes) != len(steps)+1 {
+		t.Fatalf("reads = %d, want %d (sizes=%v)", len(conn.sizes), len(steps)+1, conn.sizes)
+	}
+	if conn.sizes[0] != udpReadSize {
+		t.Fatalf("read 1 used buffer %d, want %d", conn.sizes[0], udpReadSize)
+	}
+	for i := 1; i < len(conn.sizes); i++ {
+		if conn.sizes[i] != 4096 {
+			t.Fatalf("read %d used buffer %d, want 4096 (all reads: %v)", i+1, conn.sizes[i], conn.sizes)
+		}
+	}
+
+	// Replies of exactly 1500 B still fit udpReadSize and must shrink 4096 -> 1500.
+	reply1500 := make([]byte, udpReadSize)
+	shrinkSteps := make([]replyStep, 0, 1+udpReadShrinkAfter)
+	shrinkSteps = append(shrinkSteps, replyStep{shortBuffer: true})
+	for i := 0; i < udpReadShrinkAfter; i++ {
+		shrinkSteps = append(shrinkSteps, replyStep{payload: reply1500})
+	}
+	shrinkConn := &scriptedReplyConn{steps: shrinkSteps}
+	shrinkUe := newReplyTestEndpoint(t, shrinkConn)
+	shrinkUe.run()
+	if got := shrinkConn.sizes[len(shrinkSteps)]; got != udpReadSize {
+		t.Fatalf("buffer after %d replies of %dB = %d, want %d (sizes=%v)",
+			udpReadShrinkAfter, udpReadSize, got, udpReadSize, shrinkConn.sizes)
 	}
 }
 

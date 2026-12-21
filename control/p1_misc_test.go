@@ -12,6 +12,9 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
+	D "github.com/daeuniverse/outbound/dialer"
 	"golang.org/x/sys/unix"
 )
 
@@ -123,4 +126,86 @@ func TestAnyfromPoolCreateAfterShutdownDoesNotDeadlockAndMmsghdrSize(t *testing.
 	case <-time.After(2 * time.Second):
 		t.Fatal("AnyfromPool.Obtain deadlocked after shutdown")
 	}
+}
+
+// TestHandlePktFastPathSkipsKeyLockerAndIsRaceFree verifies that established
+// UDP flows bypass UdpEndpointKeyLocker (completing even while the per-key
+// lock is held elsewhere) and remain race-free under concurrent WriteTo, Close,
+// and RemoveIfMatch.
+func TestHandlePktFastPathSkipsKeyLockerAndIsRaceFree(t *testing.T) {
+	common.InitMetrics()
+	recv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recv.Close()
+	_ = recv.SetReadBuffer(4 << 20)
+	dst := recv.LocalAddr().(*net.UDPAddr).AddrPort()
+	src := netip.MustParseAddrPort("10.99.0.1:44321")
+	key := UdpEndpointKey{Src: src, Dst: dst}
+
+	sendConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	d := dialer.NewDialer(ttlTestDialer{}, &dialer.GlobalOption{},
+		&dialer.Property{Property: D.Property{Name: "fastpath"}, SubscriptionTag: "sub"}, false)
+
+	ue := &UdpEndpoint{
+		UdpEndpointKey: key,
+		conn:           sendConn,
+		ctx:            ctx,
+		cancel:         cancel,
+		dialer:         d,
+		labels:         [4]string{"out", "sub", "fastpath", "udp4"},
+		counterTraffic: common.Metrics.TrafficBytes.With4([4]string{"out", "sub", "fastpath", "udp4"}),
+	}
+	ue.connEntry = newTestEntry("udp", src.String(), dst.String(), "out", "fastpath", "", [6]uint8{})
+	connID := registerConnection(ue.connEntry)
+	defer unregisterConnection(connID)
+	DefaultUdpEndpointPool.store(key, ue)
+	defer DefaultUdpEndpointPool.RemoveIfMatch(key, ue)
+
+	// Hold the per-key lock on this goroutine; the fast path must NOT block on it.
+	kl := DefaultUdpEndpointPool.UdpEndpointKeyLocker.Lock(key)
+	cp := &ControlPlane{}
+	done := make(chan error, 1)
+	go func() {
+		done <- cp.handlePkt([]byte("fast-path"), src, dst)
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			kl.Unlock()
+			t.Fatalf("handlePkt fast path returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		kl.Unlock()
+		t.Fatal("handlePkt fast path blocked on UdpEndpointKeyLocker")
+	}
+	kl.Unlock()
+
+	// Concurrent WriteTo + Close + RemoveIfMatch must be race-free.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 64 {
+				_, _ = ue.WriteTo([]byte("pkt"), dst)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		time.Sleep(time.Millisecond)
+		DefaultUdpEndpointPool.RemoveIfMatch(key, ue)
+	}()
+	close(start)
+	wg.Wait()
 }

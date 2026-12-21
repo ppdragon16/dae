@@ -51,9 +51,9 @@ func TestConnectionsSnapshotIsNewestFirst(t *testing.T) {
 	var entries []*connectionEntry
 	for i := 0; i < 5; i++ {
 		e := newTestEntry("tcp", fmt.Sprintf("10.0.0.%d:1", i), "", "", "", "", [6]uint8{})
-		e.ID = registerConnection(e)
+		id := registerConnection(e)
 		entries = append(entries, e)
-		defer unregisterConnection(e.ID)
+		defer unregisterConnection(id)
 	}
 
 	got := connectionEntries(connectionsSnapshot())
@@ -277,8 +277,8 @@ func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
 	}
 	ue.connEntry = newTestEntry("udp", "10.7.7.7:5353", "8.8.8.8:53", "udpout", "dns", "", [6]uint8{})
 	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
-	ue.connEntry.ID = registerConnection(ue.connEntry)
-	defer unregisterConnection(ue.connEntry.ID)
+	connID := registerConnection(ue.connEntry)
+	defer unregisterConnection(connID)
 
 	if !filterMatches(controlapi.ConnectionCloseFilter{Network: "udp"}, ue.connEntry) {
 		t.Fatal("network=udp did not select a UDP row")
@@ -293,7 +293,7 @@ func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
 		t.Fatalf("up counter = %d, want 3", got)
 	}
 
-	status, err := closeConnection(ue.connEntry.ID)
+	status, err := closeConnection(connID)
 	if err != nil || status != controlapi.CloseOK {
 		t.Fatalf("close udp: status=%v err=%v", status, err)
 	}
@@ -366,12 +366,12 @@ func TestConnectionEntryCarriesMac(t *testing.T) {
 
 	entry := newTestEntry("tcp", "192.168.16.180:1", "x:443", "", "", "", [6]uint8{0xc0, 0x1c, 0x6a, 0x79, 0x06, 0x11})
 	entry.Start = 1
-	entry.ID = registerConnection(entry)
-	defer unregisterConnection(entry.ID)
+	id := registerConnection(entry)
+	defer unregisterConnection(id)
 
 	var found bool
 	for _, e := range connectionEntries(connectionsSnapshot()) {
-		if e.ID == entry.ID {
+		if e.ID == id {
 			found = true
 			if e.Mac != "c0:1c:6a:79:06:11" {
 				t.Errorf("row MAC = %q", e.Mac)

@@ -68,11 +68,12 @@ type fastBuf struct {
 }
 
 type sendBuf struct {
-	mu     sync.Mutex
-	reqs   [sendBufSlots]sendReq
-	count  int
-	closed bool
-	timer  *time.Timer // fires sendBufTimeout after first request
+	mu         sync.Mutex
+	reqs       [sendBufSlots]sendReq
+	count      int
+	closed     bool
+	timerArmed bool        // true while timer is scheduled to fire onSendBufTimer
+	timer      *time.Timer // fires sendBufTimeout after first request
 }
 
 // sendBatchOp holds the sendmmsg(2) scratch arrays for one flush. Pooling it
@@ -357,24 +358,36 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 		af.sBuf.reqs[idx] = sendReq{data: data, dst: dst}
 	}
 	af.sBuf.count++
+
+	if af.sBuf.count >= sendBufSlots {
+		// Buffer full: copy out to a stack array and release sBuf.mu before
+		// sendmmsg(2), matching drainFast(). Leave any armed timer untouched
+		// so full-batch throughput pays zero runtime timer mutations.
+		var batch [sendBufSlots]sendReq
+		n := af.sBuf.count
+		copy(batch[:n], af.sBuf.reqs[:n])
+		clear(af.sBuf.reqs[:n])
+		af.sBuf.count = 0
+		af.sBufPending.Store(false)
+		af.sBuf.mu.Unlock()
+		af.sendBatch(batch[:n])
+		return len(b), nil
+	}
+
 	// Any queued datagram makes the pending fast-path check true, including
 	// the single-entry batch below. Otherwise a direct WriteToAddrPort issued
 	// after a scheduling-delayed timer could overtake this lone batch.
 	af.sBufPending.Store(true)
 
-	if af.sBuf.count == 1 {
-		// First request in the batch: arm the flush timer.
+	if af.sBuf.count == 1 && !af.sBuf.timerArmed {
+		// First request in a partial batch with no timer armed: arm the lazy
+		// flush timer. If already armed from an earlier batch, leave it be.
+		af.sBuf.timerArmed = true
 		if af.sBuf.timer == nil {
-			af.sBuf.timer = time.AfterFunc(sendBufTimeout, af.flushSendBuf)
+			af.sBuf.timer = time.AfterFunc(sendBufTimeout, af.onSendBufTimer)
 		} else {
 			af.sBuf.timer.Reset(sendBufTimeout)
 		}
-	} else if af.sBuf.count >= sendBufSlots {
-		// Buffer full — stop the timer and flush now.
-		if af.sBuf.timer != nil {
-			af.sBuf.timer.Reset(time.Hour) // effectively stop the timer
-		}
-		af.flushLocked()
 	}
 
 	af.sBuf.mu.Unlock()
@@ -416,23 +429,44 @@ func (af *Anyfrom) WriteToAddrPort(b []byte, dst netip.AddrPort) (int, error) {
 	return af.BatchWriteToAddrPort(b, dst)
 }
 
-// flushSendBuf is the timer callback; it runs in its own goroutine.
+// flushSendBuf drains any pending timed-batch packets via sendmmsg(2) without
+// holding af.sBuf.mu across the syscall.
 func (af *Anyfrom) flushSendBuf() {
+	var batch [sendBufSlots]sendReq
 	af.sBuf.mu.Lock()
-	af.flushLocked()
-	af.sBuf.mu.Unlock()
-}
-
-// flushLocked drains the batch via sendmmsg(2).  Must hold af.sBuf.mu.
-func (af *Anyfrom) flushLocked() {
 	n := af.sBuf.count
 	if n == 0 {
 		af.sBufPending.Store(false)
+		af.sBuf.mu.Unlock()
 		return
 	}
-	af.sendBatch(af.sBuf.reqs[:n])
+	copy(batch[:n], af.sBuf.reqs[:n])
+	clear(af.sBuf.reqs[:n])
 	af.sBuf.count = 0
 	af.sBufPending.Store(false)
+	af.sBuf.mu.Unlock()
+	af.sendBatch(batch[:n])
+}
+
+// onSendBufTimer is the lazy flush timer callback; it runs in its own
+// goroutine, disarms the timer flag, and drains any remaining partial batch
+// (returning harmlessly when full-batch flushes already emptied the buffer).
+func (af *Anyfrom) onSendBufTimer() {
+	var batch [sendBufSlots]sendReq
+	af.sBuf.mu.Lock()
+	af.sBuf.timerArmed = false
+	n := af.sBuf.count
+	if n == 0 {
+		af.sBufPending.Store(false)
+		af.sBuf.mu.Unlock()
+		return
+	}
+	copy(batch[:n], af.sBuf.reqs[:n])
+	clear(af.sBuf.reqs[:n])
+	af.sBuf.count = 0
+	af.sBufPending.Store(false)
+	af.sBuf.mu.Unlock()
+	af.sendBatch(batch[:n])
 }
 
 // sendBatch sends reqs in a single sendmmsg(2) call and recycles their
@@ -645,6 +679,7 @@ func (af *Anyfrom) Close() error {
 	}
 	af.sBuf.mu.Lock()
 	af.sBuf.closed = true
+	af.sBuf.timerArmed = false
 	if af.sBuf.timer != nil {
 		af.sBuf.timer.Stop()
 		af.sBuf.timer = nil

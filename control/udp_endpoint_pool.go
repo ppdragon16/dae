@@ -40,7 +40,8 @@ type UdpEndpoint struct {
 	// natTimeout in the past. It is only moved by natTick, not by packets.
 	lastTrafficNano atomic.Int64
 	// sawTraffic is set by any datagram in either direction and consumed by
-	// the next tick: one atomic store per packet, no time source.
+	// the next tick: read-before-write atomic bool avoids per-packet
+	// cross-core MESI cache-line invalidation on full-duplex flows.
 	sawTraffic atomic.Bool
 
 	ctx    context.Context
@@ -214,16 +215,20 @@ func (ue *UdpEndpoint) run() {
 			recordTraffic(false, int64(n))
 		}
 		ue.markNatTraffic()
-		// A reply that uses less than half of the buffer does not need this
-		// size; release the buffer a past large datagram made the flow hold,
-		// one step at a time and only after a sustained run of small replies.
+		// A reply that fits inside the next smaller buffer step and uses less
+		// than half of the current buffer does not need this size; release the
+		// buffer a past large datagram made the flow hold, one step at a time
+		// and only after a sustained run of small replies. Requiring n <= next
+		// prevents 1501..2047 B replies from shrinking 4096 -> 1500 and
+		// dropping every 9th datagram in an oscillation loop.
 		// This follows the datagram the transport handed us, so it counts
 		// whether or not the write to the client succeeds below.
-		if readSize > udpReadSize && n < readSize>>1 {
+		next := udpReadSizeAfterShrinkStep(readSize)
+		if readSize > udpReadSize && n <= next && n < readSize>>1 {
 			smallReplies++
 			if smallReplies >= udpReadShrinkAfter {
 				smallReplies = 0
-				resizeReadBuf(udpReadSizeAfterShrinkStep(readSize))
+				resizeReadBuf(next)
 			}
 		} else {
 			smallReplies = 0
@@ -280,7 +285,9 @@ func (ue *UdpEndpoint) run() {
 // binding just like a reply does (the same rule conntrack applies), so a flow
 // the client keeps sending into is not retired under it.
 func (ue *UdpEndpoint) markNatTraffic() {
-	ue.sawTraffic.Store(true)
+	if !ue.sawTraffic.Load() {
+		ue.sawTraffic.Store(true)
+	}
 }
 
 // natTick runs every udpNatTickInterval. When the window that just ended saw
@@ -405,7 +412,7 @@ func (p *UdpEndpointPool) store(key UdpEndpointKey, ue *UdpEndpoint) {
 	s.mu.Unlock()
 }
 
-func (p *UdpEndpointPool) Create(
+func (p *UdpEndpointPool) newEndpoint(
 	key UdpEndpointKey,
 	udpConn net.PacketConn,
 	initNatTimeout time.Duration) (ue *UdpEndpoint, err error) {
@@ -430,6 +437,17 @@ func (p *UdpEndpointPool) Create(
 		afPool:         afPool,
 	}
 	ue.lastTrafficNano.Store(udpNatNowNano())
+	return ue, nil
+}
+
+func (p *UdpEndpointPool) Create(
+	key UdpEndpointKey,
+	udpConn net.PacketConn,
+	initNatTimeout time.Duration) (ue *UdpEndpoint, err error) {
+	ue, err = p.newEndpoint(key, udpConn, initNatTimeout)
+	if err != nil {
+		return nil, err
+	}
 	p.store(key, ue)
 	return
 }

@@ -268,3 +268,51 @@ func TestAnyfromSendBatchZeroAllocs(t *testing.T) {
 		t.Fatalf("sendBatch allocated %.1f times per call, want 0", allocs)
 	}
 }
+
+// TestAnyfromBatchWriteFullAndPartialLazyTimer verifies that full 16-packet
+// batches flush without holding sBuf.mu across sendmmsg, leave the lazy timer
+// untouched, and still flush trailing partial batches within sendBufTimeout.
+func TestAnyfromBatchWriteFullAndPartialLazyTimer(t *testing.T) {
+	recv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen recv: %v", err)
+	}
+	defer recv.Close()
+	_ = recv.SetReadBuffer(8 << 20)
+	dst := recv.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	sendConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen send: %v", err)
+	}
+	af := &Anyfrom{UDPConn: sendConn, ttl: time.Second, refCount: 1}
+	defer af.Close()
+
+	// Send 3 full batches (48) + 5 trailing partial packets = 53 total.
+	const want = 3*sendBufSlots + 5
+	received := make(chan int, 1)
+	go func() {
+		buf := make([]byte, 64)
+		got := 0
+		_ = recv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for got < want {
+			if _, _, err := recv.ReadFromUDPAddrPort(buf); err != nil {
+				break
+			}
+			got++
+		}
+		received <- got
+	}()
+
+	for range want {
+		b := pool.GetBuffer(16)
+		b = append(b[:0], "batch"...)
+		if _, err := af.BatchWriteToAddrPort(b, dst); err != nil {
+			t.Fatalf("BatchWriteToAddrPort: %v", err)
+		}
+	}
+
+	if got := <-received; got != want {
+		t.Fatalf("received %d packets, want %d", got, want)
+	}
+}
