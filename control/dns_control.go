@@ -722,29 +722,35 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
 		} else {
 			// Non-preferred qtype: check whether the preferred qtype has an answer.
+			// Copy data synchronously before spawning the goroutine so any concurrent
+			// handling on the main goroutine never races with reading data.
 			type alternateResult struct {
 				err       error
 				hasAnswer bool
 			}
+			var altBuf [512]byte
+			var data2 []byte
+			var data2Pooled bool
+			if len(data) <= len(altBuf) {
+				data2 = altBuf[:len(data)]
+			} else {
+				data2 = pool.GetBuffer(len(data))
+				data2Pooled = true
+			}
+			copy(data2, data)
 			resultCh := make(chan alternateResult, 1)
 			go func() {
 				dnsResp2 := dnsResponseDataPool.Get().(*dnsResponseData)
-				var altBuf [512]byte
-				var data2 []byte
-				if len(data) <= len(altBuf) {
-					data2 = altBuf[:len(data)]
-				} else {
-					data2 = pool.GetBuffer(len(data))
-					defer pool.PutBuffer(data2)
-				}
 				defer func() {
+					if data2Pooled {
+						pool.PutBuffer(data2)
+					}
 					if dnsResp2.respData != nil && dnsResp2.fromPool {
 						putDnsRespBuf(dnsResp2.respData)
 					}
 					*dnsResp2 = dnsResponseData{}
 					dnsResponseDataPool.Put(dnsResp2)
 				}()
-				copy(data2, data)
 				dnsSwitchQtype(data2)
 				// Recompute queryInfo from the switched packet: the cache
 				// key and singleflight key are derived from queryInfo, so
@@ -878,9 +884,11 @@ func (c *DnsController) handleDNSRequest(
 	if RequestIndex == consts.DnsRequestOutboundIndex_Reject {
 		common.Metrics.DnsRejects.With1("routing").Inc()
 		dnsResp.rejected = true
-		c.reject(data)
-		dnsResp.respData = data
-		dnsResp.fromPool = false
+		respData := getDnsRespBuf(len(data))
+		copy(respData, data)
+		c.reject(respData)
+		dnsResp.respData = respData
+		dnsResp.fromPool = true
 		dnsResp.isNew = false
 		return nil
 	}
@@ -981,10 +989,24 @@ Dial:
 		// Learn the ECH public names this answer advertises before the client
 		// can use them: the sniffer needs them to tell a real ECH ClientHello
 		// (outer SNI = public name) from GREASE ECH (outer SNI = real name).
-		// Only parse on fresh answers (dnsResp.isNew): cached hits were already
-		// registered when stored and would otherwise contend on echPublicNames.mu.
-		if dnsResp.isNew {
-			if qtype := queryInfo.qtype; qtype == uint16(dnsmessage.TypeSVCB) || qtype == uint16(dnsmessage.TypeHTTPS) || qtype == uint16(dnsmessage.TypeANY) {
+		// On fresh answers register immediately; on cached hits (> 30m since
+		// last registration) refresh via a single atomic load/CAS so ECH names
+		// never expire while an HTTPS/SVCB entry remains cached past 1h.
+		if qtype := queryInfo.qtype; qtype == uint16(dnsmessage.TypeSVCB) || qtype == uint16(dnsmessage.TypeHTTPS) || qtype == uint16(dnsmessage.TypeANY) {
+			needRegister := dnsResp.isNew
+			if !needRegister && dnsResp.cacheEntry != nil {
+				nowUnix := time.Now().Unix()
+				last := dnsResp.cacheEntry.echRegisteredAt.Load()
+				if last == 0 || nowUnix-last >= 1800 {
+					if dnsResp.cacheEntry.echRegisteredAt.CompareAndSwap(last, nowUnix) {
+						needRegister = true
+					}
+				}
+			}
+			if needRegister {
+				if dnsResp.isNew && dnsResp.cacheEntry != nil {
+					dnsResp.cacheEntry.echRegisteredAt.Store(time.Now().Unix())
+				}
 				for _, list := range dnsECHConfigLists(dnsResp.respData) {
 					sniffing.RegisterECHConfigList(list)
 				}

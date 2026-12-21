@@ -211,6 +211,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	defer RecycleDialOption(dialOption)
 	sniffedDomain := ""
 	watchOnly := false
+	var watchOnlyTimeout time.Duration
 	lConnRelay := lConn
 	globalCfg := c.runtimeConfig()
 	if globalCfg.sniffingTimeout > 0 {
@@ -270,24 +271,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			// The kernel already routed this connection, so the domain is only
 			// observability: dial starts now, the sniff rides the relay's read
 			// path, and the dial log carries the domain once it is learned (an
-			// empty domain when the peer never speaks). The routing result is
-			// snapshotted because its pooled storage is recycled before the
-			// deferred log runs.
-			snap := *routingResult
-			w := sniffing.NewWatchOnlyConnSniffer(lConn, sniffingTimeout, func(domain string) {
-				LogDial(src, dst, domain, dialOption, networkType, &snap)
-				// The connection table learned nothing about the domain on this
-				// path: the entry was registered at accept time and the dial
-				// started before the peer spoke. Publish it now so the table
-				// matches what the log line reports.
-				connEntry.setDomain(domain)
-			})
-			lConnRelay = w
+			// empty domain when the peer never speaks). Construct the sniffer
+			// after RouteDialOption succeeds so both routingResult and
+			// dialOption are snapshotted by value before recycling.
 			watchOnly = true
-			// The relay can end without a sniff verdict (peer closes early,
-			// unknown protocol); the wrapper's Close only runs on the
-			// decided path, so release the sniffer's pooled buffer here.
-			defer w.Release()
+			watchOnlyTimeout = sniffingTimeout
 		}
 	}
 	// Route
@@ -314,7 +302,23 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	}
 
 	// Dial
-	if !watchOnly {
+	if watchOnly {
+		snap := *routingResult
+		dialOptSnap := *dialOption
+		w := sniffing.NewWatchOnlyConnSniffer(lConn, watchOnlyTimeout, func(domain string) {
+			LogDial(src, dst, domain, &dialOptSnap, networkType, &snap)
+			// The connection table learned nothing about the domain on this
+			// path: the entry was registered at accept time and the dial
+			// started before the peer spoke. Publish it now so the table
+			// matches what the log line reports.
+			connEntry.setDomain(domain)
+		})
+		lConnRelay = w
+		// The relay can end without a sniff verdict (peer closes early,
+		// unknown protocol); the wrapper's Close only runs on the
+		// decided path, so release the sniffer's pooled buffer here.
+		defer w.Release()
+	} else {
 		LogDial(src, dst, sniffedDomain, dialOption, networkType, routingResult)
 	}
 	// routingResult is not used in following code, recycle it eariler.

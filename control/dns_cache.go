@@ -103,6 +103,7 @@ type dnsCache struct {
 	// replaced by a successful Save; zero means no backoff is in effect.
 	refreshDelay     atomic.Int64
 	refreshNotBefore atomic.Int64
+	echRegisteredAt  atomic.Int64 // unix seconds when ECH public names were last registered
 }
 
 type commonDnsCache struct {

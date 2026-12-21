@@ -191,8 +191,9 @@ type afResponse struct {
 }
 
 type afRequest struct {
-	lAddr   string
-	afResCh chan *afResponse
+	lAddr     string
+	afResCh   chan *afResponse
+	cancelled atomic.Bool
 }
 
 func (p *AnyfromPool) Start(ctx context.Context) {
@@ -230,11 +231,26 @@ func (p *AnyfromPool) Start(ctx context.Context) {
 				if !ok {
 					return nil
 				}
+				if req.cancelled.Load() {
+					continue
+				}
 				pc, err := lc.ListenPacket(ctx, "udp", req.lAddr)
 				if err != nil {
 					req.afResCh <- &afResponse{conn: nil, err: err}
 				} else {
-					req.afResCh <- &afResponse{conn: pc.(*net.UDPConn), err: nil}
+					conn := pc.(*net.UDPConn)
+					req.afResCh <- &afResponse{conn: conn, err: nil}
+					// Dekker pair with createAnyfrom cancellation: if the caller
+					// already timed out or stopped, reclaim the unread conn and close it.
+					if req.cancelled.Load() {
+						select {
+						case r := <-req.afResCh:
+							if r.conn != nil {
+								_ = r.conn.Close()
+							}
+						default:
+						}
+					}
 				}
 			}
 		}
@@ -253,8 +269,19 @@ func (p *AnyfromPool) createAnyfrom(lAddr netip.AddrPort, ttl time.Duration) (*A
 	case <-timer.C:
 		return nil, errors.New("timeout to create UDP conn for Anyfrom")
 	}
+	cancelReq := func() {
+		req.cancelled.Store(true)
+		select {
+		case afRes := <-afResCh:
+			if afRes.conn != nil {
+				_ = afRes.conn.Close()
+			}
+		default:
+		}
+	}
 	select {
 	case <-p.done:
+		cancelReq()
 		return nil, net.ErrClosed
 	case afRes := <-afResCh:
 		if afRes.err != nil {
@@ -277,6 +304,7 @@ func (p *AnyfromPool) createAnyfrom(lAddr netip.AddrPort, ttl time.Duration) (*A
 		p.publishSnapLocked()
 		return af, nil
 	case <-timer.C:
+		cancelReq()
 		return nil, errors.New("timeout to create UDP conn for Anyfrom")
 	}
 }

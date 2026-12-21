@@ -278,6 +278,7 @@ func (s *Sniffer) IsDrained() bool {
 func (s *Sniffer) Close() (err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
+	s.needMore = false
 	if s.buf != nil {
 		s.buf.Reset()
 		s.buf = nil
