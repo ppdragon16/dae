@@ -10,10 +10,10 @@ import (
 
 func TestComputeBufferBudgetsForLimit(t *testing.T) {
 	cases := []struct {
-		name      string
-		limit     int64
-		wantUser  int64
-		wantQuic  int
+		name     string
+		limit    int64
+		wantUser int64
+		wantQuic int
 	}{
 		{"unknown", 0, maxPoolBudget, maxQuicRingBudget},
 		{"32MiB", 32 << 20, 8 << 20, 1 << 20},
@@ -56,7 +56,7 @@ func TestReadCgroupMemoryLimitSystemdV2Hierarchy(t *testing.T) {
 		procCgroup := filepath.Join(t.TempDir(), "cgroup")
 		writeFile(procCgroup, "0::/user.slice/dae.service\n")
 		writeFile(filepath.Join(root, "memory.max"), "max\n")
-		writeFile(filepath.Join(root, "user.slice", "memory.max"), "134217728\n")              // 128 MiB
+		writeFile(filepath.Join(root, "user.slice", "memory.max"), "134217728\n")               // 128 MiB
 		writeFile(filepath.Join(root, "user.slice", "dae.service", "memory.max"), "67108864\n") // 64 MiB
 
 		if got := readCgroupMemoryLimit(procCgroup, root); got != 64<<20 {
