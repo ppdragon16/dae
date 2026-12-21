@@ -174,6 +174,9 @@ func (p *PacketSnifferPool) Register(key PacketSnifferKey, sniffer *sniffing.Sni
 	s.m[key] = qs
 	s.mu.Unlock()
 	if old != nil {
+		if old.deadlineTimer != nil {
+			old.deadlineTimer.Stop()
+		}
 		old.Mu.Lock()
 		old.Close()
 		old.Mu.Unlock()
