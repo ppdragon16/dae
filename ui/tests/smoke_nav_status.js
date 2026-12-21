@@ -67,7 +67,8 @@ function load(statuses, opts) {
       calls.ensure++;
       if (opts.ensureFails) throw new Error('需要 API Token');
     },
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(ev, fn) { win._handlers = win._handlers || {}; win._handlers[ev] = fn; },
+    removeEventListener() {},
     setInterval: () => 0,
   };
   win.window = win;
@@ -173,6 +174,63 @@ const wait = () => new Promise(r => setTimeout(r, 20));
     await wait();
     eq('不可达文案', env.docs['statusText'].textContent, env.win.I18N.t('status.unreachable'));
     eq('不可达事件带原因', [events.length, events[0].state, events[0].error], [1, 'unreachable', 'Failed to fetch']);
+  }
+
+  // ---- 网络恢复 / 切回页面 / 页面 API 成功: 立即重探, 不用等下一次 30s 轮询 ----
+  {
+    const env = load([200]);
+    await wait();
+    const st = env.docs['statusText'];
+    const okBody = { started_at: Math.floor(Date.now() / 1000) - 3600 };
+    const down = () => { env.win.fetch = async () => { throw new Error('Failed to fetch'); }; };
+    let nStatus = 0;
+    const up = () => {
+      env.win.fetch = async (url) => {
+        if (String(url) === '/api/status') nStatus++;
+        return { ok: true, status: 200, json: async () => okBody };
+      };
+    };
+    down();
+    env.win.NAV.probeStatus(false);
+    await wait();
+    eq('断网: 顶栏显示不可达', st.textContent, env.win.I18N.t('status.unreachable'));
+
+    // 页面自己的 API 请求已经成功 (api.js 派发 dae-api-ok) -> 顶栏马上重探
+    up();
+    env.doc.dispatchEvent(new env.win.CustomEvent('dae-api-ok'));
+    await wait();
+    eq('dae-api-ok: 立刻恢复已连接', [st.textContent, env.docs['dot'].className], ['已连接', 'dot ok']);
+
+    // 状态正常时再来 dae-api-ok 不额外发 /api/status
+    const before = nStatus;
+    env.doc.dispatchEvent(new env.win.CustomEvent('dae-api-ok'));
+    await wait();
+    eq('状态已是 ok: dae-api-ok 不额外探测', nStatus, before);
+
+    // online 事件
+    down();
+    env.win.NAV.probeStatus(false);
+    await wait();
+    up();
+    env.win._handlers.online();
+    await wait();
+    eq('online: 立刻重探', st.textContent, '已连接');
+
+    // 页面隐藏后切回来
+    down();
+    env.win.NAV.probeStatus(false);
+    await wait();
+    up();
+    env.doc.hidden = false;
+    env.doc.dispatchEvent(new env.win.CustomEvent('visibilitychange'));
+    await wait();
+    eq('visibilitychange: 切回页面立刻重探', st.textContent, '已连接');
+
+    const navSrc = fs.readFileSync(UI + '/nav.js', 'utf8');
+    const apiSrc = fs.readFileSync(UI + '/api.js', 'utf8');
+    eq('nav.js 监听 online / visibilitychange / dae-api-ok',
+       /addEventListener\('online'/.test(navSrc) && /'visibilitychange'/.test(navSrc) && /'dae-api-ok'/.test(navSrc), true);
+    eq('api.js 成功请求派发 dae-api-ok', /new CE\('dae-api-ok'\)/.test(apiSrc) && /notifyApiOk\(\);/.test(apiSrc), true);
   }
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');

@@ -397,8 +397,10 @@
   // 的页面 (总览要据此开始轮询) 监听 document 上的 dae-status 事件:
   //   { state: 'ok' | 'needToken' | 'apiError' | 'unreachable', status, error }
   var statusProbed = false;
+  var lastState = '';
 
   function emitStatus(detail) {
+    lastState = (detail && detail.state) || '';
     if (typeof global.CustomEvent !== 'function') return;
     try {
       document.dispatchEvent(new global.CustomEvent('dae-status', { detail: detail }));
@@ -480,6 +482,19 @@
         if (document.hidden) return;
         probeStatus(false);
       }, 30000);
+    }
+    // 网络恢复 / 切回页面 / 页面里的 API 请求已经成功: 不用干等下一次 30s 轮询,
+    // 马上重探一次 (否则面板数字都动了, 顶栏还停在"API 不可达").
+    if (typeof global.addEventListener === 'function') {
+      global.addEventListener('online', function () { probeStatus(false); });
+    }
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (!document.hidden) probeStatus(false);
+      });
+      document.addEventListener('dae-api-ok', function () {
+        if (lastState !== 'ok') probeStatus(false);
+      });
     }
   }
 

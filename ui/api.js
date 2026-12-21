@@ -33,6 +33,16 @@ async function ensureSession() {
   }
 }
 
+// /api 请求拿到响应 = 网络和 API 服务都是通的: 告诉顶栏 (nav.js 监听 dae-api-ok)
+// 马上重探一次状态. 顶栏当前已是 ok 时不发请求, 所以平时没有额外开销.
+function notifyApiOk() {
+  try {
+    var CE = (typeof CustomEvent === 'function') ? CustomEvent
+      : (typeof window !== 'undefined' && window.CustomEvent) ? window.CustomEvent : null;
+    if (CE && document && document.dispatchEvent) document.dispatchEvent(new CE('dae-api-ok'));
+  } catch (_) {}
+}
+
 async function api(path, opts = {}) {
   await ensureSession();
   const resp = await fetch(path, opts);
@@ -41,6 +51,7 @@ async function api(path, opts = {}) {
     await fetch('/api/auth/logout', { method: 'POST' });
     throw new Error('会话已失效，刷新页面重新登录');
   }
+  notifyApiOk();
   return resp;
 }
 async function apiText(path, opts = {}) {
@@ -82,6 +93,7 @@ function apiStream(path, handlers) {
       await ensureSession();
       const resp = await fetch(path, { signal: ctrl.signal });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      notifyApiOk();
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
