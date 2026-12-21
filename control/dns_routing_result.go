@@ -39,7 +39,10 @@ func resolveUdpDnsRoutingResult(lookup dnsRoutingLookup, src, dst netip.AddrPort
 	}
 	*result = bpfRoutingResult{}
 	if lookup(src, dst, result) == nil {
-		return result, true
+		// WAN-egress local processes keep their real source port specifically
+		// so per-process pname/must_rules verdicts do not collide across
+		// processes on the same IP; never cache under the IP-only cache.
+		return result, false
 	}
 	// Fail open: Must stays 0, so the packet is hijacked into DNS control.
 	*result = bpfRoutingResult{}

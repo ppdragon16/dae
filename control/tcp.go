@@ -90,12 +90,22 @@ func (c *ControlPlane) handleTcpDns(
 	dq := ObtainDnsRequest(src, dst, routingResult, true)
 	respData := dnsResponseDataPool.Get().(*dnsResponseData)
 	dc := c.dnsController.Load()
-	if dc == nil {
-		log.Errorln("Failed to handle tcp dns request: dns controller not initialized")
+	servFail := func() {
+		if len(respData.respData) == 0 {
+			respData.respData = data
+			respData.fromPool = false
+		}
 		dnsRcodeSet(respData.respData, dnsmessage.RcodeServerFailure)
+	}
+	if queryInfo.qname == "" {
+		log.Warnln("Failed to handle tcp dns request: empty qname")
+		servFail()
+	} else if dc == nil {
+		log.Errorln("Failed to handle tcp dns request: dns controller not initialized")
+		servFail()
 	} else if err = dc.handleDNSRequest(data, dq, queryInfo, respData); err != nil {
 		log.Errorf("Failed to handle tcp dns request: %v", err)
-		dnsRcodeSet(respData.respData, dnsmessage.RcodeServerFailure)
+		servFail()
 	}
 	RecycleDnsRequest(dq)
 	defer func() {

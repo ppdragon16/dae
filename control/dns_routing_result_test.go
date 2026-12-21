@@ -52,8 +52,8 @@ func TestResolveUdpDnsRoutingResultFallsBackToRealPort(t *testing.T) {
 	}
 
 	result, cacheable := resolveUdpDnsRoutingResult(lookup, src, dst)
-	if !cacheable || result.Mark != 9 {
-		t.Fatalf("real-port fallback failed: cacheable=%v mark=%d", cacheable, result.Mark)
+	if cacheable || result.Mark != 9 {
+		t.Fatalf("real-port fallback must not be IP-cached: cacheable=%v mark=%d", cacheable, result.Mark)
 	}
 	if len(asked) != 2 || asked[0] != "192.168.16.129:0" || asked[1] != "192.168.16.129:44081" {
 		t.Fatalf("unexpected lookup order: %v", asked)

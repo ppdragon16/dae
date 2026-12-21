@@ -348,6 +348,11 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) ([]byte, error) {
 		}
 		m.mu.Lock()
 		delete(m.recvMap, newId)
+		if len(m.recvMap) == 0 {
+			// Clear the attempt read deadline when no queries remain in flight
+			// so idle pooled TCP/UDP DNS connections stay alive for their TTL.
+			_ = m.conn.SetReadDeadline(time.Time{})
+		}
 		m.mu.Unlock()
 		// Cleanup recvCh
 		select {
@@ -361,7 +366,9 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) ([]byte, error) {
 		if err := m.writeFrame(wireBuf); err != nil {
 			return nil, err
 		}
+		m.mu.Lock()
 		_ = m.conn.SetReadDeadline(time.Now().Add(defaultDNSAttemptDeadline))
+		m.mu.Unlock()
 		if timer == nil {
 			timer = resolveTimerPool.Get().(*time.Timer)
 		}
@@ -371,7 +378,7 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) ([]byte, error) {
 		case <-m.ctx.Done():
 			return nil, net.ErrClosed
 		case <-ctx.Done():
-			return nil, context.Canceled
+			return nil, ctx.Err()
 		case recvMsg := <-recvCh:
 			return recvMsg, nil
 		case <-timer.C:

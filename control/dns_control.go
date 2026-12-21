@@ -1083,7 +1083,7 @@ Dial:
 				// probes the cache once instead of twice. The learned entry
 				// expires with the answer (clamped), so a changed answer
 				// re-validates the route instead of pinning it for an hour.
-				if invokingDepth > 1 {
+				if invokingDepth > 1 && !c.routing.HasClientResponseRules() && shouldCacheDomainName(queryInfo.qname) {
 					ttl := min(max(time.Duration(finalTtl)*time.Second, minLearnedRouteTTL), maxLearnedRouteTTL)
 					hashKey := c.hashKeyForDnsRequest(queryInfo.qname, queryInfo.qtype, req.routingResult.Mac, req.Src.Addr())
 					c.requestSelectCache.SaveWithTTL(hashKey, learnedIdx, ttl)
@@ -2176,10 +2176,10 @@ func (c *DnsController) singleFlightForwardDNS(
 		return r, nil
 	})
 	if err != nil {
-		return nil, false, false, err
+		return nil, leader, shared, err
 	}
 	if !dnsResponse(r) {
-		return nil, false, false, common.Errf("DNS message response flag is unset")
+		return nil, leader, shared, common.Errf("DNS message response flag is unset")
 	}
 	return r, leader, shared, err
 }

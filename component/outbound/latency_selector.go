@@ -309,7 +309,8 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 			case oldDialer == nil,
 				newDialer == nil,
 				!oldInGroup,
-				!s.dialerToAlive[oldDialer]:
+				!s.dialerToAlive[oldDialer],
+				!isDialerAlive(oldDialer, networkType):
 				s.networkIndexToDialer[i].Store(newDialer)
 				s.logDialerSelection(oldDialer, newDialer, networkType)
 				if log.IsLevelEnabled(log.WarnLevel) {
