@@ -325,6 +325,7 @@ func (d *Dialer) Close() error {
 		return nil
 	}
 	d.closed.Store(true)
+	d.alive.Store(false)
 	listeners := make([]func(), 0, len(d.closeListeners))
 	for _, fn := range d.closeListeners {
 		listeners = append(listeners, fn)

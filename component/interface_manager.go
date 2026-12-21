@@ -16,6 +16,7 @@ import (
 )
 
 type callbackSet struct {
+	id          uint64
 	pattern     string
 	newCallback func(netlink.Link)
 	delCallback func(netlink.Link)
@@ -25,6 +26,7 @@ type InterfaceManager struct {
 	closed    context.Context
 	close     context.CancelFunc
 	mu        sync.Mutex
+	nextID    uint64
 	callbacks []callbackSet
 	upLinks   map[string]bool
 	// operStates records the last observed operational state per interface so
@@ -81,7 +83,13 @@ func (m *InterfaceManager) monitor(ch <-chan netlink.LinkUpdate, done chan struc
 				}()
 			}
 			return
-		case update := <-ch:
+		case update, ok := <-ch:
+			if !ok {
+				return
+			}
+			if update.Link == nil {
+				continue
+			}
 			ifName := update.Link.Attrs().Name
 
 			switch update.Header.Type {
@@ -160,7 +168,9 @@ func (m *InterfaceManager) RegisterWithPattern(pattern string, initCallback func
 		log.Errorf("Failed to get link list: %v", err)
 	}
 
+	m.nextID++
 	m.callbacks = append(m.callbacks, callbackSet{
+		id:          m.nextID,
 		pattern:     pattern,
 		newCallback: newCallback,
 		delCallback: delCallback,
@@ -168,6 +178,12 @@ func (m *InterfaceManager) RegisterWithPattern(pattern string, initCallback func
 }
 
 func (m *InterfaceManager) Register(ifname string, initCallback func(netlink.Link), newCallback func(netlink.Link), delCallback func(netlink.Link)) {
+	_ = m.RegisterHandle(ifname, initCallback, newCallback, delCallback)
+}
+
+// RegisterHandle registers link callbacks for ifname and returns an idempotent
+// unregister function that removes them from the manager.
+func (m *InterfaceManager) RegisterHandle(ifname string, initCallback func(netlink.Link), newCallback func(netlink.Link), delCallback func(netlink.Link)) func() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -180,11 +196,28 @@ func (m *InterfaceManager) Register(ifname string, initCallback func(netlink.Lin
 		}
 	}
 
+	m.nextID++
+	id := m.nextID
 	m.callbacks = append(m.callbacks, callbackSet{
+		id:          id,
 		pattern:     ifname,
 		newCallback: newCallback,
 		delCallback: delCallback,
 	})
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			for i, cb := range m.callbacks {
+				if cb.id == id {
+					m.callbacks = append(m.callbacks[:i], m.callbacks[i+1:]...)
+					break
+				}
+			}
+		})
+	}
 }
 
 // Close cancels the context to stop the monitor goroutine

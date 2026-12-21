@@ -20,10 +20,22 @@ type RoutingMatcher struct {
 	domainMatcher routing.DomainMatcher // All domain matchSets use one DomainMatcher.
 
 	matches []bpfMatchSet
+	cleanup func()
 }
 
-// Release frees shared interned structures held by the domain matcher.
+// SetCleanup attaches a release hook (such as unregistering InterfaceManager
+// ifname callbacks) invoked when this matcher is replaced or closed.
+func (m *RoutingMatcher) SetCleanup(fn func()) {
+	m.cleanup = fn
+}
+
+// Release frees shared interned structures held by the domain matcher and
+// unregisters any associated link callbacks.
 func (m *RoutingMatcher) Release() {
+	if m.cleanup != nil {
+		m.cleanup()
+		m.cleanup = nil
+	}
 	if m.domainMatcher != nil {
 		m.domainMatcher.Release()
 	}

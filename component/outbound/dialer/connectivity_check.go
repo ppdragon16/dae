@@ -43,7 +43,7 @@ const (
 )
 
 func (d *Dialer) Alive() bool {
-	return d.Dialer.Alive() && d.alive.Load()
+	return !d.closed.Load() && d.Dialer.Alive() && d.alive.Load()
 }
 
 func (d *Dialer) Supported(networkTypeIndex int) bool {
@@ -819,6 +819,9 @@ func (d *Dialer) ReportUnavailable() {
 }
 
 func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.NetworkType, err error) {
+	if d.closed.Load() || d.retired.Load() {
+		return
+	}
 	if ok {
 		maxTimeoutPenalty := time.Duration(0)
 		d.mu.Lock()
@@ -832,6 +835,9 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 			ok = false
 		}
 	}
+	if d.closed.Load() || d.retired.Load() {
+		return
+	}
 	oldAlive := d.alive.Load()
 	d.alive.Store(ok)
 	// A recovery edge gets a clean slate: the failure that flipped the dialer
@@ -843,20 +849,28 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 		d.ResetLatency()
 	}
 	d.mu.Lock()
+	if d.closed.Load() || d.retired.Load() {
+		if d.closed.Load() {
+			d.alive.Store(false)
+		}
+		d.mu.Unlock()
+		return
+	}
 	for g := range d.registeredDialerGroups {
+		groupLatency := latency
 		if !ok {
 			penalty := g.GetTimeoutPenalty()
 			if penalty > 0 {
-				latency = penalty
+				groupLatency = penalty
 			}
 		}
 		alpha := g.GetEmaAlpha()
 		if d.MovingAverage[g] == 0 {
-			d.MovingAverage[g] = latency
+			d.MovingAverage[g] = groupLatency
 		} else {
-			d.MovingAverage[g] = time.Duration(float64(d.MovingAverage[g])*(1-alpha) + float64(latency)*alpha)
+			d.MovingAverage[g] = time.Duration(float64(d.MovingAverage[g])*(1-alpha) + float64(groupLatency)*alpha)
 		}
-		d.Latencies10[g].AppendLatency(latency)
+		d.Latencies10[g].AppendLatency(groupLatency)
 
 		var logLevel log.Level
 		if ok {
@@ -880,7 +894,7 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 			avg, _ := d.Latencies10[g].AvgLatency()
 			fields := log.Fields{
 				"node":    d.Name,
-				"last":    latency.Truncate(time.Millisecond).String(),
+				"last":    groupLatency.Truncate(time.Millisecond).String(),
 				"avg_10":  avg.Truncate(time.Millisecond),
 				"mov_avg": d.MovingAverage[g].Truncate(time.Millisecond),
 			}
@@ -936,8 +950,8 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 func (d *Dialer) scheduleAbortConns() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.abortConnsTimer != nil {
-		return // already armed
+	if d.closed.Load() || d.retired.Load() || d.abortConnsTimer != nil {
+		return // closed, retired, or already armed
 	}
 	interval := d.checkInterval()
 	if interval <= 0 {
@@ -954,7 +968,7 @@ func (d *Dialer) abortConnsTimerFired() {
 	d.mu.Lock()
 	d.abortConnsTimer = nil
 	d.mu.Unlock()
-	if d.alive.Load() {
+	if d.closed.Load() || d.retired.Load() || d.alive.Load() {
 		return
 	}
 	log.WithFields(log.Fields{

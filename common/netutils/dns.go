@@ -171,6 +171,14 @@ func ResolveStreamWithTimeout(stream io.ReadWriter, data []byte, quic bool, resp
 	if err != nil {
 		return nil, err
 	}
+	if quic {
+		// RFC 9250 §4.2: DoQ clients MUST close the send side (STREAM FIN)
+		// immediately after sending the query. In quic-go, Stream.Close closes
+		// only the SendStream while keeping the ReceiveStream open for reading.
+		if c, ok := stream.(io.Closer); ok {
+			_ = c.Close()
+		}
+	}
 	return readResolveStream(stream, buf[:2], respBuf)
 }
 

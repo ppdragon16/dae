@@ -103,6 +103,7 @@ func (g *Gauge) With2(v [2]string) *Series {
 	var h maphash.Hash
 	h.SetSeed(metricSeed)
 	h.WriteString(v[0])
+	_ = h.WriteByte(0)
 	h.WriteString(v[1])
 	key := h.Sum64()
 
@@ -116,8 +117,11 @@ func (g *Gauge) With4(v [4]string) *Series {
 	var h maphash.Hash
 	h.SetSeed(metricSeed)
 	h.WriteString(v[0])
+	_ = h.WriteByte(0)
 	h.WriteString(v[1])
+	_ = h.WriteByte(0)
 	h.WriteString(v[2])
+	_ = h.WriteByte(0)
 	h.WriteString(v[3])
 	key := h.Sum64()
 
@@ -135,8 +139,11 @@ func (g *Gauge) Delete4(v [4]string) bool {
 	var h maphash.Hash
 	h.SetSeed(metricSeed)
 	h.WriteString(v[0])
+	_ = h.WriteByte(0)
 	h.WriteString(v[1])
+	_ = h.WriteByte(0)
 	h.WriteString(v[2])
+	_ = h.WriteByte(0)
 	h.WriteString(v[3])
 	key := h.Sum64()
 

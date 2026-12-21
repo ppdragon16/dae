@@ -3,6 +3,7 @@ package outbound
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
@@ -12,6 +13,7 @@ import (
 
 type FixedSelector struct {
 	BaseSelector
+	mu      sync.Mutex
 	alive   bool
 	latency time.Duration
 }
@@ -65,10 +67,13 @@ func (s *FixedSelector) NotifyStatusChange(dialer *dialer.Dialer) {
 		return
 	}
 	if dialer == dialers[s.dialerGroup.selectionPolicy.FixedIndex] {
-		s.updateAliveState(dialer, dialer.Alive())
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		alive := dialer.Alive()
+		s.updateAliveState(dialer, alive)
 		for i := range 4 {
 			networkType := common.IndexToNetworkType(i)
-			s.handleAliveStateChange(dialer.Alive() && dialer.Supported(i), networkType)
+			s.handleAliveStateChange(alive && dialer.Supported(i), networkType)
 		}
 	}
 }

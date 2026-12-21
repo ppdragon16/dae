@@ -25,11 +25,19 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+type ifnameBinding struct {
+	ifname string
+	index  uint32
+	set    bpfMatchSet
+}
+
 type RoutingMatcherBuilder struct {
 	outboundName2Id    map[string]uint8
 	ifmgr              *component.InterfaceManager
 	bpf                *bpfState
 	rules              []bpfMatchSet
+	ifnameBindings     []ifnameBinding
+	ifnameUnregisters  []func()
 	simulatedLpmTries  [][]netip.Prefix
 	simulatedDomainSet []routing.DomainSet
 }
@@ -323,25 +331,17 @@ func (b *RoutingMatcherBuilder) addIfName(f *config_parser.Function, values []st
 			Mark:     outbound.Mark,
 			Must:     outbound.Must,
 		}
-		index := len(b.rules)
-		initlinkCallback := func(link netlink.Link) {
+		if link, lerr := netlink.LinkByName(value); lerr == nil {
 			binary.LittleEndian.PutUint32(set.Value[:], uint32(link.Attrs().Index))
-			if err = b.bpf.RoutingMap.Update(uint32(index), set, ebpf.UpdateAny); err != nil {
-				log.Errorf("Update failed: %v", err)
-			}
 		}
-		newlinkCallback := func(link netlink.Link) {
-			log.Warnf("New link creation of '%v' is detected. Re-fetching ifindex for it.", link.Attrs().Name)
-			initlinkCallback(link)
-		}
-		dellinkCallback := func(link netlink.Link) {
-			log.Warnf("Link deletion of '%v' is detected. Re-fetching ifindex once it is re-created.", link.Attrs().Name)
-			binary.LittleEndian.PutUint32(set.Value[:], uint32(0))
-			if err = b.bpf.RoutingMap.Update(uint32(index), set, ebpf.UpdateAny); err != nil {
-				log.Errorf("Update failed: %v", err)
-			}
-		}
-		b.ifmgr.Register(value, initlinkCallback, newlinkCallback, dellinkCallback)
+		index := uint32(len(b.rules))
+		// Defer InterfaceManager registration and live BPF updates until
+		// BuildKernspace so candidate construction has zero kernel side effects.
+		b.ifnameBindings = append(b.ifnameBindings, ifnameBinding{
+			ifname: value,
+			index:  index,
+			set:    set,
+		})
 		b.rules = append(b.rules, set)
 	}
 	return nil
@@ -436,7 +436,56 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 
 	b.bpf.activeLpmTrieCount = uint32(len(b.simulatedLpmTries))
 
+	// Register live ifname link-change callbacks only after the new rules are
+	// committed to BPF, storing unregister handles so hot routing reloads clean
+	// up stale callbacks instead of overwriting future live slots on link flap.
+	if b.ifmgr != nil && len(b.ifnameBindings) > 0 {
+		b.ifnameUnregisters = make([]func(), 0, len(b.ifnameBindings))
+		for _, binding := range b.ifnameBindings {
+			index := binding.index
+			set := binding.set
+			bpfState := b.bpf
+			initlinkCallback := func(link netlink.Link) {
+				s := set
+				binary.LittleEndian.PutUint32(s.Value[:], uint32(link.Attrs().Index))
+				if uerr := bpfState.RoutingMap.Update(index, s, ebpf.UpdateAny); uerr != nil {
+					log.Errorf("Update failed: %v", uerr)
+				}
+			}
+			newlinkCallback := func(link netlink.Link) {
+				log.Warnf("New link creation of '%v' is detected. Re-fetching ifindex for it.", link.Attrs().Name)
+				initlinkCallback(link)
+			}
+			dellinkCallback := func(link netlink.Link) {
+				log.Warnf("Link deletion of '%v' is detected. Re-fetching ifindex once it is re-created.", link.Attrs().Name)
+				s := set
+				binary.LittleEndian.PutUint32(s.Value[:], uint32(0))
+				if uerr := bpfState.RoutingMap.Update(index, s, ebpf.UpdateAny); uerr != nil {
+					log.Errorf("Update failed: %v", uerr)
+				}
+			}
+			unreg := b.ifmgr.RegisterHandle(binding.ifname, initlinkCallback, newlinkCallback, dellinkCallback)
+			b.ifnameUnregisters = append(b.ifnameUnregisters, unreg)
+		}
+	}
+
 	return nil
+}
+
+// TakeIfnameCleanup transfers ownership of any InterfaceManager unregister
+// handles created by BuildKernspace so they can be attached to the live
+// RoutingMatcher and cleaned up when that matcher is replaced or released.
+func (b *RoutingMatcherBuilder) TakeIfnameCleanup() func() {
+	if len(b.ifnameUnregisters) == 0 {
+		return nil
+	}
+	unregs := b.ifnameUnregisters
+	b.ifnameUnregisters = nil
+	return func() {
+		for _, fn := range unregs {
+			fn()
+		}
+	}
 }
 
 func (b *RoutingMatcherBuilder) forEachStaleLpmSlot(fn func(uint32) error) error {

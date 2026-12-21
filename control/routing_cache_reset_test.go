@@ -21,7 +21,7 @@ import (
 func TestClearRoutingCachesResetsDNSCaches(t *testing.T) {
 	c := &ControlPlane{}
 	c.dnsRouteCache.Store(common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](time.Hour, 5*time.Second, nil))
-	c.dnsRoutingResultCache.Store(common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](time.Hour, 5*time.Second, nil))
+	c.dnsRoutingResultCache.Store(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](time.Hour, 5*time.Second, nil))
 	t.Cleanup(func() {
 		if rc := c.dnsRouteCache.Swap(nil); rc != nil {
 			_ = rc.Close()
@@ -32,7 +32,7 @@ func TestClearRoutingCachesResetsDNSCaches(t *testing.T) {
 	})
 
 	routeKey := dnsRouteCacheKey{src: netip.MustParseAddr("192.168.1.5")}
-	client := netip.MustParseAddr("192.168.1.5")
+	client := dnsRoutingResultCacheKey{src: netip.MustParseAddr("192.168.1.5"), dst: netip.MustParseAddr("8.8.8.8")}
 	c.dnsRouteCache.Load().Save(routeKey, 7)
 	c.dnsRoutingResultCache.Load().Save(client, &bpfRoutingResult{Outbound: 3, Must: 1})
 	if _, ok := c.dnsRouteCache.Load().Get(routeKey); !ok {
@@ -91,7 +91,7 @@ func TestControlPlaneHotSwapRace(t *testing.T) {
 	})
 
 	routeKey := dnsRouteCacheKey{src: netip.MustParseAddr("192.168.1.9")}
-	client := netip.MustParseAddr("192.168.1.9")
+	client := dnsRoutingResultCacheKey{src: netip.MustParseAddr("192.168.1.9"), dst: netip.MustParseAddr("1.1.1.1")}
 
 	var wg sync.WaitGroup
 	// Concurrent readers/writers on caches, domainBitLength, and pool globals.

@@ -59,8 +59,14 @@ var (
 type dnsRouteCacheKey struct {
 	upstream  *dns.Upstream
 	src       netip.Addr
+	pname     [16]uint8
 	l4proto   consts.L4ProtoStr
 	ipversion consts.IpVersionStr
+}
+
+type dnsRoutingResultCacheKey struct {
+	src netip.Addr
+	dst netip.Addr
 }
 
 // outboundTable is an immutable snapshot of the live outbound layout. Topology
@@ -208,7 +214,7 @@ type ControlPlane struct {
 	outboundRedirectsSnap atomic.Pointer[outboundRedirectTable]
 	muOutboundRedirects   sync.RWMutex
 	dnsRouteCache         atomic.Pointer[common.TimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex]]
-	dnsRoutingResultCache atomic.Pointer[common.TimeWheelCache[netip.Addr, *bpfRoutingResult]]
+	dnsRoutingResultCache atomic.Pointer[common.TimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult]]
 
 	udpTaskPool *UdpTaskPool[AddrPortPair, emitParam]
 
@@ -625,8 +631,12 @@ func NewControlPlane(
 	}
 	routingMatcher, err := builder.BuildUserspace()
 	if err != nil {
+		if cleanup := builder.TakeIfnameCleanup(); cleanup != nil {
+			cleanup()
+		}
 		return nil, common.Errf("RoutingMatcherBuilder.BuildUserspace: %w", err)
 	}
+	routingMatcher.SetCleanup(builder.TakeIfnameCleanup())
 	initCleanup = append(initCleanup, routingMatcher.Release)
 	core.setDomainBitLength(builder.DomainBitLength())
 
@@ -665,7 +675,7 @@ func NewControlPlane(
 	dnsRouteCache := common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)
 	initCleanup = append(initCleanup, func() { _ = dnsRouteCache.Close() })
 	plane.dnsRouteCache.Store(dnsRouteCache)
-	dnsRoutingResultCache := common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)
+	dnsRoutingResultCache := common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)
 	initCleanup = append(initCleanup, func() { _ = dnsRoutingResultCache.Close() })
 	plane.dnsRoutingResultCache.Store(dnsRoutingResultCache)
 	if trafficLogger != nil {
@@ -1432,8 +1442,9 @@ func (c *ControlPlane) udpRoutine(param *udpRoutineParam) {
 		var routingResult *bpfRoutingResult
 		var ok bool
 		resultCache := c.dnsRoutingResultCache.Load()
+		resultKey := dnsRoutingResultCacheKey{src: src.Addr(), dst: dst.Addr()}
 		if resultCache != nil {
-			routingResult, ok = resultCache.Get(src.Addr())
+			routingResult, ok = resultCache.Get(resultKey)
 		}
 		if !ok {
 			// Don't use ObtainBpfRoutingResult() because it would be saved in cache.
@@ -1446,7 +1457,7 @@ func (c *ControlPlane) udpRoutine(param *udpRoutineParam) {
 			if !found {
 				logDnsRoutingMissThrottled(src, dst)
 			} else if cacheable && resultCache != nil {
-				resultCache.Save(src.Addr(), routingResult)
+				resultCache.Save(resultKey, routingResult)
 			}
 		}
 		if routingResult.Must == 0 {
@@ -1648,6 +1659,9 @@ func (c *ControlPlane) chooseBestDnsDialer(
 		// AsIs's upstream instance is dynamic, so it doesn't support route cache.
 		routeKey.upstream = dnsUpstream
 		routeKey.src = req.Src.Addr()
+		if req.routingResult != nil {
+			routeKey.pname = req.routingResult.Pname
+		}
 	}
 	// Get the min latency path.
 	groups := c.outboundGroups()
@@ -2019,7 +2033,7 @@ func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, fo
 			return fmt.Errorf("update dns after group topology change: %w", err)
 		}
 	}
-	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
+	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
 		old.Close()
 	}
 
@@ -2773,7 +2787,7 @@ func (c *ControlPlane) clearRoutingCaches() {
 	if old := c.dnsRouteCache.Swap(common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)); old != nil {
 		_ = old.Close()
 	}
-	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[netip.Addr, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
+	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
 		_ = old.Close()
 	}
 }
@@ -2794,6 +2808,7 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 	// Atomic swap of userspace routing matcher, together with the rule texts
 	// the explain endpoint reports for it.
 	newMatcher := cand.matcher
+	newMatcher.SetCleanup(cand.builder.TakeIfnameCleanup())
 	oldRoutingMatcher := c.routingMatcher.Swap(newMatcher)
 	cand.matcher = nil
 	c.publishRoutingSnapshot(cand.rules, cand.cfg.Fallback)

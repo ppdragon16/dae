@@ -352,6 +352,7 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 
 	var timer *time.Timer
 	var upstreamTimedOut bool
+	var writeFailed bool
 	defer func() {
 		// Cleanup timer
 		if timer != nil {
@@ -366,7 +367,11 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 		m.mu.Lock()
 		delete(m.recvMap, newId)
 		remaining := len(m.recvMap)
-		closeStream := false
+		// A write failure on a length-framed TCP stream may have left a
+		// partial prefix/payload on the wire, desynchronizing all future
+		// multiplexed frames; tear down the stream immediately.
+		closeStream := m.stream && writeFailed
+		healthyTimeout := false
 		if upstreamTimedOut {
 			if m.recvSeq == startRecvSeq {
 				m.consecutiveTimeouts++
@@ -377,14 +382,16 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 				// Another response arrived while this query waited, so the
 				// shared stream is healthy and only this query timed out.
 				m.consecutiveTimeouts = 0
+				healthyTimeout = true
 			}
 		}
-		clearDeadline := remaining == 0 && (err == nil || (!upstreamTimedOut && ctx.Err() != nil))
+		clearDeadline := remaining == 0 && (err == nil || healthyTimeout || (!upstreamTimedOut && ctx.Err() != nil))
 		if clearDeadline {
-			// Clear the attempt read deadline only when the exchange succeeded
-			// or the caller's context ended (e.g. DoTcpAndUdp race loser) and
-			// no queries remain in flight. On upstream timeout or write failure,
-			// leave the deadline armed so blackholed connections are reaped.
+			// Clear the attempt read deadline only when the exchange succeeded,
+			// the stream proved healthy during an isolated slow query, or the
+			// caller's context ended (e.g. DoTcpAndUdp race loser) and no
+			// queries remain in flight. On silent upstream timeout or write
+			// failure, leave the deadline armed so blackholed connections are reaped.
 			_ = m.conn.SetReadDeadline(time.Time{})
 		}
 		m.mu.Unlock()
@@ -401,6 +408,7 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 
 	for range dnsRetryCount {
 		if err := m.writeFrame(wireBuf); err != nil {
+			writeFailed = true
 			return nil, err
 		}
 		m.mu.Lock()
