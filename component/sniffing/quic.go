@@ -157,21 +157,21 @@ func (s *Sniffer) sniffQuicBlock(buf []byte) (next []byte, err error) {
 	if err != nil {
 		return nil, ErrNotApplicable
 	}
-	boundary = boundary - quicutils.MaxVarintLen64 + n      // Correct boundary.
-	boundary += int(tokenLength) + quicutils.MaxVarintLen64 // Next fields may have quic.MaxVarintLen64 bytes length
-	if len(buf) < boundary {
+	boundary = boundary - quicutils.MaxVarintLen64 + n // Correct boundary.
+	if tokenLength > uint64(len(buf)-boundary) || uint64(quicutils.MaxVarintLen64) > uint64(len(buf)-boundary)-tokenLength {
 		return nil, ErrNotApplicable
 	}
+	boundary += int(tokenLength) + quicutils.MaxVarintLen64 // Next fields may have quic.MaxVarintLen64 bytes length
 	// https://datatracker.ietf.org/doc/html/rfc9000#name-variable-length-integer-enc
 	length, n, err := quicutils.BigEndianUvarint(buf[boundary-quicutils.MaxVarintLen64:])
 	if err != nil {
 		return nil, ErrNotApplicable
 	}
 	boundary = boundary - quicutils.MaxVarintLen64 + n // Correct boundary.
-	blockEnd := boundary + int(length)
-	if len(buf) < blockEnd {
+	if length > uint64(len(buf)-boundary) {
 		return nil, ErrNotApplicable
 	}
+	blockEnd := boundary + int(length)
 	boundary += quicutils.MaxPacketNumberLength
 	if len(buf) < boundary {
 		return nil, ErrNotApplicable

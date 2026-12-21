@@ -268,21 +268,31 @@ func dnsStripEcs(data []byte) ([]byte, bool) {
 // message unchanged when it already carries an identical ECS option.
 func dnsSetEcs(data []byte, prefix netip.Prefix) ([]byte, bool) {
 	a := prefix.Addr()
+	srcBits := prefix.Bits()
+	if a.Is4In6() {
+		if srcBits < 96 || srcBits > 128 {
+			return data, false
+		}
+		a = a.Unmap()
+		srcBits -= 96
+	}
 	var family uint16
 	var addr []byte
-	if a.Is4() || a.Is4In6() {
+	if a.Is4() {
+		if srcBits < 0 || srcBits > 32 {
+			return data, false
+		}
 		family = dnsEcsFamilyV4
 		v4 := a.As4()
 		addr = v4[:]
 	} else {
+		if srcBits < 0 || srcBits > 128 {
+			// Invalid prefix (e.g. the zero netip.Prefix): treat as no policy.
+			return data, false
+		}
 		family = dnsEcsFamilyV6
 		v6 := a.As16()
 		addr = v6[:]
-	}
-	srcBits := prefix.Bits()
-	if srcBits < 0 || srcBits > 128 {
-		// Invalid prefix (e.g. the zero netip.Prefix): treat as no policy.
-		return data, false
 	}
 	addrLen := (srcBits + 7) / 8
 	// New ECS option wire bytes: CODE(2) + OPTION-LENGTH(2) + option data
@@ -337,6 +347,7 @@ func dnsSetEcs(data []byte, prefix netip.Prefix) ([]byte, bool) {
 		copy(out[rdStart:], data[rdStart:old.start])
 		copy(out[old.start:], data[old.end:rdStart+rdLen])
 		copy(out[rdStart+kept:], newOpt)
+		copy(out[rdStart+kept+len(newOpt):], data[rdStart+rdLen:])
 		binary.BigEndian.PutUint16(out[rrStart+9:rrStart+11], uint16(newRdLen))
 		return out, true
 	}
@@ -348,6 +359,7 @@ func dnsSetEcs(data []byte, prefix netip.Prefix) ([]byte, bool) {
 	out := pool.GetBuffer(outLen)
 	copy(out, data[:rdStart+rdLen])
 	copy(out[rdStart+rdLen:], newOpt)
+	copy(out[rdStart+rdLen+len(newOpt):], data[rdStart+rdLen:])
 	binary.BigEndian.PutUint16(out[rrStart+9:rrStart+11], uint16(newRdLen))
 	return out, true
 }

@@ -318,27 +318,28 @@ func findSniExtension(search quicutils.Locator, base, length int) (d string, ech
 			if extLength < sniLen+2 {
 				return "", ech, ErrNotApplicable
 			}
+			sniEnd := i + 6 + sniLen
 			// Search HostName type SNI.
-			for j, indicatorLen := i+6, 0; j+3 <= iNextField; j += indicatorLen {
+			for j := i + 6; j+3 <= sniEnd; {
 				b, err = search.Range(base+j, base+j+3)
 				if err != nil {
 					return "", ech, err
 				}
-				indicatorLen = int(binary.BigEndian.Uint16(b[1:]))
-				if b[0] != TlsExtension_ServerNameType_HostName {
-					continue
-				}
-				if j+3+indicatorLen > iNextField {
+				indicatorLen := int(binary.BigEndian.Uint16(b[1:]))
+				if j+3+indicatorLen > sniEnd {
 					return "", ech, ErrNotApplicable
 				}
-				b, err = search.Range(base+j+3, base+j+3+indicatorLen)
-				if err != nil {
-					return "", ech, err
+				if b[0] == TlsExtension_ServerNameType_HostName {
+					b, err = search.Range(base+j+3, base+j+3+indicatorLen)
+					if err != nil {
+						return "", ech, err
+					}
+					// An SNI value may not include a trailing dot.
+					// https://tools.ietf.org/html/rfc6066#section-3
+					// But we accept it here.
+					d = strings.TrimSuffix(string(b), ".")
 				}
-				// An SNI value may not include a trailing dot.
-				// https://tools.ietf.org/html/rfc6066#section-3
-				// But we accept it here.
-				d = strings.TrimSuffix(string(b), ".")
+				j += 3 + indicatorLen
 			}
 		}
 		i = iNextField
