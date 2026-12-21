@@ -139,14 +139,17 @@ func (p *UdpTaskPool[K, P]) EmitTask(key K, task *UdpTask[P]) bool {
 	shard.mu.RLock()
 	q, ok := shard.m[key]
 	if ok {
-		// Fast path: try to lock queue safely
+		// Fast path: try to enqueue under RLock. If the queue is valid and full,
+		// drop immediately instead of upgrading to an exclusive shard write lock
+		// (which would stall all other flows in this shard only to fail again).
 		if atomic.LoadInt32(&q.valid) == 1 {
 			select {
 			case q.ch <- task:
 				shard.mu.RUnlock()
 				return true
 			default:
-				// Channel full
+				shard.mu.RUnlock()
+				return false
 			}
 		}
 	}

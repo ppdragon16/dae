@@ -130,18 +130,11 @@ func (c *ControlPlane) handleTcpDns(
 	// coalesce the 2-byte length prefix + payload into a single TCP write.
 	_ = lConn.SetWriteDeadline(time.Now().Add(TCPDNSWriteTimeout))
 	frameLen := 2 + len(dataToWrite)
-	if frameLen <= 514 {
-		var frame [514]byte
-		binary.BigEndian.PutUint16(frame[:2], uint16(len(dataToWrite)))
-		copy(frame[2:], dataToWrite)
-		_, err = lConn.Write(frame[:frameLen])
-	} else {
-		frame := pool.GetBuffer(frameLen)
-		binary.BigEndian.PutUint16(frame[:2], uint16(len(dataToWrite)))
-		copy(frame[2:], dataToWrite)
-		_, err = lConn.Write(frame)
-		pool.PutBuffer(frame)
-	}
+	frame := getDnsRespBuf(frameLen)
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(dataToWrite)))
+	copy(frame[2:], dataToWrite)
+	_, err = lConn.Write(frame)
+	putDnsRespBuf(frame)
 	if err == nil {
 		return nil
 	}
