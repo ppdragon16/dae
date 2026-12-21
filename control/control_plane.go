@@ -3003,11 +3003,19 @@ func (c *ControlPlane) CloseUserspaceOnly() (err error) {
 }
 
 func (c *ControlPlane) close(keepDatapath bool) (err error) {
-	// Mark closed and stop autoUpdateSubscriptions first so no background
-	// subscription update can mutate shared eBPF maps, wipe global metrics, or
-	// spawn fresh check goroutines while or after teardown runs.
+	// Mark closed, stop the BPF map janitor (before cancelling c.ctx / closing
+	// BPF maps), and cancel c.ctx BEFORE stopping autoUpdateSubscriptions and
+	// draining muUpdateSub. Cancelling c.ctx first ensures any in-flight manual
+	// UpdateSubscriptions holding muUpdateSub aborts its HTTP fetch promptly
+	// instead of blocking StopAutoUpdateSubscriptions.
 	c.closed.Store(true)
+	c.bpfMapJanitor.Stop()
+	if c.cancel != nil {
+		c.cancel()
+	}
 	c.StopAutoUpdateSubscriptions()
+	c.muUpdateSub.Lock()
+	defer c.muUpdateSub.Unlock()
 
 	if rc := c.dnsRouteCache.Swap(nil); rc != nil {
 		rc.Close()
@@ -3021,16 +3029,6 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 	if rm := c.routingMatcher.Swap(nil); rm != nil {
 		rm.Release()
 	}
-
-	// Stop janitor before cancel (so BPF maps are still valid during cleanup).
-	c.bpfMapJanitor.Stop()
-	// Cancel context before draining muUpdateSub so any concurrent manual
-	// UpdateSubscriptions aborts its HTTP fetch promptly.
-	if c.cancel != nil {
-		c.cancel()
-	}
-	c.muUpdateSub.Lock()
-	defer c.muUpdateSub.Unlock()
 
 	// Stop reacting to datapath events; a successor installed by a hot reload
 	// keeps its own registration.

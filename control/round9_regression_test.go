@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/daeuniverse/dae/internal/controlapi"
 )
@@ -55,4 +56,56 @@ func TestInitSysctlManagerIsSingleton(t *testing.T) {
 	if second := GetSysctlManager(); second != first {
 		t.Fatalf("InitSysctlManager created a duplicate SysctlManager instead of reusing singleton")
 	}
+}
+
+func TestControlPlaneCloseCancelsContextBeforeStoppingAutoSub(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cp := &ControlPlane{
+		ctx:                         ctx,
+		cancel:                      cancel,
+		runtimeStore:                &runtimeConfigStore{},
+		subscriptionIntervalChanged: make(chan struct{}, 1),
+	}
+
+	// Hold muUpdateSub like a manual UpdateSubscriptions waiting on c.ctx.
+	cp.muUpdateSub.Lock()
+	manualExited := make(chan struct{})
+	go func() {
+		defer close(manualExited)
+		<-ctx.Done()
+		cp.muUpdateSub.Unlock()
+	}()
+
+	// Queue an auto-sub goroutine behind muUpdateSub; it cannot observe its own
+	// subCtx cancellation until the manual holder releases muUpdateSub.
+	autoQueued := make(chan struct{})
+	autoDone := make(chan struct{})
+	cp.autoSubMu.Lock()
+	cp.autoSubCancel = func() {}
+	cp.autoSubDone = autoDone
+	cp.autoSubMu.Unlock()
+	go func() {
+		defer close(autoDone)
+		close(autoQueued)
+		cp.muUpdateSub.Lock()
+		cp.muUpdateSub.Unlock()
+	}()
+	<-autoQueued
+	time.Sleep(15 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		_ = cp.CloseUserspaceOnly()
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("ControlPlane.close stalled waiting for StopAutoUpdateSubscriptions before cancelling c.ctx")
+	}
+	<-manualExited
 }
