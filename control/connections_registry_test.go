@@ -3,7 +3,6 @@
 package control
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -268,11 +267,10 @@ func (f *fakePacketConn) SetWriteDeadline(time.Time) error { return nil }
 // filter selects it, and closing it through the API tears the endpoint down
 // (context cancelled + socket closed) instead of reporting a phantom success.
 func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
 	pc := &fakePacketConn{}
 	common.InitMetrics()
 	ue := &UdpEndpoint{
-		conn: pc, ctx: ctx, cancel: cancel,
+		conn:           pc,
 		counterTraffic: common.Metrics.TrafficBytes.With4([4]string{"udpout", "sub", "dns", "udp"}),
 	}
 	ue.connEntry = newTestEntry("udp", "10.7.7.7:5353", "8.8.8.8:53", "udpout", "dns", "", [6]uint8{})
@@ -300,10 +298,8 @@ func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
 	if !pc.closed.Load() {
 		t.Fatal("endpoint socket was not closed")
 	}
-	select {
-	case <-ctx.Done():
-	default:
-		t.Fatal("endpoint context was not cancelled")
+	if !ue.IsClosed() {
+		t.Fatal("endpoint was not marked closed")
 	}
 }
 

@@ -51,8 +51,35 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 		return &sniffingResult{ignored: true}, nil
 	}
 	var domain string
-	// Sniff Quic, ...
-	sniffer, _ := DefaultPacketSnifferSessionMgr.GetOrCreate(key, nil)
+	// Fast path for brand-new flows: >95% of UDP/443 packets finish sniffing on
+	// packet 1 (single-packet QUIC Initial or non-QUIC). Sniff locally first and
+	// only register into DefaultPacketSnifferSessionMgr (arming its 3s timer)
+	// when NeedMore() is true. sniffPkt is already serialized per key under
+	// DefaultUdpEndpointPool.UdpEndpointKeyLocker.
+	sniffer := DefaultPacketSnifferSessionMgr.Get(key)
+	if sniffer == nil {
+		local := sniffing.NewPacketSniffer(nil)
+		local.AppendData(data)
+		domain, err = local.SniffUdp()
+		if err != nil && !sniffing.IsSniffingError(err) {
+			local.Close()
+			return nil, common.In("sniffUDP").
+				With("from", key.Src).
+				With("to", key.Dst).
+				Wrapf(err, "non sniffing error")
+		}
+		if err != nil && log.IsLevelEnabled(log.TraceLevel) {
+			log.Tracef("sniffUDP: %v (from=%v to=%v)", err, key.Src, key.Dst)
+		}
+		if !local.NeedMore() {
+			local.Close()
+			return &sniffingResult{domain: domain}, nil
+		}
+		DefaultPacketSnifferSessionMgr.Register(key, local, nil)
+		return nil, nil
+	}
+
+	// Existing multi-packet sniffer session.
 	sniffer.Mu.Lock()
 	defer sniffer.Mu.Unlock()
 	sniffer.AppendData(data)

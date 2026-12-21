@@ -728,23 +728,13 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 				err       error
 				hasAnswer bool
 			}
-			var altBuf [512]byte
-			var data2 []byte
-			var data2Pooled bool
-			if len(data) <= len(altBuf) {
-				data2 = altBuf[:len(data)]
-			} else {
-				data2 = pool.GetBuffer(len(data))
-				data2Pooled = true
-			}
+			data2 := getDnsRespBuf(len(data))
 			copy(data2, data)
 			resultCh := make(chan alternateResult, 1)
 			go func() {
 				dnsResp2 := dnsResponseDataPool.Get().(*dnsResponseData)
 				defer func() {
-					if data2Pooled {
-						pool.PutBuffer(data2)
-					}
+					putDnsRespBuf(data2)
 					if dnsResp2.respData != nil && dnsResp2.fromPool {
 						putDnsRespBuf(dnsResp2.respData)
 					}

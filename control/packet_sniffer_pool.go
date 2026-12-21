@@ -148,6 +148,38 @@ func (p *PacketSnifferPool) GetOrCreate(key PacketSnifferKey, createOption *Pack
 	return qs, true
 }
 
+// Register stores an already-initialized sniffer (whose first datagram still
+// needs more packets) into the pool and arms its TTL timer.
+func (p *PacketSnifferPool) Register(key PacketSnifferKey, sniffer *sniffing.Sniffer, createOption *PacketSnifferOptions) {
+	if createOption == nil {
+		createOption = &PacketSnifferOptions{}
+	}
+	if createOption.Ttl == 0 {
+		createOption.Ttl = PacketSnifferTtl
+	}
+	qs := &PacketSniffer{
+		Sniffer: sniffer,
+	}
+	l := p.snifferKeyLocker.Lock(key)
+	defer l.Unlock()
+	qs.deadlineTimer = time.AfterFunc(createOption.Ttl, func() {
+		p.expire(key, qs)
+	})
+	s := p.shardFor(key)
+	s.mu.Lock()
+	if s.m == nil {
+		s.m = make(map[PacketSnifferKey]*PacketSniffer)
+	}
+	old := s.m[key]
+	s.m[key] = qs
+	s.mu.Unlock()
+	if old != nil {
+		old.Mu.Lock()
+		old.Close()
+		old.Mu.Unlock()
+	}
+}
+
 // expire is the TTL timer callback: it removes key from the pool and closes
 // the sniffer if it is still the registered one. Close runs under qs.Mu — the
 // same mutex that guards an in-flight sniff — because quicKeys owns pooled

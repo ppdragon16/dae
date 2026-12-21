@@ -6,7 +6,6 @@
 package control
 
 import (
-	"context"
 	"io"
 	"net"
 	"net/netip"
@@ -84,8 +83,6 @@ func newReplyTestEndpoint(t *testing.T, conn net.PacketConn) *UdpEndpoint {
 	// The Anyfrom reference count is 2 so Recycle returns without touching its
 	// timer; no real socket is bound into the Anyfrom itself.
 	af := &Anyfrom{UDPConn: pc, ttl: time.Minute, refCount: 2}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	return &UdpEndpoint{
 		UdpEndpointKey: UdpEndpointKey{
 			Src: client.LocalAddr().(*net.UDPAddr).AddrPort(),
@@ -93,8 +90,6 @@ func newReplyTestEndpoint(t *testing.T, conn net.PacketConn) *UdpEndpoint {
 		},
 		conn:           conn,
 		af:             af,
-		ctx:            ctx,
-		cancel:         cancel,
 		natTimeout:     time.Minute,
 		counterTraffic: new(common.Series),
 	}

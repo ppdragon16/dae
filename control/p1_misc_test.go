@@ -67,10 +67,8 @@ func TestUdpEndpointPoolRemoveIfMatchKeepsReplacedEndpoint(t *testing.T) {
 		_ = c1.Close()
 		t.Fatal(err)
 	}
-	ctx1, cancel1 := context.WithCancel(context.Background())
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	ue1 := &UdpEndpoint{UdpEndpointKey: key, conn: c1, ctx: ctx1, cancel: cancel1}
-	ue2 := &UdpEndpoint{UdpEndpointKey: key, conn: c2, ctx: ctx2, cancel: cancel2}
+	ue1 := &UdpEndpoint{UdpEndpointKey: key, conn: c1}
+	ue2 := &UdpEndpoint{UdpEndpointKey: key, conn: c2}
 
 	pool.store(key, ue2)
 
@@ -148,15 +146,12 @@ func TestHandlePktFastPathSkipsKeyLockerAndIsRaceFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	d := dialer.NewDialer(ttlTestDialer{}, &dialer.GlobalOption{},
 		&dialer.Property{Property: D.Property{Name: "fastpath"}, SubscriptionTag: "sub"}, false)
 
 	ue := &UdpEndpoint{
 		UdpEndpointKey: key,
 		conn:           sendConn,
-		ctx:            ctx,
-		cancel:         cancel,
 		dialer:         d,
 		labels:         [4]string{"out", "sub", "fastpath", "udp4"},
 		counterTraffic: common.Metrics.TrafficBytes.With4([4]string{"out", "sub", "fastpath", "udp4"}),

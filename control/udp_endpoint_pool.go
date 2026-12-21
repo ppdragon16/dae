@@ -6,7 +6,6 @@
 package control
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net"
@@ -44,8 +43,7 @@ type UdpEndpoint struct {
 	// cross-core MESI cache-line invalidation on full-duplex flows.
 	sawTraffic atomic.Bool
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	closed atomic.Bool
 
 	dialer         *dialer.Dialer
 	labels         [4]string
@@ -309,7 +307,7 @@ func (ue *UdpEndpoint) natTick(nowNano int64) bool {
 }
 
 func (ue *UdpEndpoint) IsClosed() bool {
-	return ue.ctx.Err() != nil
+	return ue.closed.Load()
 }
 
 func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error) {
@@ -334,7 +332,7 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 
 // Close should only called by UdpEndpointPool.Remove
 func (ue *UdpEndpoint) Close() error {
-	ue.cancel()
+	ue.closed.Store(true)
 	return ue.conn.Close()
 }
 
@@ -424,15 +422,12 @@ func (p *UdpEndpointPool) newEndpoint(
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
 	writeAP, _ := udpConn.(PacketConnAddrPort)
 	ue = &UdpEndpoint{
 		UdpEndpointKey: key,
 		conn:           udpConn,
 		writeAddrPort:  writeAP,
 		natTimeout:     initNatTimeout,
-		ctx:            ctx,
-		cancel:         cancel,
 		af:             af,
 		afPool:         afPool,
 	}
