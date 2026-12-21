@@ -68,12 +68,15 @@ type fastBuf struct {
 }
 
 type sendBuf struct {
-	mu         sync.Mutex
-	reqs       [sendBufSlots]sendReq
-	count      int
-	closed     bool
-	timerArmed bool        // true while timer is scheduled to fire onSendBufTimer
-	timer      *time.Timer // fires sendBufTimeout after first request
+	mu          sync.Mutex
+	reqs        [sendBufSlots]sendReq
+	count       int
+	closed      bool
+	flushing    bool          // true while one goroutine is draining via sendBatch
+	flushWanted bool          // true when flushSendBuf/timer asked to drain partial batches too
+	flushDone   chan struct{} // lazily created & closed when flushing finishes or queue space frees
+	timerArmed  bool          // true while timer is scheduled to fire onSendBufTimer
+	timer       *time.Timer   // fires sendBufTimeout after first request
 }
 
 // sendBatchOp holds the sendmmsg(2) scratch arrays for one flush. Pooling it
@@ -343,6 +346,11 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 	data := b
 
 	af.sBuf.mu.Lock()
+	for af.sBuf.count >= sendBufSlots && !af.sBuf.closed {
+		// Another full batch filled reqs while an earlier sendBatch is still
+		// in flight; wait for the active flusher to drain it in FIFO order.
+		af.waitSendBufLocked()
+	}
 	if af.sBuf.closed {
 		af.sBuf.mu.Unlock()
 		pool.PutBuffer(b)
@@ -351,33 +359,32 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 
 	idx := af.sBuf.count
 	// If same destination as previous slot, zero the dst so
-	// flushLocked can reuse the previous sockaddr encoding.
+	// sendBatch can reuse the previous sockaddr encoding.
 	if idx > 0 && af.sBuf.reqs[idx-1].dst == dst {
 		af.sBuf.reqs[idx] = sendReq{data: data}
 	} else {
 		af.sBuf.reqs[idx] = sendReq{data: data, dst: dst}
 	}
 	af.sBuf.count++
+	// Any queued or in-flight batched datagram keeps sBufPending true so a
+	// subsequent direct WriteToAddrPort waits for sendBatch to finish first.
+	af.sBufPending.Store(true)
 
-	if af.sBuf.count >= sendBufSlots {
-		// Buffer full: copy out to a stack array and release sBuf.mu before
-		// sendmmsg(2), matching drainFast(). Leave any armed timer untouched
-		// so full-batch throughput pays zero runtime timer mutations.
+	if af.sBuf.count >= sendBufSlots && !af.sBuf.flushing {
+		// Buffer full and no flusher active: become the single ordered flusher,
+		// copy out to a stack array, and release sBuf.mu before sendmmsg(2) so
+		// concurrent producers can keep filling reqs without blocking on the
+		// syscall while sBufPending stays true until sendBatch completes.
 		var batch [sendBufSlots]sendReq
 		n := af.sBuf.count
 		copy(batch[:n], af.sBuf.reqs[:n])
 		clear(af.sBuf.reqs[:n])
 		af.sBuf.count = 0
-		af.sBufPending.Store(false)
+		af.sBuf.flushing = true
 		af.sBuf.mu.Unlock()
-		af.sendBatch(batch[:n])
+		af.drainSendBuf(batch[:n])
 		return len(b), nil
 	}
-
-	// Any queued datagram makes the pending fast-path check true, including
-	// the single-entry batch below. Otherwise a direct WriteToAddrPort issued
-	// after a scheduling-delayed timer could overtake this lone batch.
-	af.sBufPending.Store(true)
 
 	if af.sBuf.count == 1 && !af.sBuf.timerArmed {
 		// First request in a partial batch with no timer armed: arm the lazy
@@ -429,44 +436,129 @@ func (af *Anyfrom) WriteToAddrPort(b []byte, dst netip.AddrPort) (int, error) {
 	return af.BatchWriteToAddrPort(b, dst)
 }
 
-// flushSendBuf drains any pending timed-batch packets via sendmmsg(2) without
-// holding af.sBuf.mu across the syscall.
-func (af *Anyfrom) flushSendBuf() {
-	var batch [sendBufSlots]sendReq
+// wakeSendBufWaitersLocked wakes any goroutines waiting for sBuf flushing to
+// finish or for queue space to free up. Caller must hold af.sBuf.mu.
+func (af *Anyfrom) wakeSendBufWaitersLocked() {
+	if af.sBuf.flushDone != nil {
+		close(af.sBuf.flushDone)
+		af.sBuf.flushDone = nil
+	}
+}
+
+// waitSendBufLocked releases af.sBuf.mu, waits for a wake signal, and
+// re-acquires af.sBuf.mu. Caller must hold af.sBuf.mu.
+func (af *Anyfrom) waitSendBufLocked() {
+	ch := af.sBuf.flushDone
+	if ch == nil {
+		ch = make(chan struct{})
+		af.sBuf.flushDone = ch
+	}
+	af.sBuf.mu.Unlock()
+	<-ch
 	af.sBuf.mu.Lock()
-	n := af.sBuf.count
-	if n == 0 {
-		af.sBufPending.Store(false)
+}
+
+// drainSendBuf sends first and any subsequent full (or requested partial)
+// batches in strict FIFO order without holding af.sBuf.mu across sendmmsg(2).
+// Caller must have set af.sBuf.flushing = true and af.sBufPending = true.
+func (af *Anyfrom) drainSendBuf(first []sendReq) {
+	af.sendBatch(first)
+	var batch [sendBufSlots]sendReq
+	for {
+		af.sBuf.mu.Lock()
+		if af.sBuf.closed {
+			af.sBuf.flushing = false
+			af.sBuf.flushWanted = false
+			af.sBufPending.Store(false)
+			af.wakeSendBufWaitersLocked()
+			af.sBuf.mu.Unlock()
+			return
+		}
+		if af.sBuf.count >= sendBufSlots || (af.sBuf.flushWanted && af.sBuf.count > 0) {
+			n := af.sBuf.count
+			copy(batch[:n], af.sBuf.reqs[:n])
+			clear(af.sBuf.reqs[:n])
+			af.sBuf.count = 0
+			af.sBuf.flushWanted = false
+			// Free queue space for any producer waiting on a full buffer.
+			af.wakeSendBufWaitersLocked()
+			af.sBuf.mu.Unlock()
+			af.sendBatch(batch[:n])
+			continue
+		}
+		af.sBuf.flushing = false
+		af.sBuf.flushWanted = false
+		af.sBufPending.Store(af.sBuf.count > 0)
+		af.wakeSendBufWaitersLocked()
 		af.sBuf.mu.Unlock()
 		return
 	}
-	copy(batch[:n], af.sBuf.reqs[:n])
-	clear(af.sBuf.reqs[:n])
-	af.sBuf.count = 0
-	af.sBufPending.Store(false)
-	af.sBuf.mu.Unlock()
-	af.sendBatch(batch[:n])
+}
+
+// flushSendBuf ensures all currently queued and in-flight timed-batch packets
+// have completed sendmmsg(2) before returning, preserving strict ordering ahead
+// of a subsequent direct WriteToAddrPort without holding sBuf.mu across syscalls.
+func (af *Anyfrom) flushSendBuf() {
+	af.sBuf.mu.Lock()
+	for {
+		if af.sBuf.closed {
+			af.sBuf.mu.Unlock()
+			return
+		}
+		if af.sBuf.flushing {
+			if af.sBuf.count > 0 {
+				af.sBuf.flushWanted = true
+			}
+			af.waitSendBufLocked()
+			continue
+		}
+		n := af.sBuf.count
+		if n == 0 {
+			af.sBufPending.Store(false)
+			af.sBuf.mu.Unlock()
+			return
+		}
+		var batch [sendBufSlots]sendReq
+		copy(batch[:n], af.sBuf.reqs[:n])
+		clear(af.sBuf.reqs[:n])
+		af.sBuf.count = 0
+		af.sBuf.flushing = true
+		af.sBuf.mu.Unlock()
+		af.drainSendBuf(batch[:n])
+		return
+	}
 }
 
 // onSendBufTimer is the lazy flush timer callback; it runs in its own
 // goroutine, disarms the timer flag, and drains any remaining partial batch
-// (returning harmlessly when full-batch flushes already emptied the buffer).
+// (or asks an active flusher to drain it next, preserving strict FIFO order).
 func (af *Anyfrom) onSendBufTimer() {
-	var batch [sendBufSlots]sendReq
 	af.sBuf.mu.Lock()
 	af.sBuf.timerArmed = false
+	if af.sBuf.closed {
+		af.sBuf.mu.Unlock()
+		return
+	}
+	if af.sBuf.flushing {
+		if af.sBuf.count > 0 {
+			af.sBuf.flushWanted = true
+		}
+		af.sBuf.mu.Unlock()
+		return
+	}
 	n := af.sBuf.count
 	if n == 0 {
 		af.sBufPending.Store(false)
 		af.sBuf.mu.Unlock()
 		return
 	}
+	var batch [sendBufSlots]sendReq
 	copy(batch[:n], af.sBuf.reqs[:n])
 	clear(af.sBuf.reqs[:n])
 	af.sBuf.count = 0
-	af.sBufPending.Store(false)
+	af.sBuf.flushing = true
 	af.sBuf.mu.Unlock()
-	af.sendBatch(batch[:n])
+	af.drainSendBuf(batch[:n])
 }
 
 // sendBatch sends reqs in a single sendmmsg(2) call and recycles their
@@ -685,6 +777,7 @@ func (af *Anyfrom) Close() error {
 		af.sBuf.timer = nil
 	}
 	af.releaseSendBuf()
+	af.wakeSendBufWaitersLocked()
 	af.sBuf.mu.Unlock()
 	// Pending opportunistic batches are owned by Anyfrom; a close racing with
 	// a flush must not leak them.

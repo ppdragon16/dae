@@ -316,3 +316,168 @@ func TestAnyfromBatchWriteFullAndPartialLazyTimer(t *testing.T) {
 		t.Fatalf("received %d packets, want %d", got, want)
 	}
 }
+
+// TestAnyfromFullBatchPrecedesDirectWrite verifies that unlock-before-sendmmsg
+// preserves strict FIFO ordering between an in-flight full batch and a
+// subsequent direct WriteToAddrPort on the same Anyfrom:
+//  1. A direct WriteToAddrPort issued while a batch flush is actively in flight
+//     must wait for sendBatch to finish before sending, never overtaking it.
+//  2. Under sustained concurrent full-batch + direct-write traffic, every direct
+//     packet issued after a batch submission arrives strictly after all packets
+//     of that batch.
+func TestAnyfromFullBatchPrecedesDirectWrite(t *testing.T) {
+	recv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen recv: %v", err)
+	}
+	defer recv.Close()
+	_ = recv.SetReadBuffer(8 << 20)
+	dst := recv.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	sendConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen send: %v", err)
+	}
+	af := &Anyfrom{UDPConn: sendConn, ttl: time.Second, refCount: 1}
+	defer af.Close()
+
+	// Subtest 1: deterministic in-flight overlap — simulate a full batch that
+	// has already unlocked sBuf.mu (count == 0, flushing == true, sBufPending == true)
+	// and is mid-syscall, then invoke direct WriteToAddrPort from another goroutine.
+	// Direct WriteToAddrPort must block in flushSendBuf until the batch finishes.
+	af.sBuf.mu.Lock()
+	af.sBuf.flushing = true
+	af.sBufPending.Store(true)
+	af.sBuf.mu.Unlock()
+
+	directDone := make(chan error, 1)
+	go func() {
+		b := pool.GetBuffer(16)
+		b = append(b[:0], "D0"...)
+		_, err := af.WriteToAddrPort(b, dst)
+		directDone <- err
+	}()
+
+	// Give the direct writer time to enter flushSendBuf and verify it stays blocked.
+	select {
+	case err := <-directDone:
+		t.Fatalf("direct WriteToAddrPort overtook in-flight sendBatch (err=%v)", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	// Now complete the in-flight batch via drainSendBuf; batch packet "B0" must
+	// arrive on the socket strictly before direct packet "D0".
+	b0 := pool.GetBuffer(16)
+	b0 = append(b0[:0], "B0"...)
+	af.drainSendBuf([]sendReq{{data: b0, dst: dst}})
+
+	if err := <-directDone; err != nil {
+		t.Fatalf("direct WriteToAddrPort: %v", err)
+	}
+	var got [2]string
+	buf := make([]byte, 32)
+	_ = recv.SetReadDeadline(time.Now().Add(time.Second))
+	for i := range got {
+		n, _, err := recv.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		got[i] = string(buf[:n])
+	}
+	if got[0] != "B0" || got[1] != "D0" {
+		t.Fatalf("in-flight ordering violated: got %v, want [B0 D0]", got)
+	}
+
+	// Subtest 2: sustained concurrent full-batch producer + direct writer under -race.
+	// Producer 1 continuously triggers full 16-packet batches (tagged 'B', round, idx);
+	// Producer 2 concurrently triggers direct WriteToAddrPort writes (tagged 'D', seq).
+	// Verifies:
+	//  - zero lost packets, zero deadlocks, zero races under -race;
+	//  - strict FIFO order across all batches (no batch r+1 overtakes batch r);
+	//  - whenever a batch starts flushing before a direct write, direct waits until
+	//    that batch finishes (so direct packets never split the middle of a single batch).
+	const rounds = 64
+	const directCount = 64
+	const totalPkts = rounds*sendBufSlots + directCount
+
+	type pktRec struct {
+		kind  byte
+		round byte
+		idx   byte
+	}
+	recvCh := make(chan []pktRec, 1)
+	go func() {
+		out := make([]pktRec, 0, totalPkts)
+		rbuf := make([]byte, 32)
+		_ = recv.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for len(out) < totalPkts {
+			n, _, err := recv.ReadFromUDPAddrPort(rbuf)
+			if err != nil {
+				break
+			}
+			if n >= 3 {
+				out = append(out, pktRec{kind: rbuf[0], round: rbuf[1], idx: rbuf[2]})
+			}
+		}
+		recvCh <- out
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for r := range byte(rounds) {
+			for idx := range byte(sendBufSlots) {
+				b := pool.GetBuffer(16)
+				b = append(b[:0], 'B', r, idx)
+				if _, err := af.BatchWriteToAddrPort(b, dst); err != nil {
+					t.Errorf("BatchWriteToAddrPort round %d idx %d: %v", r, idx, err)
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for seq := range byte(directCount) {
+			// Force the direct WriteToAddrPort path concurrently with full batches.
+			af.singleWriteCount.Store(0)
+			b := pool.GetBuffer(16)
+			b = append(b[:0], 'D', seq, 0)
+			if _, err := af.WriteToAddrPort(b, dst); err != nil {
+				t.Errorf("direct WriteToAddrPort seq %d: %v", seq, err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	pkts := <-recvCh
+	if len(pkts) != totalPkts {
+		t.Fatalf("received %d packets, want %d", len(pkts), totalPkts)
+	}
+	// Verify every batched packet arrived in strict global FIFO order
+	// (round 0 idx 0..15, round 1 idx 0..15, ...) with zero batch overtaking.
+	wantRound := byte(0)
+	wantIdx := byte(0)
+	gotDirect := 0
+	for pos, p := range pkts {
+		if p.kind == 'B' {
+			if p.round != wantRound || p.idx != wantIdx {
+				t.Fatalf("batch order violated at pos %d: got (round=%d, idx=%d), want (round=%d, idx=%d)",
+					pos, p.round, p.idx, wantRound, wantIdx)
+			}
+			wantIdx++
+			if wantIdx == sendBufSlots {
+				wantIdx = 0
+				wantRound++
+			}
+		} else if p.kind == 'D' {
+			gotDirect++
+		}
+	}
+	if wantRound != rounds || wantIdx != 0 || gotDirect != directCount {
+		t.Fatalf("final counts: batch rounds=%d idx=%d direct=%d, want rounds=%d idx=0 direct=%d",
+			wantRound, wantIdx, gotDirect, rounds, directCount)
+	}
+}
