@@ -32,21 +32,22 @@ type dnsRoutingLookup func(src, dst netip.AddrPort, out *bpfRoutingResult) error
 // and upstream queries still follow dae's own DNS request routing, so failing
 // open here cannot leak traffic the way bypassing a proxy would. The result
 // must not be cached, so the next query re-probes the map.
-func resolveUdpDnsRoutingResult(lookup dnsRoutingLookup, src, dst netip.AddrPort) (result *bpfRoutingResult, cacheable bool) {
+func resolveUdpDnsRoutingResult(lookup dnsRoutingLookup, src, dst netip.AddrPort) (result *bpfRoutingResult, cacheable bool, found bool) {
 	result = new(bpfRoutingResult)
 	if lookup(netip.AddrPortFrom(src.Addr(), 0), dst, result) == nil {
-		return result, true
+		return result, true, true
 	}
 	*result = bpfRoutingResult{}
 	if lookup(src, dst, result) == nil {
 		// WAN-egress local processes keep their real source port specifically
 		// so per-process pname/must_rules verdicts do not collide across
-		// processes on the same IP; never cache under the IP-only cache.
-		return result, false
+		// processes on the same IP; never cache under the IP-only cache, but
+		// report found=true so we do not emit spurious map-miss warnings.
+		return result, false, true
 	}
 	// Fail open: Must stays 0, so the packet is hijacked into DNS control.
 	*result = bpfRoutingResult{}
-	return result, false
+	return result, false, false
 }
 
 // dnsRoutingMissLogAt throttles the "no routing result for DNS" warning to one

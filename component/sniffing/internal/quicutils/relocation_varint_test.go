@@ -53,3 +53,28 @@ func TestExtractCryptoFrameOffsetRejectsHugeVarints(t *testing.T) {
 		t.Fatalf("in-bounds frame = %+v, size %d, want offset 16 data abc size %d", o, frameSize, len(f))
 	}
 }
+
+func TestBigEndianUvarintTruncatedDoesNotPanic(t *testing.T) {
+	cases := [][]byte{
+		{},
+		{0x40},             // 2-byte varint with 1 byte
+		{0x80, 0x01},       // 4-byte varint with 2 bytes
+		{0xc0, 0x01, 0x02}, // 8-byte varint with 3 bytes
+	}
+	for _, tc := range cases {
+		if _, _, err := BigEndianUvarint(tc); err == nil {
+			t.Fatalf("BigEndianUvarint(%x) succeeded, want error", tc)
+		}
+	}
+
+	// Truncated varints inside ExtractCryptoFrameOffset (frameType, offset, length).
+	for _, frame := range [][]byte{
+		{0x40},
+		{Quic_FrameType_Crypto, 0x80},
+		{Quic_FrameType_Crypto, 0x00, 0xc0},
+	} {
+		if _, _, err := ExtractCryptoFrameOffset(frame, 0); err == nil {
+			t.Fatalf("ExtractCryptoFrameOffset(%x) succeeded, want error", frame)
+		}
+	}
+}

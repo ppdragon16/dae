@@ -89,13 +89,20 @@ func (c *ControlPlane) handleTcpDns(
 	queryInfo := dnsQueryInfo(data)
 	dq := ObtainDnsRequest(src, dst, routingResult, true)
 	respData := dnsResponseDataPool.Get().(*dnsResponseData)
-	dc := c.dnsController.Load()
-	servFail := func() {
-		if len(respData.respData) == 0 {
-			respData.respData = data
-			respData.fromPool = false
+	defer func() {
+		if respData.respData != nil && respData.fromPool {
+			putDnsRespBuf(respData.respData)
 		}
-		dnsRcodeSet(respData.respData, dnsmessage.RcodeServerFailure)
+		*respData = dnsResponseData{}
+		dnsResponseDataPool.Put(respData)
+	}()
+	dc := c.dnsController.Load()
+	var dataToWrite []byte
+	servFail := func() {
+		// Always reply from the original request buffer on errors so intermediate
+		// response-phase answers are never leaked in a SERVFAIL packet.
+		dataToWrite = data
+		dnsRcodeSet(dataToWrite, dnsmessage.RcodeServerFailure)
 	}
 	if queryInfo.qname == "" {
 		log.Warnln("Failed to handle tcp dns request: empty qname")
@@ -106,26 +113,21 @@ func (c *ControlPlane) handleTcpDns(
 	} else if err = dc.handleDNSRequest(data, dq, queryInfo, respData); err != nil {
 		log.Errorf("Failed to handle tcp dns request: %v", err)
 		servFail()
+	} else {
+		dataToWrite = respData.respData
 	}
 	RecycleDnsRequest(dq)
-	defer func() {
-		if respData.respData != nil && respData.fromPool {
-			putDnsRespBuf(respData.respData)
-		}
-		*respData = dnsResponseData{}
-		dnsResponseDataPool.Put(respData)
-	}()
-	if len(respData.respData) == 0 {
+	if len(dataToWrite) == 0 {
 		return nil
 	}
 	// Keep the id the same with request.
-	dnsIdSet(respData.respData, id)
+	dnsIdSet(dataToWrite, id)
 	// A client that fills the kernel send buffer and then stops reading
 	// while holding the connection open would block Write forever, pinning
 	// this goroutine and its fd. Bound the response write explicitly.
 	_ = lConn.SetWriteDeadline(time.Now().Add(TCPDNSWriteTimeout))
-	if err = binary.Write(lConn, binary.BigEndian, uint16(len(respData.respData))); err == nil {
-		if _, err = lConn.Write(respData.respData); err == nil {
+	if err = binary.Write(lConn, binary.BigEndian, uint16(len(dataToWrite))); err == nil {
+		if _, err = lConn.Write(dataToWrite); err == nil {
 			return nil
 		}
 	}

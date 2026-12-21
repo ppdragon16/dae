@@ -299,7 +299,7 @@ func claimDnsIdLocked(recvMap map[uint16]chan []byte) uint16 {
 	return uint16(fastrand.Intn(math.MaxUint16))
 }
 
-func (m *DnsManager) Resolve(ctx context.Context, data []byte) ([]byte, error) {
+func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err error) {
 	if len(data) < 2 {
 		return nil, errors.New("dns query too short")
 	}
@@ -348,12 +348,18 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) ([]byte, error) {
 		}
 		m.mu.Lock()
 		delete(m.recvMap, newId)
-		if len(m.recvMap) == 0 {
-			// Clear the attempt read deadline when no queries remain in flight
-			// so idle pooled TCP/UDP DNS connections stay alive for their TTL.
+		clearDeadline := len(m.recvMap) == 0 && (err == nil || errors.Is(err, context.Canceled))
+		if clearDeadline {
+			// Clear the attempt read deadline only when the exchange succeeded
+			// or the caller explicitly canceled (e.g. DoTcpAndUdp race loser)
+			// and no queries remain in flight. On timeout or write failure,
+			// leave the deadline armed so blackholed connections are reaped.
 			_ = m.conn.SetReadDeadline(time.Time{})
 		}
 		m.mu.Unlock()
+		if m.stream && errors.Is(err, context.DeadlineExceeded) {
+			m.Close()
+		}
 		// Cleanup recvCh
 		select {
 		case <-recvCh:

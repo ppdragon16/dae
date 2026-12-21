@@ -303,7 +303,7 @@ func (d *DoQ) ForwardDNS(data []byte) (resp []byte, err error) {
 
 	defer func() {
 		if err != nil {
-			d.Close()
+			d.closeConnIfMatch(conn)
 		}
 	}()
 
@@ -324,6 +324,21 @@ func (d *DoQ) ForwardDNS(data []byte) (resp []byte, err error) {
 		return nil, err
 	}
 	return resp, nil
+}
+
+// closeConnIfMatch tears down target and clears d.conn only if d.conn still
+// points to target, so an unwinding error on an older QUIC connection never
+// kills a healthy replacement connection dialed concurrently.
+func (d *DoQ) closeConnIfMatch(target quic.Connection) {
+	if target == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.conn == target {
+		d.conn = nil
+	}
+	d.mu.Unlock()
+	target.CloseWithError(0x101, "")
 }
 
 func (d *DoQ) Close() error {

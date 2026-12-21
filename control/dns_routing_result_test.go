@@ -24,9 +24,9 @@ func TestResolveUdpDnsRoutingResultTriesNormalizedKeyFirst(t *testing.T) {
 		return nil
 	}
 
-	result, cacheable := resolveUdpDnsRoutingResult(lookup, src, dst)
-	if !cacheable {
-		t.Fatal("a successful lookup must be cacheable")
+	result, cacheable, found := resolveUdpDnsRoutingResult(lookup, src, dst)
+	if !cacheable || !found {
+		t.Fatalf("a successful normalized lookup must be cacheable and found: cacheable=%v found=%v", cacheable, found)
 	}
 	if result.Mark != 7 {
 		t.Fatalf("result not filled by the lookup: mark=%d", result.Mark)
@@ -51,9 +51,9 @@ func TestResolveUdpDnsRoutingResultFallsBackToRealPort(t *testing.T) {
 		return errors.New("key does not exist")
 	}
 
-	result, cacheable := resolveUdpDnsRoutingResult(lookup, src, dst)
-	if cacheable || result.Mark != 9 {
-		t.Fatalf("real-port fallback must not be IP-cached: cacheable=%v mark=%d", cacheable, result.Mark)
+	result, cacheable, found := resolveUdpDnsRoutingResult(lookup, src, dst)
+	if cacheable || !found || result.Mark != 9 {
+		t.Fatalf("real-port fallback must be found and not IP-cached: cacheable=%v found=%v mark=%d", cacheable, found, result.Mark)
 	}
 	if len(asked) != 2 || asked[0] != "192.168.16.129:0" || asked[1] != "192.168.16.129:44081" {
 		t.Fatalf("unexpected lookup order: %v", asked)
@@ -71,9 +71,9 @@ func TestResolveUdpDnsRoutingResultFailsOpenOnTotalMiss(t *testing.T) {
 		return errors.New("key does not exist")
 	}
 
-	result, cacheable := resolveUdpDnsRoutingResult(miss, src, dst)
-	if cacheable {
-		t.Fatal("a failed lookup must not be cached: the next query has to re-probe the map")
+	result, cacheable, found := resolveUdpDnsRoutingResult(miss, src, dst)
+	if cacheable || found {
+		t.Fatalf("a failed lookup must be uncached and not found: cacheable=%v found=%v", cacheable, found)
 	}
 	if result == nil {
 		t.Fatal("fail-open must return a usable result")

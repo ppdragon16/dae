@@ -292,14 +292,17 @@ func (d *Dialer) checkServers() (server4, server6 string) {
 	if d.checkDNSCacheKey == key {
 		return d.checkDNSServer4, d.checkDNSServer6
 	}
-	d.checkDNSCacheKey = key
 	d.checkDNSServer4 = ""
 	d.checkDNSServer6 = ""
 	if len(raw) == 0 {
+		d.checkDNSCacheKey = key
 		return "", ""
 	}
 	opt, err := (&CheckDnsOptionRaw{Raw: raw}).Option()
 	if err != nil {
+		// Leave checkDNSCacheKey unset so transient startup DNS resolution
+		// failures retry on the next discovery round instead of pinning "".
+		d.checkDNSCacheKey = ""
 		// Do not degrade silently: without an address every check func dials an
 		// empty server, so all four network types report down and the node looks
 		// unreachable instead of misconfigured.
@@ -310,6 +313,7 @@ func (d *Dialer) checkServers() (server4, server6 string) {
 		}).Warnln("Failed to parse udp_check_dns; connectivity checks cannot run")
 		return "", ""
 	}
+	d.checkDNSCacheKey = key
 	if opt.Ip4.IsValid() {
 		d.checkDNSServer4 = netip.AddrPortFrom(opt.Ip4, opt.DnsPort).String()
 	}

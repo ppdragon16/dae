@@ -1441,11 +1441,11 @@ func (c *ControlPlane) udpRoutine(param *udpRoutineParam) {
 			// resolveUdpDnsRoutingResult. Dropping here used to kill every DNS
 			// query — static/local entries included — whenever the dataplane
 			// failed to record a flow.
-			var cacheable bool
-			routingResult, cacheable = resolveUdpDnsRoutingResult(c.core.RetrieveUDPRoutingResult, src, dst)
-			if !cacheable {
+			var cacheable, found bool
+			routingResult, cacheable, found = resolveUdpDnsRoutingResult(c.core.RetrieveUDPRoutingResult, src, dst)
+			if !found {
 				logDnsRoutingMissThrottled(src, dst)
-			} else if resultCache != nil {
+			} else if cacheable && resultCache != nil {
 				resultCache.Save(src.Addr(), routingResult)
 			}
 		}
