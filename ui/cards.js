@@ -730,9 +730,25 @@
 
   // 拖高度改的是"行"的高度: 卡片在 .split 里就设整行 (grid 容器), 同行的另一张卡
   // 被 stretch 成同样高; 整行的卡就设它自己.
+  // .split 只在宽屏才是并排的一行: 窄屏 (minmax 装不下两列) 两张卡上下堆叠,
+  // 这时 "行" 就是卡片自己 —— 把高度设在整组上会把两张卡一起压扁.
+  function splitIsOneRow(split) {
+    const kids = [];
+    for (let i = 0; i < split.children.length; i++) {
+      const c = split.children[i];
+      if (c.getAttribute && c.getAttribute('data-card-id')) kids.push(c);
+    }
+    if (kids.length < 2) return false;
+    const top = rectOf(kids[0]).top;
+    for (const k of kids) if (Math.abs(rectOf(k).top - top) > 2) return false;
+    return true;
+  }
+
   function resizeTarget(card, container) {
     const row = container && rowOf ? rowOf(card, container) : null;
-    return row || card;
+    if (!row || row === card) return card;
+    if (row.classList && row.classList.contains('split')) return splitIsOneRow(row) ? row : card;
+    return row;
   }
 
   // 行被拖高了: 行里的卡 (包括同行的另一张) 都标 card-resized, 让它们的内容

@@ -861,7 +861,36 @@ eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true
   delete store['dae.cardHeights.rszrow'];
   const rowSrc = fs.readFileSync(UI + '/cards.js', 'utf8');
   eq('高度设在行上 (.split 或整行卡), 同行的卡由 grid stretch 跟着变',
-     /function resizeTarget\(card, container\)/.test(rowSrc) && /return row \|\| card;/.test(rowSrc), true);
+     /function resizeTarget\(card, container\)/.test(rowSrc) && /splitIsOneRow/.test(rowSrc), true);
+}
+
+// 窄屏 .split 变成一列 (卡片上下堆叠): 这时高度设在卡片自己身上, 不能压到整组
+{
+  const box = makeNode('div');
+  const split = makeNode('div'); split.className = 'split';
+  box.appendChild(split);
+  const c1 = makeNode('div'); c1.className = 'card'; c1.setAttribute('data-card-id', 'c1');
+  c1._rect = { left: 0, top: 0, width: 340, height: 200 };
+  c1.appendChild(makeNode('svg'));
+  const c2 = makeNode('div'); c2.className = 'card'; c2.setAttribute('data-card-id', 'c2');
+  c2._rect = { left: 0, top: 212, width: 340, height: 200 };   // 堆在下面, 不同行
+  c2.appendChild(makeNode('svg'));
+  split.appendChild(c1); split.appendChild(c2);
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rszstack', title: '拖动' });
+  const h = c1.querySelector('[data-card-resize]');
+  h.fire('pointerdown', { pointerId: 91, button: 0, clientX: 5, clientY: 200 });
+  eq('堆叠时按整组高度算会把卡片压扁: 高度只设在卡片自己',
+     [split.style.height || '', c1.style.height], ['', '200px']);
+  win.fire('pointermove', { pointerId: 91, clientX: 5, clientY: 260 });
+  eq('堆叠时拖动只改这张卡的高度', [split.style.height || '', c1.style.height, c2.style.height || ''], ['', '260px', '']);
+  eq('堆叠时只标自己 card-resized, 不波及下面那张',
+     [c1.classList.contains('card-resized'), c2.classList.contains('card-resized')], [true, false]);
+  win.fire('pointerup', { pointerId: 91, type: 'pointerup' });
+  split.style.height = '';
+  c1.style.height = '';
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rszstack', title: '拖动' });
+  eq('堆叠时刷新恢复的高度落在卡片自己(不是 .split)上', [split.style.height || '', c1.style.height], ['', '260px']);
+  delete store['dae.cardHeights.rszstack']; delete store['dae.cardOrder.rszstack'];
 }
 
 // 控制台可用的清记忆函数: 清掉本面板的布局 + 高度 (返回删掉的 key)
