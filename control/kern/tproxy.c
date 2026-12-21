@@ -1863,11 +1863,9 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 {
 	if (p)
 		*p = NULL;
-	// Fast O(1) mark bypass before socket-cookie lookup and ktime read:
-	// dae's own outbound proxy sockets carry dae_socket_mark / 0x100.
+	// Fast O(1) exact opt-in mark bypass before socket-cookie lookup and
+	// ktime read: dae's own outbound proxy sockets carry dae_socket_mark.
 	if (PARAM.dae_socket_mark && skb->mark == PARAM.dae_socket_mark)
-		return true;
-	if ((skb->mark & 0x100) == 0x100)
 		return true;
 
 	struct pid_pname *pid_pname;
@@ -1891,6 +1889,10 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 		}
 		return pid_pname->pid == pid_tproxy;
 	}
+	// Miss-only fallback when cookie_pid_map has no entry: avoids bypassing
+	// routing for tracked non-dae local sockets that also carry bit 0x100.
+	if ((skb->mark & 0x100) == 0x100)
+		return true;
 	return false;
 }
 
