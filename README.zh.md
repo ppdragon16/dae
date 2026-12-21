@@ -41,7 +41,7 @@ dae (daeuniverse/dae)          — 原始项目
 | DNS `response` 路由 | 按"应答来自哪个上游 / 应答码 / 应答 IP / qtype / 客户端"匹配 DNS 应答，然后 accept、reject 或换 upstream 重新解析 |
 | DNS `mac` + `sip` | 基于 MAC 地址或源 IP 的客户端级 DNS 过滤 |
 | DNS pool 调优 | 可配置 `udp_pool_size`、`udp_pool_ttl`、`tcp_pool_size`、`tcp_pool_ttl` |
-| 协议 | 扩展支持：Trojan、SSR、SS、SS2022、VLESS、VMess、AnyTLS、Tuic (v5)、Juicity、Hysteria2 |
+| 协议 | 扩展支持：Trojan、SSR、SS、SS2022、VLESS、VMess、AnyTLS、Tuic (v5)、Juicity、Hysteria2、MASQUE |
 | VLESS mux | 同时支持 v2ray 原生 mux 和 sing-box smux |
 
 > **注意：** 部分协议参数可能支持不全，具体请参阅源码。
@@ -315,10 +315,10 @@ api {
 
 ### 面板
 
-仓库里的 `ui/` 就是这套面板：11 个 HTML 页面 + 5 个共享脚本，无需构建、没有第三方
+仓库里的 `ui/` 就是这套面板：8 个 HTML 页面 + 7 个共享脚本，无需构建、没有第三方
 打包。
 
-![总览：实时数字与出口延迟行、内存/连接/流量趋势、出站流量饼图与 DNS 缓存](docs/dashboard-zh.webp)
+![总览：实时数字与出口延迟行、内存/连接/出口延迟/流量趋势与连接/流量饼图](docs/dashboard-zh.webp)
 
 把目录拷到 `ui_dir` 指向的位置即可：
 
@@ -326,13 +326,15 @@ api {
 cp -r ui /etc/dae/ui
 ```
 
-`总览` 是实时数字 + 每个出口选中拨号器的延迟 + 5m–48h 的趋势（流量用对数纵轴）+
-流量/缓存分布；日志页可以跟随（服务端长连接推送新行）；连接与拨号器页有按组的趋势
-图；DNS 页给出查询速率、缓存命中率、拒绝、上游份额与延迟，并列出近 1/6/24 小时的
-域名排行。配置、映射、静态 DNS 页在改配置时用保格式的补丁写回，拨号器的优先级直接
-在拨号器页里改。文件清单与约定见 `ui/README.md`；`make check-ui` 会跑一致性审计
-（词典、主题 token、CSS 变量、动态 i18n）与行为测试，只需要 Node 与 Python 3，无
-依赖。
+`总览` 是实时数字 + 每个出口选中拨号器的延迟 + 5m–48h 的趋势（内存、连接、出口延迟、
+以及对数纵轴流量）+ 连接/流量饼图；总览、流量、连接、拨号器与缓冲池页的卡片支持
+拖拽排序与调整尺寸（含一键重置布局）；日志页支持解析视图与原始日志切换及流式跟随；
+连接与拨号器页有按组的趋势图，拨号器页内嵌可折叠的出口映射卡片与就地优先级编辑；
+DNS 页给出查询速率、缓存命中率、拒绝、上游份额与延迟、近 1/6/24 小时域名排行以及
+可折叠的静态 DNS 编辑器；缓冲池页展示含半档位的精确 class、`L1`/`L2` 缓存占用与
+命中率拆分；配置页支持主配置与 include 分片编辑及保格式写回。文件清单与约定见
+`ui/README.md`；`make check-ui` 会跑一致性审计（词典、主题 token、CSS 变量、动态
+i18n）与行为测试，只需要 Node 与 Python 3，无依赖。
 
 ### 认证
 
@@ -381,12 +383,14 @@ scrape_configs:
 |---|---|
 | `active_connections{outbound,subtag,dialer,network}` | 活动连接数（TCP 中继 + UDP 端点） |
 | `traffic_up_bytes` / `traffic_down_bytes` | 累计上行/下行字节（每次抓取时刷新） |
-| `rss_kb` / `heap_inuse_kb` / `heap_idle_kb` / `heap_released_kb` / `stack_inuse_kb` | 进程内存（10s 采样） |
+| `rss_kb` / `heap_inuse_kb` / `heap_idle_kb` / `heap_released_kb` / `stack_inuse_kb` | 进程内存（10s 无 STW 采样） |
 | `mem_limit_bytes` | Go 软内存上限（GOMEMLIMIT） |
-| `buffer_retained_bytes` | 缓冲池当前驻留字节 |
-| `buffer_pool_{gets,puts,ring_hits,pool_hits,allocs,demoted,occupancy}` | 缓冲池统计（按 class） |
-| `check_latency` / `check_moving_latency` / `dialer_select_index` | 连通性检查与选中状态 |
-| `dns_cache_size` / `core_bitmap_count` / `traffic_bytes` | DNS 与分流统计 |
+| `check_latency` / `check_moving_latency` / `check_select_latency` / `dialer_select_index` | 连通性检查与选中状态 |
+| `dns_cache_size` | 当前缓存的 DNS 条目数 |
+| `dns_queries_total{qtype}` / `dns_cache_lookups_total{result}` | DNS 查询数与缓存命中分布（`hit`/`stale`/`miss`）；`qtype` 收敛至常见类型加 `OTHER` |
+| `dns_rejects_total{reason}` | 本地拒绝的 DNS 查询（`routing` 规则或无 IPv6 出口时的 `aaaa`） |
+| `dns_upstream_requests_total{upstream,result}` / `dns_upstream_latency_us{upstream}` | 上游查询计数（`ok`/`error`）与最近一次成功耗时（微秒） |
+| `core_bitmap_count` / `traffic_bytes` | 分流与流量统计 |
 | `error_count` / `datapath_events` / `routing_tuples_entries` | 转发错误与数据面事件 |
 
 > 速率由 Prometheus 侧用 `rate()` 计算；dae 只 expose 累计值（见下文流量 API 的说明）。
@@ -459,7 +463,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 - `top` 取 1~200，默认 20
 - `dropped` 是队列满时被丢弃的观测数。DNS 路径**不等**收集器：队列满就丢一个计数，
   不会增加延迟（正常查询量下始终是 0）
-- 查询路径在**结果确定后**才记一次：放行的查询进 1024 槽队列，被拒的进 256 槽队列。
+- 查询路径在**结果确定后**才记一次：放行的查询进 16 分片队列（共 1024 槽），被拒的进 256 槽队列。
   单个聚合协程按 256 条一批折进表里，每分钟把 `api.dns_top_dir/dns-top.tsv` 重写一次
 
 ### 连接表
@@ -662,7 +666,8 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/sta
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
 ```
 
-按 class 给出 gets/puts/命中率/占用，用于判断中转与 QUIC 缓冲是否退化。
+按 class 给出 gets/puts/`L1_hit`/`L2_hit`/pool-hit/alloc 速率、`L1`/`L2` 缓存占用、
+QUIC 报文缓冲池以及共享内存预算，用于判断中转与 QUIC 缓冲是否退化。
 
 要查泄漏而不是看速率，可以记录每次 buffer 取/还的调用栈，再导出某个 size class：
 
@@ -672,13 +677,16 @@ curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?stack
 curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=0"
 ```
 
-池子的共享保留字节预算取 cgroup 内存上限、`GOMEMLIMIT` 与物理内存三者中最小的
-四分之一，夹在 8-64 MiB 之间（实验时可用 `DAE_BUFFER_BUDGET_MB` 覆盖）。各 size
-class 共享该预算，热点 class 可以用掉大部分。每个 class 保护其环容量最新 1/16
-的条目免受 3 分钟 TTL 清理（更老的条目会降级到由 GC 清理的 sync.Pool）；而某个
-class 的占用连续 3 轮 sweep（间隔 90 秒）都不超过其环容量的四分之一时，环会减半
-并保留最新的那一半。因此突发后环会回落到约 4 倍的实际占用，空闲 class 最终回到
-初始大小，而不是把峰值内存一直留到进程重启。
+缓冲池内存预算由 cgroup 内存上限、`GOMEMLIMIT` 与物理内存三者中的最小值统一计算：
+四分之一（夹在 8–64 MiB 之间）作为所有用户态 size class 的共享保留预算，其八分之一
+（夹在 1–8 MiB/环）同步约束每个 `quic-go` 报文缓冲环（可用 `DAE_BUFFER_BUDGET_MB`
+覆盖用户态预算并按比例缩放 QUIC 环）。用户态 size class 包含半档位（`1.5 KiB`、
+`6 KiB`、`12 KiB`、`20 KiB`、`24 KiB`、`40 KiB`、`48 KiB`、`72 KiB`），避免 MTU /
+QUIC / TLS 帧因 2 的幂次向上取整造成内存浪费。每个 class 在 GC-surviving L2 环前
+前置固定容量的 GC-surviving L1 分片以降低多核锁竞争，并将超出最新 1/16 保护区且
+超过 3 分钟 TTL 的老条目降级到 GC 清理的 `sync.Pool`；当 L2 环占用连续 3 轮 sweep
+（间隔 90 秒）不超过环容量的四分之一时，L2 环减半并保留最新一半，空闲 class 会
+回落到初始大小，避免峰值内存常驻。
 
 某个 get 栈的计数明显大于对应的 put 栈，就是泄漏点：缓冲在那儿被取出、从未归还。
 记录默认关闭（每次取还都抓一次栈，微秒级开销），且栈会累积到进程重启；
@@ -885,6 +893,7 @@ dns {
 | Juicity | `juicity` | |
 | Hysteria2 | `hysteria2`、`hy2` | |
 | AnyTLS | `anytls` | |
+| MASQUE | `masque` | HTTP/3 CONNECT 及基于 QUIC 数据报的 RFC 9298 CONNECT-UDP |
 | Proxy chain | `->` | 用 `->` 分隔符串联多个协议 |
 
 详见 [docs/en/proxy-protocols.md](./docs/en/proxy-protocols.md)。

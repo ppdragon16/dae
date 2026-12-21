@@ -41,7 +41,7 @@ dae (daeuniverse/dae)          — Original project
 | DNS `response` routing | Match DNS responses by answering upstream / response code / answer IPs / qtype / client and accept, reject, or re-resolve via another upstream |
 | DNS `mac` + `sip` | Per-client DNS filtering by MAC address or source IP |
 | DNS pool tuning | Configurable `udp_pool_size`, `udp_pool_ttl`, `tcp_pool_size`, `tcp_pool_ttl` |
-| Protocols | Extended support: Trojan, SSR, SS, SS2022, VLESS, VMess, AnyTLS, Tuic (v5), Juicity, Hysteria2 |
+| Protocols | Extended support: Trojan, SSR, SS, SS2022, VLESS, VMess, AnyTLS, Tuic (v5), Juicity, Hysteria2, MASQUE |
 | VLESS mux | Supports both v2ray-native mux and sing-box smux |
 
 > **Note:** Some protocol parameters may have incomplete support. Refer to the source for specifics.
@@ -340,10 +340,10 @@ api {
 
 ### Dashboard
 
-`ui/` in this repository is that dashboard: eleven plain HTML pages and five
+`ui/` in this repository is that dashboard: eight plain HTML pages and seven
 shared scripts, no build step and no vendor bundle.
 
-![Overview: live counters, per-outbound latency, trends, traffic pie and DNS cache](docs/dashboard-en.webp)
+![Overview: live counters, per-outbound latency, trends, connections and traffic pies](docs/dashboard-en.webp)
 
 Install it by copying the directory to wherever `ui_dir` points:
 
@@ -352,16 +352,20 @@ cp -r ui /etc/dae/ui
 ```
 
 `index` shows live counters, the selected dialer's latency per outbound, trends
-over 5m-48h (traffic on a logarithmic axis), and the traffic/DNS-cache
-distribution; the log pages can follow the file over a streamed connection; the
-connections and dialers pages plot per-group trends; the DNS page reports query
-rate, cache hit rate, rejects, upstream share and latency, and ranks the top
-domains over the last hour, 6 or 24 hours; the config, redirects and
-static-DNS pages edit the config with format-preserving patching, and a dialer's
-priority is edited in place on the dialers page. See `ui/README.md` for the file
-list and the conventions, and `make check-ui` to run the audits (dictionary,
-theme tokens, CSS variables, dynamic i18n) and the behaviour tests -- Node and
-Python 3 only, no packages.
+over 5m-48h (memory, connections, outbound latency, and traffic on a logarithmic
+axis), and connections/traffic pies; cards on the overview, traffic, connections,
+dialers and buffer pages can be dragged to reorder and resized (with a reset-layout
+button); the log page switches between parsed events and raw log with streamed
+follow; the connections and dialers pages plot per-group trends, and dialers also
+hosts the foldable redirects card and in-place priority editor; the DNS page
+reports query rate, cache hit rate, rejects, upstream share and latency, top
+domains over the last hour, 6 or 24 hours, and the foldable static-DNS editor;
+the buffer page reports exact half-step classes with `L1`/`L2` cache occupancy
+and hit-rate breakdown; the config page edits the entry file and included
+fragments with format-preserving patching. See `ui/README.md` for the file list
+and the conventions, and `make check-ui` to run the audits (dictionary, theme
+tokens, CSS variables, dynamic i18n) and the behaviour tests -- Node and Python 3
+only, no packages.
 
 ### Authentication
 
@@ -411,15 +415,13 @@ Key series (all prefixed `dae_`):
 |---|---|
 | `active_connections{outbound,subtag,dialer,network}` | live connections (TCP relays + UDP endpoints) |
 | `traffic_up_bytes` / `traffic_down_bytes` | cumulative bytes per direction, refreshed on every scrape |
-| `rss_kb` / `heap_inuse_kb` / `heap_idle_kb` / `heap_released_kb` / `stack_inuse_kb` | process memory (10s sampler) |
+| `rss_kb` / `heap_inuse_kb` / `heap_idle_kb` / `heap_released_kb` / `stack_inuse_kb` | process memory (10s zero-STW sampler) |
 | `mem_limit_bytes` | Go soft memory limit (GOMEMLIMIT) |
-| `buffer_retained_bytes` | bytes currently held by the buffer pools |
-| `buffer_pool_{gets,puts,ring_hits,pool_hits,allocs,demoted,occupancy}` | buffer pool stats per class |
-| `check_latency` / `check_moving_latency` / `dialer_select_index` | connectivity checks and selection |
+| `check_latency` / `check_moving_latency` / `check_select_latency` / `dialer_select_index` | connectivity checks and selection |
 | `dns_cache_size` | DNS entries currently cached |
 | `dns_queries_total{qtype}` / `dns_cache_lookups_total{result}` | DNS queries handled, split by answer (`hit`, `stale`, `miss`); `qtype` is bounded to the common types plus `OTHER` |
 | `dns_rejects_total{reason}` | DNS queries answered locally (`routing` verdict, or `aaaa` when no dialer can proxy IPv6) |
-| `dns_upstream_errors_total{upstream}` / `dns_upstream_latency_us{upstream}` | failed exchanges and the last successful-attempt duration per upstream |
+| `dns_upstream_requests_total{upstream,result}` / `dns_upstream_latency_us{upstream}` | upstream exchanges (`ok`/`error`) and the last successful-attempt duration per upstream |
 | `core_bitmap_count` / `traffic_bytes` | routing counters |
 | `error_count` / `datapath_events` / `routing_tuples_entries` | forwarding errors and datapath events |
 
@@ -503,10 +505,11 @@ domains" card reads it.
 - `dropped` counts observations the collector had to throw away because a queue
   was full. DNS never waits for the collector: a full queue loses a count instead
   of adding latency (it stays 0 at any realistic query rate).
-- The query path only enqueues the name once the outcome is known: a queue for
-  answered queries (1024) and one for rejected ones (256). A single aggregator
-  goroutine folds batches (256 at a time) into the table and rewrites
-  `api.dns_top_dir/dns-top.tsv` once a minute. A tmpfs is a good place for it.
+- The query path only enqueues the name once the outcome is known: 16 sharded
+  queues for answered queries (1024 slots total) and one for rejected ones (256).
+  A single aggregator goroutine folds batches (256 at a time) into the table and
+  rewrites `api.dns_top_dir/dns-top.tsv` once a minute. A tmpfs is a good place
+  for it.
 
 ### Connections
 
@@ -724,8 +727,9 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/sta
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/buffer
 ```
 
-Per-class gets/puts/hit rates/occupancy, for spotting a degraded relay or QUIC
-buffer.
+Per-class gets/puts/`L1_hit`/`L2_hit`/pool-hit/alloc rates, `L1`/`L2` cache
+occupancy, QUIC packet-buffer pools, and the shared memory budget, for spotting
+a degraded relay or QUIC buffer.
 
 To hunt a leak instead of measuring rates, record the caller stacks of every
 buffer get and put, then dump one size class:
@@ -736,16 +740,19 @@ curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?stack
 curl -H "Authorization: Bearer $TOKEN" "http://192.168.1.1:1112/api/buffer?track=0"
 ```
 
-The pool's shared retained-byte budget is a quarter of the smallest of the
-cgroup memory limit, `GOMEMLIMIT` and physical memory, clamped to 8-64 MiB
-(`DAE_BUFFER_BUDGET_MB` overrides it for experiments). Classes share the
-budget, so a hot class may use most of it. Each class protects the newest
-sixteenth of its ring from the three-minute TTL (the oldest entries above it
-are demoted to the GC-cleared fallback), and a class whose occupancy has stayed
-at or below a quarter of its ring capacity for three consecutive sweeps (90 s
-apart) has its ring halved, keeping the newest half. A burst's ring therefore
-shrinks back to about four times the live occupancy, and an idle class ends up
-at its initial size instead of holding peak memory until the daemon restarts.
+Buffer memory budgets are computed centrally from the smallest of the cgroup
+memory limit, `GOMEMLIMIT` and physical memory: a quarter (clamped to 8-64 MiB)
+is shared across all userspace size classes, and an eighth of that userspace
+budget (clamped to 1-8 MiB per ring) caps each `quic-go` packet-buffer ring
+(`DAE_BUFFER_BUDGET_MB` overrides the userspace budget and scales the QUIC rings
+proportionally). Userspace size classes include half-steps (`1.5 KiB`, `6 KiB`,
+`12 KiB`, `20 KiB`, `24 KiB`, `40 KiB`, `48 KiB`, `72 KiB`) to avoid power-of-two
+rounding waste on MTU/QUIC/TLS frames. Each class fronts its GC-surviving L2
+ring with fixed GC-surviving L1 shards for lock-free/low-contention reuse and
+demotes aged entries above the newest sixteenth (3-minute TTL) to a GC-cleared
+fallback; a class whose occupancy stays at or below a quarter of its L2 ring
+capacity for three consecutive sweeps (90 s apart) halves its ring, so idle
+classes return to their initial size instead of holding peak memory.
 
 A get stack whose count exceeds the matching put stack is the leak: the buffer
 is acquired there and never returned. Recording is off by default (a stack
@@ -986,6 +993,7 @@ dns {
 | Juicity | `juicity` | |
 | Hysteria2 | `hysteria2`, `hy2` | |
 | AnyTLS | `anytls` | |
+| MASQUE | `masque` | HTTP/3 CONNECT & RFC 9298 CONNECT-UDP over QUIC datagrams |
 | Proxy chain | `->` | Chain multiple protocols with `->` separator |
 
 See [docs/en/proxy-protocols.md](./docs/en/proxy-protocols.md) for URI schemas and details.

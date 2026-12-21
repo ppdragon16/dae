@@ -67,13 +67,15 @@ api {
 
 ### Dashboard
 
-`ui/` is a dependency-free dashboard (eleven pages, five shared scripts, no build step, no
+`ui/` is a dependency-free dashboard (eight pages, seven shared scripts, no build step, no
 vendor bundle) for the API above: an overview with live counters, a per-outbound row (the
 selected dialer's current latency and network coverage, or a "broken" mark when every
-dialer is down) and trend charts over 5m-24h, an outbound traffic pie and a DNS cache
-trend; a DNS panel with query rate by qtype, cache hit rate, rejects, upstream share and
-latency; log tail with follow (raw and parsed); connections and dialers with per-group
-trends; a split-config editor; and the redirects, static DNS and dialer-priority editors.
+dialer is down), trend charts over 5m-48h (memory, connections, outbound latency, and
+traffic) and connections/traffic pies; a DNS panel with query rate by qtype, cache hit
+rate, rejects, upstream share, latency, top domains and a foldable static-DNS editor; a
+unified log page switching between parsed events and raw log with follow; connections and
+dialers with per-group trends, a foldable redirects editor and in-place priority editor;
+a buffer pools page; and a split-config editor.
 Chinese source with an English translation, auto/light/dark themes, `make check-ui` runs
 the audits and behaviour tests.
 
@@ -103,6 +105,14 @@ Worth calling out:
   raw log, redirects, static DNS, dialers' `.dot`) scoped those rules to `#main` so the
   shared top bar looks identical everywhere
 - Every page shares one title icon
+- Cards across the overview, buffer, connections, traffic and dialers pages can be
+  reordered by dragging their grip handle (with universal half-width inserts and touch
+  long-press) and chart cards can be resized, with a reset-layout button; the overview
+  replaced its DNS cache sparkline with a per-outbound latency trend paired beside the
+  memory chart
+- Buffer pools panel: displays exact half-step class sizes with compact units (`1.5K`,
+  `4K`, `6K`, ...), splits cache occupancy into `L1` and `L2` (`count(bytes) / cap`), and
+  splits `ring_hit` into `L1_hit` and `L2_hit` with a hit% breakdown popup
 - The config editor got the layout it needed on a phone: the file list is a sticky left
   column on desktop and a single dropdown (with the entry/include/unused markers) below
   860px, the status shrank to a coloured dot plus a short label (the full message lives in
@@ -113,6 +123,41 @@ Worth calling out:
 
 ### Performance
 
+- **Buffer pools & centralized memory budget**: `common.ComputeBufferBudgets` now computes
+  both the userspace pool budget (`min(cgroup, GOMEMLIMIT, MemTotal)/4`, 8–64 MiB) and
+  each `quic-go` packet-buffer ring budget (1–8 MiB, scaled proportionally by
+  `DAE_BUFFER_BUDGET_MB`). In `outbound/pool`, size classes gained half-steps (including
+  `1.5 KiB` for QUIC frames and Ethernet MTU up to `72 KiB`), fixed GC-surviving L1 shards
+  fronting the L2 ring, a coarse SoA clock, and quantum-batched `retainedBytes`, eliminating
+  multi-core pool mutex contention
+- **eBPF & forwarding datapath**: dropped the no-op WAN ingress TC hook, added an early
+  exit in `lan_egress` and pre-parse bypass for dae's own WAN egress, made
+  `bpf_skb_pull_data` on-demand, switched `redirect_track` to lookup-before-update with
+  reused `ktime` and throttled `last_seen_ns` writes, and cached `domain_bump_map` lookups.
+  In userspace, throttled TCP relay deadlines with buffer shrink hysteresis, made
+  `WatchOnlyConnSniffer` lock-free with lazy buffering (2 KiB sniff fast path), sharded
+  UDP/sniffer/connection pools, striped traffic counters, removed `TrafficLogConn`
+  closures, sized UDP reply buffers to `EthernetMtu` (`1.5 KiB` class), and replaced
+  `runtime.ReadMemStats` with zero-STW `runtime/metrics`
+- **DNS hot path & static/startup memory**: added lock-free read snapshots to
+  `ShardedTimeWheelCache`/`TimeWheelCache`, per-P `dnsRespBufPool`, CoW forwarder cache,
+  lock-free `DialerGroup`/selector/redirect/race-group snapshots, lock-free `AnyfromPool`
+  fast path, sharded `dnstop` queues with slice-backed slots, and gated ECH parsing on
+  fresh answers. Cut startup/reload peak RAM and GC scanning across `pkg/trie` (level-wise
+  BFS, 1-bit CIDR labels, pre-walked IPv4 `::ffff:` prefix), `pkg/ahocorasick` (pointer-free
+  DFA/CSR), `pkg/geodata` (buffered/streaming decode), `pkg/config_parser` (single-pass
+  lex), `fastlog` (single UTF-8 validation & atomic timestamp cache), `metricshistory`
+  (timestamp pre-filter & clean pool resets), `controlapi` log scans, and `trace`
+- **Protocols, QUIC & uTLS** (via fork updates): replaced `awnumar/fastrand`/`memguard`
+  with pooled `math/rand/v2.ChaCha8`, removed Salamander mutex contention, switched WS/gRPC
+  to streaming with cached system CAs, and eliminated hot-path copies/allocations across
+  SS/SS-2022/VMess/VLESS/AnyTLS/smux/mux/TUIC/MASQUE/BBRv3/coalesce/BufferedConn; `quic-go`
+  gained an O(1) ring `sentPacketHistory`, coarse-tick sharded pools with embedded
+  `UDPAddr`, zero-copy datagrams, pre-marshaled `sockaddr`, lazy connection timer, dynamic
+  receive queue, and zero-alloc ChaCha20 HP / HTTP/3 framing; `utls` gained zero-sleep
+  `Close` handoff, idle `rawInput`/`hand` release, direct-write ClientHello, sharded
+  `certCache`, unified pooled `hkdfState` (`[]byte` info), pooled cert decompressors, and
+  deduplicated PQ ECDH / ECH crypto
 - `/api/metrics/history` parses the history files in place (pooled reader/writer, no
   per-line string copies): a 1h window with two columns went from 1.22ms/932KB to
   0.46ms/51KB per request, all columns from 2.11ms/959KB to 1.21ms/78KB
@@ -138,6 +183,41 @@ Worth calling out:
 
 ### Fixes
 
+- **eBPF & datapath**: copied `tcph->ack` in `parse_transport_fast` (fixing outgoing
+  SYN-ACK handling), separated `is_wan` and full 32-bit `ifindex` in `route_flag`, fixed
+  `is_utp` payload offset/byte units and `cookie_pid_map` `last_seen_ns`, cleared
+  `ROUTE_STATE_DOMAIN_BUMP` across failed rules, wrote `__u8` to `exited_map`, checked
+  `prep_redirect_to_control_plane` returns, kept WAN-egress DNS routing keys per source
+  port with process metadata, and preserved active TCP tuples across direct-SYN 4-tuple
+  reuse
+- **Control plane, UDP & concurrency**: ran `Anyfrom` `sendmmsg` inside `rawConn.Control`
+  with a loop guard on full batches and fixed single-entry batch pending flags, prevented
+  UAF on `sniffPkt` pending slices, made `ControlPlane` hot-swap fields atomic with safe
+  DNS/routing publish ordering, fixed `DialerGroup`/`Selector` lock-order deadlocks and
+  `AbortConns` lock scope, forwarded `CloseWrite` and fixed the 64 KiB cap in
+  `WatchOnlyConnSniffer`, bounded TCP/53 reads against truncated frames, fixed janitor/pool
+  races, `mmsghdr` ABI, `TimeWheelCache` TTL rounding, `ahocorasick` invalid-byte state
+  reset, and `fastlog` stdout initialization & escaping
+- **DNS, Control API & config**: eliminated DoH/DoH3 URL/client data races, serialized
+  stream DNS writes, fixed `DoTcpAndUdp`/`ResolveUDP` UAFs, `DoTLS.Close()` & `DoQ`/Anyfrom
+  FD leaks, `via: direct`/`block` handling, `AsIs` response matching, and `updateLookupCache`
+  refcount races; fixed `constEq` NUL-padding bypass and login rate-limiter math, log
+  stream `carry` overwrite and tail truncation, smart-update API restart deadlock, atomic
+  config write locking/permissions, `config.Marshal`/patch/fallback/fingerprint edge cases,
+  and `trace` `kallsyms` binary-search overflow
+- **Protocols, QUIC & uTLS** (via fork updates): created per-connection
+  `InitialCongestionControl`, fixed `smux` `sid=0` tombstone / `sendLoop` drain / half-close
+  buffer loss, VMess `leftToRead` double-put & bounds, VLESS Encryption AEAD auth check &
+  Vision framing/races, Hysteria2 port-hopping / SNI / swallowed TCP errors / `udphop` /
+  Brutal jitter, AnyTLS AB-BA deadlock & `packetStream` UAF, Juicity HMAC & shared
+  transport close, MASQUE close/release/server leaks & `ParentDialer`, and
+  SS/SS-2022/SSR/HTTP/SOCKS5/TUIC/TLS/gRPC/Mux/Meek/pool/`AdaptiveReader` bugs; fixed
+  `quic-go` DATAGRAM ack-eliciting tracking, `sendmsgRaw` `*os.SyscallError` GSO/EPERM
+  fallback, frame pool nil/clear safety, `marshalSockaddr` reuse & BSD layout, ECH-only SNI
+  scrambling, Go 1.23 zero-deadline timer, packet buffer leaks, and stale `connectionTimer`
+  timestamps; fixed `utls` `UQUICConn.Close()` nil deref, `UConn.Close()` ClientHello
+  ownership, `Conn.Close()` CAS defer order, cert-cache leaks, SNI cache staleness,
+  RFC 2104 HKDF key hashing, `cryptobyte` bounds, and empty TLS 1.2 extensions vector
 - `update dns` no longer discards the DNS response cache: the cache (and the per-controller hash seed its keys are mixed with) is handed to the new controller instead of a fresh one being built
 - Static DNS entries are persisted joined with bare commas; the config parser does not trim spaces, so `'1.1.1.1, 2.2.2.2'` became `" 2.2.2.2"`
 - Metrics history: buffered samples are appended to the open file instead of piling up in memory, and a schema change remaps buffered samples from their own schema rather than the new one (which shifted values across columns)
@@ -181,8 +261,9 @@ Worth calling out:
 
 ### Dependencies
 
-- outbound -> `ppdragon16/outbound v0.0.0-next.utls.79`
-- quic-go -> `ppdragon16/quic-go v0.0.0-next.utls.21`
+- outbound -> `ppdragon16/outbound v0.0.0-next.utls.94`
+- quic-go -> `ppdragon16/quic-go v0.0.0-next.utls.29`
+- utls -> `ppdragon16/utls v1.8.2-pooled.20`
 
 ### v2026.11.20
 
