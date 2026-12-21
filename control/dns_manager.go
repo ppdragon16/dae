@@ -29,6 +29,13 @@ const (
 	// AND read against the upstream. Note: writing the underlying quic
 	// stream could got stuck on not alive dialer's connection.
 	defaultDNSAttemptDeadline = 2 * time.Second
+
+	// streamCloseTimeoutThreshold is the number of consecutive upstream query
+	// timeouts (with no intervening responses received on the stream) required
+	// to tear down a shared TCP DnsManager while other queries are still in
+	// flight. Avoids a single slow/lame query killing concurrent healthy queries
+	// while still reaping genuinely blackholed TCP connections.
+	streamCloseTimeoutThreshold = 2
 )
 
 type leveledError struct {
@@ -141,6 +148,12 @@ type DnsManager struct {
 	// UDP upstream replies, avoiding per-packet outbound/pool mutex locks.
 	udpReadBuf [consts.EthernetMtu]byte
 
+	// recvSeq and consecutiveTimeouts track stream liveness under m.mu.
+	// recvSeq increments on every valid response received in feed(), proving
+	// the shared connection is making forward progress.
+	recvSeq             uint64
+	consecutiveTimeouts int
+
 	stream bool
 	dialer string
 }
@@ -225,6 +238,8 @@ func (m *DnsManager) feed(data []byte) {
 	// unrelated Resolve call, which would return this foreign response (for a
 	// different question) as its own answer.
 	m.mu.Lock()
+	m.recvSeq++
+	m.consecutiveTimeouts = 0
 	ch, ok := m.recvMap[id]
 	if !ok {
 		m.mu.Unlock()
@@ -316,6 +331,7 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 	// in reply to its AAAA query). Claim a free id instead of overwriting.
 	newId := claimDnsIdLocked(m.recvMap)
 	m.recvMap[newId] = recvCh
+	startRecvSeq := m.recvSeq
 	m.mu.Unlock()
 
 	// Build the wire frame in a dedicated pooled buffer so we never mutate the
@@ -335,6 +351,7 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 	defer pool.PutBuffer(wireBuf)
 
 	var timer *time.Timer
+	var upstreamTimedOut bool
 	defer func() {
 		// Cleanup timer
 		if timer != nil {
@@ -348,16 +365,30 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 		}
 		m.mu.Lock()
 		delete(m.recvMap, newId)
-		clearDeadline := len(m.recvMap) == 0 && (err == nil || errors.Is(err, context.Canceled))
+		remaining := len(m.recvMap)
+		closeStream := false
+		if upstreamTimedOut {
+			if m.recvSeq == startRecvSeq {
+				m.consecutiveTimeouts++
+				if m.stream && (remaining == 0 || m.consecutiveTimeouts >= streamCloseTimeoutThreshold) {
+					closeStream = true
+				}
+			} else {
+				// Another response arrived while this query waited, so the
+				// shared stream is healthy and only this query timed out.
+				m.consecutiveTimeouts = 0
+			}
+		}
+		clearDeadline := remaining == 0 && (err == nil || (!upstreamTimedOut && ctx.Err() != nil))
 		if clearDeadline {
 			// Clear the attempt read deadline only when the exchange succeeded
-			// or the caller explicitly canceled (e.g. DoTcpAndUdp race loser)
-			// and no queries remain in flight. On timeout or write failure,
+			// or the caller's context ended (e.g. DoTcpAndUdp race loser) and
+			// no queries remain in flight. On upstream timeout or write failure,
 			// leave the deadline armed so blackholed connections are reaped.
 			_ = m.conn.SetReadDeadline(time.Time{})
 		}
 		m.mu.Unlock()
-		if m.stream && errors.Is(err, context.DeadlineExceeded) {
+		if closeStream {
 			m.Close()
 		}
 		// Cleanup recvCh
@@ -398,5 +429,6 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 		qInfo := dnsQueryInfo(data)
 		log.Debugf("dns timeout, stream: %v, qname: %v, qtype: %v", m.stream, qInfo.qname, qInfo.qtype)
 	}
+	upstreamTimedOut = true
 	return nil, context.DeadlineExceeded
 }

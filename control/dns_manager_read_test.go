@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -269,4 +270,124 @@ func TestDoTcpAndUdpDoesNotRaceCallerData(t *testing.T) {
 			time.Sleep(40 * time.Millisecond)
 		})
 	}
+}
+
+func TestDnsManagerStreamTimeoutLiveness(t *testing.T) {
+	makeQuery := func(tag byte) []byte {
+		q := make([]byte, 24)
+		binary.BigEndian.PutUint16(q[:2], 0x1234)
+		q[12] = tag
+		return q
+	}
+
+	t.Run("healthy_stream_survives_single_slow_query", func(t *testing.T) {
+		t.Parallel()
+		client, server := net.Pipe()
+		defer server.Close()
+
+		go func() {
+			var lenBuf [2]byte
+			for {
+				if _, err := io.ReadFull(server, lenBuf[:]); err != nil {
+					return
+				}
+				n := int(binary.BigEndian.Uint16(lenBuf[:]))
+				msg := make([]byte, n)
+				if _, err := io.ReadFull(server, msg); err != nil {
+					return
+				}
+				// Drop queries tagged 'S' (slow/lame domain), reply immediately to 'F' (fast).
+				if msg[12] == 'S' {
+					continue
+				}
+				msg[2] |= 0x80
+				out := make([]byte, 2+n)
+				binary.BigEndian.PutUint16(out[:2], uint16(n))
+				copy(out[2:], msg)
+				if _, err := server.Write(out); err != nil {
+					return
+				}
+			}
+		}()
+
+		mgr := NewDnsManager(client, true, "test-healthy")
+		defer mgr.Close()
+
+		slowErrCh := make(chan error, 1)
+		go func() {
+			_, err := mgr.Resolve(context.Background(), makeQuery('S'))
+			slowErrCh <- err
+		}()
+
+		// While the slow query is waiting, a healthy query receives a response.
+		time.Sleep(100 * time.Millisecond)
+		if resp, err := mgr.Resolve(context.Background(), makeQuery('F')); err != nil || len(resp) != 24 {
+			t.Fatalf("fast Resolve during slow query failed: resp=%d err=%v", len(resp), err)
+		}
+
+		if err := <-slowErrCh; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("slow Resolve err = %v, want context.DeadlineExceeded", err)
+		}
+		if mgr.IsClosed() {
+			t.Fatal("healthy shared TCP DnsManager was closed after a single slow query timed out")
+		}
+		// Subsequent query still succeeds on the same manager.
+		if resp, err := mgr.Resolve(context.Background(), makeQuery('F')); err != nil || len(resp) != 24 {
+			t.Fatalf("follow-up Resolve failed: resp=%d err=%v", len(resp), err)
+		}
+	})
+
+	t.Run("silent_stream_closes_on_idle_timeout", func(t *testing.T) {
+		t.Parallel()
+		client, server := net.Pipe()
+		defer server.Close()
+
+		// Drain writes and never send any response.
+		go func() {
+			_, _ = io.Copy(io.Discard, server)
+		}()
+
+		mgr := NewDnsManager(client, true, "test-silent-idle")
+		defer mgr.Close()
+
+		_, err := mgr.Resolve(context.Background(), makeQuery('S'))
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Resolve err = %v, want context.DeadlineExceeded", err)
+		}
+		if !mgr.IsClosed() {
+			t.Fatal("silent TCP DnsManager should close when sole query times out")
+		}
+	})
+
+	t.Run("silent_stream_closes_after_threshold_with_concurrent_queries", func(t *testing.T) {
+		t.Parallel()
+		client, server := net.Pipe()
+		defer server.Close()
+
+		go func() {
+			_, _ = io.Copy(io.Discard, server)
+		}()
+
+		mgr := NewDnsManager(client, true, "test-silent-concurrent")
+		defer mgr.Close()
+
+		errCh := make(chan error, 3)
+		for i := range 3 {
+			go func(delay time.Duration) {
+				time.Sleep(delay)
+				_, err := mgr.Resolve(context.Background(), makeQuery('S'))
+				errCh <- err
+			}(time.Duration(i) * 80 * time.Millisecond)
+		}
+
+		for range 3 {
+			err := <-errCh
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("unexpected err: %v", err)
+			}
+		}
+		if !mgr.IsClosed() {
+			t.Fatal("silent TCP DnsManager should close after consecutive timeouts without any response")
+		}
+	})
 }
