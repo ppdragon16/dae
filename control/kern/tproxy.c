@@ -1497,6 +1497,26 @@ route_finalize_match(struct route_ctx *ctx, const struct match_set *match_set)
 				"MATCHED: match_set->type: %u, match_set->not: %d",
 				match_set->type, match_not);
 #endif
+			// An ambiguous domain match (shared IP in domain_bump_map) must
+			// always be punted to the control plane for sniffing, even when
+			// this rule is must_rules / must_direct / must_<group> or a prior
+			// must_rules rule already set ROUTE_STATE_MUST. Preserve only the
+			// already-established ROUTE_STATE_MUST bit (not match_set->must of
+			// this unresolved rule).
+			if (unlikely(ctx->route_state & ROUTE_STATE_DOMAIN_BUMP)) {
+				bool established_must = !!(ctx->route_state & ROUTE_STATE_MUST);
+
+				ctx->result =
+					(__s64)OUTBOUND_CONTROL_PLANE_ROUTING |
+					((__s64)match_set->mark << 8) |
+					((__s64)established_must << 40);
+#ifdef __DEBUG_ROUTING
+				bpf_printk(
+					"OUTBOUND_CONTROL_PLANE_ROUTING (domain_bump): %ld",
+					ctx->result);
+#endif
+				return 1;
+			}
 			// DNS requests should routed by control plane if outbound is not
 			// must_direct.
 			if (unlikely(match_outbound == OUTBOUND_MUST_RULES)) {
@@ -1505,9 +1525,7 @@ route_finalize_match(struct route_ctx *ctx, const struct match_set *match_set)
 				bool must = !!(ctx->route_state & ROUTE_STATE_MUST) ||
 					    match_set->must;
 
-				if (!must &&
-				    (ctx->route_state & (ROUTE_STATE_DNS_QUERY |
-							 ROUTE_STATE_DOMAIN_BUMP))) {
+				if (!must && (ctx->route_state & ROUTE_STATE_DNS_QUERY)) {
 					ctx->result =
 						(__s64)OUTBOUND_CONTROL_PLANE_ROUTING |
 						((__s64)match_set->mark << 8) |
@@ -2758,13 +2776,15 @@ static __always_inline int _update_map_elem_by_cookie(const __u64 cookie,
 
 static __always_inline int update_map_elem_by_cookie(const __u64 cookie)
 {
-	if (likely(cookie != 0)) {
-		struct pid_pname *existing =
-			bpf_map_lookup_elem(&cookie_pid_map, &cookie);
-		if (likely(existing != NULL)) {
-			touch_last_seen(&existing->last_seen_ns);
-			return 0;
-		}
+	if (unlikely(!cookie)) {
+		bpf_printk("zero cookie");
+		return -EINVAL;
+	}
+	struct pid_pname *existing =
+		bpf_map_lookup_elem(&cookie_pid_map, &cookie);
+	if (likely(existing != NULL)) {
+		touch_last_seen(&existing->last_seen_ns);
+		return 0;
 	}
 
 	int ret;
@@ -2772,6 +2792,10 @@ static __always_inline int update_map_elem_by_cookie(const __u64 cookie)
 
 	ret = _update_map_elem_by_cookie(cookie, &val);
 	if (ret) {
+		// If cookie_pid_map is full or out of memory, the fallback update
+		// cannot succeed either and would double-count write failures.
+		if (ret == -E2BIG || ret == -ENOMEM)
+			return ret;
 		// Fallback to only write pid to avoid loop due to packets sent by dae.
 		val.last_seen_ns = bpf_ktime_get_ns();
 		val.pid = bpf_get_current_pid_tgid() >> 32;

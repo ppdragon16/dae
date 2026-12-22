@@ -16,6 +16,16 @@ func ObtainDomainBitmap() []uint32 {
 	return domainBitmapPool.Get().(*[32]uint32)[:]
 }
 
+// ObtainDomainBitmapFor returns a domain match bitmap with at least minBits
+// bits. Sizes up to 1024 bits come from the per-P pool; larger rule sets
+// allocate an unpooled slice (which RecycleDomainBitmap skips via cap != 32).
+func ObtainDomainBitmapFor(minBits int) []uint32 {
+	if minBits <= 32*32 {
+		return ObtainDomainBitmap()
+	}
+	return make([]uint32, (minBits+31)/32)
+}
+
 func RecycleDomainBitmap(bitmap []uint32) {
 	if cap(bitmap) != 32 {
 		return

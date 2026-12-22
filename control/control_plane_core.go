@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 	ciliumLink "github.com/cilium/ebpf/link"
@@ -67,6 +68,15 @@ type controlPlaneCore struct {
 	closed context.Context
 	close  context.CancelFunc
 	ifmgr  *component.InterfaceManager
+
+	// connectivityMu serializes updates to bpf.OutboundConnectivityMap across
+	// selector health callbacks, SetRedirect/rebuildOutboundRedirects, and
+	// UpdateGlobal refreshes. outboundRedirectsSnap mirrors the owning
+	// ControlPlane's lock-free redirect table.
+	connectivityMu        sync.Mutex
+	outboundRedirectsSnap atomic.Pointer[outboundRedirectTable]
+	// connectivityWriter is a test hook replacing bpf.OutboundConnectivityMap.Update.
+	connectivityWriter func(outbound uint8, networkType *common.NetworkType, value uint32) error
 }
 
 func newControlPlaneCore(

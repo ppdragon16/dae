@@ -370,7 +370,7 @@ func (b *ResponseMatcherBuilder) Build() (matcher *ResponseMatcher, err error) {
 
 	// Write routings.
 	// Fallback rule MUST be the last.
-	if b.rules[len(b.rules)-1].Type != consts.MatchType_Fallback {
+	if len(b.rules) == 0 || b.rules[len(b.rules)-1].Type != consts.MatchType_Fallback {
 		return nil, fmt.Errorf("fallback rule MUST be the last")
 	}
 	m.matches = b.rules
@@ -485,7 +485,7 @@ func (m *ResponseMatcher) match(
 		switch match.Type {
 		case consts.MatchType_DomainSet:
 			if !bitmapFetched {
-				domainMatchBitmap = common.ObtainDomainBitmap()
+				domainMatchBitmap = common.ObtainDomainBitmapFor(len(m.matches))
 				m.domainMatcher.MatchDomainBitmapInplace(qName, domainMatchBitmap)
 				bitmapFetched = true
 			}

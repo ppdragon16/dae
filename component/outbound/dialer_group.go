@@ -85,9 +85,15 @@ func NewDialerGroup(
 		g.selector = NewRandomSelector(g, aliveChangeCallback)
 	}
 
-	for _, d := range dialers {
-		d.RegisterDialerGroup(g)
-		g.NotifyStatusChange(d)
+	if len(dialers) == 0 {
+		if g.selector != nil {
+			g.NotifyStatusChange(nil)
+		}
+	} else {
+		for _, d := range dialers {
+			d.RegisterDialerGroup(g)
+			g.NotifyStatusChange(d)
+		}
 	}
 
 	return g
@@ -441,6 +447,21 @@ func (g *DialerGroup) PrintLatency() {
 
 func (g *DialerGroup) NotifyStatusChange(dialer *dialer.Dialer) {
 	g.selector.NotifyStatusChange(dialer)
+}
+
+// ForEachAliveState invokes fn under the selector lock for every network type
+// whose alive state has been recorded. Returns the number of visited entries
+// and the first error returned by fn.
+func (g *DialerGroup) ForEachAliveState(fn func(alive bool, networkType *common.NetworkType) error) (int, error) {
+	if g.selector == nil {
+		return 0, nil
+	}
+	visited := 0
+	err := g.selector.ForEachAliveState(func(alive bool, networkType *common.NetworkType) error {
+		visited++
+		return fn(alive, networkType)
+	})
+	return visited, err
 }
 
 func (g *DialerGroup) GetEmaAlpha() float64 {

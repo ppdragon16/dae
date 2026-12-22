@@ -180,21 +180,6 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	dst := common.ConvergeAddrPort(dstTcpAddr.AddrPort())
 	istcpdns := dstTcpAddr.Port == 53
 
-	// Control API connection table: register with an id and fill in the
-	// details once the dial target/outbound are known below. DNS-over-TCP
-	// handled by the control plane itself is not registered (it is not
-	// proxied traffic).
-	var connEntry *connectionEntry
-	if !istcpdns {
-		connEntry = &connectionEntry{
-			Start:   time.Now().UnixMilli(),
-			network: "tcp",
-			srcAddr: src,
-			dstAddr: dst,
-		}
-		connID := registerConnection(connEntry)
-		defer unregisterConnection(connID)
-	}
 	routingResult := ObtainBpfRoutingResult()
 	defer func() {
 		if routingResult != nil {
@@ -218,9 +203,25 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 
 	defer c.core.closeRoutingTuplesEntry(src, dst, 6 /* IPPROTO_TCP */)
 
-	if istcpdns {
+	// Respect must_* rules (e.g. pname(mosdns) -> must_rules / must_proxy)
+	// just like the UDP DNS path: only hand port-53 TCP flows to the control
+	// plane DNS handler when routingResult.Must == 0.
+	if istcpdns && routingResult.Must == 0 {
 		return c.handleTcpDns(lConn, src, dst, routingResult)
 	}
+
+	// Control API connection table: register with an id and fill in the
+	// details once the dial target/outbound are known below. DNS-over-TCP
+	// handled by the control plane itself is not registered (it is not
+	// proxied traffic).
+	connEntry := &connectionEntry{
+		Start:   time.Now().UnixMilli(),
+		network: "tcp",
+		srcAddr: src,
+		dstAddr: dst,
+	}
+	connID := registerConnection(connEntry)
+	defer unregisterConnection(connID)
 
 	// No need sniffer for tcp://8.8.8.8:53.
 	networkType := common.GetNetworkType(consts.L4ProtoStr_TCP, dst.Addr())

@@ -14,6 +14,9 @@ type Selector interface {
 	// ReplaceDialers, so without this they pin removed dialers for the
 	// lifetime of the group.
 	RemoveDialers(dialers []*dialer.Dialer)
+	// ForEachAliveState invokes fn under the selector lock for each network
+	// type whose alive state has been initialized.
+	ForEachAliveState(fn func(alive bool, networkType *common.NetworkType) error) error
 	PrintLatencies(networkType *common.NetworkType, logfn func(args ...any))
 }
 
@@ -44,4 +47,15 @@ func (s *BaseSelector) handleAliveStateChange(alive bool, networkType *common.Ne
 	if s.aliveChangeCallback != nil {
 		s.aliveChangeCallback(alive, networkType)
 	}
+}
+
+func (s *BaseSelector) forEachAliveStateLocked(fn func(alive bool, networkType *common.NetworkType) error) error {
+	for i := range 4 {
+		if s.networkIndexToAlive[i] != nil {
+			if err := fn(*s.networkIndexToAlive[i], common.IndexToNetworkType(i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

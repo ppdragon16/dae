@@ -2261,6 +2261,9 @@ func (c *ControlPlane) publishOutboundRedirectsLocked() {
 		tbl[fromIdx] = int16(toIdx)
 	}
 	c.outboundRedirectsSnap.Store(tbl)
+	if c.core != nil {
+		c.core.outboundRedirectsSnap.Store(tbl)
+	}
 }
 
 func (c *ControlPlane) lookupOutboundRedirect(idx consts.OutboundIndex) (consts.OutboundIndex, bool) {
@@ -2295,39 +2298,47 @@ func (c *ControlPlane) rebuildOutboundRedirects(groups []config.Group) error {
 		redirects[fromIdx] = toIdx
 	}
 	c.muOutboundRedirects.Lock()
+	if c.core != nil {
+		c.core.connectivityMu.Lock()
+	}
 	oldRedirects := c.outboundRedirects
 	c.outboundRedirects = redirects
 	c.publishOutboundRedirectsLocked()
-	c.muOutboundRedirects.Unlock()
-
-	// Clear kernel shortcuts for redirects that were removed or retargeted.
-	// Without this a removed redirect (or one whose target changed away from
-	// direct/block) kept its old shortcut in outbound_connectivity_map, which
-	// later also becomes dangerous if the removed id is reused.
-	for fromIdx, oldTo := range oldRedirects {
-		newTo, ok := redirects[fromIdx]
-		if ok && newTo == oldTo {
-			continue
-		}
-		if err := c.writeOutboundConnectivity(fromIdx, 0); err != nil {
-			return err
+	// Sync eBPF outbound_connectivity_map for kernel-space short-circuit
+	// atomically with publishing the new redirect table so concurrent
+	// outboundAliveChangeCallback invocations cannot overwrite a redirect.
+	var syncErr error
+	for fromIdx, toIdx := range redirects {
+		if err := c.syncRedirectToEbpfLocked(fromIdx, toIdx); err != nil {
+			syncErr = err
+			break
 		}
 	}
-	// Sync eBPF outbound_connectivity_map for kernel-space short-circuit.
-	for fromIdx, toIdx := range redirects {
-		if err := c.syncRedirectToEbpf(fromIdx, toIdx); err != nil {
+	if c.core != nil {
+		c.core.connectivityMu.Unlock()
+	}
+	c.muOutboundRedirects.Unlock()
+	if syncErr != nil {
+		return syncErr
+	}
+
+	// Restore kernel connectivity state from each group's selector for redirects
+	// that were removed (retargeted entries were already synced above).
+	for fromIdx := range oldRedirects {
+		if _, stillRedirected := redirects[fromIdx]; stillRedirected {
+			continue
+		}
+		if err := c.syncOutboundConnectivityFromGroup(fromIdx); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// syncRedirectToEbpf updates the eBPF outbound_connectivity_map so the kernel
-// program can short-circuit traffic for fromIdx. When toIdx is OutboundDirect
-// or OutboundBlock, all (l4proto × ipversion) combinations are set to force
-// direct/block in kernel space. Otherwise value 0 is written, restoring normal
-// userspace handling.
-func (c *ControlPlane) syncRedirectToEbpf(fromIdx, toIdx consts.OutboundIndex) error {
+// syncRedirectToEbpfLocked updates the eBPF outbound_connectivity_map so the
+// kernel program can short-circuit traffic for fromIdx. Caller must hold
+// c.core.connectivityMu (when c.core != nil).
+func (c *ControlPlane) syncRedirectToEbpfLocked(fromIdx, toIdx consts.OutboundIndex) error {
 	// 0: go control plane
 	// 1: direct
 	// 2: block
@@ -2335,27 +2346,104 @@ func (c *ControlPlane) syncRedirectToEbpf(fromIdx, toIdx consts.OutboundIndex) e
 	if toIdx == consts.OutboundDirect || toIdx == consts.OutboundBlock {
 		value = uint32(toIdx) + 1
 	}
-	return c.writeOutboundConnectivity(fromIdx, value)
+	return c.writeOutboundConnectivityLocked(fromIdx, value)
 }
 
 // writeOutboundConnectivity writes one value for every (l4proto × ipversion)
 // key of fromIdx. Zero restores userspace routing.
 func (c *ControlPlane) writeOutboundConnectivity(fromIdx consts.OutboundIndex, value uint32) error {
+	if c.core != nil {
+		c.core.connectivityMu.Lock()
+		defer c.core.connectivityMu.Unlock()
+	}
+	return c.writeOutboundConnectivityLocked(fromIdx, value)
+}
+
+func (c *ControlPlane) writeOutboundConnectivityLocked(fromIdx consts.OutboundIndex, value uint32) error {
 	if fromIdx == consts.OutboundDirect || fromIdx == consts.OutboundBlock {
 		return fmt.Errorf("cannot redirect from reserved outbound index %d", fromIdx)
 	}
+	if c.core == nil {
+		return nil
+	}
 	for i := range 4 {
 		networkType := common.IndexToNetworkType(i)
-		key := bpfOutboundConnectivityQuery{
-			Outbound:  uint8(fromIdx),
-			L4proto:   networkType.L4Proto.ToL4Proto(),
-			Ipversion: networkType.IpVersion.ToIpVersion(),
-		}
-		if err := c.core.bpf.OutboundConnectivityMap.Update(key, value, ebpf.UpdateAny); err != nil {
+		if err := c.core.writeOutboundConnectivityEntryLocked(uint8(fromIdx), networkType, value); err != nil {
 			return fmt.Errorf("outbound %v l4=%v ipv=%v: %w", fromIdx, networkType.L4Proto, networkType.IpVersion, err)
 		}
 	}
 	return nil
+}
+
+// syncOutboundConnectivityFromGroup writes the outbound_connectivity_map
+// entries for idx from the group's current selector alive state, skipping any
+// write if idx is currently redirected.
+func (c *ControlPlane) syncOutboundConnectivityFromGroup(idx consts.OutboundIndex) error {
+	if idx == consts.OutboundDirect || idx == consts.OutboundBlock {
+		return fmt.Errorf("cannot update connectivity for reserved outbound index %d", idx)
+	}
+	if c.core == nil {
+		return nil
+	}
+	groups := c.outboundGroups()
+	var g *outbound.DialerGroup
+	if int(idx) < len(groups) {
+		g = groups[idx]
+	}
+	var seen [4]bool
+	if g != nil {
+		_, err := g.ForEachAliveState(func(alive bool, networkType *common.NetworkType) error {
+			seen[common.NetworkTypeToIndex(networkType)] = true
+			return c.core.updateOutboundConnectivity(uint8(idx), alive, networkType, c.runtimeStore)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	// Any uninitialized network slot (or removed group) falls back to userspace routing (0).
+	c.core.connectivityMu.Lock()
+	defer c.core.connectivityMu.Unlock()
+	if (c.core.closed != nil && c.core.closed.Err() != nil) || c.core.isOutboundRedirected(uint8(idx)) {
+		return nil
+	}
+	for i := range 4 {
+		if seen[i] {
+			continue
+		}
+		networkType := common.IndexToNetworkType(i)
+		if err := c.core.writeOutboundConnectivityEntryLocked(uint8(idx), networkType, 0); err != nil {
+			return fmt.Errorf("outbound %v l4=%v ipv=%v: %w", idx, networkType.L4Proto, networkType.IpVersion, err)
+		}
+	}
+	return nil
+}
+
+// refreshAllOutboundConnectivity replays every non-redirected active user
+// group's selector alive state into outbound_connectivity_map under the
+// current runtimeConfigStore (used after UpdateGlobal changes
+// no_connectivity_behavior or no_connectivity_try_sniff).
+func (c *ControlPlane) refreshAllOutboundConnectivity() error {
+	if c.core == nil {
+		return nil
+	}
+	t := c.outboundTable()
+	if t == nil {
+		return nil
+	}
+	var errs []error
+	for i, g := range t.groups {
+		idx := consts.OutboundIndex(i)
+		if idx == consts.OutboundDirect || idx == consts.OutboundBlock || g == nil {
+			continue
+		}
+		if c.core.isOutboundRedirected(uint8(idx)) {
+			continue
+		}
+		if err := c.syncOutboundConnectivityFromGroup(idx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // reparseDnsSection re-reads and merges the config file, then extracts
@@ -2658,15 +2746,16 @@ func (c *ControlPlane) reparseGlobalSection() (*config.Global, error) {
 }
 
 type globalUpdatePlan struct {
-	global               *config.Global
-	trimmed              *config.GlobalTrimmed
-	runtimeSnapshot      *globalRuntime
-	crashBehavior        consts.CrashBehavior
-	crashBehaviorChanged bool
-	transportChanged     bool
-	newTraffic           *TrafficLogger
-	oldTraffic           *TrafficLogger
-	committed            bool
+	global                *config.Global
+	trimmed               *config.GlobalTrimmed
+	runtimeSnapshot       *globalRuntime
+	crashBehavior         consts.CrashBehavior
+	crashBehaviorChanged  bool
+	noConnectivityChanged bool
+	transportChanged      bool
+	newTraffic            *TrafficLogger
+	oldTraffic            *TrafficLogger
+	committed             bool
 }
 
 func (p *globalUpdatePlan) close() {
@@ -2721,7 +2810,9 @@ func (c *ControlPlane) prepareGlobalUpdate(newGlobal *config.Global) (*globalUpd
 		runtimeSnapshot:      runtimeSnapshot,
 		crashBehavior:        crashBehavior,
 		crashBehaviorChanged: c.globalConfig.UnexpectedExitBehavior != newGlobal.UnexpectedExitBehavior,
-		transportChanged:     changedTransportOptions(&c.globalConfig, newGlobal) != 0,
+		noConnectivityChanged: c.globalConfig.NoConnectivityBehavior != newGlobal.NoConnectivityBehavior ||
+			c.globalConfig.NoConnectivityTrySniff != newGlobal.NoConnectivityTrySniff,
+		transportChanged: changedTransportOptions(&c.globalConfig, newGlobal) != 0,
 	}
 	if c.globalConfig.EnableTrafficLog != newGlobal.EnableTrafficLog {
 		if newGlobal.EnableTrafficLog {
@@ -2748,6 +2839,11 @@ func (c *ControlPlane) commitGlobalUpdate(plan *globalUpdatePlan, transport *tra
 		}
 	}
 	c.runtimeStore.store(plan.runtimeSnapshot)
+	if plan.noConnectivityChanged {
+		if err := c.refreshAllOutboundConnectivity(); err != nil {
+			log.WithError(err).Warn("[update-global] failed to refresh outbound_connectivity_map")
+		}
+	}
 	if transport != nil {
 		c.applyTransportRebuild(transport)
 	}

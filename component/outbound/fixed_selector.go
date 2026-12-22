@@ -30,6 +30,12 @@ func NewFixedSelector(dialerGroup *DialerGroup, aliveChangeCallback func(alive b
 // RemoveDialers is a no-op: FixedSelector keeps no per-dialer state.
 func (s *FixedSelector) RemoveDialers([]*dialer.Dialer) {}
 
+func (s *FixedSelector) ForEachAliveState(fn func(alive bool, networkType *common.NetworkType) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.forEachAliveStateLocked(fn)
+}
+
 func (s *FixedSelector) Select(networkType *common.NetworkType) (dialer *dialer.Dialer) {
 	dialers := s.dialerGroup.dialersSnapshot()
 	if s.dialerGroup.selectionPolicy.FixedIndex >= len(dialers) {

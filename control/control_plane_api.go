@@ -66,18 +66,28 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 			return fmt.Errorf("cannot redirect outbound %q to itself", from)
 		}
 	}
-	c.muOutboundRedirects.Lock()
 	if to == "" {
+		c.muOutboundRedirects.Lock()
 		delete(c.outboundRedirects, fromIdx)
-	} else {
-		c.outboundRedirects[fromIdx] = toIdx
+		c.publishOutboundRedirectsLocked()
+		c.muOutboundRedirects.Unlock()
+		return c.syncOutboundConnectivityFromGroup(fromIdx)
 	}
+	c.muOutboundRedirects.Lock()
+	if c.core != nil {
+		c.core.connectivityMu.Lock()
+	}
+	if c.outboundRedirects == nil {
+		c.outboundRedirects = make(map[consts.OutboundIndex]consts.OutboundIndex)
+	}
+	c.outboundRedirects[fromIdx] = toIdx
 	c.publishOutboundRedirectsLocked()
-	c.muOutboundRedirects.Unlock()
-	if to == "" {
-		return c.writeOutboundConnectivity(fromIdx, 0)
+	err = c.syncRedirectToEbpfLocked(fromIdx, toIdx)
+	if c.core != nil {
+		c.core.connectivityMu.Unlock()
 	}
-	return c.syncRedirectToEbpf(fromIdx, toIdx)
+	c.muOutboundRedirects.Unlock()
+	return err
 }
 
 // PrioritiesSnapshot returns every group's dialer priorities.

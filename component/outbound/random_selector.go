@@ -64,6 +64,12 @@ func (s *RandomSelector) RemoveDialers(removed []*dialer.Dialer) {
 	}
 }
 
+func (s *RandomSelector) ForEachAliveState(fn func(alive bool, networkType *common.NetworkType) error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.forEachAliveStateLocked(fn)
+}
+
 func (s *RandomSelector) Select(networkType *common.NetworkType) (dialer *dialer.Dialer) {
 	index := common.NetworkTypeToIndex(networkType)
 	ptr := s.networkIndexToDialers[index].Load()

@@ -54,6 +54,12 @@ func (s *LatencyBasedSelector) RemoveDialers(removed []*dialer.Dialer) {
 	}
 }
 
+func (s *LatencyBasedSelector) ForEachAliveState(fn func(alive bool, networkType *common.NetworkType) error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.forEachAliveStateLocked(fn)
+}
+
 func (s *LatencyBasedSelector) checkTolerance() time.Duration {
 	if s.checkOptionsProvider == nil {
 		return 0

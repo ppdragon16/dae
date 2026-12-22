@@ -400,7 +400,33 @@ func (b *RoutingMatcherBuilder) addFallback(fallbackOutbound config.FunctionOrSt
 	return nil
 }
 
+func (b *RoutingMatcherBuilder) validateRules() error {
+	if len(b.rules) == 0 {
+		return fmt.Errorf("routing rules cannot be empty")
+	}
+	if len(b.rules) > consts.MaxMatchSetLen {
+		return fmt.Errorf("routing match set length %d exceeds maximum %d", len(b.rules), consts.MaxMatchSetLen)
+	}
+	// Fallback rule MUST be the last.
+	if b.rules[len(b.rules)-1].Type != uint8(consts.MatchType_Fallback) {
+		return fmt.Errorf("fallback rule MUST be the last")
+	}
+	return nil
+}
+
 func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
+	// Validate everything that can reject the rule set before mutating any live
+	// BPF map (LpmArrayMap, RoutingMap) or advancing routingGen.
+	if err = b.validateRules(); err != nil {
+		return err
+	}
+	if b.bpf == nil || b.bpf.LpmArrayMap == nil || b.bpf.RoutingMap == nil {
+		return fmt.Errorf("BPF routing maps are not initialized")
+	}
+	if maxLpm := b.bpf.LpmArrayMap.MaxEntries(); uint32(len(b.simulatedLpmTries)) > maxLpm {
+		return fmt.Errorf("LPM trie count %d exceeds LpmArrayMap max entries %d", len(b.simulatedLpmTries), maxLpm)
+	}
+
 	// Slots active in the last committed build are replaced below. Only reset
 	// the tail inherited from a larger previous rule set.
 	if err = b.forEachStaleLpmSlot(func(i uint32) error {
@@ -429,13 +455,6 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 		m.Close()
 	}
 	// Write routings.
-	// Fallback rule MUST be the last.
-	if b.rules[len(b.rules)-1].Type != uint8(consts.MatchType_Fallback) {
-		return fmt.Errorf("fallback rule MUST be the last")
-	}
-	// Fence stale ifname callbacks from the previous routing table before
-	// overwriting RoutingMap.
-	gen := b.bpf.routingGen.Add(1)
 	routingsLen := uint32(len(b.rules))
 	routingsKeys := common.ARangeU32(routingsLen)
 	if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys, b.rules, &ebpf.BatchOptions{
@@ -443,6 +462,9 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	}); err != nil {
 		return fmt.Errorf("BpfMapBatchUpdate: %w", err)
 	}
+	// Fence stale ifname callbacks from the previous routing table only after
+	// RoutingMap is updated so a failed batch update keeps live callbacks working.
+	gen := b.bpf.routingGen.Add(1)
 	log.Infof("Routing match set len: %v/%v", len(b.rules), consts.MaxMatchSetLen)
 
 	// Notify eBPF of active rules count so bpf_loop only iterates
@@ -540,6 +562,9 @@ func (b *RoutingMatcherBuilder) DomainBitLength() int {
 }
 
 func (b *RoutingMatcherBuilder) BuildUserspace() (matcher *RoutingMatcher, err error) {
+	if err = b.validateRules(); err != nil {
+		return nil, err
+	}
 	// Build domainMatcher. Size its slices to the actual rule count rather than
 	// MaxMatchSetLen so a small config does not waste ~100KB per matcher.
 	bitLength := b.DomainBitLength()
@@ -558,12 +583,6 @@ func (b *RoutingMatcherBuilder) BuildUserspace() (matcher *RoutingMatcher, err e
 	}
 	if err = domainMatcher.Build(); err != nil {
 		return nil, err
-	}
-
-	// Write routings.
-	// Fallback rule MUST be the last.
-	if b.rules[len(b.rules)-1].Type != uint8(consts.MatchType_Fallback) {
-		return nil, fmt.Errorf("fallback rule MUST be the last")
 	}
 
 	return &RoutingMatcher{

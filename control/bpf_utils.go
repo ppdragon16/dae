@@ -49,9 +49,10 @@ type bpfState struct {
 	// may be partially written.
 	activeLpmTrieCount uint32
 
-	// routingGen is incremented before each BuildKernspace writes RoutingMap so
+	// routingGen is incremented after each BuildKernspace commits RoutingMap so
 	// stale ifname callbacks from a superseded routing table become instant
-	// no-ops even before their unregister handles run.
+	// no-ops even before their unregister handles run, without invalidating
+	// live callbacks if a reload fails before committing.
 	routingGen atomic.Uint64
 }
 
