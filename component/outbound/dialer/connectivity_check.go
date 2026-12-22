@@ -405,21 +405,33 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 	log.WithFields(log.Fields{"node": d.Name}).Infoln("Connectivity check started")
 
 	var initialCheckTimer *time.Timer
+	var retryTimer *time.Timer
 	// Discovery and steady state alternate: discovery probes every network type
 	// and picks one, steady state checks that one, and a sustained failure of it
 	// sends the loop back to discovery.
 	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if d.closed.Load() || d.retired.Load() {
+			return
+		}
 		// A probe is expected to return: every dialer must honour its context
 		// (netproxy.Dialer's contract). If discovery has not finished after three
 		// check intervals, say so instead of going silent — a hung probe is
 		// otherwise indistinguishable from "no check ever ran".
 		interval := d.checkInterval()
-		slowWarn := time.AfterFunc(3*interval, func() {
-			log.WithFields(log.Fields{
-				"node":   d.Name,
-				"waited": (3 * interval).String(),
-			}).Warnln("Connectivity check is still running: a probe may be stuck ignoring its context")
-		})
+		var slowWarn *time.Timer
+		if interval > 0 {
+			slowWarn = time.AfterFunc(3*interval, func() {
+				log.WithFields(log.Fields{
+					"node":   d.Name,
+					"waited": (3 * interval).String(),
+				}).Warnln("Connectivity check is still running: a probe may be stuck ignoring its context")
+			})
+		}
 		// Phase 1: discovery. Probe every network type until one of them passes,
 		// retrying the full round until it does — a dialer that is merely
 		// unreachable while the daemon starts (WAN not up yet, or its probe server
@@ -427,10 +439,32 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 		// excluded. Only cancellation of the dialer's context ends this phase.
 		var checkOpt *CheckOption
 		for {
+			select {
+			case <-done:
+				if slowWarn != nil {
+					slowWarn.Stop()
+				}
+				return
+			default:
+			}
 			var checkErr error
 			checkOpt, checkErr = d.runInitialCheck(checkOpts)
 			if checkOpt != nil {
 				break
+			}
+			select {
+			case <-done:
+				if slowWarn != nil {
+					slowWarn.Stop()
+				}
+				return
+			default:
+			}
+			if d.closed.Load() || d.retired.Load() {
+				if slowWarn != nil {
+					slowWarn.Stop()
+				}
+				return
 			}
 			if checkErr == nil {
 				checkErr = common.Errf("no usable network type after %d initial check rounds", initialCheckRounds)
@@ -453,12 +487,16 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 			// reused Timer needs on older Go.
 			var ok bool
 			if initialCheckTimer, ok = common.SleepOrDone(done, d.checkInterval(), initialCheckTimer); !ok {
-				slowWarn.Stop()
+				if slowWarn != nil {
+					slowWarn.Stop()
+				}
 				log.WithFields(log.Fields{"node": d.Name}).Infoln("Connectivity check stopped before it found a network type")
 				return
 			}
 		}
-		slowWarn.Stop()
+		if slowWarn != nil {
+			slowWarn.Stop()
+		}
 		log.WithFields(log.Fields{
 			"node":    d.Name,
 			"network": checkOpt.networkType.String(),
@@ -490,9 +528,29 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 				var lastErr error
 				for i := range retryCount {
 					if i > 0 {
-						time.Sleep(retryInterval)
+						var ok bool
+						if retryTimer, ok = common.SleepOrDone(done, retryInterval, retryTimer); !ok {
+							log.WithFields(log.Fields{"node": d.Name}).Infoln("Steady-state check loop stopped during retry backoff")
+							return
+						}
+					}
+					select {
+					case <-done:
+						return
+					default:
+					}
+					if d.closed.Load() || d.retired.Load() {
+						return
 					}
 					ok, latency, err := d.Check(checkOpt)
+					select {
+					case <-done:
+						return
+					default:
+					}
+					if d.closed.Load() || d.retired.Load() {
+						return
+					}
 					if ok {
 						d.Update(ok, latency, checkOpt.networkType, err)
 						checkPassed = true
@@ -517,6 +575,14 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 				if checkPassed {
 					continue
 				}
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if d.closed.Load() || d.retired.Load() {
+					return
+				}
 				d.Update(false, 0, checkOpt.networkType,
 					common.Errf("check failed after %d retries: %v", retryCount, lastErr))
 				// The network type steady state was checking looks dead for
@@ -539,6 +605,9 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 }
 
 func (d *Dialer) runInitialCheck(checkOpts []*CheckOption) (opt *CheckOption, checkErr error) {
+	if d.closed.Load() || d.retired.Load() {
+		return nil, context.Canceled
+	}
 	defer d.NotifyStatusChange()
 
 	// The support matrix is NOT reset here: every probe of this round overwrites

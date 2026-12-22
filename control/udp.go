@@ -132,7 +132,11 @@ func retrieveUdpEndpointRoutingResult(
 	out *bpfRoutingResult,
 ) error {
 	if dst.Port() != 53 {
-		return lookup(src, dst, out)
+		if err := lookup(src, dst, out); err != nil {
+			*out = bpfRoutingResult{}
+			return err
+		}
+		return nil
 	}
 	if err := lookup(netip.AddrPortFrom(src.Addr(), 0), dst, out); err == nil {
 		return nil
@@ -177,7 +181,9 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 				"domain": sniffingResult.domain,
 				"err":    err.Error(),
 			}).Warnln("no routing tuple for a new udp flow; routing it in the control plane")
-			routingResult.Outbound = uint8(consts.OutboundControlPlaneRouting)
+			*routingResult = bpfRoutingResult{
+				Outbound: uint8(consts.OutboundControlPlaneRouting),
+			}
 		} else {
 			// Relayed DNS reaches here only when the DNS module did not
 			// handle the packet (for example must_rules bypasses the

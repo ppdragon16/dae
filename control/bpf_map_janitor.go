@@ -36,8 +36,10 @@ const (
 	cookiePidMapTimeout      = 5 * time.Minute
 
 	// redirectTrack scan and timeout constants.
+	// Match active TCP routing_tuples_map lifetime (2h) so idle long-lived
+	// redirected flows do not lose their reverse-path tracking entry.
 	redirectTrackJanitorInterval = 30 * time.Second
-	redirectTrackTimeout         = 1 * time.Minute
+	redirectTrackTimeout         = routingTuplesTimeoutActive
 
 	// routingTuples scan and timeout constants.
 	routingTuplesJanitorInterval = 30 * time.Second
@@ -399,6 +401,33 @@ func (j *bpfMapJanitor) cleanupCookiePidMap() int {
 
 // ---- redirect_track cleanup ----
 
+// redirectTrackStale reports whether a redirect_track entry whose last
+// activity is val.LastSeenNs is old enough to delete at nowNano.
+func redirectTrackStale(val bpfRedirectEntry, nowNano int64) bool {
+	return nowNano-int64(val.LastSeenNs) > redirectTrackTimeout.Nanoseconds()
+}
+
+// redirectTrackFilterStale re-reads every scan candidate and keeps only keys
+// whose current entry is still stale at nowNano, preventing a stale BatchLookup
+// snapshot from deleting a flow that became active concurrently.
+func redirectTrackFilterStale(
+	candidates []bpfRedirectTuple,
+	lookup func(*bpfRedirectTuple, *bpfRedirectEntry) error,
+	nowNano int64,
+) []bpfRedirectTuple {
+	kept := candidates[:0]
+	for _, key := range candidates {
+		var cur bpfRedirectEntry
+		if err := lookup(&key, &cur); err != nil {
+			continue
+		}
+		if redirectTrackStale(cur, nowNano) {
+			kept = append(kept, key)
+		}
+	}
+	return kept
+}
+
 func (j *bpfMapJanitor) cleanupRedirectTrackMap() int {
 	bpf := j.bpf()
 	if bpf == nil {
@@ -410,7 +439,6 @@ func (j *bpfMapJanitor) cleanupRedirectTrackMap() int {
 		log.Error("cleanupRedirectTrackMap: failed to get monotonic time")
 		return 0
 	}
-	timeoutNano := redirectTrackTimeout.Nanoseconds()
 
 	scratch := &j.redirectScratch
 	defer recycleScratchDelete(&scratch.delete)
@@ -420,7 +448,7 @@ func (j *bpfMapJanitor) cleanupRedirectTrackMap() int {
 		count, err := m.BatchLookup(&cursor, scratch.keys[:], scratch.values[:], nil)
 		if count > 0 {
 			for i := range count {
-				if nowNano-int64(scratch.values[i].LastSeenNs) > timeoutNano {
+				if redirectTrackStale(scratch.values[i], nowNano) {
 					scratch.delete = append(scratch.delete, scratch.keys[i])
 				}
 			}
@@ -433,13 +461,24 @@ func (j *bpfMapJanitor) cleanupRedirectTrackMap() int {
 		}
 	}
 
-	if len(scratch.delete) > 0 {
-		if _, err := BpfMapBatchDelete(m, scratch.delete); err != nil &&
-			log.IsLevelEnabled(log.DebugLevel) {
-			log.WithError(err).Debug("cleanupRedirectTrackMap: batch delete error")
-		}
+	if len(scratch.delete) == 0 {
+		return 0
 	}
-	return len(scratch.delete)
+	verifyNow := monotonicNowNano()
+	if verifyNow < 0 {
+		verifyNow = nowNano
+	}
+	stale := redirectTrackFilterStale(scratch.delete, func(k *bpfRedirectTuple, v *bpfRedirectEntry) error {
+		return m.Lookup(k, v)
+	}, verifyNow)
+	if len(stale) == 0 {
+		return 0
+	}
+	if _, err := BpfMapBatchDelete(m, stale); err != nil &&
+		log.IsLevelEnabled(log.DebugLevel) {
+		log.WithError(err).Debug("cleanupRedirectTrackMap: batch delete error")
+	}
+	return len(stale)
 }
 
 // ---- routing_tuples cleanup ----

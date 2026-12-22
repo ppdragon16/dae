@@ -219,6 +219,10 @@ type ControlPlane struct {
 	udpTaskPool *UdpTaskPool[AddrPortPair, emitParam]
 
 	bpfMapJanitor bpfMapJanitor
+	// loopWg tracks loopTcp and loopUdp goroutines so Close() waits for all
+	// accept/read loops to exit before returning (essential on SIGUSR1 hot
+	// reload where listeners are reused by the successor plane).
+	loopWg sync.WaitGroup
 	// closeOnce/closeErr make Close idempotent; a plane can be closed by a
 	// reload and again by the deferred shutdown path.
 	closeOnce sync.Once
@@ -1200,22 +1204,28 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	/// Serve.
 	// TCP listener pool: even keys 2*i are TCP slots, odd keys 2*i+1 are UDP
 	// slots (see listen_socket_map). Slot 0 keeps the legacy ZeroKey/OneKey.
-	tcpFile, err := listener.tcpListener.(*net.TCPListener).File()
+	tcpLn := listener.tcpListener.(*net.TCPListener)
+	_ = tcpLn.SetDeadline(time.Time{})
+	tcpFile, err := tcpLn.File()
 	if err != nil {
 		return common.Errf("failed to retrieve copy of the underlying TCP connection file")
 	}
 	c.deferFuncs = append(c.deferFuncs, func() error {
+		_ = tcpLn.SetDeadline(time.Unix(0, 1)) // unblock Accept on reload/close
 		return tcpFile.Close()
 	})
 	if err := c.core.bpf.ListenSocketMap.Update(consts.ZeroKey, uint64(tcpFile.Fd()), ebpf.UpdateAny); err != nil {
 		return err
 	}
 	for i, l := range listener.extraTcpListeners {
-		f, err := l.(*net.TCPListener).File()
+		tl := l.(*net.TCPListener)
+		_ = tl.SetDeadline(time.Time{})
+		f, err := tl.File()
 		if err != nil {
 			return common.Errf("failed to retrieve copy of the underlying TCP connection file")
 		}
 		c.deferFuncs = append(c.deferFuncs, func() error {
+			_ = tl.SetDeadline(time.Unix(0, 1)) // unblock Accept on reload/close
 			return f.Close()
 		})
 		key := consts.ParamKey(2 * (i + 1))
@@ -1275,7 +1285,11 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		}
 	}()
 	for _, l := range append([]net.Listener{listener.tcpListener}, listener.extraTcpListeners...) {
-		go c.loopTcp(l)
+		c.loopWg.Add(1)
+		go func(ln net.Listener) {
+			defer c.loopWg.Done()
+			c.loopTcp(ln)
+		}(l)
 	}
 
 	afPool := NewAnyfromPool()
@@ -1302,7 +1316,11 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		udpConns = append(udpConns, uc)
 	}
 	for _, uc := range udpConns {
-		go c.loopUdp(uc, udpTaskChan, dnsTaskChan)
+		c.loopWg.Add(1)
+		go func(uc *net.UDPConn) {
+			defer c.loopWg.Done()
+			c.loopUdp(uc, udpTaskChan, dnsTaskChan)
+		}(uc)
 	}
 
 	c.bpfMapJanitor.Start(c.ctx)
@@ -1325,10 +1343,17 @@ func (c *ControlPlane) loopTcp(tcpListener net.Listener) {
 		}
 		lconn, err := tcpListener.Accept()
 		if err != nil {
+			if c.ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded) {
+				return
+			}
 			if !strings.Contains(err.Error(), "use of closed network connection") {
 				log.Errorf("%+v", common.Wrap(err, "Error when accept"))
 			}
 			break
+		}
+		if c.ctx.Err() != nil {
+			_ = lconn.Close()
+			return
 		}
 		go func(lconn net.Conn) {
 			inConnIdx := c.inConnections.add(lconn)
@@ -3156,6 +3181,10 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 			}
 		}
 	}
+	// Wait for all TCP accept and UDP read loops to exit after deferFuncs
+	// unblock them via SetDeadline/Close, so a reloaded successor plane does
+	// not race with zombie loops on reused sockets.
+	c.loopWg.Wait()
 	table := c.outboundTable()
 	for _, g := range table.groups {
 		if g == nil {

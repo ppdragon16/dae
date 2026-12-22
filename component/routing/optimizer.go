@@ -84,14 +84,17 @@ func (o *MergeAndSortRulesOptimizer) Optimize(rules []*config_parser.RoutingRule
 			return rule.AndFunctions[i].Name < rule.AndFunctions[j].Name
 		})
 	}
-	// Merge singleton rules with the same outbound.
+	// Merge non-negated singleton rules with the same outbound:
+	//   A -> X ; B -> X  <=>  (A || B) -> X
+	// Negated rules must NOT be merged because (!A || !B) == !(A && B) != !(A || B).
 	var newRules []*config_parser.RoutingRule
 	mergingRule := rules[0]
 	for i := 1; i < len(rules); i++ {
 		if len(mergingRule.AndFunctions) == 1 &&
 			len(rules[i].AndFunctions) == 1 &&
+			!mergingRule.AndFunctions[0].Not &&
+			!rules[i].AndFunctions[0].Not &&
 			mergingRule.AndFunctions[0].Name == rules[i].AndFunctions[0].Name &&
-			mergingRule.AndFunctions[0].Not == rules[i].AndFunctions[0].Not &&
 			rules[i].Outbound.MarshalString(true, false, true) == mergingRule.Outbound.MarshalString(true, false, true) {
 			mergingRule.AndFunctions[0].Params = append(mergingRule.AndFunctions[0].Params, rules[i].AndFunctions[0].Params...)
 		} else {

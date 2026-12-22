@@ -309,6 +309,12 @@ loop:
 				asyncUpdateWg.Wait()
 				c.StopAutoUpdateSubscriptions()
 
+				// Re-snapshot oldConf after asyncUpdateWg drains so rollback
+				// restores any hot updates that landed while we waited.
+				confMu.RLock()
+				oldConf = *conf
+				confMu.RUnlock()
+
 				// New control plane.
 				obj := c.EjectBpf()
 				std.Warnln("[Reload] Load new control plane")
