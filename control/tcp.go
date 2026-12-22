@@ -397,10 +397,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	dialOption.Dialer.RegisterConn(lConnRelay, rConn)
 	defer dialOption.Dialer.UnregisterConn(rConn)
 	// Make the registry entry closable: from here on, DELETE /api/connections/
-	// {id} targets rConn. Storing before the not-alive bail-out below keeps
-	// "connection exists but nothing to close" window as short as possible.
+	// {id} closes both halves of the relay (see tcpRelayConn). Storing before
+	// the not-alive bail-out below keeps "connection exists but nothing to
+	// close" window as short as possible.
 	if connEntry != nil {
-		connEntry.conn.Store(&ConnRef{Conn: rConn})
+		connEntry.conn.Store(&ConnRef{Conn: &tcpRelayConn{client: lConn, remote: rConn}})
 	}
 
 	// Defensive: if the dialer flipped to not-alive between Select() and
@@ -666,6 +667,52 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 
 // Error1 is the error from lConn to rConn
 // Error2 is the error from rConn to lConn
+// tcpRelayConn is what DELETE /api/connections/<id> closes for a proxied TCP
+// connection: both halves of the relay. Closing only the dialer-side conn is
+// not enough: once the upstream direction has ended cleanly (EOF), the relay
+// goroutine blocked reading the client keeps waiting for its idle deadline
+// (DefaultTCPIdleTimeout = 60 minutes), so the row would stay in the table and
+// the connection would look un-closeable. Closing the client side unblocks
+// that read, the relay returns and the registry entry is removed.
+type tcpRelayConn struct {
+	// client is the accepted socket. The relay may read it through a sniff
+	// wrapper, but those delegate their Read to this socket, so closing it
+	// unblocks the relay without triggering the wrapper's own Close side
+	// effects (the watch-only wrapper logs a dial with an empty domain when
+	// closed before the peer spoke).
+	client net.Conn
+	remote net.Conn // dialer side
+}
+
+func (c *tcpRelayConn) Close() error {
+	cerr := c.client.Close()
+	rerr := c.remote.Close()
+	if !closeErrIgnorable(cerr) {
+		return cerr
+	}
+	if !closeErrIgnorable(rerr) {
+		return rerr
+	}
+	return nil
+}
+
+// closeErrIgnorable reports whether a net.Conn.Close error only says the
+// connection/stream was already dead. QUIC transports (TUIC, ...) return
+// "close called for canceled stream N" when the peer already sent
+// STOP_SENDING/closed its side; the stream is gone and the relay still tears
+// down, so the API must not report a failed close for it.
+func closeErrIgnorable(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "use of closed network connection") ||
+		strings.Contains(msg, "close called for canceled stream")
+}
+
 func RelayTCP(lConn, rConn net.Conn) error {
 	var (
 		r2lErr   error

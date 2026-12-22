@@ -177,3 +177,51 @@ func TestRelayDirectionClampsReArmAfterHalfClose(t *testing.T) {
 		})
 	}
 }
+
+// closeRecorder records Close calls and returns a canned error.
+type closeRecorder struct {
+	net.Conn
+	err    error
+	closed bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return c.err
+}
+
+// TestTCPRelayConnClose pins what DELETE /api/connections/<id> closes for a
+// TCP relay: both halves (a relay goroutine blocked reading the client would
+// otherwise keep the row for the 60-minute idle timeout), and a QUIC
+// "close called for canceled stream" from the dialer side counts as success
+// (the stream is already dead).
+func TestTCPRelayConnClose(t *testing.T) {
+	t.Run("both halves", func(t *testing.T) {
+		client := &closeRecorder{}
+		remote := &closeRecorder{}
+		if err := (&tcpRelayConn{client: client, remote: remote}).Close(); err != nil {
+			t.Fatalf("Close() = %v, want nil", err)
+		}
+		if !client.closed || !remote.closed {
+			t.Fatalf("client closed=%v remote closed=%v, want both true", client.closed, remote.closed)
+		}
+	})
+	t.Run("canceled QUIC stream is not an error", func(t *testing.T) {
+		remote := &closeRecorder{err: errors.New("close called for canceled stream 448")}
+		if err := (&tcpRelayConn{client: &closeRecorder{}, remote: remote}).Close(); err != nil {
+			t.Fatalf("Close() = %v, want nil for an already-canceled stream", err)
+		}
+	})
+	t.Run("real error surfaces", func(t *testing.T) {
+		remote := &closeRecorder{err: errors.New("boom")}
+		if err := (&tcpRelayConn{client: &closeRecorder{}, remote: remote}).Close(); err == nil {
+			t.Fatal("Close() = nil, want the remote error")
+		}
+	})
+	t.Run("client already closed", func(t *testing.T) {
+		client := &closeRecorder{err: net.ErrClosed}
+		if err := (&tcpRelayConn{client: client, remote: &closeRecorder{}}).Close(); err != nil {
+			t.Fatalf("Close() = %v, want nil for an already-closed client", err)
+		}
+	})
+}

@@ -117,8 +117,10 @@ func (e *connectionEntry) domainString() string {
 	return ""
 }
 
-// ConnRef pairs the relay-side remote connection with its dialer name, so the
-// API can close a single connection without knowing the registry internals.
+// ConnRef wraps whatever DELETE /api/connections/<id> should close for one
+// registry entry: the UDP endpoint, or for TCP a tcpRelayConn closing both
+// halves of the relay. The API closes through this without knowing the
+// registry internals.
 type ConnRef struct {
 	Conn interface{ Close() error }
 }
