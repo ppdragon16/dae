@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/outbound/pool"
 	dnsmessage "github.com/miekg/dns"
 )
@@ -89,6 +90,68 @@ func TestDnsCacheRefreshBackoff(t *testing.T) {
 	}
 }
 
+func TestDnsCacheRefreshInFlight(t *testing.T) {
+	e := &dnsCache{}
+	upA := &dns.Upstream{}
+	upB := &dns.Upstream{}
+	now := time.Now()
+	stateA, ok := e.tryStartRefresh(upA, now)
+	if !ok {
+		t.Fatal("first refresh should start")
+	}
+	if _, ok := e.tryStartRefresh(upA, now); ok {
+		t.Fatal("a concurrent refresh for the same upstream must be suppressed")
+	}
+	e.postponeRefresh(upA, stateA, now)
+	e.finishRefresh(upA, stateA, false)
+	if _, ok := e.tryStartRefresh(upA, now); ok {
+		t.Fatal("a backoff window must suppress a new refresh for that upstream")
+	}
+	// A shared cache entry can be refreshed by a different race-group member;
+	// A's in-flight/backoff state must not suppress B.
+	stateB, ok := e.tryStartRefresh(upB, now)
+	if !ok {
+		t.Fatal("a different upstream must not be blocked by A's backoff")
+	}
+	e.finishRefresh(upB, stateB, true)
+	if _, ok := e.tryStartRefresh(upB, now); !ok {
+		t.Fatal("B must be able to refresh again independently of A's backoff")
+	}
+}
+
+func TestDnsCacheRefreshAsIsStableIdentity(t *testing.T) {
+	e := &dnsCache{}
+	now := time.Now()
+	mk := func(ip string) *dns.Upstream {
+		u := &dns.Upstream{IsAsIs: true, Port: 53}
+		u.Ip4 = netip.MustParseAddr(ip)
+		return u
+	}
+	a1 := mk("8.8.8.8")
+	a2 := mk("8.8.8.8") // distinct pointer, same client-chosen resolver
+	b := mk("1.1.1.1")
+	stateA, ok := e.tryStartRefresh(a1, now)
+	if !ok {
+		t.Fatal("first AsIs refresh should start")
+	}
+	if _, ok := e.tryStartRefresh(a2, now); ok {
+		t.Fatal("same AsIs address/port must share in-flight dedup across queries")
+	}
+	stateB, ok := e.tryStartRefresh(b, now)
+	if !ok {
+		t.Fatal("a different AsIs address must have its own refresh state")
+	}
+	e.postponeRefresh(a1, stateA, now)
+	e.finishRefresh(a1, stateA, false)
+	e.finishRefresh(b, stateB, true)
+	if _, ok := e.tryStartRefresh(a2, now); ok {
+		t.Fatal("same AsIs address/port must share failure backoff")
+	}
+	if _, ok := e.tryStartRefresh(b, now); !ok {
+		t.Fatal("a different AsIs address must not inherit another's backoff")
+	}
+}
+
 // TestTransferResponseCacheKeepsAnswers pins what update-dns relies on: the
 // response cache (and the hash seed its keys are built with) moves to the new
 // controller, and closing the old controller must not close the shared cache.
@@ -111,9 +174,33 @@ func TestTransferResponseCacheKeepsAnswers(t *testing.T) {
 	}
 	key := HashKey(42)
 	oldC.dnsCache.Save(key, buildCacheableResponse(t), dnsCacheSaveOptions{})
+	entry, ok := oldC.dnsCache.cache.Get(key)
+	if !ok {
+		t.Fatal("cache entry missing")
+	}
+	oldRouting := &dns.Dns{}
+	oldUpstream := &dns.Upstream{}
+	entry.respVerdict.Store(&cachedRespVerdict{routing: oldRouting, fromUpstream: oldUpstream})
+	entry.storeClientVerdict(respVerdictClientKey{fromUpstream: oldUpstream}, &cachedRespVerdict{routing: oldRouting, fromUpstream: oldUpstream})
+	oldState, ok := entry.tryStartRefresh(oldUpstream, time.Now())
+	if !ok {
+		t.Fatal("test refresh state should start")
+	}
 	oldSeed := oldC.dnsCacheHashSeed
 
 	oldC.TransferResponseCache(next)
+	if entry.respVerdict.Load() != nil || entry.clientVerdicts.Load() != nil {
+		t.Fatal("routing verdicts must be cleared when the response cache is transferred")
+	}
+	if entry.refreshStates != nil {
+		t.Fatal("refresh states must be cleared when the response cache is transferred")
+	}
+	// A late failure from the retired controller must not recreate an entry
+	// that would pin the old upstream pointer.
+	entry.postponeRefresh(oldUpstream, oldState, time.Now())
+	if entry.refreshStates != nil {
+		t.Fatal("late refresh failure recreated handed-off refresh state")
+	}
 
 	if next.dnsCache != oldC.dnsCache {
 		t.Fatal("cache object was not handed over")
@@ -121,7 +208,7 @@ func TestTransferResponseCacheKeepsAnswers(t *testing.T) {
 	if next.dnsCacheHashSeed != oldSeed {
 		t.Fatal("hash seed must move with the cache, otherwise every key misses")
 	}
-	if !oldC.dnsCacheShared {
+	if !oldC.dnsCacheShared.Load() {
 		t.Fatal("source controller should mark the cache as shared")
 	}
 
@@ -135,7 +222,7 @@ func TestTransferResponseCacheKeepsAnswers(t *testing.T) {
 	}
 
 	// And the successor closes it for real.
-	next.dnsCacheShared = false
+	next.dnsCacheShared.Store(false)
 	if err := next.Close(); err != nil {
 		t.Fatalf("close successor: %v", err)
 	}
@@ -270,5 +357,79 @@ func TestCacheAgesEveryRecordInACNAMEChain(t *testing.T) {
 		if ttl := rr.Header().Ttl; ttl != want[i] {
 			t.Errorf("answer %d (%v) ttl = %d, want %d", i, rr.Header().Name, ttl, want[i])
 		}
+	}
+}
+
+func TestClientVerdictKeyIncludesFromUpstream(t *testing.T) {
+	entry := &dnsCache{}
+	routing := &dns.Dns{}
+	upA := &dns.Upstream{}
+	upB := &dns.Upstream{}
+	keyA := respVerdictClientKey{srcIP: netip.MustParseAddr("192.0.2.1"), fromUpstream: upA}
+	keyB := respVerdictClientKey{srcIP: netip.MustParseAddr("192.0.2.1"), fromUpstream: upB}
+	verdictA := &cachedRespVerdict{routing: routing, fromUpstream: upA}
+	verdictB := &cachedRespVerdict{routing: routing, fromUpstream: upB}
+	entry.storeClientVerdict(keyA, verdictA)
+	entry.storeClientVerdict(keyB, verdictB)
+	if got := entry.loadClientVerdict(keyA); got != verdictA {
+		t.Fatalf("verdict for upstream A was overwritten: %+v", got)
+	}
+	if got := entry.loadClientVerdict(keyB); got != verdictB {
+		t.Fatalf("verdict for upstream B missing: %+v", got)
+	}
+}
+
+func TestClientVerdictPrunesStaleRoutingEntries(t *testing.T) {
+	entry := &dnsCache{}
+	oldRouting := &dns.Dns{}
+	upstream := &dns.Upstream{}
+	for i := range maxClientVerdicts {
+		key := respVerdictClientKey{mac: [6]byte{byte(i)}, fromUpstream: upstream}
+		entry.storeClientVerdict(key, &cachedRespVerdict{routing: oldRouting, fromUpstream: upstream})
+	}
+	if got := len(*entry.clientVerdicts.Load()); got != maxClientVerdicts {
+		t.Fatalf("filled client verdicts = %d, want %d", got, maxClientVerdicts)
+	}
+	newRouting := &dns.Dns{}
+	newKey := respVerdictClientKey{mac: [6]byte{0xff}, fromUpstream: upstream}
+	entry.storeClientVerdict(newKey, &cachedRespVerdict{routing: newRouting, fromUpstream: upstream})
+	m := entry.clientVerdicts.Load()
+	if m == nil || len(*m) != 1 {
+		t.Fatalf("stale routing entries were not pruned: %v", m)
+	}
+	if (*m)[newKey] == nil {
+		t.Fatal("new-routing verdict was not stored after pruning")
+	}
+}
+
+func TestDnsCacheRefreshStaleTokenIgnored(t *testing.T) {
+	e := &dnsCache{}
+	up := &dns.Upstream{}
+	now := time.Now()
+	oldState, ok := e.tryStartRefresh(up, now)
+	if !ok {
+		t.Fatal("old refresh should start")
+	}
+	e.clearRefreshStates()
+	newState, ok := e.tryStartRefresh(up, now)
+	if !ok {
+		t.Fatal("new refresh should start after handoff clear")
+	}
+	// Old success must not release or delete the new generation's state.
+	e.finishRefresh(up, oldState, true)
+	key := refreshKeyForUpstream(up)
+	if got := e.refreshStates[key]; got != newState || !newState.inFlight {
+		t.Fatalf("old finish touched new refresh state: got=%+v new=%+v", got, newState)
+	}
+	// Old failure must not apply its backoff to the new generation.
+	e.postponeRefresh(up, oldState, now)
+	if newState.delay != 0 || newState.notBefore != 0 {
+		t.Fatalf("old failure polluted new refresh state: %+v", newState)
+	}
+	// New generation's own failure is still recorded normally.
+	e.postponeRefresh(up, newState, now)
+	e.finishRefresh(up, newState, false)
+	if newState.delay == 0 || e.refreshStates[key] != newState {
+		t.Fatalf("new refresh failure not retained: %+v", newState)
 	}
 }

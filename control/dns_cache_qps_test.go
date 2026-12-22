@@ -115,7 +115,7 @@ dns {
 			},
 		}
 		t.Cleanup(func() {
-			if !c.dnsCacheShared {
+			if !c.dnsCacheShared.Load() {
 				_ = c.dnsCache.Close()
 			}
 			c.requestSelectCache.Close()
@@ -253,7 +253,29 @@ dns {
 		t.Fatalf("client cache entry missing")
 	}
 	if v := entryClient.respVerdict.Load(); v != nil {
-		t.Fatalf("expected nil cached verdict when HasClientResponseRules() is true, got %+v", v)
+		t.Fatalf("expected client-independent verdict to stay empty when HasClientResponseRules() is true, got %+v", v)
+	}
+	clientVerdicts := entryClient.clientVerdicts.Load()
+	if clientVerdicts == nil || len(*clientVerdicts) != 2 {
+		t.Fatalf("expected two cached client verdicts, got %v", clientVerdicts)
+	}
+	var allowedKey, blockedKey respVerdictClientKey
+	for key := range *clientVerdicts {
+		switch key.srcIP {
+		case netip.MustParseAddr("192.168.1.10"):
+			allowedKey = key
+		case netip.MustParseAddr("192.168.1.99"):
+			blockedKey = key
+		}
+	}
+	if allowedKey.fromUpstream == nil || blockedKey.fromUpstream == nil {
+		t.Fatalf("client verdict keys must include fromUpstream: allowed=%+v blocked=%+v", allowedKey, blockedKey)
+	}
+	if v := entryClient.loadClientVerdict(allowedKey); v == nil || v.index != consts.DnsResponseOutboundIndex_Accept {
+		t.Fatalf("expected cached Accept verdict for allowed client, got %+v", v)
+	}
+	if v := entryClient.loadClientVerdict(blockedKey); v == nil || v.index != consts.DnsResponseOutboundIndex_Reject {
+		t.Fatalf("expected cached Reject verdict for blocked client, got %+v", v)
 	}
 }
 
@@ -347,7 +369,13 @@ func TestRaceGroupCacheHitZeroCopyAndOrder(t *testing.T) {
 		t.Fatalf("entryA missing")
 	}
 	entryA.FetchedAt = time.Now().Add(-time.Hour)
-	c.dnsCache.PostponeRefresh(keyA, time.Now())
+	now := time.Now()
+	stateA, ok := entryA.tryStartRefresh(upA, now)
+	if !ok {
+		t.Fatal("entryA refresh state should start")
+	}
+	entryA.postponeRefresh(upA, stateA, now)
+	entryA.finishRefresh(upA, stateA, false)
 
 	dnsResp = &dnsResponseData{}
 	winner, err = c.forwardDNSRequest(data, req, qi, groupUp, dnsResp, out)

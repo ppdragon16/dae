@@ -135,8 +135,11 @@ type DnsController struct {
 	dnsCacheHashSeed maphash.Seed
 	// dnsCacheShared is set when the response cache was handed to a successor
 	// controller (update-dns). The old controller keeps the pointer so its
-	// in-flight refresh goroutines still work, but must not close it.
-	dnsCacheShared bool
+	// in-flight refresh goroutines still work, but must not close it. verdictMu
+	// serializes its final verdict store against ClearVerdicts, so a retired
+	// controller cannot reintroduce old-routing verdicts after the handoff.
+	verdictMu      sync.RWMutex
+	dnsCacheShared atomic.Bool
 	// dnsForwardersClosed is set before Close sweeps the forwarder cache.
 	// getOrCreate re-checks it after a store so an in-flight query that
 	// outlived the close handle-gate cannot repopulate a forwarder that
@@ -1043,10 +1046,25 @@ Dial:
 			answerTtl     uint32
 			parsedAnswers bool
 		)
-		canCacheVerdict := dnsResp.cacheEntry != nil && !upstream.IsAsIs && !c.routing.HasClientResponseRules()
+		useClientVerdict := c.routing.HasClientResponseRules()
+		canCacheVerdict := dnsResp.cacheEntry != nil && !upstream.IsAsIs
+		var clientVerdictKey respVerdictClientKey
+		if useClientVerdict {
+			clientVerdictKey = respVerdictClientKey{
+				mac:          req.routingResult.Mac,
+				srcIP:        req.Src.Addr(),
+				fromUpstream: upstream,
+			}
+		}
 		verdictHit := false
 		if !dnsResp.isNew && canCacheVerdict {
-			if v := dnsResp.cacheEntry.respVerdict.Load(); v != nil && v.routing == c.routing && v.fromUpstream == upstream {
+			var v *cachedRespVerdict
+			if useClientVerdict {
+				v = dnsResp.cacheEntry.loadClientVerdict(clientVerdictKey)
+			} else {
+				v = dnsResp.cacheEntry.respVerdict.Load()
+			}
+			if v != nil && v.routing == c.routing && v.fromUpstream == upstream {
 				ResponseIndex, nextUpstream = v.index, v.nextUpstream
 				verdictHit = true
 			}
@@ -1062,12 +1080,21 @@ Dial:
 				return err
 			}
 			if canCacheVerdict {
-				dnsResp.cacheEntry.respVerdict.Store(&cachedRespVerdict{
+				verdict := &cachedRespVerdict{
 					routing:      c.routing,
 					fromUpstream: upstream,
 					index:        ResponseIndex,
 					nextUpstream: nextUpstream,
-				})
+				}
+				c.verdictMu.RLock()
+				if !c.dnsCacheShared.Load() {
+					if useClientVerdict {
+						dnsResp.cacheEntry.storeClientVerdict(clientVerdictKey, verdict)
+					} else {
+						dnsResp.cacheEntry.respVerdict.Store(verdict)
+					}
+				}
+				c.verdictMu.RUnlock()
 			}
 		}
 		if ResponseIndex.IsReserved() {
@@ -1242,11 +1269,13 @@ func (c *DnsController) forwardDNSSingle(
 	if respData != nil {
 		if !expired || c.allowOptimisticCache(queryInfo.qname) {
 			countCacheLookup(expired)
-			if expired && !c.dnsCache.RefreshDelayed(key, time.Now()) {
-				// Refresh asynchronously. A failed refresh backs the next one
-				// off exponentially: while an upstream is down, every query on
-				// the expired entry would otherwise spawn one doomed dial.
-				c.refreshDNSInBackground(data, queryInfo, upstream, dialArg, key)
+			if expired {
+				if token, ok := entry.tryStartRefresh(upstream, time.Now()); ok {
+					// Refresh asynchronously. A failed refresh backs the next one
+					// off exponentially: while an upstream is down, every query on
+					// the expired entry would otherwise spawn one doomed dial.
+					c.refreshDNSInBackground(data, queryInfo, upstream, dialArg, key, entry, token)
+				}
 			}
 			c.useCachedResponse(queryInfo, data, dnsResp, upstream, entry, respData, isNew)
 			return upstream, nil
@@ -1390,12 +1419,14 @@ func (c *DnsController) forwardDNSRaceGroup(
 				// the background; the member is only useful for the forward phase.
 				continue
 			}
-			if expired && !c.dnsCache.RefreshDelayed(key, now) {
-				// A failed refresh backs the next one off exponentially; without
-				// this gate a downed member is redialed once per query.
-				// Pass the pooled out pointer so usableBuf never escapes.
-				*out = cand.dialArg
-				c.refreshDNSInBackground(data, queryInfo, cand.upstream, out, key)
+			if expired {
+				if token, ok := entry.tryStartRefresh(cand.upstream, now); ok {
+					// A failed refresh backs the next one off exponentially; without
+					// this gate a downed member is redialed once per query.
+					// Pass the pooled out pointer so usableBuf never escapes.
+					*out = cand.dialArg
+					c.refreshDNSInBackground(data, queryInfo, cand.upstream, out, key, entry, token)
+				}
 			}
 			if chosenFresh {
 				continue
@@ -1536,13 +1567,17 @@ func (c *DnsController) useCachedResponse(
 // query. The rewrite (payload clamp, ECS policy) happens here, as it would on
 // the forwarding path: the refresh must query with the same rewritten message
 // the entry was built from. The pooled dial argument stays with the caller.
-func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo, upstream *dns.Upstream, dialArg *dialArgument, key HashKey) {
+func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo, upstream *dns.Upstream, dialArg *dialArgument, key HashKey, entry *dnsCache, token *dnsRefreshState) {
 	rewritten, pooled := rewriteUpstreamQuery(data, c.resolveEcsPolicy(dialArg.Outbound, dialArg.Dialer))
 	p := obtainDnsRefreshParam(rewritten, pooled, queryInfo, upstream, dialArg)
 	// Randomize the upstream transaction ID on the owned refresh buffer.
 	dnsIdSet(p.data, uint16(fastrand.Intn(math.MaxUint16)))
 	go func(c *DnsController, p *dnsRefreshParam, hashKey HashKey) {
 		defer recycleDnsRefreshParam(p)
+		refreshSucceeded := false
+		if entry != nil {
+			defer func() { entry.finishRefresh(upstream, token, refreshSucceeded) }()
+		}
 		// The refresh captured the dialer at request time; update-sub may have
 		// removed it since. Fail fast instead of dialing a dead/closed dialer.
 		if p.dialArg.Dialer != nil && (!p.dialArg.Dialer.Alive() || p.dialArg.Dialer.Closed()) {
@@ -1553,9 +1588,15 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 			// Only the singleflight leader postpones: shared callers observed
 			// the same failure and would double-count the attempt.
 			if leader {
-				c.dnsCache.PostponeRefresh(hashKey, time.Now())
+				if entry != nil {
+					entry.postponeRefresh(upstream, token, time.Now())
+				} else {
+					c.dnsCache.PostponeRefresh(hashKey, time.Now())
+				}
 			}
 			log.Warnf("failed to refresh dns cache for %v: %+v", p.qi, err)
+		} else {
+			refreshSucceeded = true
 		}
 	}(c, p, key)
 }
@@ -2441,7 +2482,10 @@ func (c *DnsController) TransferResponseCache(dst *DnsController) {
 	}
 	dst.dnsCache = c.dnsCache
 	dst.dnsCacheHashSeed = c.dnsCacheHashSeed
-	c.dnsCacheShared = true
+	c.verdictMu.Lock()
+	c.dnsCacheShared.Store(true)
+	c.dnsCache.ClearVerdicts()
+	c.verdictMu.Unlock()
 }
 
 func (c *DnsController) Close() error {
@@ -2456,7 +2500,7 @@ func (c *DnsController) Close() error {
 	if c.sniffDomainCache != nil {
 		c.sniffDomainCache.Close()
 	}
-	if c.dnsCache != nil && !c.dnsCacheShared {
+	if c.dnsCache != nil && !c.dnsCacheShared.Load() {
 		c.dnsCache.Close()
 	}
 

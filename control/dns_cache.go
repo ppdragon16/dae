@@ -7,6 +7,7 @@ package control
 
 import (
 	"encoding/binary"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,6 +86,18 @@ type cachedRespVerdict struct {
 	nextUpstream *dns.Upstream
 }
 
+// respVerdictClientKey identifies the inputs of a client-specific ResponseSelect
+// decision. The cache entry already scopes qname/qtype/outbound/dialer, but not
+// the answering upstream: race-group members with the same outbound/dialer share
+// an entry, so their verdicts must not overwrite each other for the same client.
+type respVerdictClientKey struct {
+	mac          [6]byte
+	srcIP        netip.Addr
+	fromUpstream *dns.Upstream
+}
+
+const maxClientVerdicts = 16
+
 type dnsCache struct {
 	Data       []byte
 	TTLOffsets []uint16
@@ -96,14 +109,33 @@ type dnsCache struct {
 	// for this immutable cached answer.
 	respVerdict atomic.Pointer[cachedRespVerdict]
 
-	// refreshDelay is the backoff delay applied after the most recent failed
-	// background refresh of this entry, and refreshNotBefore is the earliest
-	// unix-nano instant at which the next one may start. Both live on the
-	// entry, so backoff state evaporates when the entry is evicted or
-	// replaced by a successful Save; zero means no backoff is in effect.
-	refreshDelay     atomic.Int64
-	refreshNotBefore atomic.Int64
-	echRegisteredAt  atomic.Int64 // unix seconds when ECH public names were last registered
+	// clientVerdicts holds client-dependent ResponseSelect decisions. It is
+	// only populated when the response routing contains mac()/sip() rules;
+	// the map is copy-on-write so the hot lookup needs no lock. Keeping the
+	// map bounded prevents a large client population from pinning verdict
+	// objects for every cached answer.
+	clientVerdicts atomic.Pointer[map[respVerdictClientKey]*cachedRespVerdict]
+
+	// A cache entry can be shared by several race-group upstreams: the cache
+	// key contains qname/qtype/outbound/dialer but not the upstream itself.
+	// Refresh deduplication and failure backoff must therefore be per
+	// (entry, upstream), not per entry, or a failing member would suppress a
+	// healthy sibling's refresh. AsIs upstreams are allocated per query, so
+	// they use a stable address/port key instead of the pointer.
+	refreshMu       sync.Mutex
+	refreshStates   map[dnsRefreshKey]*dnsRefreshState
+	echRegisteredAt atomic.Int64 // unix seconds when ECH public names were last registered
+}
+
+type dnsRefreshState struct {
+	inFlight  bool
+	delay     int64 // nanoseconds
+	notBefore int64 // unix nanoseconds
+}
+
+type dnsRefreshKey struct {
+	upstream *dns.Upstream
+	asisAddr netip.AddrPort
 }
 
 type commonDnsCache struct {
@@ -124,6 +156,61 @@ func (c *commonDnsCache) SetMaxEntries(maxTotal int) {
 	c.cache.SetMaxEntries(maxTotal)
 }
 
+// ClearVerdicts drops all cached ResponseSelect results and in-flight/backoff
+// refresh state while keeping the response payloads. It is used by
+// TransferResponseCache: a routing hot-swap keeps the answers but invalidates
+// the old routing/upstream references held by verdict and refresh caches.
+// Client verdicts would otherwise pin old *dns.Dns and *dns.Upstream objects
+// and fill the bounded client map with unusable slots.
+func (c *commonDnsCache) ClearVerdicts() {
+	c.cache.Range(func(_ HashKey, value *dnsCache, _ time.Duration) bool {
+		if value != nil {
+			value.respVerdict.Store(nil)
+			value.clientVerdicts.Store(nil)
+			value.clearRefreshStates()
+		}
+		return true
+	})
+}
+
+func (e *dnsCache) clearRefreshStates() {
+	e.refreshMu.Lock()
+	e.refreshStates = nil
+	e.refreshMu.Unlock()
+}
+
+func (e *dnsCache) loadClientVerdict(key respVerdictClientKey) *cachedRespVerdict {
+	if m := e.clientVerdicts.Load(); m != nil {
+		return (*m)[key]
+	}
+	return nil
+}
+
+func (e *dnsCache) storeClientVerdict(key respVerdictClientKey, verdict *cachedRespVerdict) {
+	for {
+		old := e.clientVerdicts.Load()
+		next := make(map[respVerdictClientKey]*cachedRespVerdict, 1)
+		if old != nil {
+			// Entries from an older routing generation must not pin old
+			// *dns.Dns/*dns.Upstream objects or consume the client-slot cap.
+			// Prune them on every store; the common case of a single routing
+			// generation is a plain copy-on-write copy.
+			for k, v := range *old {
+				if v.routing == verdict.routing {
+					next[k] = v
+				}
+			}
+		}
+		if _, exists := next[key]; !exists && len(next) >= maxClientVerdicts {
+			return
+		}
+		next[key] = verdict
+		if e.clientVerdicts.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
 func (e *dnsCache) isExpired(now time.Time) bool {
 	if len(e.TTLOffsets) == 0 {
 		return false
@@ -139,6 +226,122 @@ func (e *dnsCache) takeIsNew() bool {
 	// Read-only load first avoids issuing a LOCK CMPXCHG (MESI write-invalidation)
 	// on 99.99% of steady-state cache hits where IsNew is already 0.
 	return atomic.LoadInt32(&e.IsNew) == 1 && atomic.CompareAndSwapInt32(&e.IsNew, 1, 0)
+}
+
+func refreshKeyForUpstream(upstream *dns.Upstream) dnsRefreshKey {
+	if upstream == nil {
+		return dnsRefreshKey{}
+	}
+	if !upstream.IsAsIs {
+		return dnsRefreshKey{upstream: upstream}
+	}
+	addr := upstream.Ip4
+	if !addr.IsValid() {
+		addr = upstream.Ip6
+	}
+	if addr.IsValid() {
+		return dnsRefreshKey{asisAddr: netip.AddrPortFrom(addr, upstream.Port)}
+	}
+	// Malformed AsIs upstreams fall back to the entry-level sentinel rather
+	// than retaining a fresh per-query pointer forever.
+	return dnsRefreshKey{}
+}
+
+func (e *dnsCache) refreshStateLocked(key dnsRefreshKey) *dnsRefreshState {
+	if e.refreshStates == nil {
+		e.refreshStates = make(map[dnsRefreshKey]*dnsRefreshState)
+	}
+	state := e.refreshStates[key]
+	if state == nil {
+		state = &dnsRefreshState{}
+		e.refreshStates[key] = state
+	}
+	return state
+}
+
+// tryStartRefresh admits at most one background refresh goroutine per
+// (cache entry, upstream identity) and returns a token identifying that
+// generation of refresh state. A shared entry may be served by multiple
+// race-group members; they must not suppress each other's refresh or share a
+// failure backoff. Dynamic AsIs upstreams use their address/port as identity.
+func (e *dnsCache) tryStartRefresh(upstream *dns.Upstream, now time.Time) (*dnsRefreshState, bool) {
+	key := refreshKeyForUpstream(upstream)
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+	state := e.refreshStates[key]
+	if state == nil {
+		state = e.refreshStateLocked(key)
+	}
+	if state.inFlight || now.UnixNano() < state.notBefore {
+		return nil, false
+	}
+	state.inFlight = true
+	return state, true
+}
+
+// finishRefresh releases the per-upstream in-flight slot. On success the
+// backoff state is discarded; on failure postponeRefresh has already retained
+// it for the next attempt. The token must still be the state installed in the
+// map; a late goroutine from before a handoff must not touch a new generation.
+func (e *dnsCache) finishRefresh(upstream *dns.Upstream, token *dnsRefreshState, success bool) {
+	key := refreshKeyForUpstream(upstream)
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+	state := e.refreshStates[key]
+	if token == nil || state != token {
+		return
+	}
+	state.inFlight = false
+	if success || state.delay == 0 {
+		delete(e.refreshStates, key)
+		if len(e.refreshStates) == 0 {
+			e.refreshStates = nil
+		}
+	}
+}
+
+func (e *dnsCache) bumpRefreshBackoffLocked(state *dnsRefreshState, now time.Time) {
+	delay := time.Duration(state.delay)
+	if delay == 0 {
+		delay = dnsRefreshBackoffInitial
+	} else {
+		delay = min(delay*2, dnsRefreshBackoffMax)
+	}
+	state.delay = int64(delay)
+	state.notBefore = now.Add(delay).UnixNano()
+}
+
+// postponeRefresh records a failure on the state created by tryStartRefresh.
+// It deliberately does not recreate state cleared by a handoff, and a token
+// from an older generation must not apply its failure to the new state under
+// the same (entry, upstream) key.
+func (e *dnsCache) postponeRefresh(upstream *dns.Upstream, token *dnsRefreshState, now time.Time) {
+	key := refreshKeyForUpstream(upstream)
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+	state := e.refreshStates[key]
+	if token == nil || state != token {
+		return
+	}
+	e.bumpRefreshBackoffLocked(state, now)
+}
+
+// postponeRefreshOrCreate is the legacy entry-level helper used by tests and
+// the no-entry fallback; refresh goroutines use postponeRefresh instead.
+func (e *dnsCache) postponeRefreshOrCreate(upstream *dns.Upstream, now time.Time) {
+	key := refreshKeyForUpstream(upstream)
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+	state := e.refreshStateLocked(key)
+	e.bumpRefreshBackoffLocked(state, now)
+}
+
+func (e *dnsCache) refreshDelayed(upstream *dns.Upstream, now time.Time) bool {
+	key := refreshKeyForUpstream(upstream)
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+	state := e.refreshStates[key]
+	return state != nil && now.UnixNano() < state.notBefore
 }
 
 // Fresh reports whether key holds an entry that is not expired yet, mirroring
@@ -182,7 +385,7 @@ func (c *commonDnsCache) RefreshDelayed(key HashKey, now time.Time) bool {
 	if !ok {
 		return false
 	}
-	return now.UnixNano() < e.refreshNotBefore.Load()
+	return e.refreshDelayed(nil, now)
 }
 
 // PostponeRefresh records a failed background refresh of key and backs the
@@ -194,14 +397,7 @@ func (c *commonDnsCache) PostponeRefresh(key HashKey, now time.Time) {
 	if !ok {
 		return
 	}
-	delay := time.Duration(e.refreshDelay.Load())
-	if delay == 0 {
-		delay = dnsRefreshBackoffInitial
-	} else {
-		delay = min(delay*2, dnsRefreshBackoffMax)
-	}
-	e.refreshDelay.Store(int64(delay))
-	e.refreshNotBefore.Store(now.Add(delay).UnixNano())
+	e.postponeRefreshOrCreate(nil, now)
 }
 
 // Range iterates over every cached DNS response. See common.TimeWheelCache.Range.
