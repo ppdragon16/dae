@@ -910,7 +910,7 @@ func NewControlPlane(
 				// thus we set it 2 as a workaround.
 				// See https://sysctl-explorer.net/net/ipv6/accept_ra/ for more information.
 				if global.AutoConfigKernelParameter {
-					acceptRa := sysctl.Keyf("net.ipv6.conf.%v.accept_ra", ifname)
+					acceptRa := SysctlKeyf("net.ipv6.conf.%v.accept_ra", ifname)
 					val, _ := acceptRa.Get()
 					if val == "1" {
 						_ = acceptRa.Set("2", false)
@@ -1068,6 +1068,9 @@ func (c *ControlPlane) InjectBpf(bpf *bpfState) {
 // parsing them a second time; an empty list (e.g. the suspend config) leaves
 // the cache unprimed.
 func (c *ControlPlane) SetConfigState(cfgFile, subscriptionDir string, conf *config.Config, includes []string) {
+	c.muUpdateSub.Lock()
+	defer c.muUpdateSub.Unlock()
+
 	c.cfgFile = cfgFile
 	c.subscriptionDir = subscriptionDir
 	c.config = conf.Trim()

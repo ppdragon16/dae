@@ -31,6 +31,10 @@ func FromAddr(addr netip.Addr) (ip46 Ip46) {
 }
 
 func ParseOrResolveIp46(host string) (Ip46, error) {
+	return ParseOrResolveIp46Context(context.Background(), host)
+}
+
+func ParseOrResolveIp46Context(ctx context.Context, host string) (Ip46, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
 		ipv46 := Ip46{}
 		if addr.Is4() || addr.Is4In6() {
@@ -40,7 +44,7 @@ func ParseOrResolveIp46(host string) (Ip46, error) {
 		}
 		return ipv46, nil
 	}
-	return ResolveIp46(host)
+	return ResolveIp46Context(ctx, host)
 }
 
 // Ip46FromStrings builds an Ip46 from resolved address strings, keeping the
@@ -64,7 +68,14 @@ func Ip46FromStrings(addrs []string) (ipv46 Ip46) {
 }
 
 func ResolveIp46(host string) (ipv46 Ip46, err error) {
-	addrs, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", host)
+	return ResolveIp46Context(context.Background(), host)
+}
+
+func ResolveIp46Context(ctx context.Context, host string) (ipv46 Ip46, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return
 	}

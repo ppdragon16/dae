@@ -57,21 +57,44 @@ var (
 	tcpPoolTtlVal  atomic.Int64
 )
 
+const (
+	defaultUdpPoolSize = 10
+	defaultUdpPoolTtl  = 10 * time.Minute
+	defaultTcpPoolSize = 3
+	defaultTcpPoolTtl  = 60 * time.Second
+)
+
 func init() {
-	setDnsPoolConfig(10, 10*time.Minute, 3, 60*time.Second)
+	setDnsPoolConfig(defaultUdpPoolSize, defaultUdpPoolTtl, defaultTcpPoolSize, defaultTcpPoolTtl)
 }
 
 func setDnsPoolConfig(udpSize int, udpTtl time.Duration, tcpSize int, tcpTtl time.Duration) {
+	if udpTtl <= 0 {
+		udpTtl = defaultUdpPoolTtl
+	}
+	if tcpTtl <= 0 {
+		tcpTtl = defaultTcpPoolTtl
+	}
 	udpPoolSizeVal.Store(int64(max(udpSize, 1)))
 	udpPoolTtlVal.Store(int64(udpTtl))
 	tcpPoolSizeVal.Store(int64(max(tcpSize, 1)))
 	tcpPoolTtlVal.Store(int64(tcpTtl))
 }
 
-func getUdpPoolSize() int          { return int(max(udpPoolSizeVal.Load(), 1)) }
-func getUdpPoolTtl() time.Duration { return time.Duration(udpPoolTtlVal.Load()) }
-func getTcpPoolSize() int          { return int(max(tcpPoolSizeVal.Load(), 1)) }
-func getTcpPoolTtl() time.Duration { return time.Duration(tcpPoolTtlVal.Load()) }
+func getUdpPoolSize() int { return int(max(udpPoolSizeVal.Load(), 1)) }
+func getUdpPoolTtl() time.Duration {
+	if ttl := time.Duration(udpPoolTtlVal.Load()); ttl > 0 {
+		return ttl
+	}
+	return defaultUdpPoolTtl
+}
+func getTcpPoolSize() int { return int(max(tcpPoolSizeVal.Load(), 1)) }
+func getTcpPoolTtl() time.Duration {
+	if ttl := time.Duration(tcpPoolTtlVal.Load()); ttl > 0 {
+		return ttl
+	}
+	return defaultTcpPoolTtl
+}
 
 type DnsForwarder interface {
 	ForwardDNS(data []byte) ([]byte, error)

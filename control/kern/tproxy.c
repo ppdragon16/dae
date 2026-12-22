@@ -520,37 +520,26 @@ struct {
     __type(value, __u8);
 } crash_behavior_map SEC(".maps");
 
-// Per-CPU scratch maps to stay under 512-byte stack limit.
-
-struct parse_transport_ctx {
+// Single per-CPU scratch map to stay under the 512-byte BPF stack limit while
+// parsing directly in-place without a second map lookup or inter-struct copies.
+// Note: tuples.five sits outside any union so its trailing padding bytes stay
+// zeroed from map creation for routing_tuples_map hash-key stability.
+struct parsed_packet {
 	struct ethhdr ethh;
-	struct iphdr iph;
-	struct ipv6hdr ipv6h;
-	struct icmp6hdr icmp6h;
-	struct tcphdr tcph;
-	struct udphdr udph;
+	struct tuples tuples;
+	union {
+		struct iphdr iph;
+		struct ipv6hdr ipv6h;
+	};
+	union {
+		struct tcphdr tcph;
+		struct udphdr udph;
+		struct icmp6hdr icmp6h;
+	};
 	__u8 ihl;
 	__u8 l4proto;
 	__u8 listener_l4proto;
 	__u8 pad;
-	__u32 l4_payload_offset;
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__type(key, __u32);
-	__type(value, struct parse_transport_ctx);
-	__uint(max_entries, 1);
-} parse_ctx_scratch_map SEC(".maps");
-
-struct parsed_packet {
-	struct ethhdr ethh;
-	struct tuples tuples;
-	struct tcphdr tcph;
-	struct udphdr udph;
-	__u8 l4proto;
-	__u8 listener_l4proto;
-	__u16 pad;
 	__u32 l4_payload_offset;
 };
 
@@ -636,40 +625,12 @@ static __always_inline __u8 ipv6_get_dscp(const struct ipv6hdr *ipv6h)
 	return ((version_and_tc[0] & 0x0f) << 2) | (version_and_tc[1] >> 6);
 }
 
-__attribute__((unused)) static __always_inline void
-get_tuples(const struct __sk_buff *skb, struct tuples *tuples,
-	   const struct iphdr *iph, const struct ipv6hdr *ipv6h,
-	   const struct tcphdr *tcph, const struct udphdr *udph, __u8 l4proto)
+static __always_inline __u8 ipv6_get_dscp_word0(__u32 word0)
 {
-	__builtin_memset(tuples, 0, sizeof(*tuples));
-	tuples->five.l4proto = l4proto;
+	__u8 version_and_tc[4];
 
-	// Both iph and ipv6h are stack-allocated; check version field.
-	if (iph->version == 4) {
-		tuples->five.sip.u6_addr32[2] = bpf_htonl(0x0000ffff);
-		tuples->five.sip.u6_addr32[3] = iph->saddr;
-
-		tuples->five.dip.u6_addr32[2] = bpf_htonl(0x0000ffff);
-		tuples->five.dip.u6_addr32[3] = iph->daddr;
-
-		tuples->dscp = ipv4_get_dscp(iph);
-
-	} else {
-		// IPv6
-		__builtin_memcpy(&tuples->five.dip, &ipv6h->daddr,
-				 IPV6_BYTE_LENGTH);
-		__builtin_memcpy(&tuples->five.sip, &ipv6h->saddr,
-				 IPV6_BYTE_LENGTH);
-
-		tuples->dscp = ipv6_get_dscp(ipv6h);
-	}
-	if (l4proto == IPPROTO_TCP && tcph) {
-		tuples->five.sport = tcph->source;
-		tuples->five.dport = tcph->dest;
-	} else if (udph) {
-		tuples->five.sport = udph->source;
-		tuples->five.dport = udph->dest;
-	}
+	__builtin_memcpy(version_and_tc, &word0, sizeof(version_and_tc));
+	return ((version_and_tc[0] & 0x0f) << 2) | (version_and_tc[1] >> 6);
 }
 
 static __always_inline __u8
@@ -735,35 +696,26 @@ static __always_inline __u32 pkt_load32(const void *p)
 }
 
 // Fast-path packet parsing via bpf_skb_pull_data + direct access.
+// Populates pkt->ethh, pkt->tuples, the active L4 header, and metadata in place.
 // Returns 0 on success, -1 for slow-path fallback, -EFAULT for malformed,
 // PARSE_FRAGMENT for non-initial fragments.
 static __always_inline int
 parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
-		     struct parse_transport_ctx *ctx)
+		     struct parsed_packet *pkt)
 {
-	struct ethhdr *ethh = &ctx->ethh;
-	struct iphdr *iph = &ctx->iph;
-	struct ipv6hdr *ipv6h = &ctx->ipv6h;
-	struct icmp6hdr *icmp6h = &ctx->icmp6h;
-	struct tcphdr *tcph = &ctx->tcph;
-	struct udphdr *udph = &ctx->udph;
-	__u8 *ihl = &ctx->ihl;
-	__u8 *l4proto = &ctx->l4proto;
-	__u8 *listener_l4proto = &ctx->listener_l4proto;
+	struct ethhdr *ethh = &pkt->ethh;
+	struct tuples *tuples = &pkt->tuples;
+	struct icmp6hdr *icmp6h = &pkt->icmp6h;
+	struct tcphdr *tcph = &pkt->tcph;
+	struct udphdr *udph = &pkt->udph;
 
 	void *data, *data_end;
 	__u32 offset = 0;
 
-	*ihl = 0;
-	*l4proto = 0;
-	*listener_l4proto = 0;
-	ctx->l4_payload_offset = 0;
-	__builtin_memset(ethh, 0, sizeof(struct ethhdr));
-	__builtin_memset(iph, 0, sizeof(struct iphdr));
-	__builtin_memset(ipv6h, 0, sizeof(struct ipv6hdr));
-	__builtin_memset(icmp6h, 0, sizeof(struct icmp6hdr));
-	__builtin_memset(tcph, 0, sizeof(struct tcphdr));
-	__builtin_memset(udph, 0, sizeof(struct udphdr));
+	pkt->ihl = 0;
+	pkt->l4proto = 0;
+	pkt->listener_l4proto = 0;
+	pkt->l4_payload_offset = 0;
 
 	// Only pull header bytes when the linear head is actually shorter than
 	// link_h_len + IP + TCP (and shorter than skb->len). Using protocol-aware
@@ -811,6 +763,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		ethh->h_source[5] = eth_ptr->h_source[5];
 		offset += sizeof(struct ethhdr);
 	} else {
+		__builtin_memset(ethh, 0, sizeof(struct ethhdr));
 		ethh->h_proto = skb->protocol;
 	}
 
@@ -824,18 +777,12 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		if (iph_ptr->ihl < 5)
 			return -EFAULT;
 
-		// Copy saddr/daddr early so get_tuples() works for PARSE_FRAGMENT.
-		iph->version = iph_ptr->version;
-		iph->ihl = iph_ptr->ihl;
-		iph->tos = iph_ptr->tos;
-		iph->protocol = iph_ptr->protocol;
-		iph->saddr = pkt_load32(&iph_ptr->saddr);
-		iph->daddr = pkt_load32(&iph_ptr->daddr);
-		*ihl = iph_ptr->ihl;
-		*l4proto = iph_ptr->protocol;
-
+		__u8 l4proto = iph_ptr->protocol;
 		__u32 ip_hdr_len = iph_ptr->ihl * 4;
 		__u32 l4_offset = offset + ip_hdr_len;
+
+		pkt->ihl = iph_ptr->ihl;
+		pkt->l4proto = l4proto;
 
 		// First fragment carries L4 header; non-initial fragments fall back.
 		__u16 frag_off = bpf_ntohs(iph_ptr->frag_off);
@@ -843,14 +790,32 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		if ((frag_off & 0x1FFF) != 0)
 			return PARSE_FRAGMENT;
 
-		switch (iph->protocol) {
+		// Write IPv4-mapped tuples directly into pkt->tuples, clearing only
+		// the 64-bit IPv4-mapped prefix instead of zeroing the entire scratch.
+		tuples->five.sip.u6_addr32[0] = 0;
+		tuples->five.sip.u6_addr32[1] = 0;
+		tuples->five.sip.u6_addr32[2] = bpf_htonl(0x0000ffff);
+		tuples->five.sip.u6_addr32[3] = pkt_load32(&iph_ptr->saddr);
+		tuples->five.dip.u6_addr32[0] = 0;
+		tuples->five.dip.u6_addr32[1] = 0;
+		tuples->five.dip.u6_addr32[2] = bpf_htonl(0x0000ffff);
+		tuples->five.dip.u6_addr32[3] = pkt_load32(&iph_ptr->daddr);
+		tuples->five.l4proto = l4proto;
+		tuples->dscp = ipv4_get_dscp(iph_ptr);
+
+		switch (l4proto) {
 		case IPPROTO_TCP: {
 			struct tcphdr *tcph_ptr = data + l4_offset;
 
 			if ((void *)(tcph_ptr + 1) > data_end)
 				return -1;
-			tcph->source = pkt_load16(&tcph_ptr->source);
-			tcph->dest = pkt_load16(&tcph_ptr->dest);
+			__be16 sport = pkt_load16(&tcph_ptr->source);
+			__be16 dport = pkt_load16(&tcph_ptr->dest);
+
+			tuples->five.sport = sport;
+			tuples->five.dport = dport;
+			tcph->source = sport;
+			tcph->dest = dport;
 			tcph->seq = pkt_load32(&tcph_ptr->seq);
 			tcph->ack_seq = pkt_load32(&tcph_ptr->ack_seq);
 			tcph->doff = tcph_ptr->doff;
@@ -859,7 +824,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tcph->fin = tcph_ptr->fin;
 			tcph->ack = tcph_ptr->ack;
 			tcph->window = pkt_load16(&tcph_ptr->window);
-			*listener_l4proto = tcp_listener_l4proto(tcph_ptr);
+			pkt->listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
 		}
 		case IPPROTO_UDP: {
@@ -867,12 +832,17 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			if ((void *)(udph_ptr + 1) > data_end)
 				return -1;
-			udph->source = pkt_load16(&udph_ptr->source);
-			udph->dest = pkt_load16(&udph_ptr->dest);
+			__be16 sport = pkt_load16(&udph_ptr->source);
+			__be16 dport = pkt_load16(&udph_ptr->dest);
+
+			tuples->five.sport = sport;
+			tuples->five.dport = dport;
+			udph->source = sport;
+			udph->dest = dport;
 			udph->len = pkt_load16(&udph_ptr->len);
 			udph->check = pkt_load16(&udph_ptr->check);
-			*listener_l4proto = IPPROTO_UDP;
-			ctx->l4_payload_offset = l4_offset + sizeof(struct udphdr);
+			pkt->listener_l4proto = IPPROTO_UDP;
+			pkt->l4_payload_offset = l4_offset + sizeof(struct udphdr);
 			return 0;
 		}
 		default:
@@ -889,29 +859,25 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		/* Preserve version, traffic class, and flow label for DSCP extraction. */
 		__u32 ipv6h_word0 = pkt_load32(ipv6h_ptr);
 
-		__builtin_memcpy(ipv6h, &ipv6h_word0, 4);
-		ipv6h->nexthdr = ipv6h_ptr->nexthdr;
-		ipv6h->payload_len = ipv6h_ptr->payload_len;
-		__u32 *saddr_dst = (__u32 *)ipv6h->saddr.in6_u.u6_addr32;
+		tuples->dscp = ipv6_get_dscp_word0(ipv6h_word0);
 		const __u32 *saddr_src = (const __u32 *)ipv6h_ptr->saddr.in6_u.u6_addr32;
-
-		saddr_dst[0] = pkt_load32(&saddr_src[0]);
-		saddr_dst[1] = pkt_load32(&saddr_src[1]);
-		saddr_dst[2] = pkt_load32(&saddr_src[2]);
-		saddr_dst[3] = pkt_load32(&saddr_src[3]);
-		__u32 *daddr_dst = (__u32 *)ipv6h->daddr.in6_u.u6_addr32;
 		const __u32 *daddr_src = (const __u32 *)ipv6h_ptr->daddr.in6_u.u6_addr32;
 
-		daddr_dst[0] = pkt_load32(&daddr_src[0]);
-		daddr_dst[1] = pkt_load32(&daddr_src[1]);
-		daddr_dst[2] = pkt_load32(&daddr_src[2]);
-		daddr_dst[3] = pkt_load32(&daddr_src[3]);
-
-		*l4proto = ipv6h_ptr->nexthdr;
-		*ihl = sizeof(struct ipv6hdr) / 4;
-		offset += sizeof(struct ipv6hdr);
+		tuples->five.sip.u6_addr32[0] = pkt_load32(&saddr_src[0]);
+		tuples->five.sip.u6_addr32[1] = pkt_load32(&saddr_src[1]);
+		tuples->five.sip.u6_addr32[2] = pkt_load32(&saddr_src[2]);
+		tuples->five.sip.u6_addr32[3] = pkt_load32(&saddr_src[3]);
+		tuples->five.dip.u6_addr32[0] = pkt_load32(&daddr_src[0]);
+		tuples->five.dip.u6_addr32[1] = pkt_load32(&daddr_src[1]);
+		tuples->five.dip.u6_addr32[2] = pkt_load32(&daddr_src[2]);
+		tuples->five.dip.u6_addr32[3] = pkt_load32(&daddr_src[3]);
 
 		__u8 nexthdr = ipv6h_ptr->nexthdr;
+
+		pkt->l4proto = nexthdr;
+		pkt->ihl = sizeof(struct ipv6hdr) / 4;
+		offset += sizeof(struct ipv6hdr);
+
 		const __u8 *ext_hdr;
 
 		for (int i = 0; i < IPV6_MAX_EXTENSIONS; i++) {
@@ -926,7 +892,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 				__u16 frag_off = bpf_ntohs(fragh->frag_off);
 
 				nexthdr = fragh->nexthdr;
-				*l4proto = nexthdr;
+				pkt->l4proto = nexthdr;
 				offset += sizeof(*fragh);
 				if ((frag_off & 0xFFF8) != 0)
 					return PARSE_FRAGMENT;
@@ -943,11 +909,13 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			nexthdr = ext_hdr[0];
 			offset += ipv6_exthdr_len(cur_hdr, ext_hdr[1]);
-			*l4proto = nexthdr;
+			pkt->l4proto = nexthdr;
 		}
 
 		if (is_extension_header(nexthdr))
 			return -EFAULT;
+
+		tuples->five.l4proto = nexthdr;
 
 		// L4 parsing for IPv6
 		switch (nexthdr) {
@@ -956,8 +924,13 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			if ((void *)(tcph_ptr + 1) > data_end)
 				return -1;
-			tcph->source = pkt_load16(&tcph_ptr->source);
-			tcph->dest = pkt_load16(&tcph_ptr->dest);
+			__be16 sport = pkt_load16(&tcph_ptr->source);
+			__be16 dport = pkt_load16(&tcph_ptr->dest);
+
+			tuples->five.sport = sport;
+			tuples->five.dport = dport;
+			tcph->source = sport;
+			tcph->dest = dport;
 			tcph->seq = pkt_load32(&tcph_ptr->seq);
 			tcph->ack_seq = pkt_load32(&tcph_ptr->ack_seq);
 			tcph->doff = tcph_ptr->doff;
@@ -966,7 +939,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tcph->fin = tcph_ptr->fin;
 			tcph->ack = tcph_ptr->ack;
 			tcph->window = pkt_load16(&tcph_ptr->window);
-			*listener_l4proto = tcp_listener_l4proto(tcph_ptr);
+			pkt->listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
 		}
 		case IPPROTO_UDP: {
@@ -974,12 +947,17 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 			if ((void *)(udph_ptr + 1) > data_end)
 				return -1;
-			udph->source = pkt_load16(&udph_ptr->source);
-			udph->dest = pkt_load16(&udph_ptr->dest);
+			__be16 sport = pkt_load16(&udph_ptr->source);
+			__be16 dport = pkt_load16(&udph_ptr->dest);
+
+			tuples->five.sport = sport;
+			tuples->five.dport = dport;
+			udph->source = sport;
+			udph->dest = dport;
 			udph->len = pkt_load16(&udph_ptr->len);
 			udph->check = pkt_load16(&udph_ptr->check);
-			*listener_l4proto = IPPROTO_UDP;
-			ctx->l4_payload_offset = offset + sizeof(struct udphdr);
+			pkt->listener_l4proto = IPPROTO_UDP;
+			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
 			return 0;
 		}
 		case IPPROTO_ICMPV6: {
@@ -1002,17 +980,15 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 // Slow-path fallback using bpf_skb_load_bytes.
 static __always_inline int
 parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
-		     struct parse_transport_ctx *ctx)
+		     struct parsed_packet *pkt)
 {
-	struct ethhdr *ethh = &ctx->ethh;
-	struct iphdr *iph = &ctx->iph;
-	struct ipv6hdr *ipv6h = &ctx->ipv6h;
-	struct icmp6hdr *icmp6h = &ctx->icmp6h;
-	struct tcphdr *tcph = &ctx->tcph;
-	struct udphdr *udph = &ctx->udph;
-	__u8 *ihl = &ctx->ihl;
-	__u8 *l4proto = &ctx->l4proto;
-	__u8 *listener_l4proto = &ctx->listener_l4proto;
+	struct ethhdr *ethh = &pkt->ethh;
+	struct tuples *tuples = &pkt->tuples;
+	struct iphdr *iph = &pkt->iph;
+	struct ipv6hdr *ipv6h = &pkt->ipv6h;
+	struct icmp6hdr *icmp6h = &pkt->icmp6h;
+	struct tcphdr *tcph = &pkt->tcph;
+	struct udphdr *udph = &pkt->udph;
 
 	__u32 offset = 0;
 	int ret;
@@ -1028,15 +1004,10 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		ethh->h_proto = skb->protocol;
 	}
 
-	*ihl = 0;
-	*l4proto = 0;
-	*listener_l4proto = 0;
-	ctx->l4_payload_offset = 0;
-	__builtin_memset(iph, 0, sizeof(struct iphdr));
-	__builtin_memset(ipv6h, 0, sizeof(struct ipv6hdr));
-	__builtin_memset(icmp6h, 0, sizeof(struct icmp6hdr));
-	__builtin_memset(tcph, 0, sizeof(struct tcphdr));
-	__builtin_memset(udph, 0, sizeof(struct udphdr));
+	pkt->ihl = 0;
+	pkt->l4proto = 0;
+	pkt->listener_l4proto = 0;
+	pkt->l4_payload_offset = 0;
 
 	if (ethh->h_proto == bpf_htons(ETH_P_IP)) {
 		ret = bpf_skb_load_bytes(skb, offset, iph,
@@ -1045,14 +1016,25 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 			return -EFAULT;
 		if (iph->ihl < 5)
 			return -EFAULT;
-		*ihl = iph->ihl;
-		*l4proto = iph->protocol;
+		pkt->ihl = iph->ihl;
+		pkt->l4proto = iph->protocol;
 
 		// First fragment carries L4; non-initial falls back.
 		__u16 frag_off = bpf_ntohs(iph->frag_off);
 
 		if ((frag_off & 0x1FFF) != 0)
 			return PARSE_FRAGMENT;
+
+		tuples->five.sip.u6_addr32[0] = 0;
+		tuples->five.sip.u6_addr32[1] = 0;
+		tuples->five.sip.u6_addr32[2] = bpf_htonl(0x0000ffff);
+		tuples->five.sip.u6_addr32[3] = iph->saddr;
+		tuples->five.dip.u6_addr32[0] = 0;
+		tuples->five.dip.u6_addr32[1] = 0;
+		tuples->five.dip.u6_addr32[2] = bpf_htonl(0x0000ffff);
+		tuples->five.dip.u6_addr32[3] = iph->daddr;
+		tuples->five.l4proto = iph->protocol;
+		tuples->dscp = ipv4_get_dscp(iph);
 
 		offset += iph->ihl * 4;
 
@@ -1062,15 +1044,19 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 						 sizeof(struct tcphdr));
 			if (ret)
 				return -EFAULT;
-			*listener_l4proto = tcp_listener_l4proto(tcph);
+			tuples->five.sport = tcph->source;
+			tuples->five.dport = tcph->dest;
+			pkt->listener_l4proto = tcp_listener_l4proto(tcph);
 			break;
 		case IPPROTO_UDP:
 			ret = bpf_skb_load_bytes(skb, offset, udph,
 						 sizeof(struct udphdr));
 			if (ret)
 				return -EFAULT;
-			*listener_l4proto = IPPROTO_UDP;
-			ctx->l4_payload_offset = offset + sizeof(struct udphdr);
+			tuples->five.sport = udph->source;
+			tuples->five.dport = udph->dest;
+			pkt->listener_l4proto = IPPROTO_UDP;
+			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
 			break;
 		default:
 			return 1;
@@ -1084,8 +1070,14 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		if (ret)
 			return -EFAULT;
 
+		__builtin_memcpy(&tuples->five.sip, &ipv6h->saddr,
+				 IPV6_BYTE_LENGTH);
+		__builtin_memcpy(&tuples->five.dip, &ipv6h->daddr,
+				 IPV6_BYTE_LENGTH);
+		tuples->dscp = ipv6_get_dscp(ipv6h);
+
 		offset += sizeof(struct ipv6hdr);
-		*ihl = sizeof(struct ipv6hdr) / 4;
+		pkt->ihl = sizeof(struct ipv6hdr) / 4;
 		__u8 nexthdr = ipv6h->nexthdr;
 
 		// Skip extension headers using bpf_skb_load_bytes
@@ -1101,7 +1093,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 				if (ret)
 					return -EFAULT;
 				nexthdr = fragh.nexthdr;
-				*l4proto = nexthdr;
+				pkt->l4proto = nexthdr;
 				offset += sizeof(fragh);
 				if ((bpf_ntohs(fragh.frag_off) & 0xFFF8) != 0)
 					return PARSE_FRAGMENT;
@@ -1132,22 +1124,27 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		if (is_extension_header(nexthdr))
 			return -EFAULT;
 
-		*l4proto = nexthdr;
+		pkt->l4proto = nexthdr;
+		tuples->five.l4proto = nexthdr;
 		switch (nexthdr) {
 		case IPPROTO_TCP:
 			ret = bpf_skb_load_bytes(skb, offset, tcph,
 						 sizeof(struct tcphdr));
 			if (ret)
 				return -EFAULT;
-			*listener_l4proto = tcp_listener_l4proto(tcph);
+			tuples->five.sport = tcph->source;
+			tuples->five.dport = tcph->dest;
+			pkt->listener_l4proto = tcp_listener_l4proto(tcph);
 			break;
 		case IPPROTO_UDP:
 			ret = bpf_skb_load_bytes(skb, offset, udph,
 						 sizeof(struct udphdr));
 			if (ret)
 				return -EFAULT;
-			*listener_l4proto = IPPROTO_UDP;
-			ctx->l4_payload_offset = offset + sizeof(struct udphdr);
+			tuples->five.sport = udph->source;
+			tuples->five.dport = udph->dest;
+			pkt->listener_l4proto = IPPROTO_UDP;
+			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
 			break;
 		case IPPROTO_ICMPV6:
 			ret = bpf_skb_load_bytes(skb, offset, icmp6h,
@@ -1167,12 +1164,12 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 // Try fast path first; fall back to slow path on -1.
 static __always_inline int
 parse_transport(struct __sk_buff *skb, __u32 link_h_len,
-		struct parse_transport_ctx *ctx)
+		struct parsed_packet *pkt)
 {
-	int ret = parse_transport_fast(skb, link_h_len, ctx);
+	int ret = parse_transport_fast(skb, link_h_len, pkt);
 
 	if (ret == -1)
-		return parse_transport_slow(skb, link_h_len, ctx);
+		return parse_transport_slow(skb, link_h_len, pkt);
 	return ret;
 }
 
@@ -1180,31 +1177,15 @@ static __always_inline int
 parse_packet(struct __sk_buff *skb, __u32 link_h_len,
 	     struct parsed_packet *out)
 {
-	__u32 scratch_key = 0;
-	struct parse_transport_ctx *ctx =
-		bpf_map_lookup_elem(&parse_ctx_scratch_map, &scratch_key);
-
-	if (!ctx)
-		return -EFAULT;
-
-	int ret = parse_transport(skb, link_h_len, ctx);
+	int ret = parse_transport(skb, link_h_len, out);
 
 	// Non-zero returns (errors, ARP/ICMPv4/IGMP/other L4, non-initial IP
 	// fragments) are handled immediately by do_tproxy without inspecting *out.
 	if (ret != 0)
 		return ret;
-	if (ctx->l4proto == IPPROTO_ICMPV6)
+	if (out->l4proto == IPPROTO_ICMPV6)
 		return 1;
-
-	__builtin_memset(out, 0, sizeof(*out));
-	out->ethh = ctx->ethh;
-	out->tcph = ctx->tcph;
-	out->udph = ctx->udph;
-	out->l4proto = ctx->l4proto;
-	out->listener_l4proto = ctx->listener_l4proto;
-	out->l4_payload_offset = ctx->l4_payload_offset;
-	get_tuples(skb, &out->tuples, &ctx->iph, &ctx->ipv6h, &ctx->tcph, &ctx->udph, ctx->l4proto);
-	return ret;
+	return 0;
 }
 
 
@@ -2334,8 +2315,8 @@ static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 		return TC_ACT_PIPE;
 
 	__u32 scratch_key = 0;
-	struct parse_transport_ctx *ctx =
-		bpf_map_lookup_elem(&parse_ctx_scratch_map, &scratch_key);
+	struct parsed_packet *ctx =
+		bpf_map_lookup_elem(&pkt_scratch_map, &scratch_key);
 
 	if (!ctx)
 		return TC_ACT_SHOT;
@@ -2386,8 +2367,8 @@ int lan_ingress_l3(struct __sk_buff *skb)
 static __always_inline int do_tproxy_wan_ingress(struct __sk_buff *skb, u32 link_h_len)
 {
 	__u32 scratch_key = 0;
-	struct parse_transport_ctx *ctx =
-		bpf_map_lookup_elem(&parse_ctx_scratch_map, &scratch_key);
+	struct parsed_packet *ctx =
+		bpf_map_lookup_elem(&pkt_scratch_map, &scratch_key);
 
 	if (!ctx)
 		return TC_ACT_SHOT;

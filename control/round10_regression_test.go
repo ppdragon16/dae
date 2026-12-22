@@ -294,3 +294,67 @@ func TestRoutingMatcherBuilderPreValidationLeavesGenUntouched(t *testing.T) {
 		t.Fatalf("routingGen changed on non-fallback rules: got %d, want 7", got)
 	}
 }
+
+func TestSysctlNilManagerSafe(t *testing.T) {
+	if got := SysctlKeyf("net.ipv6.conf.%s.accept_ra", "eth0"); got != "/proc/sys/net/ipv6/conf/eth0/accept_ra" {
+		t.Fatalf("SysctlKeyf = %q, want /proc/sys/net/ipv6/conf/eth0/accept_ra", got)
+	}
+	var nilMgr *SysctlManager
+	if err := nilMgr.Close(); err != nil {
+		t.Fatalf("nil SysctlManager.Close() = %v, want nil", err)
+	}
+	if err := nilMgr.set("/proc/sys/net/ipv4/ip_forward", "1", true); err == nil {
+		t.Fatal("nil SysctlManager.set(watch=true) succeeded, want error")
+	}
+}
+
+func TestSetDnsPoolConfigClampsNonPositiveTTL(t *testing.T) {
+	defer setDnsPoolConfig(defaultUdpPoolSize, defaultUdpPoolTtl, defaultTcpPoolSize, defaultTcpPoolTtl)
+
+	setDnsPoolConfig(0, 0, -2, -5*time.Second)
+	if got := getUdpPoolSize(); got != 1 {
+		t.Fatalf("getUdpPoolSize() = %d, want 1", got)
+	}
+	if got := getUdpPoolTtl(); got != defaultUdpPoolTtl {
+		t.Fatalf("getUdpPoolTtl() = %v, want %v", got, defaultUdpPoolTtl)
+	}
+	if got := getTcpPoolSize(); got != 1 {
+		t.Fatalf("getTcpPoolSize() = %d, want 1", got)
+	}
+	if got := getTcpPoolTtl(); got != defaultTcpPoolTtl {
+		t.Fatalf("getTcpPoolTtl() = %v, want %v", got, defaultTcpPoolTtl)
+	}
+
+	setDnsPoolConfig(4, 30*time.Second, 2, 15*time.Second)
+	if got := getUdpPoolTtl(); got != 30*time.Second {
+		t.Fatalf("getUdpPoolTtl() = %v, want 30s", got)
+	}
+	if got := getTcpPoolTtl(); got != 15*time.Second {
+		t.Fatalf("getTcpPoolTtl() = %v, want 15s", got)
+	}
+}
+
+func TestSetConfigStateConcurrentWithMuUpdateSub(t *testing.T) {
+	cp := &ControlPlane{}
+	conf := &config.Config{}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			cp.SetConfigState("/tmp/a.dae", "/tmp/sub", conf, nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			cp.muUpdateSub.Lock()
+			_ = cp.cfgFile
+			_ = cp.dynFPValid
+			cp.muUpdateSub.Unlock()
+		}
+	}()
+	wg.Wait()
+}
+

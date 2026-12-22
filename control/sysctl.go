@@ -90,8 +90,13 @@ func (s *SysctlManager) startWatch() {
 
 type SysctlKey string
 
-func (s *SysctlManager) Keyf(format string, a ...any) SysctlKey {
+// SysctlKeyf builds a SysctlKey without touching the global sysctl pointer.
+func SysctlKeyf(format string, a ...any) SysctlKey {
 	return SysctlKey(SysctlPrefixPath + fmt.Sprintf(strings.ReplaceAll(format, ".", "/"), a...))
+}
+
+func (s *SysctlManager) Keyf(format string, a ...any) SysctlKey {
+	return SysctlKeyf(format, a...)
 }
 
 func (k SysctlKey) Get() (value string, err error) {
@@ -112,6 +117,9 @@ func (s *SysctlManager) get(path string) (value string, err error) {
 
 func (s *SysctlManager) set(path string, value string, watch bool) (err error) {
 	if watch {
+		if s == nil || s.watcher == nil {
+			return fmt.Errorf("sysctl manager is not initialized")
+		}
 		s.mux.Lock()
 		s.expectations[path] = value
 		s.mux.Unlock()
@@ -123,11 +131,17 @@ func (s *SysctlManager) set(path string, value string, watch bool) (err error) {
 }
 
 func (s *SysctlManager) Close() error {
+	if s == nil {
+		return nil
+	}
 	sysctlMu.Lock()
 	if sysctl == s {
 		sysctl = nil
 	}
 	sysctlMu.Unlock()
+	if s.watcher == nil {
+		return nil
+	}
 	return s.watcher.Close()
 }
 

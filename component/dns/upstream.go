@@ -131,7 +131,7 @@ func NewUpstream(ctx context.Context, upstream *url.URL, resolverNetwork string)
 		return up, nil
 	}
 
-	ip46, err := netutils.ParseOrResolveIp46(hostname)
+	ip46, err := netutils.ParseOrResolveIp46Context(ctx, hostname)
 	if err != nil {
 		return nil, common.Wrap(err, "failed to resolve dns_upstream %v", upstream.String())
 	}

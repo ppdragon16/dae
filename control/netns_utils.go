@@ -440,11 +440,11 @@ func (ns *DaeNetns) setupNetns() (err error) {
 
 func (ns *DaeNetns) setupSysctl() (err error) {
 	// sysctl net.ipv6.conf.dae0.disable_ipv6=0
-	if err = sysctl.Keyf("net.ipv6.conf.%s.disable_ipv6", HostVethName).Set("0", true); err != nil {
+	if err = SysctlKeyf("net.ipv6.conf.%s.disable_ipv6", HostVethName).Set("0", true); err != nil {
 		return fmt.Errorf("failed to set disable_ipv6 for dae0: %v", err)
 	}
 	// sysctl net.ipv6.conf.dae0.forwarding=1
-	if err = sysctl.Keyf("net.ipv6.conf.%s.forwarding", HostVethName).Set("1", true); err != nil {
+	if err = SysctlKeyf("net.ipv6.conf.%s.forwarding", HostVethName).Set("1", true); err != nil {
 		return fmt.Errorf("failed to set forwarding for dae0: %v", err)
 	}
 
@@ -454,22 +454,22 @@ func (ns *DaeNetns) setupSysctl() (err error) {
 	defer netns.Set(ns.hostNs)
 
 	// *_early_demux is not mandatory, but it's recommended to enable it for better performance
-	sysctl.Keyf("net.ipv4.tcp_early_demux").Set("1", false)
-	sysctl.Keyf("net.ipv4.ip_early_demux").Set("1", false)
+	SysctlKeyf("net.ipv4.tcp_early_demux").Set("1", false)
+	SysctlKeyf("net.ipv4.ip_early_demux").Set("1", false)
 
 	// Reverse-path filtering in daens can reject locally generated proxied IPv4
 	// traffic before the TProxy socket receives it. Linux uses the stricter of
 	// conf/all and conf/<interface>, so both values must be disabled here.
-	if err = sysctl.Keyf("net.ipv4.conf.all.rp_filter").Set("0", false); err != nil {
+	if err = SysctlKeyf("net.ipv4.conf.all.rp_filter").Set("0", false); err != nil {
 		return fmt.Errorf("failed to set rp_filter for all in daens: %v", err)
 	}
-	if err = sysctl.Keyf("net.ipv4.conf.%s.rp_filter", NsVethName).Set("0", false); err != nil {
+	if err = SysctlKeyf("net.ipv4.conf.%s.rp_filter", NsVethName).Set("0", false); err != nil {
 		return fmt.Errorf("failed to set rp_filter for dae0peer: %v", err)
 	}
 
 	// (ip net e daens) sysctl net.ipv4.conf.dae0peer.accept_local=1
 	// This is to prevent kernel from dropping skb due to "martian source" check: https://elixir.bootlin.com/linux/v6.6/source/net/ipv4/fib_frontend.c#L381
-	if err = sysctl.Keyf("net.ipv4.conf.%s.accept_local", NsVethName).Set("1", false); err != nil {
+	if err = SysctlKeyf("net.ipv4.conf.%s.accept_local", NsVethName).Set("1", false); err != nil {
 		return fmt.Errorf("failed to set accept_local for dae0peer: %v", err)
 	}
 	return
