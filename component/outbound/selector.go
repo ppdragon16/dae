@@ -27,6 +27,9 @@ type BaseSelector struct {
 }
 
 func (s *BaseSelector) handleAliveStateChange(alive bool, networkType *common.NetworkType) {
+	if s.dialerGroup != nil && s.dialerGroup.IsClosed() {
+		return
+	}
 	index := common.NetworkTypeToIndex(networkType)
 	if s.networkIndexToAlive[index] != nil && *s.networkIndexToAlive[index] == alive {
 		return

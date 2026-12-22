@@ -3,6 +3,7 @@ package control
 import (
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -383,6 +384,44 @@ type preparedOutboundGroup struct {
 	filterLines         []string
 }
 
+// computeTransportForceRebuild returns the set of existing groups that have at
+// least one dialer whose protocol-relevant transport options differ under
+// option. Used by combined global+subscription updates so unchanged groups do
+// not silently retain dialers constructed with stale TLS/transport defaults.
+func computeTransportForceRebuild(oldTable *outboundTable, option *dialer.GlobalOption) map[string]bool {
+	if oldTable == nil || option == nil {
+		return nil
+	}
+	var directDialer, blockDialer *dialer.Dialer
+	if len(oldTable.groups) > int(consts.OutboundDirect) && oldTable.groups[consts.OutboundDirect] != nil &&
+		len(oldTable.groups[consts.OutboundDirect].Dialers) > 0 {
+		directDialer = oldTable.groups[consts.OutboundDirect].Dialers[0]
+	}
+	if len(oldTable.groups) > int(consts.OutboundBlock) && oldTable.groups[consts.OutboundBlock] != nil &&
+		len(oldTable.groups[consts.OutboundBlock].Dialers) > 0 {
+		blockDialer = oldTable.groups[consts.OutboundBlock].Dialers[0]
+	}
+	var forceRebuild map[string]bool
+	for _, g := range oldTable.groups {
+		if g == nil {
+			continue
+		}
+		for _, d := range g.DialersSnapshot() {
+			if d == directDialer || d == blockDialer || d.Property == nil {
+				continue
+			}
+			if transportOptionKey(d.Property, d.GlobalOption) != transportOptionKey(d.Property, option) {
+				if forceRebuild == nil {
+					forceRebuild = make(map[string]bool)
+				}
+				forceRebuild[g.Name] = true
+				break
+			}
+		}
+	}
+	return forceRebuild
+}
+
 // prepareOutboundGroups builds all group definitions for the new layout without
 // mutating the live control plane. Existing groups keep their dialer instances
 // when their definition hash is unchanged; changed/new groups get a fresh
@@ -602,6 +641,12 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 
 	newHashes := make(map[string]uint64, len(plans))
 	newFilterLines := make(map[string][]string, len(plans))
+	type createdGroupRef struct {
+		id    consts.OutboundIndex
+		group *outbound.DialerGroup
+		ref   *atomic.Pointer[outbound.DialerGroup]
+	}
+	var createdRefs []createdGroupRef
 	for _, plan := range plans {
 		var old *outbound.DialerGroup
 		if int(plan.id) < len(oldTable.groups) {
@@ -613,8 +658,25 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 			old.SetAnnotationLines(ownerLineMap(old.Dialers, plan.ownerLineByProperty))
 			g = old
 		} else {
+			groupRef := new(atomic.Pointer[outbound.DialerGroup])
+			planID := uint8(plan.id)
+			isStale := func() bool {
+				cur := groupRef.Load()
+				if cur == nil {
+					return false
+				}
+				if cur.IsClosed() {
+					return true
+				}
+				tbl := c.outboundTable()
+				if tbl == nil || int(planID) >= len(tbl.groups) {
+					return true
+				}
+				return tbl.groups[planID] != cur
+			}
 			g = outbound.NewDialerGroup(plan.option, plan.name, plan.dialers, plan.annotations, plan.policy,
-				c.core.outboundAliveChangeCallback(uint8(plan.id), plan.name, c.runtimeStore))
+				c.core.outboundAliveChangeCallbackWithGuard(planID, plan.name, c.runtimeStore, isStale))
+			createdRefs = append(createdRefs, createdGroupRef{id: plan.id, group: g, ref: groupRef})
 			if !plan.redirect {
 				g.SetAnnotationLines(ownerLineMap(g.Dialers, plan.ownerLineByProperty))
 			}
@@ -666,6 +728,22 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 		name2ID: layout.name2ID,
 		retired: retiredIDs,
 	})
+	for _, cr := range createdRefs {
+		cr.ref.Store(cr.group)
+	}
+	// Mark retired groups closed immediately after publishing the new table so
+	// any delayed status-change callback from an old group bails out before
+	// touching outbound_connectivity_map, then resync replaced groups' live
+	// connectivity state under connectivityMu to overwrite any stale write that
+	// raced ahead of Close.
+	for _, g := range retired {
+		_ = g.Close()
+	}
+	for _, cr := range createdRefs {
+		if err := c.syncOutboundConnectivityFromGroup(cr.id); err != nil {
+			log.WithError(err).Warnf("sync replaced outbound %v connectivity", cr.id)
+		}
+	}
 	c.groupDefHashes = newHashes
 	fl := newFilterLines
 	c.filterLines.Store(&fl)
@@ -752,7 +830,8 @@ func (c *ControlPlane) closeReplacedDialerSet(
 // and continues on the relay that is already draining rather than being
 // short-circuited to direct/block now that the outbound is gone.
 func (c *ControlPlane) retireOutboundConnectivity(removed []consts.OutboundIndex) {
-	if len(removed) == 0 || c.core == nil || c.core.bpf == nil || c.core.bpf.OutboundConnectivityMap == nil {
+	if len(removed) == 0 || c.core == nil ||
+		(c.core.connectivityWriter == nil && (c.core.bpf == nil || c.core.bpf.OutboundConnectivityMap == nil)) {
 		return
 	}
 	for _, id := range removed {

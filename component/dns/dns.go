@@ -518,6 +518,25 @@ func (s *Dns) GetUpstream(upstreamIndex consts.DnsRequestOutboundIndex) (upstrea
 	return s.upstreamOrRaceGroup(uint8(upstreamIndex))
 }
 
+// ForEachResolvedUpstream visits every already-resolved non-race, non-static
+// upstream without triggering new DNS resolution. Used after ReplayDomainBitmaps
+// to re-register upstream hostnames in domain_routing_map.
+func (s *Dns) ForEachResolvedUpstream(fn func(*Upstream)) {
+	if s == nil || fn == nil {
+		return
+	}
+	for i, r := range s.upstream {
+		if r == nil || s.raceGroups[uint8(i)] != nil {
+			continue
+		}
+		up := r.peekUpstream()
+		if up == nil || up.Scheme == UpstreamScheme_Static || up.IsRaceGroup() {
+			continue
+		}
+		fn(up)
+	}
+}
+
 // upstreamOrRaceGroup resolves an upstream index that may denote a race group.
 // A race group yields its synthetic group upstream with Members attached - the
 // placeholder resolver itself must never be resolved, its dummy "race://" URL

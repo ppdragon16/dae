@@ -99,6 +99,11 @@ func NewDialerGroup(
 	return g
 }
 
+// IsClosed reports whether Close has been called on the group.
+func (g *DialerGroup) IsClosed() bool {
+	return g == nil || g.closed.Load()
+}
+
 // Close unregisters the group from its dialers and clears cached selector
 // state so any in-flight Select() exits immediately instead of looping on dead
 // dialers (called when the plane is torn down).
@@ -446,6 +451,9 @@ func (g *DialerGroup) PrintLatency() {
 }
 
 func (g *DialerGroup) NotifyStatusChange(dialer *dialer.Dialer) {
+	if g.closed.Load() {
+		return
+	}
 	g.selector.NotifyStatusChange(dialer)
 }
 

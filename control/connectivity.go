@@ -33,12 +33,16 @@ func (c *controlPlaneCore) writeOutboundConnectivityEntryLocked(outbound uint8, 
 }
 
 func (c *controlPlaneCore) updateOutboundConnectivity(outbound uint8, alive bool, networkType *common.NetworkType, runtime *runtimeConfigStore) error {
-	if c.closed != nil && c.closed.Err() != nil {
+	return c.updateOutboundConnectivityWithGuard(outbound, alive, networkType, runtime, nil)
+}
+
+func (c *controlPlaneCore) updateOutboundConnectivityWithGuard(outbound uint8, alive bool, networkType *common.NetworkType, runtime *runtimeConfigStore, isStale func() bool) error {
+	if (c.closed != nil && c.closed.Err() != nil) || (isStale != nil && isStale()) {
 		return nil
 	}
 	c.connectivityMu.Lock()
 	defer c.connectivityMu.Unlock()
-	if (c.closed != nil && c.closed.Err() != nil) || c.isOutboundRedirected(outbound) {
+	if (c.closed != nil && c.closed.Err() != nil) || c.isOutboundRedirected(outbound) || (isStale != nil && isStale()) {
 		return nil
 	}
 
@@ -56,8 +60,12 @@ func (c *controlPlaneCore) updateOutboundConnectivity(outbound uint8, alive bool
 }
 
 func (c *controlPlaneCore) outboundAliveChangeCallback(outbound uint8, outboundName string, runtime *runtimeConfigStore) func(alive bool, networkType *common.NetworkType) {
+	return c.outboundAliveChangeCallbackWithGuard(outbound, outboundName, runtime, nil)
+}
+
+func (c *controlPlaneCore) outboundAliveChangeCallbackWithGuard(outbound uint8, outboundName string, runtime *runtimeConfigStore, isStale func() bool) func(alive bool, networkType *common.NetworkType) {
 	return func(alive bool, networkType *common.NetworkType) {
-		if c.closed != nil && c.closed.Err() != nil {
+		if (c.closed != nil && c.closed.Err() != nil) || (isStale != nil && isStale()) {
 			return
 		}
 		if log.IsLevelEnabled(log.DebugLevel) {
@@ -70,7 +78,7 @@ func (c *controlPlaneCore) outboundAliveChangeCallback(outbound uint8, outboundN
 			}).Debugf("Outbound <%v> %v -> %v, notify the kernel program.", outboundName, networkType.String(), strAlive)
 		}
 
-		if err := c.updateOutboundConnectivity(outbound, alive, networkType, runtime); err != nil {
+		if err := c.updateOutboundConnectivityWithGuard(outbound, alive, networkType, runtime, isStale); err != nil {
 			log.WithFields(log.Fields{
 				"alive":    alive,
 				"network":  networkType.String(),

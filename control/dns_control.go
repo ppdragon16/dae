@@ -2315,6 +2315,15 @@ func (c *DnsController) UpdateStaticEntry(name string, entry *config.DnsStaticEn
 // Note: commonDnsCache (1h) is shorter-lived than the bitmap state
 // (min_sniffing_ttl, default up to 24h), so domains resolved longer ago than
 // the DNS cache TTL are dropped here and re-register on their next resolution.
+// ForEachResolvedUpstream visits every already-resolved non-race, non-static
+// upstream in the controller's DNS configuration without issuing network queries.
+func (c *DnsController) ForEachResolvedUpstream(fn func(*dns.Upstream)) {
+	if c == nil || c.routing == nil || fn == nil {
+		return
+	}
+	c.routing.ForEachResolvedUpstream(fn)
+}
+
 func (c *DnsController) ReplayDomainBitmaps(matchBitmap func(fqdn string, bitmap []uint32)) {
 	// Clear the derived (ip, bitmap) state: the in-userspace cache, the per-IP
 	// eBPF state, the metric, and the bitmap intern table (patterns are tied

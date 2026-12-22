@@ -593,14 +593,19 @@ func NewControlPlane(
 			return nil, err
 		}
 		id := uint8(len(outbounds))
+		var groupRef atomic.Pointer[outbound.DialerGroup]
 		dialerGroup := outbound.NewDialerGroup(
 			members.option,
 			group.Name,
 			members.dialers,
 			members.annotations,
 			members.policy,
-			core.outboundAliveChangeCallback(id, group.Name, runtimeStore),
+			core.outboundAliveChangeCallbackWithGuard(id, group.Name, runtimeStore, func() bool {
+				cur := groupRef.Load()
+				return cur != nil && cur.IsClosed()
+			}),
 		)
+		groupRef.Store(dialerGroup)
 		if members.redirect {
 			groupNameRedirects[group.Name] = group.Redirect
 		} else {
@@ -2124,7 +2129,8 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 
 	// Phase 3: build and commit groups/dialers.
 	log.Infoln("[update-sub] Phase 3: applying outbound groups and dialers...")
-	plans, created, err := c.prepareOutboundGroups(layout, c.config.Group, newDialerSet, option)
+	forceRebuild := computeTransportForceRebuild(oldTable, option)
+	plans, created, err := c.prepareOutboundGroupsWith(layout, c.config.Group, newDialerSet, option, forceRebuild, nil)
 	if err != nil {
 		return err
 	}
@@ -3058,10 +3064,16 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 	// Replay DNS domain bitmaps through the new matcher under muUpdateDns so a
 	// concurrent UpdateDns cannot swap and transfer an empty coreIpDomainCache
 	// mid-replay (lock order: muUpdateSub -> muUpdateRouting -> muUpdateDns).
+	// Also re-register already-resolved DNS upstream hostnames, which are not
+	// stored in commonDnsCache and would otherwise lose domain_routing_map
+	// entries across routing updates.
 	c.muUpdateDns.Lock()
 	if dc := c.dnsController.Load(); dc != nil {
 		dc.ReplayDomainBitmaps(func(fqdn string, bitmap []uint32) {
 			newMatcher.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
+		})
+		dc.ForEachResolvedUpstream(func(up *dns.Upstream) {
+			c.cacheDnsUpstream(up)
 		})
 	}
 	c.muUpdateDns.Unlock()

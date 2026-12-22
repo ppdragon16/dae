@@ -1909,6 +1909,43 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 	return false;
 }
 
+// Maintain routing_tuples_map for a TCP flow resolved to OUTBOUND_DIRECT
+// (either directly from routing rules or degraded to direct via
+// check_connectivity_map):
+//   - mark != 0: persist {OUTBOUND_DIRECT, mark} so subsequent packets keep the mark.
+//   - mark == 0: evict any stale non-ACTIVE entry for a different SYN ISN so a
+//     reused 4-tuple cannot remain stuck on an old proxy/closing entry.
+// Returns 0 on success, -1 on map update failure (caller should drop packet).
+static __always_inline int maintain_direct_tcp_tuple(
+	struct parsed_packet *pkt,
+	struct routing_result *routing_result,
+	u8 l4proto,
+	__u32 event_site)
+{
+	if (l4proto != IPPROTO_TCP)
+		return 0;
+	if (routing_result->mark != 0) {
+		long update_ret = bpf_map_update_elem(&routing_tuples_map,
+						      &pkt->tuples.five,
+						      routing_result,
+						      BPF_ANY);
+		if (update_ret) {
+			note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, event_site,
+				       (__s32)update_ret, l4proto);
+			debug_note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED,
+					     event_site, (__s32)update_ret);
+			return -1;
+		}
+		return 0;
+	}
+	struct routing_result *old =
+		bpf_map_lookup_elem(&routing_tuples_map, &pkt->tuples.five);
+	if (old && old->state != STATE_ACTIVE &&
+	    old->syn_seq != pkt->tcph.seq)
+		bpf_map_delete_elem(&routing_tuples_map, &pkt->tuples.five);
+	return 0;
+}
+
 // Returns 0 to continue, 1 for direct, 2 for block.
 u32 check_connectivity_map(struct routing_result *routing_result, struct __sk_buff *skb, u8 l4proto) {
 	if (routing_result->outbound >= OUTBOUND_MUST_RULES)
@@ -2209,33 +2246,8 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
 		bpf_printk("GO OUTBOUND_DIRECT");
 #endif
-		if (l4proto == IPPROTO_TCP && routing_result->mark != 0) {
-			// Marked TCP direct route, must be saved to map for subsequent packets.
-			long update_ret = bpf_map_update_elem(&routing_tuples_map,
-							      &pkt->tuples.five,
-							      routing_result,
-							      BPF_ANY);
-
-			if (update_ret) {
-				note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 2,
-					       (__s32)update_ret, l4proto);
-				debug_note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED,
-						     2, (__s32)update_ret);
-				return TC_ACT_SHOT;
-			}
-		} else if (l4proto == IPPROTO_TCP) {
-			// A direct(mark:0) connection needs no cached entry. A previous
-			// connection with the same 4-tuple may still have one, though:
-			// drop it only when it is no longer ACTIVE and this SYN starts a
-			// new lifecycle (ISN differs). A same-ISN SYN is a retransmit or
-			// delayed duplicate of the old connection, and an ACTIVE entry is
-			// protected from an illegal mid-stream SYN.
-			struct routing_result *old =
-				bpf_map_lookup_elem(&routing_tuples_map, &pkt->tuples.five);
-			if (old && old->state != STATE_ACTIVE &&
-			    old->syn_seq != pkt->tcph.seq)
-				bpf_map_delete_elem(&routing_tuples_map, &pkt->tuples.five);
-		}
+		if (maintain_direct_tcp_tuple(pkt, routing_result, l4proto, 2))
+			return TC_ACT_SHOT;
 		goto direct;
 	case OUTBOUND_BLOCK:
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
@@ -2252,6 +2264,9 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 
 		switch (check_connectivity_map(routing_result, skb, l4proto)) {
 		case 1:
+			routing_result->outbound = OUTBOUND_DIRECT;
+			if (maintain_direct_tcp_tuple(pkt, routing_result, l4proto, 2))
+				return TC_ACT_SHOT;
 			goto direct;
 		case 2:
 			goto block;

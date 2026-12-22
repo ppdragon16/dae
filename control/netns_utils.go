@@ -43,7 +43,10 @@ type DaeNetns struct {
 
 func InitDaeNetns() {
 	once.Do(func() {
-		daeNetns = &DaeNetns{}
+		daeNetns = &DaeNetns{
+			hostNs: netns.None(),
+			daeNs:  netns.None(),
+		}
 	})
 }
 
@@ -81,17 +84,27 @@ func (ns *DaeNetns) Setup() (err error) {
 }
 
 func (ns *DaeNetns) Close() (err error) {
+	if ns == nil {
+		return nil
+	}
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
 	DeleteNamedNetns(NsName)
 	DeleteLink(HostVethName)
-	if ns.hostNs.IsOpen() {
-		if closeErr := ns.hostNs.Close(); closeErr != nil {
-			err = closeErr
+	if ns.handlesInitialized {
+		if ns.hostNs.IsOpen() {
+			if closeErr := ns.hostNs.Close(); closeErr != nil {
+				err = closeErr
+			}
+			ns.hostNs = netns.None()
 		}
-	}
-	if ns.daeNs.IsOpen() {
-		if closeErr := ns.daeNs.Close(); closeErr != nil {
-			err = closeErr
+		if ns.daeNs.IsOpen() {
+			if closeErr := ns.daeNs.Close(); closeErr != nil {
+				err = closeErr
+			}
+			ns.daeNs = netns.None()
 		}
+		ns.handlesInitialized = false
 	}
 	return
 }
@@ -132,9 +145,14 @@ func (ns *DaeNetns) setup() (err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	if !ns.handlesInitialized {
+		ns.hostNs = netns.None()
+		ns.daeNs = netns.None()
+	}
 	if ns.hostNs, err = netns.Get(); err != nil {
 		return fmt.Errorf("failed to get host netns: %v", err)
 	}
+	ns.handlesInitialized = true
 	defer func() {
 		// Same as With(): the restore must never fail silently, or the
 		// thread leaks back into the scheduler pool inside whatever
