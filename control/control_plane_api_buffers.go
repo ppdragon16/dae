@@ -59,13 +59,15 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 		})
 	}
 	buffer, large, addr := quic.PacketBufferPoolStats()
-	quicPools := make([]map[string]any, 0, 3)
+	datagram := quic.DatagramBufferPoolStats()
+	quicPools := make([]map[string]any, 0, 4)
 	for _, qp := range []struct {
 		name  string
 		stats quic.PoolStats
 	}{
 		{"quic_buffer", buffer},
 		{"quic_large", large},
+		{"quic_datagram", datagram},
 		{"quic_addr", addr},
 	} {
 		// Skip retired/inactive pools (e.g. quic_addr after netip.AddrPort migration).
@@ -77,7 +79,8 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 			"stats": qp.stats,
 		})
 	}
-	quicBytes := buffer.ByteSize*buffer.Occupancy + large.ByteSize*large.Occupancy + addr.ByteSize*addr.Occupancy
+	quicBytes := buffer.ByteSize*buffer.Occupancy + large.ByteSize*large.Occupancy +
+		datagram.ByteSize*datagram.Occupancy + addr.ByteSize*addr.Occupancy
 	out := map[string]any{
 		"pools": rows,
 		"total": map[string]any{
@@ -93,7 +96,7 @@ func (c *ControlPlane) BufferStats() json.RawMessage {
 		"quic": quicPools,
 		// retained: L1 + L2 occupancy valued at exact buffer size, userspace + quic.
 		"retained": map[string]any{
-			"buffers":         totalOcc + buffer.Occupancy + large.Occupancy + addr.Occupancy,
+			"buffers":         totalOcc + buffer.Occupancy + large.Occupancy + datagram.Occupancy + addr.Occupancy,
 			"bytes":           totalBytes + quicBytes,
 			"userspace_bytes": totalBytes,
 			"quic_bytes":      quicBytes,

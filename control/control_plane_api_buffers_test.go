@@ -81,9 +81,16 @@ func TestControlPlaneBufferStatsExactClassesAndBudget(t *testing.T) {
 		t.Fatalf("retained.userspace_bytes=%d != budget.actual_bytes=%d",
 			doc.Retained.UserspaceBytes, doc.Budget.ActualBytes)
 	}
+	foundDatagram := false
 	for _, q := range doc.Quic {
 		if q.Name == "quic_addr" {
 			t.Fatalf("retired quic_addr pool should be filtered out, got %+v", doc.Quic)
 		}
+		if q.Name == "quic_datagram" {
+			foundDatagram = true
+		}
+	}
+	if !foundDatagram {
+		t.Fatalf("quic_datagram pool should be exposed, got %+v", doc.Quic)
 	}
 }
