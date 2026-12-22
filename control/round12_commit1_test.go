@@ -97,3 +97,33 @@ func TestProtocolTransportMaskAnyTLSIncludesAllowInsecure(t *testing.T) {
 		t.Fatalf("protocolTransportMask(anytls) = %v, want transportAllowInsecure set", got)
 	}
 }
+
+func TestStartAcceptLoopsConcurrentWithCloseNoWaitGroupRace(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+	tcpLn := ln.(*net.TCPListener)
+
+	for range 20 {
+		_ = tcpLn.SetDeadline(time.Time{})
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := &ControlPlane{ctx: ctx, cancel: cancel}
+		cp.deferFuncs = append(cp.deferFuncs, func() error {
+			return tcpLn.SetDeadline(time.Unix(0, 1))
+		})
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			cp.startAcceptLoops([]net.Listener{tcpLn}, nil, nil, nil)
+		}()
+		<-started
+		cancel()
+		_ = tcpLn.SetDeadline(time.Unix(0, 1))
+		cp.loopMu.Lock()
+		cp.loopsClosed = true
+		cp.loopMu.Unlock()
+		cp.loopWg.Wait()
+	}
+}

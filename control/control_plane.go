@@ -219,6 +219,10 @@ type ControlPlane struct {
 	udpTaskPool *UdpTaskPool[AddrPortPair, emitParam]
 
 	bpfMapJanitor bpfMapJanitor
+	// loopMu/loopsClosed serialize loopWg.Add in Serve() against loopWg.Wait
+	// in close() so a concurrent Close() can never race WaitGroup.Add/Wait.
+	loopMu      sync.Mutex
+	loopsClosed bool
 	// loopWg tracks loopTcp and loopUdp goroutines so Close() waits for all
 	// accept/read loops to exit before returning (essential on SIGUSR1 hot
 	// reload where listeners are reused by the successor plane).
@@ -1264,8 +1268,6 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		}
 	}
 
-	sentReady = true
-	readyChan <- true
 	// Reports process gauges every 10 seconds: runtime heap/stack, RSS, the Go
 	// soft memory limit, the bytes still held by the buffer pools, and the
 	// traffic totals. Publishing them here (instead of per request) keeps
@@ -1284,13 +1286,6 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 			}
 		}
 	}()
-	for _, l := range append([]net.Listener{listener.tcpListener}, listener.extraTcpListeners...) {
-		c.loopWg.Add(1)
-		go func(ln net.Listener) {
-			defer c.loopWg.Done()
-			c.loopTcp(ln)
-		}(l)
-	}
 
 	afPool := NewAnyfromPool()
 	setDefaultAnyfromPool(afPool)
@@ -1315,13 +1310,12 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		uc.SetDeadline(time.Time{})
 		udpConns = append(udpConns, uc)
 	}
-	for _, uc := range udpConns {
-		c.loopWg.Add(1)
-		go func(uc *net.UDPConn) {
-			defer c.loopWg.Done()
-			c.loopUdp(uc, udpTaskChan, dnsTaskChan)
-		}(uc)
-	}
+	c.startAcceptLoops(
+		append([]net.Listener{listener.tcpListener}, listener.extraTcpListeners...),
+		udpConns,
+		udpTaskChan,
+		dnsTaskChan,
+	)
 
 	c.bpfMapJanitor.Start(c.ctx)
 	// Datapath events (bounded-map write failures) are pushed over the event
@@ -1330,8 +1324,38 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	setDatapathEventSink(&datapathEventSink{owner: c, janitor: &c.bpfMapJanitor})
 	startDatapathEventConsumer(c.core.bpf)
 
+	// Signal readiness only after accept/read loops and janitor are registered
+	// so a reload/close right after <-readyChan observes all loops in loopWg.
+	sentReady = true
+	readyChan <- true
+
 	<-c.ctx.Done()
 	return nil
+}
+
+func (c *ControlPlane) startAcceptLoops(
+	tcpListeners []net.Listener,
+	udpConns []*net.UDPConn,
+	udpTaskChan, dnsTaskChan chan *udpRoutineParam,
+) {
+	c.loopMu.Lock()
+	if !c.loopsClosed {
+		for _, l := range tcpListeners {
+			c.loopWg.Add(1)
+			go func(ln net.Listener) {
+				defer c.loopWg.Done()
+				c.loopTcp(ln)
+			}(l)
+		}
+		for _, uc := range udpConns {
+			c.loopWg.Add(1)
+			go func(uc *net.UDPConn) {
+				defer c.loopWg.Done()
+				c.loopUdp(uc, udpTaskChan, dnsTaskChan)
+			}(uc)
+		}
+	}
+	c.loopMu.Unlock()
 }
 
 func (c *ControlPlane) loopTcp(tcpListener net.Listener) {
@@ -3184,6 +3208,9 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 	// Wait for all TCP accept and UDP read loops to exit after deferFuncs
 	// unblock them via SetDeadline/Close, so a reloaded successor plane does
 	// not race with zombie loops on reused sockets.
+	c.loopMu.Lock()
+	c.loopsClosed = true
+	c.loopMu.Unlock()
 	c.loopWg.Wait()
 	table := c.outboundTable()
 	for _, g := range table.groups {
