@@ -712,7 +712,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 	void *data, *data_end;
 	__u32 offset = 0;
 
-	pkt->ihl = 0;
 	pkt->l4proto = 0;
 	pkt->listener_l4proto = 0;
 	pkt->l4_payload_offset = 0;
@@ -749,18 +748,16 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			return -1;
 
 		ethh->h_proto = eth_ptr->h_proto;
-		ethh->h_dest[0] = eth_ptr->h_dest[0];
-		ethh->h_dest[1] = eth_ptr->h_dest[1];
-		ethh->h_dest[2] = eth_ptr->h_dest[2];
-		ethh->h_dest[3] = eth_ptr->h_dest[3];
-		ethh->h_dest[4] = eth_ptr->h_dest[4];
-		ethh->h_dest[5] = eth_ptr->h_dest[5];
-		ethh->h_source[0] = eth_ptr->h_source[0];
-		ethh->h_source[1] = eth_ptr->h_source[1];
-		ethh->h_source[2] = eth_ptr->h_source[2];
-		ethh->h_source[3] = eth_ptr->h_source[3];
-		ethh->h_source[4] = eth_ptr->h_source[4];
-		ethh->h_source[5] = eth_ptr->h_source[5];
+		__u16 *d16 = (__u16 *)ethh->h_dest;
+		const __u16 *sd16 = (const __u16 *)eth_ptr->h_dest;
+		d16[0] = pkt_load16(&sd16[0]);
+		d16[1] = pkt_load16(&sd16[1]);
+		d16[2] = pkt_load16(&sd16[2]);
+		__u16 *s16 = (__u16 *)ethh->h_source;
+		const __u16 *ss16 = (const __u16 *)eth_ptr->h_source;
+		s16[0] = pkt_load16(&ss16[0]);
+		s16[1] = pkt_load16(&ss16[1]);
+		s16[2] = pkt_load16(&ss16[2]);
 		offset += sizeof(struct ethhdr);
 	} else {
 		__builtin_memset(ethh, 0, sizeof(struct ethhdr));
@@ -781,7 +778,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		__u32 ip_hdr_len = iph_ptr->ihl * 4;
 		__u32 l4_offset = offset + ip_hdr_len;
 
-		pkt->ihl = iph_ptr->ihl;
 		pkt->l4proto = l4proto;
 
 		// First fragment carries L4 header; non-initial fragments fall back.
@@ -817,13 +813,9 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tcph->source = sport;
 			tcph->dest = dport;
 			tcph->seq = pkt_load32(&tcph_ptr->seq);
-			tcph->ack_seq = pkt_load32(&tcph_ptr->ack_seq);
-			tcph->doff = tcph_ptr->doff;
-			tcph->rst = tcph_ptr->rst;
-			tcph->syn = tcph_ptr->syn;
-			tcph->fin = tcph_ptr->fin;
-			tcph->ack = tcph_ptr->ack;
-			tcph->window = pkt_load16(&tcph_ptr->window);
+			// Single-byte copy of TCP flags (fin/syn/rst/psh/ack/urg/ece/cwr)
+			// instead of four separate bitfield read-modify-writes.
+			((__u8 *)tcph)[13] = ((const __u8 *)tcph_ptr)[13];
 			pkt->listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
 		}
@@ -839,8 +831,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tuples->five.dport = dport;
 			udph->source = sport;
 			udph->dest = dport;
-			udph->len = pkt_load16(&udph_ptr->len);
-			udph->check = pkt_load16(&udph_ptr->check);
 			pkt->listener_l4proto = IPPROTO_UDP;
 			pkt->l4_payload_offset = l4_offset + sizeof(struct udphdr);
 			return 0;
@@ -875,7 +865,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		__u8 nexthdr = ipv6h_ptr->nexthdr;
 
 		pkt->l4proto = nexthdr;
-		pkt->ihl = sizeof(struct ipv6hdr) / 4;
 		offset += sizeof(struct ipv6hdr);
 
 		const __u8 *ext_hdr;
@@ -932,13 +921,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tcph->source = sport;
 			tcph->dest = dport;
 			tcph->seq = pkt_load32(&tcph_ptr->seq);
-			tcph->ack_seq = pkt_load32(&tcph_ptr->ack_seq);
-			tcph->doff = tcph_ptr->doff;
-			tcph->rst = tcph_ptr->rst;
-			tcph->syn = tcph_ptr->syn;
-			tcph->fin = tcph_ptr->fin;
-			tcph->ack = tcph_ptr->ack;
-			tcph->window = pkt_load16(&tcph_ptr->window);
+			((__u8 *)tcph)[13] = ((const __u8 *)tcph_ptr)[13];
 			pkt->listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
 		}
@@ -954,8 +937,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tuples->five.dport = dport;
 			udph->source = sport;
 			udph->dest = dport;
-			udph->len = pkt_load16(&udph_ptr->len);
-			udph->check = pkt_load16(&udph_ptr->check);
 			pkt->listener_l4proto = IPPROTO_UDP;
 			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
 			return 0;
@@ -1004,7 +985,6 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		ethh->h_proto = skb->protocol;
 	}
 
-	pkt->ihl = 0;
 	pkt->l4proto = 0;
 	pkt->listener_l4proto = 0;
 	pkt->l4_payload_offset = 0;
@@ -1883,24 +1863,25 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 
 	struct pid_pname *pid_pname;
 	__u64 cookie = bpf_get_socket_cookie(skb);
+	if (cookie) {
+		pid_pname = bpf_map_lookup_elem(&cookie_pid_map, &cookie);
+		if (pid_pname) {
+			touch_last_seen_at(&pid_pname->last_seen_ns,
+					   get_now_ns(now_ns));
+			if (p) {
+				// Assign.
+				*p = pid_pname;
+			}
+			// Get tproxy pid and compare if they are equal.
+			__u32 pid_tproxy;
 
-	pid_pname = bpf_map_lookup_elem(&cookie_pid_map, &cookie);
-	if (pid_pname) {
-		touch_last_seen_at(&pid_pname->last_seen_ns,
-				   get_now_ns(now_ns));
-		if (p) {
-			// Assign.
-			*p = pid_pname;
+			pid_tproxy = PARAM.control_plane_pid;
+			if (!pid_tproxy) {
+				bpf_printk("control_plane_pid is not set.");
+				return false;
+			}
+			return pid_pname->pid == pid_tproxy;
 		}
-		// Get tproxy pid and compare if they are equal.
-		__u32 pid_tproxy;
-
-		pid_tproxy = PARAM.control_plane_pid;
-		if (!pid_tproxy) {
-			bpf_printk("control_plane_pid is not set.");
-			return false;
-		}
-		return pid_pname->pid == pid_tproxy;
 	}
 	// Miss-only fallback when cookie_pid_map has no entry: avoids bypassing
 	// routing for tracked non-dae local sockets that also carry bit 0x100.
@@ -2085,18 +2066,22 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 
 	struct tuples_key udp_tuples_key;
 	if (l4proto == IPPROTO_UDP) {
-		udp_tuples_key = pkt->tuples.five;
 		// Fast-path: per-flow full-5-tuple lookup. LAN clients share one
 		// entry per client IP for DNS (sport=0), so all queries from the
 		// same client get one verdict. WAN-egress traffic keeps its real
 		// source port: local process verdicts can depend on pname and
 		// must_direct rules, and a shared sport=0 entry under the WAN source
 		// IP would let one process's verdict hijack other local processes'
-		// DNS queries. Note that this assumes the rules configuration never
-		// uses sport to differentiate LAN DNS routing.
-		if (isdns && !is_wan)
+		// DNS queries. Only copy the 40-byte key onto the stack when
+		// rewriting sport=0 for LAN DNS; all other UDP packets look up
+		// pkt->tuples.five directly.
+		if (unlikely(isdns && !is_wan)) {
+			udp_tuples_key = pkt->tuples.five;
 			udp_tuples_key.sport = 0;
-		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &udp_tuples_key);
+			routing_result = bpf_map_lookup_elem(&routing_tuples_map, &udp_tuples_key);
+		} else {
+			routing_result = bpf_map_lookup_elem(&routing_tuples_map, &pkt->tuples.five);
+		}
 		if (routing_result) {
 			touch_last_seen_at(&routing_result->last_seen_ns,
 					   get_now_ns(&now_ns));
@@ -2204,9 +2189,15 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		// looked up a key that was never written. Keep the forwarding path
 		// untouched (the packet still goes to the control plane) and only
 		// report the failure.
-		long update_ret = bpf_map_update_elem(&routing_tuples_map,
-						      &udp_tuples_key,
-						      routing_result, BPF_ANY);
+		long update_ret;
+		if (unlikely(isdns && !is_wan))
+			update_ret = bpf_map_update_elem(&routing_tuples_map,
+							 &udp_tuples_key,
+							 routing_result, BPF_ANY);
+		else
+			update_ret = bpf_map_update_elem(&routing_tuples_map,
+							 &pkt->tuples.five,
+							 routing_result, BPF_ANY);
 
 		if (update_ret) {
 			note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 1,
@@ -2377,40 +2368,6 @@ SEC("tc/lan_ingress_l3")
 int lan_ingress_l3(struct __sk_buff *skb)
 {
 	return do_tproxy(skb, false, 0);
-}
-
-static __always_inline int do_tproxy_wan_ingress(struct __sk_buff *skb, u32 link_h_len)
-{
-	__u32 scratch_key = 0;
-	struct parsed_packet *ctx =
-		bpf_map_lookup_elem(&pkt_scratch_map, &scratch_key);
-
-	if (!ctx)
-		return TC_ACT_SHOT;
-
-	int ret = parse_transport(skb, link_h_len, ctx);
-	if (ret) {
-		// Negative: error - drop; Positive: unsupported protocol - pass through
-		if (ret < 0) {
-			bpf_printk("parse_transport error: %d, dropping", ret);
-			return TC_ACT_SHOT;
-		}
-		return TC_ACT_PIPE;
-	}
-
-	return TC_ACT_PIPE;
-}
-
-SEC("tc/wan_ingress_l2")
-int tproxy_wan_ingress_l2(struct __sk_buff *skb)
-{
-	return do_tproxy_wan_ingress(skb, ETH_HLEN);
-}
-
-SEC("tc/wan_ingress_l3")
-int tproxy_wan_ingress_l3(struct __sk_buff *skb)
-{
-	return do_tproxy_wan_ingress(skb, 0);
 }
 
 // We cannot modify the dest address here.
@@ -2730,20 +2687,11 @@ static __always_inline int get_pid_pname(struct pid_pname *pid_pname)
 	return 0;
 }
 
+// Caller (update_map_elem_by_cookie) has already verified cookie != 0 and
+// confirmed cookie_pid_map does not yet contain cookie.
 static __always_inline int _update_map_elem_by_cookie(const __u64 cookie,
 						      struct pid_pname *val)
 {
-	if (unlikely(!cookie)) {
-		bpf_printk("zero cookie");
-		return -EINVAL;
-	}
-	struct pid_pname *existing = bpf_map_lookup_elem(&cookie_pid_map, &cookie);
-	if (existing) {
-		// Cookie to pid mapping already exists.
-		touch_last_seen(&existing->last_seen_ns);
-		return 0;
-	}
-
 	int ret;
 
 	ret = get_pid_pname(val);

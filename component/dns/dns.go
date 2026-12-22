@@ -184,32 +184,32 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		}
 		upstreamName2Id[name] = index
 	}
-	for _, rule := range requestRouting.Rules {
+	registerOutbound := func(out *config_parser.Function, allowAccept bool) error {
+		if out == nil {
+			return nil
+		}
 		var urlKey string
 		var rawURL *url.URL
 		var ok bool
-		var outboundIdx uint8
-		outboundIdx = 0xFF
-		upstreamName := rule.Outbound.Name
+		outboundIdx := uint8(0xFF)
+		upstreamName := out.Name
 		if upstreamName == consts.Function_Race {
-			return nil, fmt.Errorf("race(...) in dns routing is no longer supported: define a race group in the \"upstream\" section (e.g. race_dns: 'race(udp://1.1.1.1:53,udp://8.8.8.8:53)') and route to it by tag")
+			return fmt.Errorf("race(...) in dns routing is no longer supported: define a race group in the \"upstream\" section (e.g. race_dns: 'race(udp://1.1.1.1:53,udp://8.8.8.8:53)') and route to it by tag")
 		}
 		var viaOutboundName string
 		// Example: ... -> static(nas)
 		if upstreamName == "static" {
-			if len(rule.Outbound.Params) != 1 || rule.Outbound.Params[0].Val == "" {
-				return nil, fmt.Errorf("static() requires exactly one static entry name")
+			if len(out.Params) != 1 || out.Params[0].Val == "" {
+				return fmt.Errorf("static() requires exactly one static entry name")
 			}
-			upstreamName = rule.Outbound.Params[0].Val
+			upstreamName = out.Params[0].Val
 			urlKey = upstreamName
-		} else if len(rule.Outbound.Params) == 1 && rule.Outbound.Params[0].Key == consts.OutboundParam_Via {
+		} else if len(out.Params) == 1 && out.Params[0].Key == consts.OutboundParam_Via {
 			// Virtual upstreams for outbound bindings (e.g., ... -> proxy_dns(via: sg)).
-			// Check if there are params with key "via" (indicates outbound binding like proxy_dns(via: sg))
-			outboundName := rule.Outbound.Params[0].Val
-			// Look up outbound index
+			outboundName := out.Params[0].Val
 			outboundIdx, ok = outboundName2Id[outboundName]
 			if !ok {
-				return nil, fmt.Errorf("outbound %q not found", outboundName)
+				return fmt.Errorf("outbound %q not found", outboundName)
 			}
 			viaOutboundName = outboundName
 			urlKey = upstreamName
@@ -217,8 +217,8 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		} else {
 			urlKey = upstreamName
 		}
-		if urlKey == "asis" || urlKey == "reject" {
-			continue
+		if urlKey == "asis" || urlKey == "reject" || (allowAccept && urlKey == "accept") {
+			return nil
 		}
 		if baseIdx, ok := upstreamName2Id[urlKey]; ok && s.raceGroups[baseIdx] != nil {
 			// Reference to a race group defined in the upstream section,
@@ -226,30 +226,49 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 			// (race_dns / race_dns(via: ai)).
 			if upstreamName == urlKey {
 				upstreamName2Id[upstreamName] = baseIdx
-				continue
+				return nil
 			}
 			shadowIdx, err := s.shadowRaceGroup(baseIdx, upstreamName, viaOutboundName, outboundIdx, predefinedUpstreamNames, upstreamName2Id, opt)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			upstreamName2Id[upstreamName] = shadowIdx
-			continue
+			return nil
 		}
 		if rawURL, ok = predefinedUpstreamNames[urlKey]; !ok {
-			return nil, fmt.Errorf("undefined upstream name in dns routing rules: %s", upstreamName)
+			return fmt.Errorf("undefined upstream name in dns routing rules: %s", upstreamName)
 		}
-		// A plain or static() reference to a declared upstream is already
-		// registered above; only a via-bound shadow needs its own resolver.
-		if upstreamName == urlKey {
-			if _, exists := upstreamName2Id[upstreamName]; exists {
-				continue
-			}
+		// Deduplicate both plain and via-bound upstreams so repeated rules
+		// targeting the same upstream(via: outbound) share one resolver.
+		if _, exists := upstreamName2Id[upstreamName]; exists {
+			return nil
 		}
 		index, err := s.addUpstreamResolver(rawURL, outboundIdx, opt)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		upstreamName2Id[upstreamName] = index
+		return nil
+	}
+	for _, rule := range requestRouting.Rules {
+		if err := registerOutbound(&rule.Outbound, false); err != nil {
+			return nil, err
+		}
+	}
+	if requestRouting.Fallback != nil {
+		if err := registerOutbound(config.FunctionOrStringToFunction(requestRouting.Fallback), false); err != nil {
+			return nil, err
+		}
+	}
+	for _, rule := range responseRouting.Rules {
+		if err := registerOutbound(&rule.Outbound, true); err != nil {
+			return nil, err
+		}
+	}
+	if responseRouting.Fallback != nil {
+		if err := registerOutbound(config.FunctionOrStringToFunction(responseRouting.Fallback), true); err != nil {
+			return nil, err
+		}
 	}
 
 	// Optimize routings.
@@ -411,7 +430,10 @@ func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, ups
 		predefined[tag] = s.upstream[memberIdx].Raw
 		return nil
 	}
-	placeholder := s.registerRaceGroup(tag, specs, memberIndices, opt)
+	placeholder, err := s.registerRaceGroup(tag, specs, memberIndices, opt)
+	if err != nil {
+		return err
+	}
 	// Pre-register under the tag so response rules can reference the group by
 	// name even when no request rule does.
 	upstreamName2Id[tag] = placeholder
@@ -471,12 +493,15 @@ func (s *Dns) shadowRaceGroup(baseIdx uint8, shadowName, outboundName string, vi
 		}
 		memberIndices = append(memberIndices, subIdx)
 	}
-	return s.registerRaceGroup(shadowName, base.Specs, memberIndices, opt), nil
+	return s.registerRaceGroup(shadowName, base.Specs, memberIndices, opt)
 }
 
 // registerRaceGroup appends the group placeholder upstream and wires the
 // tag/group mappings. Returns the placeholder index.
-func (s *Dns) registerRaceGroup(tag string, specs []string, memberIndices []uint8, opt *NewOption) uint8 {
+func (s *Dns) registerRaceGroup(tag string, specs []string, memberIndices []uint8, opt *NewOption) (uint8, error) {
+	if len(s.upstream) >= int(consts.OutboundUserDefinedMax) {
+		return 0, fmt.Errorf("too many upstreams")
+	}
 	placeholder := uint8(len(s.upstream))
 	dummy, err := url.Parse("race://" + tag)
 	if err != nil {
@@ -496,7 +521,7 @@ func (s *Dns) registerRaceGroup(tag string, specs []string, memberIndices []uint
 		Indices:  memberIndices,
 		Upstream: &Upstream{Scheme: UpstreamScheme_Race, Hostname: tag, Label: "race:" + tag},
 	}
-	return placeholder
+	return placeholder, nil
 }
 
 func (s *Dns) CheckUpstreamsFormat() error {

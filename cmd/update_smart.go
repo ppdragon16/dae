@@ -6,6 +6,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -122,10 +123,10 @@ func applyCommandGlobalUpdate(conf *config.Config, confMu *sync.RWMutex, newGlob
 // to the existing reload path; a partial hot-update failure is returned to the
 // caller and must be repaired with a full reload.
 func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile, subscriptionDir string) error {
-	return smartUpdateWithPostAction(c, conf, confMu, cfgFile, subscriptionDir, nil)
+	return smartUpdateWithPostAction(context.Background(), c, conf, confMu, cfgFile, subscriptionDir, nil)
 }
 
-func smartUpdateWithPostAction(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile, subscriptionDir string, afterDone *func()) error {
+func smartUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile, subscriptionDir string, afterDone *func()) error {
 	if c == nil || conf == nil {
 		return errors.New("smart update is not initialized")
 	}
@@ -228,8 +229,19 @@ func smartUpdateWithPostAction(c *control.ControlPlane, conf *config.Config, con
 			// restart until after UpdateSmartDone is published.
 			newApi := newConf.Api
 			*afterDone = func() {
+				asyncUpdateWg.Add(1)
 				go func() {
-					time.Sleep(250 * time.Millisecond)
+					defer asyncUpdateWg.Done()
+					timer := time.NewTimer(250 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return
+					case <-timer.C:
+					}
+					if ctx.Err() != nil {
+						return
+					}
 					if !c.UpdatingApi.CompareAndSwap(false, true) {
 						log.Warnln("[update-smart] API update already in progress; skipping deferred API restart")
 						return

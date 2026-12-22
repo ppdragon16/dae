@@ -2263,15 +2263,16 @@ func (c *DnsController) LookupDomainsByIP(ip netip.Addr) []IpDomainLookupResult 
 				break
 			}
 			rtype := binary.BigEndian.Uint16(cache.Data[off : off+2])
+			rdLen := int(binary.BigEndian.Uint16(cache.Data[off+8 : off+10]))
 			rdataOff := int(off) + 10
 			var rrIP netip.Addr
 			switch rtype {
 			case 1: // A
-				if rdataOff+4 <= len(cache.Data) {
+				if rdLen == 4 && rdataOff+4 <= len(cache.Data) {
 					rrIP = netip.AddrFrom4([4]byte(cache.Data[rdataOff : rdataOff+4]))
 				}
 			case 28: // AAAA
-				if rdataOff+16 <= len(cache.Data) {
+				if rdLen == 16 && rdataOff+16 <= len(cache.Data) {
 					rrIP = netip.AddrFrom16([16]byte(cache.Data[rdataOff : rdataOff+16]))
 				}
 			}

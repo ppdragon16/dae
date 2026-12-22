@@ -24,6 +24,17 @@ var patches = []patch{
 	patchDnsCache,
 	patchMustOutbound,
 	patchUnexpectedExitBehavior,
+	patchTproxyReuseport,
+}
+
+// TproxyReuseportMax matches TPROXY_REUSEPORT_MAX in control/kern/tproxy.c.
+const TproxyReuseportMax = 16
+
+func patchTproxyReuseport(params *Config) error {
+	if params.Global.TproxyReuseport > TproxyReuseportMax {
+		return fmt.Errorf("global tproxy_reuseport must be at most %d (got %d)", TproxyReuseportMax, params.Global.TproxyReuseport)
+	}
+	return nil
 }
 
 // patchUnexpectedExitBehavior rejects a typo at `dae validate` time instead of

@@ -497,26 +497,23 @@ func dnsAnswersInto(data []byte, dst []netip.Addr) (ips []netip.Addr, minTTL uin
 			minTTL = ttl
 		}
 		rtype := binary.BigEndian.Uint16(data[off : off+2])
+		rdLen := int(binary.BigEndian.Uint16(data[off+8 : off+10]))
+		rdataOff := int(off) + 10
 		// A 记录：Type=1, RdLen=4
 		if rtype == 1 {
-			// RData 偏移量 = RROffset + Type(2) + Class(2) + TTL(4) + RdLen(2) = 10
-			rdataOff := int(off) + 10
-			if rdataOff+4 <= len(data) {
+			if rdLen == 4 && rdataOff+4 <= len(data) {
 				ips = append(ips, netip.AddrFrom4([4]byte(data[rdataOff:rdataOff+4])))
 			}
 		}
 		// AAAA 记录：Type=28, RdLen=16
 		if rtype == 28 {
-			rdataOff := int(off) + 10
-			if rdataOff+16 <= len(data) {
+			if rdLen == 16 && rdataOff+16 <= len(data) {
 				ips = append(ips, netip.AddrFrom16([16]byte(data[rdataOff:rdataOff+16])))
 			}
 		}
 		// SVCB(64)/HTTPS(65) 记录：ipv4hint/ipv6hint 是记录自带的地址信息，
 		// 和 A/AAAA 一样参与 ip(...) 响应匹配与域名表注册。
 		if rtype == 64 || rtype == 65 {
-			rdataOff := int(off) + 10
-			rdLen := int(binary.BigEndian.Uint16(data[off+8 : off+10]))
 			if rdLen > 0 && rdataOff+rdLen <= len(data) {
 				ips = dnsSVCBHints(data[rdataOff:rdataOff+rdLen], ips)
 			}

@@ -240,8 +240,20 @@ func (c *datapathEventConsumer) start(bpf *bpfState) {
 	c.bpf, c.cancel, c.done = bpf, cancel, done
 	c.lastCounts = make(map[uint32]uint64)
 	c.reportWarnAt.Store(0)
-	go c.run(ctx, reader, done)
-	go c.report(ctx, bpf)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		c.run(ctx, reader)
+	}()
+	go func() {
+		defer wg.Done()
+		c.report(ctx, bpf)
+	}()
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
 }
 
 func (c *datapathEventConsumer) stop() {
@@ -332,8 +344,7 @@ func (c *datapathEventConsumer) publishEventSlots(bpf *bpfState) {
 	}
 }
 
-func (c *datapathEventConsumer) run(ctx context.Context, reader *ringbuf.Reader, done chan struct{}) {
-	defer close(done)
+func (c *datapathEventConsumer) run(ctx context.Context, reader *ringbuf.Reader) {
 	ctxDone := ctx.Done()
 	go func() {
 		<-ctxDone

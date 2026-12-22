@@ -125,3 +125,35 @@ func TestComputeTransportForceRebuildDetectsChangedTransportOption(t *testing.T)
 		t.Fatalf("expected no rebuild when transport option unchanged, got %v", unchanged)
 	}
 }
+
+func TestBpfMapJanitorStopWithoutStartReturnsImmediately(t *testing.T) {
+	j := newBpfMapJanitor(func() *bpfObjects { return nil })
+	start := time.Now()
+	j.Stop()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Stop() without Start() blocked for %v, want immediate return", elapsed)
+	}
+}
+
+func TestDnsAnswersRejectsMalformedRdLen(t *testing.T) {
+	// DNS response: 1 question ("a." A IN) + 1 answer (Type A, RdLen=2 instead of 4)
+	// + 1 answer (Type AAAA, RdLen=8 instead of 16) + 1 valid A (1.2.3.4).
+	msg := []byte{
+		0x12, 0x34, 0x81, 0x80, // id, flags
+		0x00, 0x01, // qdcount=1
+		0x00, 0x03, // ancount=3
+		0x00, 0x00, 0x00, 0x00, // nscount=0, arcount=0
+		// Question: "a." Type A Class IN
+		0x01, 'a', 0x00, 0x00, 0x01, 0x00, 0x01,
+		// Answer 1: ptr 0x0c, Type A (1), Class IN (1), TTL 60, RdLen=2 (malformed)
+		0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x02, 0xaa, 0xbb,
+		// Answer 2: ptr 0x0c, Type AAAA (28), Class IN (1), TTL 60, RdLen=8 (malformed)
+		0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8,
+		// Answer 3: ptr 0x0c, Type A (1), Class IN (1), TTL 60, RdLen=4 (valid 1.2.3.4)
+		0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 1, 2, 3, 4,
+	}
+	ips, _ := dnsAnswers(msg)
+	if len(ips) != 1 || ips[0].String() != "1.2.3.4" {
+		t.Fatalf("dnsAnswers() = %v, want [1.2.3.4]", ips)
+	}
+}

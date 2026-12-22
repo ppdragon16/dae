@@ -148,7 +148,13 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 		subscriptionDir = filepath.Dir(cfgFile)
 	}
 	var confMu sync.RWMutex
-	c.SetConfigState(cfgFile, subscriptionDir, conf, includes)
+	curIncludes := append([]string(nil), includes...)
+	c.SetConfigState(cfgFile, subscriptionDir, conf, curIncludes)
+	planeCtx, cancelPlaneCtx := context.WithCancel(context.Background())
+	defer func() {
+		cancelPlaneCtx()
+		asyncUpdateWg.Wait()
+	}()
 
 	if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, conf.Global.LogLevel, logFile); err != nil {
 		std.Errorf("Failed to start the control API: %v", err)
@@ -296,8 +302,10 @@ loop:
 				logger.SetLogger(newConf.Global.LogLevel, disableTimestamp, nil)
 
 				// Wait for any in-flight async hot-update goroutine (update-sub,
-				// update-dns, update-routing) and stop the periodic subscription
-				// auto-updater before ejecting BPF and swapping the control plane.
+				// update-dns, update-routing, deferred smart API restart) and
+				// stop the periodic subscription auto-updater before ejecting
+				// BPF and swapping the control plane.
+				cancelPlaneCtx()
 				asyncUpdateWg.Wait()
 				c.StopAutoUpdateSubscriptions()
 
@@ -319,15 +327,21 @@ loop:
 						// state back or the plane would never close it.
 						c.InjectBpf(obj)
 						c.StartAutoUpdateSubscriptions()
+						planeCtx, cancelPlaneCtx = context.WithCancel(context.Background())
+						logger.SetLogger(oldConf.Global.LogLevel, disableTimestamp, nil)
+						sdnotify.Ready()
 						std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to roll back configuration; keeping the running control plane"))
 						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
 						continue
 					}
 					newConf = &oldConf
+					newIncludes = append([]string(nil), curIncludes...)
+					logger.SetLogger(oldConf.Global.LogLevel, disableTimestamp, nil)
 					std.Errorln("[Reload] Last reload failed; rolled back configuration")
 				} else {
 					std.Warnln("[Reload] Stopped old control plane")
 				}
+				planeCtx, cancelPlaneCtx = context.WithCancel(context.Background())
 
 				// Inject bpf objects into the new control plane life-cycle.
 				newC.InjectBpf(obj)
@@ -344,7 +358,8 @@ loop:
 				if reloadSubscriptionDir == "" {
 					reloadSubscriptionDir = filepath.Dir(cfgFile)
 				}
-				c.SetConfigState(cfgFile, reloadSubscriptionDir, newConf, newIncludes)
+				curIncludes = append([]string(nil), newIncludes...)
+				c.SetConfigState(cfgFile, reloadSubscriptionDir, newConf, curIncludes)
 
 				// Ready to close.
 				if abortConnections {
@@ -422,7 +437,7 @@ loop:
 					runUpdateSignal("update-smart", "smart",
 						consts.UpdateSmartProcessing, consts.UpdateSmartDone, consts.UpdateSmartError,
 						&c.UpdatingSmart, false, func() error {
-							return smartUpdateWithPostAction(c, conf, &confMu, cfgFile, subscriptionDir, &afterSmart)
+							return smartUpdateWithPostAction(planeCtx, c, conf, &confMu, cfgFile, subscriptionDir, &afterSmart)
 						})
 					if afterSmart != nil {
 						afterSmart()
@@ -452,6 +467,8 @@ loop:
 			break loop
 		}
 	}
+	cancelPlaneCtx()
+	asyncUpdateWg.Wait()
 	stopControlAPIServer()
 	startPprofServer(0)
 }

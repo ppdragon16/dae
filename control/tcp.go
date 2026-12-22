@@ -187,6 +187,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		}
 	}()
 
+	haveRoutingResult := true
 	if err := c.core.RetrieveTCPRoutingResult(src, dst, routingResult); err != nil {
 		if !istcpdns {
 			// General TCP traffic keeps failing closed: without a routing
@@ -199,9 +200,13 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		// is failing the client's resolution.
 		logDnsRoutingMissThrottled(src, dst)
 		*routingResult = bpfRoutingResult{}
+		haveRoutingResult = false
 	}
 
-	defer c.core.closeRoutingTuplesEntry(src, dst, 6 /* IPPROTO_TCP */)
+	if haveRoutingResult {
+		synSeq := routingResult.SynSeq
+		defer c.core.closeRoutingTuplesEntry(src, dst, 6 /* IPPROTO_TCP */, synSeq)
+	}
 
 	// Respect must_* rules (e.g. pname(mosdns) -> must_rules / must_proxy)
 	// just like the UDP DNS path: only hand port-53 TCP flows to the control

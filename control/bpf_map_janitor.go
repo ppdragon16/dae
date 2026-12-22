@@ -113,6 +113,9 @@ type bpfMapJanitor struct {
 	pressureLogAt atomic.Int64
 	// pressureSweepAt is when the last urgent sweep started.
 	pressureSweepAt      atomic.Int64
+	startMu              sync.Mutex
+	started              bool
+	stopped              bool
 	stopOnce             sync.Once
 	cookiePidScratch     janitorScratch[uint64, bpfPidPname]
 	redirectScratch      janitorScratch[bpfRedirectTuple, bpfRedirectEntry]
@@ -192,6 +195,13 @@ func (j *bpfMapJanitor) Wake() {
 }
 
 func (j *bpfMapJanitor) Start(ctx context.Context) {
+	j.startMu.Lock()
+	if j.started || j.stopped {
+		j.startMu.Unlock()
+		return
+	}
+	j.started = true
+	j.startMu.Unlock()
 	go func() {
 		interval := janitorTickInterval
 		ticker := time.NewTicker(interval)
@@ -315,10 +325,14 @@ func (j *bpfMapJanitor) Stop() {
 }
 
 func (j *bpfMapJanitor) stop() {
+	j.startMu.Lock()
+	j.stopped = true
+	wasStarted := j.started
 	if j.stopCh != nil {
 		close(j.stopCh)
 	}
-	if j.done == nil {
+	j.startMu.Unlock()
+	if !wasStarted || j.done == nil {
 		return
 	}
 	timer := time.NewTimer(5 * time.Second)

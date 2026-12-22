@@ -374,7 +374,7 @@ func (c *controlPlaneCore) RetrieveUDPRoutingResult(src, dst netip.AddrPort, out
 	return nil
 }
 
-func (c *controlPlaneCore) closeRoutingTuplesEntry(src, dst netip.AddrPort, l4proto uint8) {
+func (c *controlPlaneCore) closeRoutingTuplesEntry(src, dst netip.AddrPort, l4proto uint8, synSeq uint32) {
 	if c.bpf == nil || c.bpf.RoutingTuplesMap == nil {
 		return
 	}
@@ -384,6 +384,11 @@ func (c *controlPlaneCore) closeRoutingTuplesEntry(src, dst netip.AddrPort, l4pr
 	var result bpfRoutingResult
 	if err := c.bpf.RoutingTuplesMap.Lookup(tuples, &result); err != nil {
 		return // entry doesn't exist or already closed, nothing to do
+	}
+	// Do not overwrite an already-closing entry or a newer TCP connection that
+	// reused the same 4-tuple with a different SYN sequence number.
+	if result.State != 0 || (l4proto == unix.IPPROTO_TCP && result.SynSeq != synSeq) {
+		return
 	}
 	result.State = 1 // CLOSING — janitor will delete within 10s
 	if err := c.bpf.RoutingTuplesMap.Update(tuples, &result, ebpf.UpdateExist); err != nil {
