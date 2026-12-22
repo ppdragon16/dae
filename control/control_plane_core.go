@@ -811,6 +811,7 @@ func computeDomainBitmaps(s *domainState) (bump, routing bpfDomainRouting) {
 // flushDomainState pushes the bitmaps derived from s to the eBPF maps for ip,
 // skipping updates whose bitmap did not change since the last push.
 func (c *controlPlaneCore) flushDomainState(ip netip.Addr, s *domainState) error {
+	ip = ip.Unmap()
 	bump, routing := computeDomainBitmaps(s)
 
 	ip6 := ip.As16()
@@ -833,6 +834,7 @@ func (c *controlPlaneCore) flushDomainState(ip netip.Addr, s *domainState) error
 
 // deleteDomainState removes ip from both eBPF maps.
 func (c *controlPlaneCore) deleteDomainState(ip netip.Addr) error {
+	ip = ip.Unmap()
 	ip6 := ip.As16()
 	key := common.Ipv6ByteSliceToUint32Array(ip6[:])
 	if err := c.bpf.DomainBumpMap.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -862,6 +864,7 @@ func (c *controlPlaneCore) ClearDomainStates() error {
 // BatchNewDomain registers a new (ip, domain) mapping discovered via DNS.
 // domainBitmap describes which routing rules the domain matches.
 func (c *controlPlaneCore) BatchNewDomain(ip netip.Addr, domainBitmap *[32]uint32) error {
+	ip = ip.Unmap()
 	c.domainStateMu.Lock()
 	defer c.domainStateMu.Unlock()
 
@@ -895,6 +898,7 @@ func (c *controlPlaneCore) newDomainState() *domainState {
 // (ip, domain) pair. When the last cached domain for ip is removed, ip is
 // also evicted from the eBPF maps.
 func (c *controlPlaneCore) BatchRemoveDomain(ip netip.Addr, domainBitmap *[32]uint32) error {
+	ip = ip.Unmap()
 	c.domainStateMu.Lock()
 	defer c.domainStateMu.Unlock()
 

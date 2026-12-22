@@ -110,7 +110,7 @@ func (ns *DaeNetns) Close() (err error) {
 }
 
 func (ns *DaeNetns) With(f func() error) (err error) {
-	if err = daeNetns.Setup(); err != nil {
+	if err = ns.Setup(); err != nil {
 		return fmt.Errorf("failed to setup dae netns: %v", err)
 	}
 
@@ -163,6 +163,19 @@ func (ns *DaeNetns) setup() (err error) {
 			if err == nil {
 				err = fmt.Errorf("failed to restore host netns: %v", restoreErr)
 			}
+		}
+		// On setup failure, close any open namespace FDs so a retry does not
+		// leak descriptors.
+		if err != nil {
+			if ns.daeNs.IsOpen() {
+				_ = ns.daeNs.Close()
+				ns.daeNs = netns.None()
+			}
+			if ns.hostNs.IsOpen() {
+				_ = ns.hostNs.Close()
+				ns.hostNs = netns.None()
+			}
+			ns.handlesInitialized = false
 		}
 	}()
 

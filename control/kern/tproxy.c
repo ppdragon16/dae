@@ -167,6 +167,13 @@ struct tuples_key {
 	__u8 l4proto;
 };
 
+_Static_assert(__builtin_offsetof(struct tuples_key, sip) ==
+		       __builtin_offsetof(struct redirect_tuple, sip) &&
+		       __builtin_offsetof(struct tuples_key, dip) ==
+			       __builtin_offsetof(struct redirect_tuple, dip) &&
+		       sizeof(struct redirect_tuple) == 32,
+	       "redirect_tuple must be an exact 32-byte prefix of tuples_key");
+
 struct tuples {
 	struct tuples_key five;
 	__u8 dscp;
@@ -536,10 +543,9 @@ struct parsed_packet {
 		struct udphdr udph;
 		struct icmp6hdr icmp6h;
 	};
-	__u8 ihl;
 	__u8 l4proto;
 	__u8 listener_l4proto;
-	__u8 pad;
+	__u16 pad;
 	__u32 l4_payload_offset;
 };
 
@@ -551,28 +557,29 @@ struct {
 } pkt_scratch_map SEC(".maps");
 
 enum route_state_flags {
-	ROUTE_STATE_BAD_RULE     = BIT(0),
-	ROUTE_STATE_GOOD_SUBRULE = BIT(1),
-	ROUTE_STATE_MUST         = BIT(2),
-	ROUTE_STATE_DNS_QUERY    = BIT(3),
-	ROUTE_STATE_DOMAIN_BUMP  = BIT(4), // dae_ppdn: domain_bump_map hit → need control plane
-	ROUTE_STATE_SUBRULE_BUMP = BIT(5), // dae_ppdn: current subrule hit domain_bump_map (ambiguous)
+	ROUTE_STATE_BAD_RULE              = BIT(0),
+	ROUTE_STATE_GOOD_SUBRULE          = BIT(1),
+	ROUTE_STATE_MUST                  = BIT(2),
+	ROUTE_STATE_DNS_QUERY             = BIT(3),
+	ROUTE_STATE_DOMAIN_BUMP           = BIT(4), // dae_ppdn: domain_bump_map hit → need control plane
+	ROUTE_STATE_SUBRULE_BUMP          = BIT(5), // dae_ppdn: current subrule hit domain_bump_map (ambiguous)
+	ROUTE_STATE_DOMAIN_ROUTING_ABSENT = BIT(6), // negative lookup cache: dst IP absent from domain_routing_map
+	ROUTE_STATE_DOMAIN_BUMP_ABSENT    = BIT(7), // negative lookup cache: dst IP absent from domain_bump_map
 };
 
 struct route_ctx {
-	__u32 flag[9];
+	__u32 flag[8];
 	__u8 is_wan;
-	__be32 mac[4];
+	__u8 route_state;
 	__u16 h_dport;
 	__u16 h_sport;
+	bool domain_word_cached;
+	bool domain_bump_cached;
 	__s64 result;
 	struct lpm_key lpm_key_saddr, lpm_key_daddr, lpm_key_mac;
 	__u32 domain_word_idx;
 	__u32 domain_word_bits;
 	__u32 domain_bump_word_bits;
-	bool domain_word_cached;
-	bool domain_bump_cached;
-	__u8 route_state;
 };
 
 struct {
@@ -996,7 +1003,6 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 			return -EFAULT;
 		if (iph->ihl < 5)
 			return -EFAULT;
-		pkt->ihl = iph->ihl;
 		pkt->l4proto = iph->protocol;
 
 		// First fragment carries L4; non-initial falls back.
@@ -1057,7 +1063,6 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		tuples->dscp = ipv6_get_dscp(ipv6h);
 
 		offset += sizeof(struct ipv6hdr);
-		pkt->ihl = sizeof(struct ipv6hdr) / 4;
 		__u8 nexthdr = ipv6h->nexthdr;
 
 		// Skip extension headers using bpf_skb_load_bytes
@@ -1260,17 +1265,20 @@ static __always_inline int route_match_domain_set(struct route_ctx *ctx,
 	}
 
 	if (!ctx->domain_word_cached || ctx->domain_word_idx != bitmap_word_idx) {
-		// Refresh one 32-rule bitmap word at a time.
-		__be32 daddr[4];
-
-		__builtin_memcpy(daddr, ctx->lpm_key_daddr.data, sizeof(daddr));
-		domain_routing = bpf_map_lookup_elem(&domain_routing_map, daddr);
 		ctx->domain_word_idx = bitmap_word_idx;
-		if (domain_routing)
-			ctx->domain_word_bits =
-				domain_routing->bitmap[bitmap_word_idx];
-		else
+		if (ctx->route_state & ROUTE_STATE_DOMAIN_ROUTING_ABSENT) {
 			ctx->domain_word_bits = 0;
+		} else {
+			domain_routing = bpf_map_lookup_elem(&domain_routing_map,
+							     ctx->lpm_key_daddr.data);
+			if (domain_routing) {
+				ctx->domain_word_bits =
+					domain_routing->bitmap[bitmap_word_idx];
+			} else {
+				ctx->domain_word_bits = 0;
+				ctx->route_state |= ROUTE_STATE_DOMAIN_ROUTING_ABSENT;
+			}
+		}
 		ctx->domain_word_cached = true;
 		ctx->domain_bump_cached = false;
 	}
@@ -1279,20 +1287,23 @@ static __always_inline int route_match_domain_set(struct route_ctx *ctx,
 		ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
 	} else {
 		// dae_ppdn: also check domain_bump_map for partial domain matches
-		// (cached per 32-rule bitmap word alongside domain_word_bits).
+		// (cached per 32-rule bitmap word alongside domain_word_bits, with
+		// a negative-lookup bit avoiding repeated hash probes on misses).
 		if (!ctx->domain_bump_cached) {
-			struct domain_routing *domain_bump;
-			__be32 daddr[4];
-
-			__builtin_memcpy(daddr, ctx->lpm_key_daddr.data,
-					 sizeof(daddr));
-			domain_bump =
-				bpf_map_lookup_elem(&domain_bump_map, daddr);
-			if (domain_bump)
-				ctx->domain_bump_word_bits =
-					domain_bump->bitmap[bitmap_word_idx];
-			else
+			if (ctx->route_state & ROUTE_STATE_DOMAIN_BUMP_ABSENT) {
 				ctx->domain_bump_word_bits = 0;
+			} else {
+				struct domain_routing *domain_bump =
+					bpf_map_lookup_elem(&domain_bump_map,
+							    ctx->lpm_key_daddr.data);
+				if (domain_bump) {
+					ctx->domain_bump_word_bits =
+						domain_bump->bitmap[bitmap_word_idx];
+				} else {
+					ctx->domain_bump_word_bits = 0;
+					ctx->route_state |= ROUTE_STATE_DOMAIN_BUMP_ABSENT;
+				}
+			}
 			ctx->domain_bump_cached = true;
 		}
 		if ((ctx->domain_bump_word_bits >> (index % 32)) & 1) {
@@ -1581,11 +1592,14 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 	if (!ctx)
 		return -EFAULT;
 
-	__builtin_memset(ctx, 0, sizeof(*ctx));
 	__builtin_memcpy(ctx->flag, flag, sizeof(ctx->flag));
 	ctx->is_wan = _is_wan;
-	__builtin_memcpy(ctx->mac, mac, sizeof(ctx->mac));
 	ctx->result = -ENOEXEC;
+	ctx->domain_word_idx = 0;
+	ctx->domain_word_bits = 0;
+	ctx->domain_bump_word_bits = 0;
+	ctx->domain_word_cached = false;
+	ctx->domain_bump_cached = false;
 
 	// Variables for further use.
 	if (_l4proto_type == L4ProtoType_TCP) {
@@ -1708,25 +1722,6 @@ static __always_inline int assign_listener(struct __sk_buff *skb, __u8 l4proto)
 }
 
 static __always_inline void
-fill_redirect_tuple_from_forward_packet(const struct __sk_buff *skb,
-					const struct tuples *tuples,
-					struct redirect_tuple *redirect_tuple)
-{
-	__builtin_memset(redirect_tuple, 0, sizeof(*redirect_tuple));
-	if (skb->protocol == bpf_htons(ETH_P_IP)) {
-		redirect_tuple->sip.u6_addr32[2] = bpf_htonl(0x0000ffff);
-		redirect_tuple->sip.u6_addr32[3] = tuples->five.sip.u6_addr32[3];
-		redirect_tuple->dip.u6_addr32[2] = bpf_htonl(0x0000ffff);
-		redirect_tuple->dip.u6_addr32[3] = tuples->five.dip.u6_addr32[3];
-	} else {
-		__builtin_memcpy(&redirect_tuple->sip, &tuples->five.sip,
-				 IPV6_BYTE_LENGTH);
-		__builtin_memcpy(&redirect_tuple->dip, &tuples->five.dip,
-				 IPV6_BYTE_LENGTH);
-	}
-}
-
-static __always_inline void
 fill_redirect_entry_from_forward_packet(__u32 ifindex, __u32 link_h_len,
 					const struct ethhdr *ethh, __u8 from_wan,
 					__u64 now_ns,
@@ -1744,8 +1739,14 @@ fill_redirect_entry_from_forward_packet(__u32 ifindex, __u32 link_h_len,
 
 static __always_inline bool mac_eq6(const __u8 a[6], const __u8 b[6])
 {
-	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] &&
-	       a[3] == b[3] && a[4] == b[4] && a[5] == b[5];
+	__u32 a0, b0;
+	__u16 a1, b1;
+
+	__builtin_memcpy(&a0, a, 4);
+	__builtin_memcpy(&b0, b, 4);
+	__builtin_memcpy(&a1, a + 4, 2);
+	__builtin_memcpy(&b1, b + 4, 2);
+	return ((a0 ^ b0) | (__u32)(a1 ^ b1)) == 0;
 }
 
 static __always_inline int
@@ -1754,17 +1755,17 @@ publish_redirect_track_for_packet(struct __sk_buff *skb, __u32 link_h_len,
 				  const struct ethhdr *ethh, __u8 from_wan,
 				  __u64 now_ns)
 {
-	struct redirect_tuple redirect_tuple = {};
+	// tuples->five starts with {sip, dip} (verified by _Static_assert), which
+	// matches struct redirect_tuple identically for both IPv4-mapped and IPv6
+	// addresses populated by parse_packet.
+	const struct redirect_tuple *key =
+		(const struct redirect_tuple *)&tuples->five;
 	struct redirect_entry *existing;
-	struct redirect_entry redirect_entry = {};
-	long map_ret;
-
-	fill_redirect_tuple_from_forward_packet(skb, tuples, &redirect_tuple);
 
 	// Fast path: redirect_track is portless ({sip, dip}). Avoid acquiring the
 	// hash bucket spinlock via bpf_map_update_elem on every established packet
 	// when the entry is already up to date.
-	existing = bpf_map_lookup_elem(&redirect_track, &redirect_tuple);
+	existing = bpf_map_lookup_elem(&redirect_track, key);
 	if (existing && existing->ifindex == skb->ifindex &&
 	    existing->from_wan == from_wan) {
 		bool macs_match;
@@ -1785,11 +1786,14 @@ publish_redirect_track_for_packet(struct __sk_buff *skb, __u32 link_h_len,
 		}
 	}
 
+	struct redirect_entry redirect_entry = {};
+	long map_ret;
+
 	fill_redirect_entry_from_forward_packet(skb->ifindex, link_h_len, ethh,
 						from_wan, get_now_ns(&now_ns),
 						&redirect_entry);
 
-	map_ret = bpf_map_update_elem(&redirect_track, &redirect_tuple,
+	map_ret = bpf_map_update_elem(&redirect_track, key,
 				      &redirect_entry, BPF_ANY);
 	if (map_ret) {
 		note_dae_event(DAE_EVENT_REDIRECT_TRACK_WRITE_FAILED, 0,
@@ -2018,9 +2022,6 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	__u8 l4proto = pkt->l4proto;
 	__u32 l4_payload_offset = pkt->l4_payload_offset;
 	// listener_l4proto available via pkt->listener_l4proto
-
-	if (l4proto == IPPROTO_ICMPV6)
-		return TC_ACT_PIPE;
 
 	// Backup for feature use.
 	// 由于向helper function传递了skb, 一旦verifier无法推断出skb是否被修改, 则可能在访问skb时出现问题

@@ -508,7 +508,7 @@ func dnsAnswersInto(data []byte, dst []netip.Addr) (ips []netip.Addr, minTTL uin
 		// AAAA 记录：Type=28, RdLen=16
 		if rtype == 28 {
 			if rdLen == 16 && rdataOff+16 <= len(data) {
-				ips = append(ips, netip.AddrFrom16([16]byte(data[rdataOff:rdataOff+16])))
+				ips = append(ips, netip.AddrFrom16([16]byte(data[rdataOff:rdataOff+16])).Unmap())
 			}
 		}
 		// SVCB(64)/HTTPS(65) 记录：ipv4hint/ipv6hint 是记录自带的地址信息，

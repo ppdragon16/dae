@@ -87,6 +87,12 @@ func (c *ControlPlane) handleTcpDns(
 		// It's common to get EOF when reading tcp dns request.
 		return nil
 	}
+	if dnsResponse(data) {
+		if log.IsLevelEnabled(log.DebugLevel) {
+			log.Debugln("ignoring tcp dns message with QR=1")
+		}
+		return nil
+	}
 	id := dnsId(data)
 	queryInfo := dnsQueryInfo(data)
 	dq := ObtainDnsRequest(src, dst, routingResult, true)
@@ -112,8 +118,11 @@ func (c *ControlPlane) handleTcpDns(
 	} else if dc == nil {
 		log.Errorln("Failed to handle tcp dns request: dns controller not initialized")
 		servFail()
-	} else if err = dc.handleDNSRequest(data, dq, queryInfo, respData); err != nil {
+	} else if err = dc.resolveQuery(data, dq, queryInfo, respData); err != nil {
 		log.Errorf("Failed to handle tcp dns request: %v", err)
+		servFail()
+	} else if respData.respData == nil || !dnsResponse(respData.respData) {
+		log.Warnln("tcp dns lookup produced no usable answer; answered SERVFAIL")
 		servFail()
 	} else {
 		dataToWrite = respData.respData
@@ -524,6 +533,29 @@ func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
 // without FIN parks this relay for the whole hour. Callers must store a
 // positive value before arming a relay: a zero or negative bound expires
 // immediately.
+var (
+	relayClockBase     = time.Now()
+	relayClockOnce     sync.Once
+	relayClockCoarseNs atomic.Int64
+)
+
+// relayCoarseNowNs returns a monotonic nanosecond timestamp (offset from
+// relayClockBase, always >= 1) refreshed every 250ms by a single shared ticker,
+// avoiding two time.Now() calls per 32 KiB chunk in relayDirectionWithBuf.
+func relayCoarseNowNs() int64 {
+	relayClockOnce.Do(func() {
+		relayClockCoarseNs.Store(int64(time.Since(relayClockBase)) + 1)
+		go func() {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for range ticker.C {
+				relayClockCoarseNs.Store(int64(time.Since(relayClockBase)) + 1)
+			}
+		}()
+	})
+	return relayClockCoarseNs.Load()
+}
+
 func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSize, growFactor int) error {
 	// As `io.Copy` uses a 32KB buffer.
 	// See https://cs.opensource.google/go/go/+/refs/tags/go1.21.5:src/io/io.go;l=419
@@ -532,31 +564,46 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 	curSize := initBufSize
 	smallReads := 0
 	buf := pool.GetBuffer(curSize)
+	var lastReadArmNs int64
 	var lastReadArm time.Time
 	var lastReadIdle time.Duration
-	var lastWriteArm time.Time
+	var lastWriteArmNs int64
 	for {
 		idle := time.Duration(readIdle.Load())
-		now := time.Now()
-		if lastReadArm.IsZero() || idle < lastReadIdle || now.Sub(lastReadArm) >= relayDeadlineArmInterval {
-			slack := time.Duration(0)
-			if idle >= 5*relayDeadlineArmInterval {
-				slack = relayDeadlineArmInterval
+		if idle < relayDeadlineArmInterval {
+			// Short-timeout path (e.g. unit tests): keep exact time.Now().
+			now := time.Now()
+			if lastReadArm.IsZero() || idle < lastReadIdle || now.Sub(lastReadArm) >= relayDeadlineArmInterval {
+				src.SetReadDeadline(now.Add(idle))
+				lastReadArm = now
+				lastReadArmNs = 0
+				lastReadIdle = idle
 			}
-			src.SetReadDeadline(now.Add(idle + slack))
-			lastReadArm = now
-			lastReadIdle = idle
+		} else {
+			coarse := relayCoarseNowNs()
+			if lastReadArmNs == 0 || idle < lastReadIdle || coarse-lastReadArmNs >= int64(relayDeadlineArmInterval) {
+				now := time.Now()
+				slack := time.Duration(0)
+				if idle >= 5*relayDeadlineArmInterval {
+					slack = relayDeadlineArmInterval
+				}
+				src.SetReadDeadline(now.Add(idle + slack))
+				lastReadArm = now
+				lastReadArmNs = coarse
+				lastReadIdle = idle
+			}
 		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
-			wNow := time.Now()
-			if lastWriteArm.IsZero() || wNow.Sub(lastWriteArm) >= relayDeadlineArmInterval {
+			coarse := relayCoarseNowNs()
+			if lastWriteArmNs == 0 || coarse-lastWriteArmNs >= int64(relayDeadlineArmInterval) {
+				wNow := time.Now()
 				slack := time.Duration(0)
 				if DefaultTCPWriteTimeout >= 5*relayDeadlineArmInterval {
 					slack = relayDeadlineArmInterval
 				}
 				dst.SetWriteDeadline(wNow.Add(DefaultTCPWriteTimeout + slack))
-				lastWriteArm = wNow
+				lastWriteArmNs = coarse
 			}
 			_, werr := dst.Write(buf[:n])
 			if werr != nil {

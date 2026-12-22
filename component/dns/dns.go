@@ -357,6 +357,9 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 // rejected. The group placeholder is registered under tag so dns routing
 // rules can reference the whole group by name.
 func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, upstreamName2Id map[string]uint8, opt *NewOption) error {
+	if _, dup := predefined[tag]; dup {
+		return fmt.Errorf("%w: duplicate upstream tag %q", ErrBadUpstreamFormat, tag)
+	}
 	if idx, ok := upstreamName2Id[tag]; ok && s.raceGroups[idx] != nil {
 		return fmt.Errorf("duplicate race group tag %q", tag)
 	}
@@ -420,11 +423,7 @@ func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, ups
 		// tag straight to the member and skip the group machinery, so neither
 		// the query path nor response matching ever sees a degenerate group.
 		// The member's URL goes under the tag too, so rule references compile
-		// exactly like references to a declared upstream - and a tag collision
-		// is reported as the duplicate upstream tag it is.
-		if _, dup := predefined[tag]; dup {
-			return fmt.Errorf("%w: duplicate upstream tag %q", ErrBadUpstreamFormat, tag)
-		}
+		// exactly like references to a declared upstream.
 		memberIdx := memberIndices[0]
 		upstreamName2Id[tag] = memberIdx
 		predefined[tag] = s.upstream[memberIdx].Raw

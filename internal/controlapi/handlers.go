@@ -443,6 +443,15 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Validate against live runtime before touching disk so an invalid
+	// outbound/target never leaves a broken redirect persisted on disk.
+	if v, ok := s.plane.(interface{ ValidateRedirect(from, to string) error }); ok {
+		if err := v.ValidateRedirect(outbound, body.To); err != nil {
+			writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
+			return
+		}
+	}
+
 	// Persist first: a conflict must leave both the file and the runtime alone.
 	var persisted *PersistResult
 	if body.Persist {
@@ -502,6 +511,17 @@ func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
 	if body.Dialer == "" && body.Subtag == "" {
 		writeErr(w, http.StatusBadRequest, "bad_request", "dialer and subtag cannot be both empty")
 		return
+	}
+
+	// Validate against live runtime before touching disk so an invalid
+	// outbound or priority syntax never gets persisted to disk.
+	if v, ok := s.plane.(interface {
+		ValidatePriority(outbound, dialer, subtag, priority string) error
+	}); ok {
+		if err := v.ValidatePriority(body.Outbound, body.Dialer, body.Subtag, body.Priority); err != nil {
+			writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
+			return
+		}
 	}
 
 	// Persist first: a conflict must leave both the file and the runtime alone.

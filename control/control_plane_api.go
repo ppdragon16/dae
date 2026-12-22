@@ -46,6 +46,28 @@ func (c *ControlPlane) Redirects() []controlapi.RedirectEntry {
 	return out
 }
 
+// ValidateRedirect checks whether SetRedirect(from, to) is valid without
+// mutating runtime state (used by the Control API before persisting to disk).
+func (c *ControlPlane) ValidateRedirect(from, to string) error {
+	fromIdx, err := OutboundIndexByName(c.outboundGroups(), from)
+	if err != nil {
+		return err
+	}
+	if fromIdx == consts.OutboundDirect || fromIdx == consts.OutboundBlock {
+		return fmt.Errorf("cannot redirect from reserved outbound %q", from)
+	}
+	if to != "" {
+		toIdx, err := OutboundIndexByName(c.outboundGroups(), to)
+		if err != nil {
+			return err
+		}
+		if fromIdx == toIdx {
+			return fmt.Errorf("cannot redirect outbound %q to itself", from)
+		}
+	}
+	return nil
+}
+
 // SetRedirect points outbound -> target ("" clears), mirroring the text
 // PUT /redirect semantics including the eBPF sync.
 func (c *ControlPlane) SetRedirect(from, to string) error {
@@ -166,6 +188,27 @@ func (c *ControlPlane) RetiredDialers() []controlapi.RetiredDialer {
 		return b.ActiveConnections - a.ActiveConnections
 	})
 	return out
+}
+
+// ValidatePriority checks whether SetPriority parameters are valid without
+// mutating runtime state (used by the Control API before persisting to disk).
+func (c *ControlPlane) ValidatePriority(outboundName, _, _, priority string) error {
+	var found bool
+	for _, dg := range c.outboundGroups() {
+		if dg != nil && dg.Name == outboundName {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("outbound '%s' not found", outboundName)
+	}
+	if strings.TrimSpace(priority) != "" {
+		if _, _, err := dialer.ParsePriority(priority); err != nil {
+			return fmt.Errorf("failed to parse priority %q: %w", priority, err)
+		}
+	}
+	return nil
 }
 
 // SetPriority mirrors the text PUT /priority semantics: dialerName is a

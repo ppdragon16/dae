@@ -460,9 +460,22 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	routingsLen := uint32(len(b.rules))
 	routingsKeys := common.ARangeU32(routingsLen)
 	b.bpf.routingMapMu.Lock()
+	// When growing the rule table, raise RoutingMetaMap[0] BEFORE updating
+	// RoutingMap so bpf_loop does not stop at oldLen before reaching the new
+	// fallback terminator once slot oldLen-1 is overwritten. (While old rules
+	// are still in place, the old fallback at oldLen-1 terminates bpf_loop early.)
+	var oldLen uint32
+	haveOldLen := b.bpf.RoutingMetaMap.Lookup(uint32(0), &oldLen) == nil
+	growing := haveOldLen && oldLen > 0 && routingsLen > oldLen
+	if growing {
+		_ = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny)
+	}
 	if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys, b.rules, &ebpf.BatchOptions{
 		ElemFlags: uint64(ebpf.UpdateAny),
 	}); err != nil {
+		if growing {
+			_ = b.bpf.RoutingMetaMap.Update(uint32(0), oldLen, ebpf.UpdateAny)
+		}
 		b.bpf.routingMapMu.Unlock()
 		return fmt.Errorf("BpfMapBatchUpdate: %w", err)
 	}
@@ -472,9 +485,11 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	b.bpf.routingMapMu.Unlock()
 	log.Infof("Routing match set len: %v/%v", len(b.rules), consts.MaxMatchSetLen)
 
-	// Notify eBPF of active rules count so bpf_loop only iterates
-	// used entries instead of always scanning MAX_MATCH_SET_LEN.
-	_ = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny)
+	// Notify eBPF of active rules count when initializing or shrinking so
+	// bpf_loop only iterates used entries instead of always scanning MAX_MATCH_SET_LEN.
+	if !growing {
+		_ = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny)
+	}
 
 	b.bpf.activeLpmTrieCount = uint32(len(b.simulatedLpmTries))
 

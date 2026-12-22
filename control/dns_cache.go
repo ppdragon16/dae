@@ -288,7 +288,10 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions)
 		}
 	}
 	if len(ttlOffsets) == 0 {
-		minTTL = 0
+		// Without answer RR TTL offsets, copyResponseFromCache cannot age the
+		// entry; refusing to cache avoids pinning empty/malformed answers forever
+		// when FixedTtl > 0.
+		return
 	}
 	// A TTL of zero means "do not cache" (RFC 2181), and min_save_ttl is the
 	// operator's larger floor.

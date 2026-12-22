@@ -702,14 +702,6 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	// Get pooled dnsResponseData and pass it as output parameter.
 	dnsResp := dnsResponseDataPool.Get().(*dnsResponseData)
 	defer func() {
-		// Top domains: one record per client query, once the outcome is known.
-		// The A/AAAA preference alternate resolves into its own dnsResp2, so it
-		// cannot double count here.
-		if dnsResp.rejected {
-			dnstop.ObserveReject(queryInfo.qname)
-		} else {
-			dnstop.ObserveDone(queryInfo.qname)
-		}
 		if dnsResp.respData != nil && dnsResp.fromPool {
 			putDnsRespBuf(dnsResp.respData)
 		}
@@ -717,70 +709,7 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 		dnsResponseDataPool.Put(dnsResp)
 	}()
 
-	var err error
-	// Check ip version preference and qtype.
-	// Skip the alternate lookup completely when the query is already for the
-	// preferred qtype (the preferred type is never rejected).
-	switch queryInfo.qtype {
-	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
-		if c.qtypePrefer == 0 || c.qtypePrefer == queryInfo.qtype {
-			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
-		} else {
-			// Non-preferred qtype: check whether the preferred qtype has an answer.
-			// Copy data synchronously before spawning the goroutine so any concurrent
-			// handling on the main goroutine never races with reading data.
-			type alternateResult struct {
-				err       error
-				hasAnswer bool
-			}
-			data2 := getDnsRespBuf(len(data))
-			copy(data2, data)
-			resultCh := make(chan alternateResult, 1)
-			go func() {
-				dnsResp2 := dnsResponseDataPool.Get().(*dnsResponseData)
-				defer func() {
-					putDnsRespBuf(data2)
-					if dnsResp2.respData != nil && dnsResp2.fromPool {
-						putDnsRespBuf(dnsResp2.respData)
-					}
-					*dnsResp2 = dnsResponseData{}
-					dnsResponseDataPool.Put(dnsResp2)
-				}()
-				dnsSwitchQtype(data2)
-				// Recompute queryInfo from the switched packet: the cache
-				// key and singleflight key are derived from queryInfo, so
-				// reusing the original qtype here would file the A response
-				// under the AAAA key (and vice versa), poisoning the cache
-				// and collapsing both lookups into one singleflight entry
-				// that can hand the client the wrong-question response.
-				queryInfo2 := dnsQueryInfo(data2)
-				if queryInfo2.qname == "" {
-					// Malformed after the switch; treat as no answer.
-					resultCh <- alternateResult{err: common.Errf("alternate query malformed")}
-					return
-				}
-				err := c.handleDNSRequest(data2, req, queryInfo2, dnsResp2)
-				if err != nil {
-					resultCh <- alternateResult{err: err}
-					return
-				}
-				var altIPs [8]netip.Addr
-				ips, _ := dnsAnswersInto(dnsResp2.respData, altIPs[:0])
-				resultCh <- alternateResult{hasAnswer: len(ips) > 0}
-			}()
-			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
-			result := <-resultCh
-			err = common.Join(err, result.err)
-			if err != nil {
-				break
-			}
-			if result.hasAnswer && dnsResp.respData != nil {
-				c.reject(dnsResp.respData)
-			}
-		}
-	default:
-		err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
-	}
+	err := c.resolveQuery(data, req, queryInfo, dnsResp)
 	dataToWrite := dnsResp.respData
 	fromResp := dataToWrite != nil && dnsResponse(dataToWrite)
 	if err != nil || !fromResp {
@@ -852,6 +781,93 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	return true
 }
 
+// resolveQuery runs the shared DNS resolution pipeline for both UDP and TCP
+// queries: ipversion_prefer alternate-qtype check, response rejection, and
+// dnstop accounting.
+func (c *DnsController) resolveQuery(
+	data []byte,
+	req *dnsRequest,
+	queryInfo queryInfo,
+	dnsResp *dnsResponseData,
+) (err error) {
+	defer func() {
+		// Top domains: one record per client query, once the outcome is known.
+		// The A/AAAA preference alternate resolves into its own dnsResp2, so it
+		// cannot double count here.
+		if dnsResp.rejected {
+			dnstop.ObserveReject(queryInfo.qname)
+		} else {
+			dnstop.ObserveDone(queryInfo.qname)
+		}
+	}()
+
+	// Check ip version preference and qtype.
+	// Skip the alternate lookup completely when the query is already for the
+	// preferred qtype (the preferred type is never rejected).
+	switch queryInfo.qtype {
+	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
+		if c.qtypePrefer == 0 || c.qtypePrefer == queryInfo.qtype {
+			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
+		} else {
+			// Non-preferred qtype: check whether the preferred qtype has an answer.
+			// Copy data synchronously before spawning the goroutine so any concurrent
+			// handling on the main goroutine never races with reading data.
+			type alternateResult struct {
+				err       error
+				hasAnswer bool
+			}
+			data2 := getDnsRespBuf(len(data))
+			copy(data2, data)
+			resultCh := make(chan alternateResult, 1)
+			go func() {
+				dnsResp2 := dnsResponseDataPool.Get().(*dnsResponseData)
+				defer func() {
+					putDnsRespBuf(data2)
+					if dnsResp2.respData != nil && dnsResp2.fromPool {
+						putDnsRespBuf(dnsResp2.respData)
+					}
+					*dnsResp2 = dnsResponseData{}
+					dnsResponseDataPool.Put(dnsResp2)
+				}()
+				dnsSwitchQtype(data2)
+				// Recompute queryInfo from the switched packet: the cache
+				// key and singleflight key are derived from queryInfo, so
+				// reusing the original qtype here would file the A response
+				// under the AAAA key (and vice versa), poisoning the cache
+				// and collapsing both lookups into one singleflight entry
+				// that can hand the client the wrong-question response.
+				queryInfo2 := dnsQueryInfo(data2)
+				if queryInfo2.qname == "" {
+					// Malformed after the switch; treat as no answer.
+					resultCh <- alternateResult{err: common.Errf("alternate query malformed")}
+					return
+				}
+				err := c.handleDNSRequest(data2, req, queryInfo2, dnsResp2)
+				if err != nil {
+					resultCh <- alternateResult{err: err}
+					return
+				}
+				var altIPs [8]netip.Addr
+				ips, _ := dnsAnswersInto(dnsResp2.respData, altIPs[:0])
+				resultCh <- alternateResult{hasAnswer: len(ips) > 0}
+			}()
+			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
+			result := <-resultCh
+			err = common.Join(err, result.err)
+			if err != nil {
+				break
+			}
+			if result.hasAnswer && dnsResp.respData != nil {
+				dnsResp.rejected = true
+				dnsResp.respData = c.reject(dnsResp.respData)
+			}
+		}
+	default:
+		err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
+	}
+	return err
+}
+
 func (c *DnsController) handleDNSRequest(
 	data []byte,
 	req *dnsRequest,
@@ -881,8 +897,7 @@ func (c *DnsController) handleDNSRequest(
 		dnsResp.rejected = true
 		respData := getDnsRespBuf(len(data))
 		copy(respData, data)
-		c.reject(respData)
-		dnsResp.respData = respData
+		dnsResp.respData = c.reject(respData)
 		dnsResp.fromPool = true
 		dnsResp.isNew = false
 		return nil
@@ -1065,7 +1080,7 @@ Dial:
 				// post-loop update acts on the emptied answer.
 				common.Metrics.DnsRejects.With1("response").Inc()
 				dnsResp.rejected = true
-				c.reject(dnsResp.respData)
+				dnsResp.respData = c.reject(dnsResp.respData)
 				break Dial
 			case consts.DnsResponseOutboundIndex_Accept:
 				if invokingDepth > 1 && !parsedAnswers {
@@ -1176,8 +1191,7 @@ func (c *DnsController) rejectAAAA(queryInfo queryInfo, data []byte, dnsResp *dn
 	}
 	respData := getDnsRespBuf(len(data))
 	copy(respData, data)
-	c.reject(respData)
-	dnsResp.respData = respData
+	dnsResp.respData = c.reject(respData)
 	dnsResp.fromPool = true
 	dnsResp.isNew = false
 	dnsResp.cacheEntry = nil
@@ -1860,9 +1874,9 @@ func (c *DnsController) MaybeUpdateLookupCache(qname string, ips []netip.Addr, t
 	return c.updateLookupCache(qname, domainBitmap, ips, ttl)
 }
 
-func (c *DnsController) reject(data []byte) {
+func (c *DnsController) reject(data []byte) []byte {
 	if len(data) < 12 {
-		return
+		return data
 	}
 	data[2] |= 0x80           // 设置 QR = 1
 	data[2] &= 0xFD           // 强制设置 TC = 0 (0xFD 是 11111101)
@@ -1870,6 +1884,18 @@ func (c *DnsController) reject(data []byte) {
 	data[6], data[7] = 0, 0   // ANCOUNT = 0
 	data[8], data[9] = 0, 0   // NSCOUNT = 0
 	data[10], data[11] = 0, 0 // ARCOUNT = 0
+	// Truncate trailing answer/authority/additional sections after Question so
+	// rejected packets stay wire-valid and cannot trip UDP TC=1 truncation.
+	qdCount := int(binary.BigEndian.Uint16(data[4:6]))
+	off := 12
+	for range qdCount {
+		nextOff, err := dnsSkipDomain(data, off)
+		if err != nil || nextOff+4 > len(data) {
+			return data
+		}
+		off = nextOff + 4
+	}
+	return data[:off]
 }
 
 type dnsRefreshParam struct {
@@ -2235,6 +2261,7 @@ type IpDomainLookupResult struct {
 // an A or AAAA record equal to ip, along with the remaining TTL for
 // that answer. Pure offline scan over the raw response cache.
 func (c *DnsController) LookupDomainsByIP(ip netip.Addr) []IpDomainLookupResult {
+	ip = ip.Unmap()
 	var out []IpDomainLookupResult
 	c.dnsCache.Range(func(_ HashKey, cache *dnsCache, _ time.Duration) bool {
 		qname, _, ok := dnsQuestion(cache.Data)
@@ -2273,7 +2300,7 @@ func (c *DnsController) LookupDomainsByIP(ip netip.Addr) []IpDomainLookupResult 
 				}
 			case 28: // AAAA
 				if rdLen == 16 && rdataOff+16 <= len(cache.Data) {
-					rrIP = netip.AddrFrom16([16]byte(cache.Data[rdataOff : rdataOff+16]))
+					rrIP = netip.AddrFrom16([16]byte(cache.Data[rdataOff : rdataOff+16])).Unmap()
 				}
 			}
 			if rrIP != ip {

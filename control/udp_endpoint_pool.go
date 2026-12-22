@@ -8,6 +8,7 @@ package control
 import (
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"sync"
@@ -342,15 +343,28 @@ type UdpEndpointKey = AddrPortPair
 const udpEndpointPoolShards = 64
 
 type udpEndpointShard struct {
-	mu sync.RWMutex
-	m  map[UdpEndpointKey]*UdpEndpoint
-	// Pad to 64 bytes (sync.RWMutex is 24B, map header is 8B -> 32B used)
+	// snap holds an immutable copy-on-write snapshot for lock-free per-packet
+	// Get lookups (eliminating RWMutex cache-line ping-pong under high PPS).
+	snap atomic.Pointer[map[UdpEndpointKey]*UdpEndpoint]
+	mu   sync.Mutex
+	m    map[UdpEndpointKey]*UdpEndpoint
+	// Pad to 64 bytes (atomic.Pointer 8B + sync.Mutex 8B + map header 8B = 24B)
 	// to prevent false sharing between neighboring shards.
-	_ [32]byte
+	_ [40]byte
+}
+
+// publishLocked clones s.m into an immutable snapshot for lock-free Get readers.
+func (s *udpEndpointShard) publishLocked() {
+	if len(s.m) == 0 {
+		s.snap.Store(nil)
+		return
+	}
+	cp := maps.Clone(s.m)
+	s.snap.Store(&cp)
 }
 
 // UdpEndpointPool is a full-cone udp conn pool backed by a cache-line-padded
-// sharded typed map to avoid per-packet sync.Map key boxing (48B per lookup).
+// sharded typed map with copy-on-write atomic snapshots for lock-free lookups.
 type UdpEndpointPool struct {
 	shards               [udpEndpointPoolShards]udpEndpointShard
 	UdpEndpointKeyLocker *common.ShardedKeyLocker[UdpEndpointKey]
@@ -370,6 +384,7 @@ func (p *UdpEndpointPool) Remove(key UdpEndpointKey) (err error) {
 	ue, ok := s.m[key]
 	if ok {
 		delete(s.m, key)
+		s.publishLocked()
 	}
 	s.mu.Unlock()
 	if ok {
@@ -385,6 +400,7 @@ func (p *UdpEndpointPool) RemoveIfMatch(key UdpEndpointKey, ue *UdpEndpoint) {
 	s.mu.Lock()
 	if cur, ok := s.m[key]; ok && cur == ue {
 		delete(s.m, key)
+		s.publishLocked()
 	}
 	s.mu.Unlock()
 	if ue != nil {
@@ -394,9 +410,11 @@ func (p *UdpEndpointPool) RemoveIfMatch(key UdpEndpointKey, ue *UdpEndpoint) {
 
 func (p *UdpEndpointPool) Get(key UdpEndpointKey) (udpEndpoint *UdpEndpoint, ok bool) {
 	s := p.shardFor(key)
-	s.mu.RLock()
-	udpEndpoint, ok = s.m[key]
-	s.mu.RUnlock()
+	m := s.snap.Load()
+	if m == nil {
+		return nil, false
+	}
+	udpEndpoint, ok = (*m)[key]
 	return udpEndpoint, ok
 }
 
@@ -407,6 +425,7 @@ func (p *UdpEndpointPool) store(key UdpEndpointKey, ue *UdpEndpoint) {
 		s.m = make(map[UdpEndpointKey]*UdpEndpoint)
 	}
 	s.m[key] = ue
+	s.publishLocked()
 	s.mu.Unlock()
 }
 

@@ -51,10 +51,12 @@ func IsLikelyQuicInitialPacket(buf []byte) bool {
 	if ((protectedFlag >> QuicFlag_HeaderForm) & 0b1) != QuicFlag_HeaderForm_LongHeader {
 		return false
 	}
-	if ((protectedFlag >> QuicFlag_LongPacketType) & 0b11) != QuicFlag_LongPacketType_Initial {
-		return false
+	const quicVersion2 uint32 = 0x6b3343cf
+	pktType := (protectedFlag >> QuicFlag_LongPacketType) & 0b11
+	if binary.BigEndian.Uint32(buf[1:5]) == quicVersion2 {
+		return pktType == 0b01
 	}
-	return true
+	return pktType == QuicFlag_LongPacketType_Initial
 }
 
 func (s *Sniffer) SniffQuic() (d string, err error) {
