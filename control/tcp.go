@@ -306,18 +306,16 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		dialOption.Dialer.Name,
 		networkType.String(),
 	}
-	if connEntry != nil {
-		// Routing resolved: publish raw MAC + dial metadata once without
-		// formatting strings on the hot path.
-		connEntry.setRoute(
-			routingResult.Mac,
-			dialOption.DialTarget,
-			dialOption.Outbound.Name,
-			dialOption.Dialer.Name,
-			dialOption.Dialer,
-			sniffedDomain,
-		)
-	}
+	// Routing resolved: publish raw MAC + dial metadata once without
+	// formatting strings on the hot path.
+	connEntry.setRoute(
+		routingResult.Mac,
+		dialOption.DialTarget,
+		dialOption.Outbound.Name,
+		dialOption.Dialer.Name,
+		dialOption.Dialer,
+		sniffedDomain,
+	)
 
 	// Dial
 	if watchOnly {

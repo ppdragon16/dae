@@ -454,17 +454,22 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 		}
 		m.Close()
 	}
-	// Write routings.
+	// Write routings under routingMapMu so stale ifname callbacks from the
+	// previous routing table cannot race with BpfMapBatchUpdate and overwrite a
+	// newly committed slot before routingGen is bumped.
 	routingsLen := uint32(len(b.rules))
 	routingsKeys := common.ARangeU32(routingsLen)
+	b.bpf.routingMapMu.Lock()
 	if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys, b.rules, &ebpf.BatchOptions{
 		ElemFlags: uint64(ebpf.UpdateAny),
 	}); err != nil {
+		b.bpf.routingMapMu.Unlock()
 		return fmt.Errorf("BpfMapBatchUpdate: %w", err)
 	}
 	// Fence stale ifname callbacks from the previous routing table only after
 	// RoutingMap is updated so a failed batch update keeps live callbacks working.
 	gen := b.bpf.routingGen.Add(1)
+	b.bpf.routingMapMu.Unlock()
 	log.Infof("Routing match set len: %v/%v", len(b.rules), consts.MaxMatchSetLen)
 
 	// Notify eBPF of active rules count so bpf_loop only iterates
@@ -484,6 +489,8 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 			atom := binding.atom
 			bpfState := b.bpf
 			initlinkCallback := func(link netlink.Link) {
+				bpfState.routingMapMu.Lock()
+				defer bpfState.routingMapMu.Unlock()
 				if bpfState.routingGen.Load() != gen {
 					return
 				}
@@ -505,6 +512,8 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 				initlinkCallback(link)
 			}
 			dellinkCallback := func(link netlink.Link) {
+				bpfState.routingMapMu.Lock()
+				defer bpfState.routingMapMu.Unlock()
 				if bpfState.routingGen.Load() != gen {
 					return
 				}

@@ -357,4 +357,3 @@ func TestSetConfigStateConcurrentWithMuUpdateSub(t *testing.T) {
 	}()
 	wg.Wait()
 }
-

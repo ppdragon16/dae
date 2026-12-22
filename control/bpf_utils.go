@@ -49,6 +49,12 @@ type bpfState struct {
 	// may be partially written.
 	activeLpmTrieCount uint32
 
+	// routingMapMu serializes BuildKernspace RoutingMap batch writes +
+	// routingGen bumps against live ifname netlink callbacks so a superseded
+	// callback can never overwrite a newly written RoutingMap slot mid-reload.
+	// Lock order: ifmgr.mu -> routingMapMu.
+	routingMapMu sync.Mutex
+
 	// routingGen is incremented after each BuildKernspace commits RoutingMap so
 	// stale ifname callbacks from a superseded routing table become instant
 	// no-ops even before their unregister handles run, without invalidating

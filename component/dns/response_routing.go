@@ -349,6 +349,11 @@ func (b *ResponseMatcherBuilder) addFallback(fallbackOutbound config.FunctionOrS
 }
 
 func (b *ResponseMatcherBuilder) Build() (matcher *ResponseMatcher, err error) {
+	// Validate fallback before building domainMatcher so invalid rule lists
+	// never allocate/leak interned domain matcher structures.
+	if len(b.rules) == 0 || b.rules[len(b.rules)-1].Type != consts.MatchType_Fallback {
+		return nil, fmt.Errorf("fallback rule MUST be the last")
+	}
 	var m ResponseMatcher
 	// Build domainMatcher, sized to the actual rule count.
 	bitLength := routing.MaxRuleIndex(b.simulatedDomainSet) + 1
@@ -367,12 +372,6 @@ func (b *ResponseMatcherBuilder) Build() (matcher *ResponseMatcher, err error) {
 	// MacSet and SourceIpSet.
 	m.macSet = b.macSet
 	m.sourceIpSet = b.sourceIpSet
-
-	// Write routings.
-	// Fallback rule MUST be the last.
-	if len(b.rules) == 0 || b.rules[len(b.rules)-1].Type != consts.MatchType_Fallback {
-		return nil, fmt.Errorf("fallback rule MUST be the last")
-	}
 	m.matches = b.rules
 
 	return &m, nil
