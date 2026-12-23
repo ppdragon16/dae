@@ -81,16 +81,15 @@ func TestControlPlaneBufferStatsExactClassesAndBudget(t *testing.T) {
 		t.Fatalf("retained.userspace_bytes=%d != budget.actual_bytes=%d",
 			doc.Retained.UserspaceBytes, doc.Budget.ActualBytes)
 	}
-	foundDatagram := false
+	// The DATAGRAM receive buffers now come from the injected class pool and
+	// must not appear as a quic pool; the packet-buffer pools stay in the quic
+	// section (quic_addr is retired and filtered out).
 	for _, q := range doc.Quic {
+		if q.Name == "quic_datagram" {
+			t.Fatalf("quic_datagram is pooled by the class pool and must not be exposed, got %+v", doc.Quic)
+		}
 		if q.Name == "quic_addr" {
 			t.Fatalf("retired quic_addr pool should be filtered out, got %+v", doc.Quic)
 		}
-		if q.Name == "quic_datagram" {
-			foundDatagram = true
-		}
-	}
-	if !foundDatagram {
-		t.Fatalf("quic_datagram pool should be exposed, got %+v", doc.Quic)
 	}
 }
