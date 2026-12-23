@@ -92,7 +92,6 @@
     'live.connections': '连接',
     'live.total': '累计',
     'live.heap': 'heap',
-    'live.buffer': 'buffer',
     'live.limit': 'limit',
 
     'tile.log.name': '日志',
@@ -476,7 +475,6 @@
     'live.connections': 'Connections',
     'live.total': 'Total',
     'live.heap': 'heap',
-    'live.buffer': 'buffer',
     'live.limit': 'limit',
 
     'tile.log.name': 'Log',
