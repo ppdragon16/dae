@@ -226,6 +226,34 @@ func TestTCPRelayConnClose(t *testing.T) {
 	})
 }
 
+// noHalfCloseConn models an inner conn that cannot half-close (an h2 stream,
+// a pipe): it only records the fallback deadline.
+type noHalfCloseConn struct {
+	net.Conn
+	deadline time.Time
+}
+
+func (c *noHalfCloseConn) SetReadDeadline(t time.Time) error {
+	c.deadline = t
+	return nil
+}
+
+// TestRttConnCloseWriteFallback pins the fallback for an inner conn without
+// CloseWriter: rttConn must arm the same read-deadline bound TrafficLogConn
+// uses instead of reporting a half-close that cannot happen.
+func TestRttConnCloseWriteFallback(t *testing.T) {
+	inner := &noHalfCloseConn{}
+	if err := (&rttConn{Conn: inner}).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite() = %v, want nil (fallback deadline)", err)
+	}
+	if inner.deadline.IsZero() {
+		t.Fatal("fallback read deadline was not armed")
+	}
+	if d := time.Until(inner.deadline); d < 5*time.Second || d > 15*time.Second {
+		t.Fatalf("fallback deadline %v, want ~10s", d)
+	}
+}
+
 // TestConnRTT pins the post-dial round-trip measurement: the first client
 // write to the first upstream read after it is reported once; unsolicited
 // upstream data (server-first protocols) is ignored until the client has sent

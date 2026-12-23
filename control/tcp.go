@@ -445,10 +445,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// Post-dial round trip for the dashboard: the first client payload written
 	// to the proxy stream -> the first upstream bytes read back after it.
 	rConnWithRTT := &rttConn{Conn: rConn, report: func(d time.Duration) {
-		ms := d.Milliseconds()
-		if ms < 1 {
-			ms = 1
-		}
+		ms := max(d.Milliseconds(), 1)
 		common.Metrics.ConnRTTMs.With3([3]string{labels[0], labels[1], labels[2]}).Set(ms)
 		if connEntry != nil {
 			connEntry.rttMS.Store(ms)
@@ -699,6 +696,19 @@ func (c *rttConn) Write(p []byte) (int, error) {
 		c.firstWrite.CompareAndSwap(0, time.Now().UnixNano())
 	}
 	return n, err
+}
+
+// CloseWrite forwards the half-close to the underlying conn when it supports it.
+// Without this method the wrapper would hide netproxy.CloseWriter from
+// TrafficLogConn (which type-asserts its inner conn), so every half-close of a
+// connection that can really half-close (a direct TCP socket, CloseWriter-capable
+// proxy streams) would silently degrade to the read-deadline fallback. An inner
+// that cannot half-close keeps the same fallback TrafficLogConn uses.
+func (c *rttConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.SetReadDeadline(time.Now().Add(DefaultHalfCloseIdleTimeout))
 }
 
 func (c *rttConn) Read(p []byte) (int, error) {
