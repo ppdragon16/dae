@@ -306,7 +306,12 @@ func ResolveSOA(d netproxy.Dialer, dns netip.AddrPort, host string, network stri
 	return records, nil
 }
 
-func DnsCheck(dialer netproxy.Dialer, server string, network string, data []byte) (bool, error) {
+// DnsCheck sends one DNS query through the dialer and validates the reply.
+// rtt is the round trip of the exchange measured after the dial: the time from
+// writing the query to reading the reply. The dial itself (session checkout,
+// stream open, handshake) is excluded, so the caller can use the value as a
+// real round-trip estimate rather than a connection-setup latency.
+func DnsCheck(dialer netproxy.Dialer, server string, network string, data []byte) (ok bool, rtt time.Duration, err error) {
 	// Liveness-probe buffer, deliberately MTU-sized rather than
 	// consts.DnsMaxMessageSize: DnsCheck only validates a minimal DNS header
 	// (see below), and the query it sends carries no EDNS0 OPT, so a compliant
@@ -316,9 +321,9 @@ func DnsCheck(dialer netproxy.Dialer, server string, network string, data []byte
 	// below) is the one that needs the full-message buffer.
 	resp := pool.GetBuffer(consts.EthernetMtu)
 	defer pool.PutBuffer(resp)
-	resp, err := resolveMsg(dialer, server, network, data, resp)
+	resp, rtt, err = resolveMsg(dialer, server, network, data, resp)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	// A REALITY/cover-traffic fallback (or any hijacking middlebox) answers a
 	// probe with well-formed non-DNS bytes — e.g. an HTTP error page from the
@@ -327,30 +332,39 @@ func DnsCheck(dialer netproxy.Dialer, server string, network string, data []byte
 	// genuine reply carries the query's ID, the QR flag, and at least a full
 	// header. An HTTP error page fails all three.
 	if len(resp) < 12 {
-		return false, fmt.Errorf("dns check: response too short (%d bytes)", len(resp))
+		return false, 0, fmt.Errorf("dns check: response too short (%d bytes)", len(resp))
 	}
 	if resp[0] != data[0] || resp[1] != data[1] {
-		return false, fmt.Errorf("dns check: response id mismatch: %02x%02x != %02x%02x", resp[0], resp[1], data[0], data[1])
+		return false, 0, fmt.Errorf("dns check: response id mismatch: %02x%02x != %02x%02x", resp[0], resp[1], data[0], data[1])
 	}
 	if resp[2]&0x80 == 0 {
-		return false, fmt.Errorf("dns check: response is not a reply (QR unset)")
+		return false, 0, fmt.Errorf("dns check: response is not a reply (QR unset)")
 	}
-	return true, nil
+	return true, rtt, nil
 }
 
-func resolveMsg(dialer netproxy.Dialer, server string, network string, data []byte, respBuf []byte) (resp []byte, err error) {
+// resolveMsg dials the server through the dialer, sends the query and reads the
+// reply. rtt covers only the exchange after the dial (write query -> read
+// reply); the dial (session checkout, stream open, handshake) is excluded.
+func resolveMsg(dialer netproxy.Dialer, server string, network string, data []byte, respBuf []byte) (resp []byte, rtt time.Duration, err error) {
 	ctx, cancel := context.WithTimeout(context.TODO(), consts.DefaultDialTimeout)
 	defer cancel()
 	conn, err := dialer.DialContext(ctx, network, server)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer conn.Close()
 
+	start := time.Now()
 	if network == "tcp" {
-		return ResolveStream(conn, data, false, respBuf)
+		resp, err = ResolveStream(conn, data, false, respBuf)
+	} else {
+		resp, err = ResolveUDP(conn, data, respBuf)
 	}
-	return ResolveUDP(conn, data, respBuf)
+	if err != nil {
+		return nil, 0, err
+	}
+	return resp, time.Since(start), nil
 }
 
 func resolve(dialer netproxy.Dialer, server netip.AddrPort, host string, typ uint16, network string) (ans []dnsmessage.RR, err error) {
@@ -377,7 +391,7 @@ func resolve(dialer netproxy.Dialer, server netip.AddrPort, host string, typ uin
 	// MTU-sized because a query is small by construction.
 	respBuf := pool.GetBuffer(consts.DnsMaxMessageSize)
 	defer pool.PutBuffer(respBuf)
-	resp, err := resolveMsg(dialer, server.String(), network, data, respBuf)
+	resp, _, err := resolveMsg(dialer, server.String(), network, data, respBuf)
 	if err != nil {
 		return nil, err
 	}

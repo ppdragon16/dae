@@ -277,7 +277,13 @@ func checkFunc(d *Dialer, networkType *common.NetworkType, network string, data 
 		if networkType.IpVersion == consts.IpVersionStr_6 {
 			server = server6
 		}
-		return netutils.DnsCheck(d, server, network, data)
+		ok, rtt, err := netutils.DnsCheck(d, server, network, data)
+		if ok {
+			// The query exchange alone (the dial is excluded): the dashboard's
+			// realtime latency uses this, not the whole check latency.
+			d.checkRTT.Store(int64(rtt))
+		}
+		return ok, err
 	}
 }
 

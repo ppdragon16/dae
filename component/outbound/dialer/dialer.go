@@ -129,6 +129,10 @@ type Dialer struct {
 	needAliveState bool
 	alive          atomic.Bool
 	supported      atomic.Uint32
+	// checkRTT is the last successful connectivity check's DNS exchange round
+	// trip (measured after the dial), reported to the dashboard's realtime
+	// latency metric; the dial/session setup is excluded.
+	checkRTT atomic.Int64
 	// noIpv6 is set by the initial connectivity check and marks a dialer
 	// that cannot proxy IPv6 traffic (neither tcp6 nor udp6 supported).
 	// DNS AAAA requests are rejected before being forwarded through it.
@@ -288,6 +292,12 @@ func NewDialer(dialer netproxy.Dialer, option *GlobalOption, property *Property,
 
 func (d *Dialer) NeedAliveState() bool {
 	return d.needAliveState
+}
+
+// CheckRTT returns the last successful connectivity check's DNS exchange round
+// trip (after the dial), or 0 when no check has succeeded yet.
+func (d *Dialer) CheckRTT() time.Duration {
+	return time.Duration(d.checkRTT.Load())
 }
 
 // NoIpv6 reports whether this dialer is known to be unable to proxy IPv6

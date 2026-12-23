@@ -162,14 +162,14 @@ func TestDnsCheckValidatesResponseHeader(t *testing.T) {
 
 	t.Run("genuine reply passes", func(t *testing.T) {
 		srv := startUDPDNSRcode(t, dnsmessage.RcodeSuccess)
-		if ok, err := DnsCheck(d, srv.String(), "udp", buildQuery()); !ok {
+		if ok, _, err := DnsCheck(d, srv.String(), "udp", buildQuery()); !ok {
 			t.Fatalf("genuine reply must pass, err=%v", err)
 		}
 	})
 
 	t.Run("http error page fails", func(t *testing.T) {
 		srv := startUDPImpostor(t, []byte("HTTP/1.1 400 Bad Request\r\nServer: caddy\r\n\r\n"))
-		if ok, err := DnsCheck(d, srv.String(), "udp", buildQuery()); ok {
+		if ok, _, err := DnsCheck(d, srv.String(), "udp", buildQuery()); ok {
 			t.Fatal("HTTP error page must not pass the check")
 		} else if err == nil {
 			t.Fatal("expected a validation error")
@@ -178,7 +178,7 @@ func TestDnsCheckValidatesResponseHeader(t *testing.T) {
 
 	t.Run("truncated response fails", func(t *testing.T) {
 		srv := startUDPImpostor(t, []byte{0xab, 0xcd})
-		if ok, _ := DnsCheck(d, srv.String(), "udp", buildQuery()); ok {
+		if ok, _, _ := DnsCheck(d, srv.String(), "udp", buildQuery()); ok {
 			t.Fatal("truncated response must not pass the check")
 		}
 	})
@@ -190,7 +190,7 @@ func TestDnsCheckValidatesResponseHeader(t *testing.T) {
 		payload[0] ^= 0xff
 		payload[1] ^= 0xff
 		srv := startUDPDNSRaw(t, payload)
-		if ok, _ := DnsCheck(d, srv.String(), "udp", buildQuery()); ok {
+		if ok, _, _ := DnsCheck(d, srv.String(), "udp", buildQuery()); ok {
 			t.Fatal("id mismatch must not pass the check")
 		}
 	})

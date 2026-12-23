@@ -260,9 +260,16 @@ func (s *LatencyBasedSelector) logCheckLatency(aliveDialers []*dialer.Dialer, di
 	common.Metrics.CheckLatency.With4(labels).Set(int64(lastLatency.Milliseconds()))
 	// Keep the dashboard's realtime outbound latency fresh even when the
 	// outbound's selected dialer sees no new TCP connections for a while: the
-	// connectivity check's measured latency goes into the same per-dialer
-	// series as the connection round trip (no network label).
-	common.Metrics.ConnRTTMs.With3([3]string{labels[0], labels[1], labels[2]}).Set(int64(lastLatency.Milliseconds()))
+	// connectivity check's DNS exchange round trip (the dial excluded, measured
+	// in netutils.DnsCheck) goes into the same per-dialer series as the
+	// connection round trip (no network label).
+	if rtt := dialer.CheckRTT(); rtt > 0 {
+		ms := rtt.Milliseconds()
+		if ms < 1 {
+			ms = 1
+		}
+		common.Metrics.ConnRTTMs.With3([3]string{labels[0], labels[1], labels[2]}).Set(ms)
+	}
 
 	movingLatency := dialer.MovingAverageLatency(s.dialerGroup)
 	if movingLatency > 0 {
