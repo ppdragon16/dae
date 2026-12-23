@@ -920,21 +920,39 @@
       ['udp6', 'u', '6'], ['udp4', 'u', '4'],
     ];
 
-    // dae_check_latency{outbound,subtag,dialer,network} -> 精确索引 + 按 outbound|dialer
-    // 的兜底 (选中 dialer 可能没有对应 network 的采样, 例如只探了 tcp4)。
+    // 实时"出口"行的数值: 优先连接数据往返 dae_conn_rtt_ms (outbound/subtag/dialer,
+    // 不分 network), 这条连接还没有样本时退回周期检查时延 dae_check_latency (按
+    // outbound|dialer 精确到 network, 再按 outbound|dialer 兜底).
+    // (出口时延折线图走 HIST 历史里的 dae_check_latency, 不用这个。)
     function parseLatency(text) {
-      const exact = new Map();   // out\0dialer\0network
-      const any = new Map();     // out\0dialer -> 第一条
+      const rtt = new Map();          // out\0dialer -> 连接往返
+      const checkExact = new Map();   // out\0dialer\0network -> 周期检查时延
+      const checkAny = new Map();     // out\0dialer -> 第一条检查时延
       PROM.walk(text, (name, labels, v) => {
-        if (name !== 'dae_check_latency') return;
+        if (name !== 'dae_conn_rtt_ms' && name !== 'dae_check_latency') return;
         const get = k => (labels.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
         const out = get('outbound'), dialer = get('dialer'), net = get('network');
         if (!out || !dialer) return;
-        exact.set(out + '\u0000' + dialer + '\u0000' + net, v);
         const key = out + '\u0000' + dialer;
-        if (!any.has(key)) any.set(key, v);
+        if (name === 'dae_conn_rtt_ms') {
+          rtt.set(key, v);
+        } else {
+          checkExact.set(key + '\u0000' + net, v);
+          if (!checkAny.has(key)) checkAny.set(key, v);
+        }
       });
-      return { exact: exact, any: any };
+      return { rtt: rtt, checkExact: checkExact, checkAny: checkAny };
+    }
+
+    function outLatValue(lat, outbound, dialer, net) {
+      if (!lat) return { v: undefined, rtt: false };
+      const key = outbound + '\u0000' + dialer;
+      const v = lat.rtt.get(key);
+      if (v > 0) return { v: v, rtt: true };
+      let c = lat.checkExact.get(key + '\u0000' + net);
+      if (c === undefined) c = lat.checkAny.get(key);
+      if (c > 0) return { v: c, rtt: false };
+      return { v: undefined, rtt: false };
     }
 
     function coverageOf(sel) {
@@ -988,8 +1006,8 @@
         if (first.name === 'direct' || first.name === 'block') continue;
 
         const d = (g.dialers || []).find(x => x.name === first.name) || {};
-        let v = lat ? lat.exact.get(g.outbound + '\u0000' + first.name + '\u0000' + first.net) : undefined;
-        if (v === undefined && lat) v = lat.any.get(g.outbound + '\u0000' + first.name);
+        // 优先连接数据往返 (dae_conn_rtt_ms), 没有样本时退回周期检查时延.
+        const v = outLatValue(lat, g.outbound, first.name, first.net).v;
         // 没样本 / 不在线 / 0ms 都显示破折号 (0ms 是"还没测出来", 不是真延迟)
         const ok = d.alive !== false && v > 0;
         const text = ok ? Math.round(v) + 'ms' : '—';
@@ -1080,7 +1098,7 @@
     const LIVE_NAMES = [
       'dae_active_connections', 'dae_rss_kb', 'dae_heap_inuse_kb', 'dae_mem_limit_bytes',
       'dae_buffer_retained_bytes', 'dae_traffic_up_bytes', 'dae_traffic_down_bytes',
-      'dae_check_latency',
+      'dae_check_latency', 'dae_conn_rtt_ms',
     ].join(',');
 
     // /api/metrics 的 Prometheus 文本 -> 当前值。按行遍历用的是 chart.js 的

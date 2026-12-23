@@ -225,3 +225,96 @@ func TestTCPRelayConnClose(t *testing.T) {
 		}
 	})
 }
+
+// TestConnRTT pins the post-dial round-trip measurement: the first client
+// write to the first upstream read after it is reported once; unsolicited
+// upstream data (server-first protocols) is ignored until the client has sent
+// something.
+func TestConnRTT(t *testing.T) {
+	proxySide, targetSide := net.Pipe()
+	defer proxySide.Close()
+	defer targetSide.Close()
+
+	var got time.Duration
+	var calls atomic.Int32
+	rc := &rttConn{Conn: proxySide, report: func(d time.Duration) {
+		got = d
+		calls.Add(1)
+	}}
+
+	// The "target": read the client's first payload, wait, answer.
+	go func() {
+		buf := make([]byte, 16)
+		if n, err := targetSide.Read(buf); err != nil || n == 0 {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+		_, _ = targetSide.Write([]byte("pong"))
+	}()
+
+	if _, err := rc.Write([]byte("ping")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 16)
+	if _, err := rc.Read(buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("report calls = %d, want 1", calls.Load())
+	}
+	if got < 30*time.Millisecond {
+		t.Fatalf("rtt = %v, want the ~40ms target delay", got)
+	}
+
+	// A second round trip must not report again (one sample per connection).
+	go func() {
+		buf := make([]byte, 16)
+		if _, err := targetSide.Read(buf); err != nil {
+			return
+		}
+		_, _ = targetSide.Write([]byte("pong2"))
+	}()
+	if _, err := rc.Write([]byte("ping2")); err != nil {
+		t.Fatalf("write2: %v", err)
+	}
+	if _, err := rc.Read(buf); err != nil {
+		t.Fatalf("read2: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("report calls after second exchange = %d, want 1", calls.Load())
+	}
+
+	// Server-first: upstream data before any client write is ignored, and the
+	// first round trip after the client writes is still measured.
+	proxySide2, targetSide2 := net.Pipe()
+	defer proxySide2.Close()
+	defer targetSide2.Close()
+	var got2 time.Duration
+	n2 := 0
+	rc2 := &rttConn{Conn: proxySide2, report: func(d time.Duration) { got2 = d; n2++ }}
+	go func() {
+		// server greeting
+		_, _ = targetSide2.Write([]byte("welcome"))
+		buf := make([]byte, 16)
+		if n, err := targetSide2.Read(buf); err != nil || n == 0 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+		_, _ = targetSide2.Write([]byte("reply"))
+	}()
+	if _, err := rc2.Read(buf); err != nil {
+		t.Fatalf("greeting read: %v", err)
+	}
+	if n2 != 0 {
+		t.Fatalf("unsolicited upstream data reported a sample (%d)", n2)
+	}
+	if _, err := rc2.Write([]byte("cmd")); err != nil {
+		t.Fatalf("write after greeting: %v", err)
+	}
+	if _, err := rc2.Read(buf); err != nil {
+		t.Fatalf("reply read: %v", err)
+	}
+	if n2 != 1 || got2 < 20*time.Millisecond {
+		t.Fatalf("server-first round trip: n=%d rtt=%v, want one sample of ~30ms", n2, got2)
+	}
+}

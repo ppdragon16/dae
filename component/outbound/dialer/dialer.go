@@ -15,11 +15,69 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/config"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/protocol"
 	log "github.com/sirupsen/logrus"
 )
+
+// handshakeDialers maps a proxy address to the Dialer wrappers behind it. The
+// protocol implementations report each new proxy session's handshake time by
+// proxy address (protocol.SetHandshakeObserver below), because a netproxy.Dialer
+// carries no dialer identity; this map turns the address back into the dialer
+// name for the dae_dialer_handshake_ms metric.
+var (
+	handshakeDialersMu sync.Mutex
+	handshakeDialers   = map[string][]*Dialer{}
+)
+
+func init() {
+	protocol.SetHandshakeObserver(func(addr string, d time.Duration) {
+		ms := d.Milliseconds()
+		if ms < 1 {
+			// A sub-millisecond handshake is still a measurement; 0 in the gauge
+			// reads as "no sample yet" on the dashboard.
+			ms = 1
+		}
+		handshakeDialersMu.Lock()
+		list := append([]*Dialer(nil), handshakeDialers[addr]...)
+		handshakeDialersMu.Unlock()
+		for _, dialer := range list {
+			common.Metrics.DialerHandshakeMs.With1(dialer.Name).Set(ms)
+		}
+	})
+}
+
+func registerHandshakeDialer(d *Dialer) {
+	if d.Property == nil || d.Property.Address == "" {
+		return
+	}
+	handshakeDialersMu.Lock()
+	handshakeDialers[d.Property.Address] = append(handshakeDialers[d.Property.Address], d)
+	handshakeDialersMu.Unlock()
+}
+
+func unregisterHandshakeDialer(d *Dialer) {
+	if d.Property == nil || d.Property.Address == "" {
+		return
+	}
+	handshakeDialersMu.Lock()
+	list := handshakeDialers[d.Property.Address]
+	for i, x := range list {
+		if x == d {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(handshakeDialers, d.Property.Address)
+	} else {
+		handshakeDialers[d.Property.Address] = list
+	}
+	handshakeDialersMu.Unlock()
+}
 
 var (
 	UnexpectedFieldErr  = fmt.Errorf("unexpected field")
@@ -221,6 +279,7 @@ func NewDialer(dialer netproxy.Dialer, option *GlobalOption, property *Property,
 	}
 	d.alive.Store(!needAliveState)
 	refUnderlying(dialer)
+	registerHandshakeDialer(d)
 	log.WithField("dialer", d.Name).
 		WithField("p", unsafe.Pointer(d)).
 		Traceln("NewDialer")
@@ -340,6 +399,7 @@ func (d *Dialer) Close() error {
 		fn()
 	}
 
+	unregisterHandshakeDialer(d)
 	d.stopCheck()
 	d.cancelAbortConns()
 	// AbortConns first: this dialer is going away (e.g. dialer removed from

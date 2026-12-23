@@ -442,7 +442,16 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			tl.Log(srcStr, dstStr, dir, n)
 		}
 	}
-	rLogConn := NewTrafficLogConn(rConn, common.Metrics.TrafficBytes.With4(labels), connEntry, onTraffic)
+	// Post-dial round trip for the dashboard: the first client payload written
+	// to the proxy stream -> the first upstream bytes read back after it.
+	rConnWithRTT := &rttConn{Conn: rConn, report: func(d time.Duration) {
+		ms := d.Milliseconds()
+		if ms < 1 {
+			ms = 1
+		}
+		common.Metrics.ConnRTTMs.With3([3]string{labels[0], labels[1], labels[2]}).Set(ms)
+	}}
+	rLogConn := NewTrafficLogConn(rConnWithRTT, common.Metrics.TrafficBytes.With4(labels), connEntry, onTraffic)
 	defer rLogConn.Close()
 
 	// Relay
@@ -667,6 +676,38 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 
 // Error1 is the error from lConn to rConn
 // Error2 is the error from rConn to lConn
+// rttConn measures one proxied TCP connection's post-dial round trip: the time
+// from the first client payload written to the proxy stream to the first
+// upstream bytes read back after it. That is a real data round trip through the
+// proxy (for a TLS flow, ClientHello -> ServerHello, i.e. ~1 RTT), unlike the
+// session handshake (TCP + TLS, ~2 RTT) or the connectivity check (dial + DNS
+// round trip). Each connection reports at most once; unsolicited upstream data
+// (server-first protocols) is ignored until the client has sent something.
+type rttConn struct {
+	net.Conn
+	firstWrite atomic.Int64 // unix ns of the first successful upstream write; 0 = none yet
+	done       atomic.Bool
+	report     func(time.Duration)
+}
+
+func (c *rttConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && !c.done.Load() && c.firstWrite.Load() == 0 {
+		c.firstWrite.CompareAndSwap(0, time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (c *rttConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && !c.done.Load() {
+		if w := c.firstWrite.Load(); w > 0 && c.done.CompareAndSwap(false, true) {
+			c.report(time.Duration(time.Now().UnixNano() - w))
+		}
+	}
+	return n, err
+}
+
 // tcpRelayConn is what DELETE /api/connections/<id> closes for a proxied TCP
 // connection: both halves of the relay. Closing only the dialer-side conn is
 // not enough: once the upstream direction has ended cleanly (EOF), the relay

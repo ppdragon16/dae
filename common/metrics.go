@@ -113,6 +113,22 @@ func (g *Gauge) With2(v [2]string) *Series {
 	return g.createSlow(key, v[0], v[1], "", "")
 }
 
+func (g *Gauge) With3(v [3]string) *Series {
+	var h maphash.Hash
+	h.SetSeed(metricSeed)
+	h.WriteString(v[0])
+	_ = h.WriteByte(0)
+	h.WriteString(v[1])
+	_ = h.WriteByte(0)
+	h.WriteString(v[2])
+	key := h.Sum64()
+
+	if s, ok := g.lookup(key); ok {
+		return s
+	}
+	return g.createSlow(key, v[0], v[1], v[2], "")
+}
+
 func (g *Gauge) With4(v [4]string) *Series {
 	var h maphash.Hash
 	h.SetSeed(metricSeed)
@@ -418,6 +434,8 @@ var Metrics = struct {
 	CheckMovingLatency *Gauge
 	CheckSelectLatency *Gauge
 	DialerSelectIndex  *Gauge
+	DialerHandshakeMs  *Gauge
+	ConnRTTMs          *Gauge
 	ErrorCount         *Gauge
 	TrafficBytes       *Gauge
 	StackInuse         *Gauge
@@ -454,6 +472,23 @@ func InitMetrics() {
 	Metrics.CheckMovingLatency = NewGauge("dae_check_moving_latency", "outbound", "subtag", "dialer", "network")
 	Metrics.CheckSelectLatency = NewGauge("dae_check_select_latency", "outbound", "subtag", "dialer", "network")
 	Metrics.DialerSelectIndex = NewGauge("dae_dialer_select_index", "outbound", "subtag", "dialer", "network")
+	// DialerHandshakeMs is the measured time to establish a new proxy session
+	// through a dialer (connect + TLS/QUIC handshake, plus the auth frame where
+	// the protocol sends one), in milliseconds. Unlike dae_check_latency (the
+	// periodic DNS probe) it comes from real sessions, so the dashboard can show
+	// the dialer's live latency.
+	Metrics.DialerHandshakeMs = NewGauge("dae_dialer_handshake_ms", "dialer")
+	// ConnRTTMs is the latest post-dial round trip of a real proxied TCP
+	// connection: from the first client payload written to the proxy stream to
+	// the first upstream bytes read back. Unlike dae_check_latency (which
+	// includes the dial and a DNS round trip through the proxy) it measures
+	// only the data round trip, so it reads slightly lower for the same target.
+	// No network label: tcp4 and tcp6 connections report into the same series,
+	// the value is the latest sample from either family. The connectivity check
+	// writes its measured latency here too, so an outbound whose selected dialer
+	// sees no new TCP connections still refreshes (the check value includes the
+	// dial and a DNS round trip through the proxy).
+	Metrics.ConnRTTMs = NewGauge("dae_conn_rtt_ms", "outbound", "subtag", "dialer")
 	// dae_error_count counts the forwarding failures that reach the client and
 	// its log line. A failure a DNS race absorbs is deliberately not counted:
 	// a sibling answered, so the client never saw it (the drop point in
