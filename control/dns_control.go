@@ -625,12 +625,17 @@ func incDnsQueryMetric(qtype uint16) {
 	}
 }
 
+const (
+	dnsAsIsMetricLabel    = "asis"
+	dnsUnknownMetricLabel = "unknown"
+)
+
 // dnsUpstreamLabel returns the metric label for an upstream. It is precomputed
 // on the Upstream (see its Label field) so a per-query gauge update allocates
 // nothing.
 func dnsUpstreamLabel(upstream *dns.Upstream) string {
 	if upstream == nil || upstream.Label == "" {
-		return "unknown"
+		return dnsUnknownMetricLabel
 	}
 	return upstream.Label
 }
@@ -918,7 +923,7 @@ func (c *DnsController) handleDNSRequest(
 			IsAsIs:   true,
 			Outbound: consts.OutboundLogicalAnd,
 			// Every client-chosen resolver collapses into one series.
-			Label: "asis",
+			Label: dnsAsIsMetricLabel,
 		}
 	} else {
 		var err error
@@ -2391,6 +2396,23 @@ func (c *DnsController) ForEachResolvedUpstream(fn func(*dns.Upstream)) {
 		return
 	}
 	c.routing.ForEachResolvedUpstream(fn)
+}
+
+// ForEachUpstreamLabel visits the metric label of every configured upstream,
+// including static and not-yet-resolved entries. The metrics janitor uses it
+// to build the keep set after a DNS configuration update.
+func (c *DnsController) ForEachUpstreamLabel(fn func(string)) {
+	if c == nil || c.routing == nil || fn == nil {
+		return
+	}
+	c.routing.ForEachUpstreamLabel(fn)
+}
+
+// CanSelectAsIs reports whether the current request routing can still select
+// the dynamic AsIs upstream. Used by the metrics janitor to decide whether the
+// "asis" metric series is live.
+func (c *DnsController) CanSelectAsIs() bool {
+	return c != nil && c.routing != nil && c.routing.CanSelectAsIs()
 }
 
 func (c *DnsController) ReplayDomainBitmaps(matchBitmap func(fqdn string, bitmap []uint32)) {

@@ -258,6 +258,20 @@ type requestMatchSet struct {
 	StaticName string
 }
 
+// CanSelectAsIs reports whether any request-routing rule or the fallback can
+// select the dynamic AsIs upstream.
+func (m *RequestMatcher) CanSelectAsIs() bool {
+	if m == nil {
+		return false
+	}
+	for _, match := range m.matches {
+		if match.Upstream == uint8(consts.DnsRequestOutboundIndex_AsIs) {
+			return true
+		}
+	}
+	return false
+}
+
 // matchSourceIpSet reports whether a client address is in a set built from cidr
 // prefixes (sip accepts variable-length prefixes, unlike ipset).
 //

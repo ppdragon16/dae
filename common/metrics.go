@@ -34,9 +34,10 @@ type Series struct {
 	// ident is prefix without the trailing space: the column name the metrics
 	// history stores once per file. Computed at creation so a sample (every 30s)
 	// does not copy a string per series.
-	ident string
-	value atomic.Int64 // 原子操作，确保高频更新无锁
-	_     [16]byte     // pad to 64B cache line (24 + 16 + 8 + 16 = 64)
+	ident  string
+	label1 string       // first label value, used to prune stale labeled series
+	value  atomic.Int64 // 原子操作，确保高频更新无锁
+	_      [16]byte
 }
 
 // Gauge 核心结构
@@ -189,6 +190,40 @@ func (g *Gauge) Reset() {
 	g.mu.Unlock()
 }
 
+// DeleteLabel1NotIn removes every series whose first label is not in keep.
+// It is used by the DNS metrics janitor to drop series for upstreams that are
+// no longer present in the active configuration.
+func (g *Gauge) DeleteLabel1NotIn(keep map[string]struct{}) int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.series.Load()
+	if cur == nil {
+		return 0
+	}
+	removed := 0
+	for _, s := range *cur {
+		if _, ok := keep[s.label1]; ok {
+			continue
+		}
+		removed++
+	}
+	if removed == 0 {
+		return 0
+	}
+	next := make(map[uint64]*Series, len(*cur)-removed)
+	for k, s := range *cur {
+		if _, ok := keep[s.label1]; ok {
+			next[k] = s
+		}
+	}
+	if len(next) == 0 {
+		g.series.Store(nil)
+	} else {
+		g.series.Store(&next)
+	}
+	return removed
+}
+
 // getOrCreate 核心逻辑：显式参数传递，彻底规避切片逃逸
 func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
 	g.mu.Lock()
@@ -238,7 +273,7 @@ func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
 	// 标准 Prometheus 格式：指标名与数值之间必须有一个空格
 	buf = append(buf, ' ')
 
-	newS := &Series{prefix: buf, ident: strings.TrimSuffix(string(buf), " ")}
+	newS := &Series{prefix: buf, ident: strings.TrimSuffix(string(buf), " "), label1: v1}
 
 	next := make(map[uint64]*Series, len(cur)+1)
 	for k, s := range cur {

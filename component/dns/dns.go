@@ -8,9 +8,11 @@ package dns
 import (
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -559,6 +561,43 @@ func (s *Dns) ForEachResolvedUpstream(fn func(*Upstream)) {
 		}
 		fn(up)
 	}
+}
+
+// ForEachUpstreamLabel visits the metric label of every configured upstream,
+// including static and not-yet-resolved upstreams. It never performs network
+// resolution. Race placeholders are skipped because their members are separate
+// upstream entries and are visited themselves.
+func (s *Dns) ForEachUpstreamLabel(fn func(string)) {
+	if s == nil || fn == nil {
+		return
+	}
+	for i, r := range s.upstream {
+		if r == nil || s.raceGroups[uint8(i)] != nil {
+			continue
+		}
+		up := r.peekUpstream()
+		if up != nil {
+			if !up.IsRaceGroup() {
+				fn(up.Label)
+			}
+			continue
+		}
+		if r.Raw == nil {
+			continue
+		}
+		scheme, hostname, port, path, err := ParseRawUpstream(r.Raw)
+		if err != nil {
+			continue
+		}
+		fn(string(scheme) + "://" + net.JoinHostPort(hostname, strconv.Itoa(int(port))) + path)
+	}
+}
+
+// CanSelectAsIs reports whether request routing can still select the dynamic
+// AsIs upstream (via a rule or the request fallback). Response routing has no
+// AsIs target, so only the request matcher matters.
+func (s *Dns) CanSelectAsIs() bool {
+	return s != nil && s.reqMatcher != nil && s.reqMatcher.CanSelectAsIs()
 }
 
 // upstreamOrRaceGroup resolves an upstream index that may denote a race group.

@@ -63,3 +63,25 @@ func TestParseMetricsNames(t *testing.T) {
 		}
 	}
 }
+
+func TestGaugeDeleteLabel1NotIn(t *testing.T) {
+	g := NewGauge("test_delete_label1", "upstream")
+	g.With1("keep").Set(7)
+	g.With1("stale").Set(9)
+
+	if removed := g.DeleteLabel1NotIn(map[string]struct{}{"keep": {}}); removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+
+	var out bytes.Buffer
+	if err := g.GatherTo(&out, make([]byte, 1024)); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if !strings.Contains(got, `test_delete_label1{upstream="keep"} 7`) {
+		t.Fatalf("kept series missing:\n%s", got)
+	}
+	if strings.Contains(got, "stale") {
+		t.Fatalf("stale series remained:\n%s", got)
+	}
+}

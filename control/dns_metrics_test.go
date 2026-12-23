@@ -68,6 +68,52 @@ func TestDnsUpstreamLabels(t *testing.T) {
 	}
 }
 
+func TestDnsUpstreamMetricKeepLabelsAsIsCapability(t *testing.T) {
+	withAsIs := mustDNS(t, `
+dns {
+  upstream {
+    u: 'udp://1.1.1.1:53'
+  }
+  routing {
+    request {
+      fallback: asis
+    }
+    response {
+      fallback: accept
+    }
+  }
+}`)
+	keep := make(map[string]struct{})
+	populateDNSUpstreamMetricKeepLabels(&DnsController{routing: withAsIs}, keep)
+	for _, label := range []string{"asis", "udp://1.1.1.1:53"} {
+		if _, ok := keep[label]; !ok {
+			t.Fatalf("label %q missing from keep set: %v", label, keep)
+		}
+	}
+	if _, ok := keep["unknown"]; ok {
+		t.Fatalf("unknown fallback must not be kept: %v", keep)
+	}
+
+	withoutAsIs := mustDNS(t, `
+dns {
+  upstream {
+    u: 'udp://1.1.1.1:53'
+  }
+  routing {
+    request {
+      fallback: reject
+    }
+    response {
+      fallback: accept
+    }
+  }
+}`)
+	populateDNSUpstreamMetricKeepLabels(&DnsController{routing: withoutAsIs}, keep)
+	if _, ok := keep["asis"]; ok {
+		t.Fatalf("asis must be dropped when request routing cannot select it: %v", keep)
+	}
+}
+
 // TestDnsCacheLookupCounters drives forwardDNSSingle over a fresh entry and an
 // expired one and checks that the cache-outcome counter distinguishes them. The
 // expired entry has its refresh postponed so the background refresh (which would

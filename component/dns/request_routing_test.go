@@ -27,6 +27,21 @@ func buildTestRequestMatcher(t *testing.T, rules []*config_parser.RoutingRule, f
 	return m
 }
 
+func TestRequestMatcherCanSelectAsIs(t *testing.T) {
+	if !buildTestRequestMatcher(t, nil, "asis").CanSelectAsIs() {
+		t.Fatal("asis fallback should report AsIs capability")
+	}
+	if buildTestRequestMatcher(t, nil, "reject").CanSelectAsIs() {
+		t.Fatal("reject fallback should not report AsIs capability")
+	}
+	m := buildTestRequestMatcher(t, []*config_parser.RoutingRule{
+		testResponseRule("asis", testResponseFunction("sip", "192.168.1.0/24")),
+	}, "reject")
+	if !m.CanSelectAsIs() {
+		t.Fatal("AsIs rule should report AsIs capability")
+	}
+}
+
 // TestRequestMatcherSipDifferential drives the sip match_set over a grid of sets
 // and client addresses and compares it against the expression it replaced: a
 // Prefix2bin128 string queried with Trie.HasPrefix. The two must agree for every

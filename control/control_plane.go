@@ -227,6 +227,17 @@ type ControlPlane struct {
 	// accept/read loops to exit before returning (essential on SIGUSR1 hot
 	// reload where listeners are reused by the successor plane).
 	loopWg sync.WaitGroup
+	// metricsReconcileMu serializes DNS controller publication with the
+	// metrics janitor's keep-set calculation. Without it, a janitor holding an
+	// old controller could prune series belonging to a just-published new DNS
+	// configuration.
+	metricsReconcileMu sync.Mutex
+	// dnsMetricsKeepScratch is reused by the janitor under metricsReconcileMu
+	// so the 30s reconcile does not allocate a fresh label-set map each pass.
+	dnsMetricsKeepScratch map[string]struct{}
+	// metricsJanitorWg tracks the metrics janitor goroutine so Close() waits
+	// for its current reconcile pass before a hot-reload successor starts.
+	metricsJanitorWg sync.WaitGroup
 	// closeOnce/closeErr make Close idempotent; a plane can be closed by a
 	// reload and again by the deferred shutdown path.
 	closeOnce sync.Once
@@ -1318,6 +1329,7 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	)
 
 	c.bpfMapJanitor.Start(c.ctx)
+	c.startMetricsJanitor()
 	// Datapath events (bounded-map write failures) are pushed over the event
 	// ring buffer; this control plane reacts to them while it is serving. The
 	// reader itself follows the bpf state, so a hot reload keeps it alive.
@@ -2697,7 +2709,13 @@ func (c *ControlPlane) applyDnsCandidate(cand *dnsUpdateCandidate) error {
 		oldController.TransferDomainState(newController)
 		oldController.TransferResponseCache(newController)
 	}
+	// Publish and reconcile under the same lock the metrics janitor uses.
+	// This prevents a concurrent janitor pass that loaded the old controller
+	// from pruning labels belonging to the new configuration.
+	c.metricsReconcileMu.Lock()
 	c.dnsController.Store(newController)
+	c.reconcileDNSUpstreamMetricsLocked()
+	c.metricsReconcileMu.Unlock()
 	if oldController != nil {
 		oldController.Close()
 		oldController = nil
@@ -3205,13 +3223,14 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 			}
 		}
 	}
-	// Wait for all TCP accept and UDP read loops to exit after deferFuncs
-	// unblock them via SetDeadline/Close, so a reloaded successor plane does
-	// not race with zombie loops on reused sockets.
+	// Wait for all TCP accept/UDP read loops and the metrics janitor to exit
+	// after deferFuncs/cancel, so a reloaded successor plane does not race with
+	// zombie loops or a janitor holding the old DNS controller.
 	c.loopMu.Lock()
 	c.loopsClosed = true
 	c.loopMu.Unlock()
 	c.loopWg.Wait()
+	c.metricsJanitorWg.Wait()
 	table := c.outboundTable()
 	for _, g := range table.groups {
 		if g == nil {
