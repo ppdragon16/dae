@@ -450,6 +450,9 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			ms = 1
 		}
 		common.Metrics.ConnRTTMs.With3([3]string{labels[0], labels[1], labels[2]}).Set(ms)
+		if connEntry != nil {
+			connEntry.rttMS.Store(ms)
+		}
 	}}
 	rLogConn := NewTrafficLogConn(rConnWithRTT, common.Metrics.TrafficBytes.With4(labels), connEntry, onTraffic)
 	defer rLogConn.Close()

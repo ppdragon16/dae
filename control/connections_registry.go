@@ -47,6 +47,9 @@ type connectionEntry struct {
 
 	Up   atomic.Int64 `json:"up"`
 	Down atomic.Int64 `json:"down"`
+	// rttMS is the post-dial round trip measured by the TCP relay (first client
+	// write -> first upstream read); 0 until it has been observed.
+	rttMS atomic.Int64
 }
 
 // setRoute publishes the routing metadata once RouteDialOption resolves.
@@ -206,6 +209,7 @@ func closeConnection(id uint64) (controlapi.CloseStatus, error) {
 type connectionDifferRow struct {
 	up, down      int64
 	dialerRetired bool
+	rtt           int64
 }
 
 type connectionDiffer struct {
@@ -233,6 +237,7 @@ func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
 			up:            row.Up,
 			down:          row.Down,
 			dialerRetired: row.DialerRetired,
+			rtt:           row.RTTMs,
 		}
 	}
 	return out
@@ -262,6 +267,7 @@ func apiConnectionEntry(e *connectionEntry) controlapi.ConnectionEntry {
 		Dialer:        dialerName,
 		Domain:        e.domainString(),
 		DialerRetired: dialerRetired,
+		RTTMs:         e.rttMS.Load(),
 		Up:            e.Up.Load(),
 		Down:          e.Down.Load(),
 		Start:         e.Start,
@@ -293,7 +299,7 @@ func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []c
 		if !known {
 			// 新连接: 客户端只凭 id 和计数没法把它插进表格, 给完整的一行
 			row := apiConnectionEntry(e)
-			d.prev[e.ID] = connectionDifferRow{up: row.Up, down: row.Down, dialerRetired: row.DialerRetired}
+			d.prev[e.ID] = connectionDifferRow{up: row.Up, down: row.Down, dialerRetired: row.DialerRetired, rtt: row.RTTMs}
 			added = append(added, row)
 			continue
 		}
@@ -303,18 +309,26 @@ func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []c
 		if w := e.dialer.Load(); w != nil && w.Retired() {
 			dialerRetired = true
 		}
+		rtt := e.rttMS.Load()
 		countersChanged := prev.up != up || prev.down != down
 		retiredChanged := prev.dialerRetired != dialerRetired
-		if !countersChanged && !retiredChanged {
+		rttChanged := prev.rtt != rtt
+		if !countersChanged && !retiredChanged && !rttChanged {
 			continue
 		}
-		d.prev[e.ID] = connectionDifferRow{up: up, down: down, dialerRetired: dialerRetired}
+		d.prev[e.ID] = connectionDifferRow{up: up, down: down, dialerRetired: dialerRetired, rtt: rtt}
 		change := controlapi.ConnectionUpdate{ID: e.ID, Up: up, Down: down}
 		if retiredChanged {
 			// Carry the flip explicitly: a wrapper can be retired while its
 			// connection is idle, so the counters never move on their own.
 			v := dialerRetired
 			change.DialerRetired = &v
+		}
+		if rttChanged {
+			// The first round trip is observed after the row was added, so the
+			// value travels in changes.
+			v := rtt
+			change.RTTMs = &v
 		}
 		changes = append(changes, change)
 	}

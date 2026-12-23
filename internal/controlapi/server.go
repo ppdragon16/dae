@@ -95,10 +95,13 @@ type ConnectionEntry struct {
 	// DialerRetired marks a connection whose dialer wrapper has been retired
 	// (its outbound was removed, or the wrapper was replaced) while the
 	// connection is still draining. The connections panel marks the Dialer cell.
-	DialerRetired bool  `json:"dialer_retired,omitempty"`
-	Up            int64 `json:"up"`
-	Down          int64 `json:"down"`
-	Start         int64 `json:"start_unix_ms"`
+	DialerRetired bool `json:"dialer_retired,omitempty"`
+	// RTTMs is the connection's post-dial round trip (first client write ->
+	// first upstream read), 0 when no round trip has been observed yet.
+	RTTMs int64 `json:"rtt_ms,omitempty"`
+	Up    int64 `json:"up"`
+	Down  int64 `json:"down"`
+	Start int64 `json:"start_unix_ms"`
 }
 
 // OutboundPriorities is one outbound group with its dialers' priorities.
@@ -277,6 +280,10 @@ type ConnectionUpdate struct {
 	// retired while its connection was idle), so it travels in changes rather
 	// than waiting for an `added` row.
 	DialerRetired *bool `json:"dialer_retired,omitempty"`
+	// RTTMs is present only when the connection's round trip was measured since
+	// the previous tick (the first upstream exchange arrives after the row was
+	// added).
+	RTTMs *int64 `json:"rtt_ms,omitempty"`
 }
 
 // ConnectionDiffer produces the connection stream's lines: a full snapshot for

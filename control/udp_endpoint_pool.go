@@ -56,6 +56,12 @@ type UdpEndpoint struct {
 	// so a UDP flow shows up (and can be closed) next to the TCP ones.
 	connEntry *connectionEntry
 
+	// firstWriteNano is the instant of the first client datagram sent upstream;
+	// rttReported guards the one-shot round-trip sample (first write -> first
+	// reply) stored on connEntry.rttMS, mirroring the TCP relay's rttConn.
+	firstWriteNano atomic.Int64
+	rttReported    atomic.Bool
+
 	// onClose cleans up dialer + connection-registry registrations when the
 	// endpoint terminates, avoiding a dedicated per-endpoint watcher goroutine.
 	onCloseOnce sync.Once
@@ -237,6 +243,20 @@ func (ue *UdpEndpoint) run() {
 			fastlog.LogUdpReply(ue.Src, from)
 		}
 
+		// The flow's first round trip (client's first datagram -> this reply),
+		// reported once, same semantics as the TCP relay's rttConn sample.
+		if ue.connEntry != nil && !ue.rttReported.Load() {
+			if w := ue.firstWriteNano.Load(); w > 0 && ue.rttReported.CompareAndSwap(false, true) {
+				ms := (time.Now().UnixNano() - w) / int64(time.Millisecond)
+				if ms < 1 {
+					ms = 1
+				}
+				ue.connEntry.rttMS.Store(ms)
+				if ue.labels[0] != "" {
+					common.Metrics.ConnRTTMs.With3([3]string{ue.labels[0], ue.labels[1], ue.labels[2]}).Set(ms)
+				}
+			}
+		}
 		if _, writeErr := writeFunc(buf[:n], ue.Src); writeErr != nil {
 			// Write to client failed (NAT rebinding, etc.) — continue;
 			// don't kill the endpoint because the proxy side is still alive.
@@ -327,6 +347,11 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 	if n > 0 {
 		// Client-to-upstream traffic counts toward the NAT window too.
 		ue.markNatTraffic()
+		// Remember the first datagram sent upstream: the next reply closes the
+		// round-trip sample (reported once).
+		if ue.firstWriteNano.Load() == 0 {
+			ue.firstWriteNano.CompareAndSwap(0, time.Now().UnixNano())
+		}
 	}
 	return n, err
 }

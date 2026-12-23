@@ -327,7 +327,7 @@
       .hd { flex-wrap: wrap; }
       .range-k { display: none; }
       .scroll { -webkit-overflow-scrolling: touch; }
-      .scroll table { min-width: 720px; }
+      .scroll table { min-width: 780px; }
     }
   </style>
 </head>
@@ -439,13 +439,14 @@
         <table>
           <colgroup>
             <col style="width:6%">   <!-- 网络 -->
-            <col style="width:19%">  <!-- 来源 -->
-            <col style="width:23%">  <!-- 目标 (固定) -->
+            <col style="width:18%">  <!-- 来源 -->
+            <col style="width:21%">  <!-- 目标 (固定) -->
             <col style="width:9%">   <!-- 出口 -->
-            <col style="width:12%">  <!-- 拨号器 -->
-            <col style="width:9%">   <!-- ↑ -->
-            <col style="width:9%">   <!-- ↓ -->
-            <col style="width:8%">   <!-- 时长 -->
+            <col style="width:11%">  <!-- 拨号器 -->
+            <col style="width:8%">   <!-- ↑ -->
+            <col style="width:8%">   <!-- ↓ -->
+            <col style="width:7%">   <!-- 时长 -->
+            <col style="width:7%">   <!-- RTT (连接数据往返) -->
             <col style="width:5%">   <!-- 操作 (单条关闭) -->
           </colgroup>
           <thead><tr>
@@ -457,6 +458,7 @@
             <th data-sort="up" style="text-align:right">↑</th>
             <th data-sort="down" style="text-align:right">↓</th>
             <th data-sort="age">${t('conn.col.age')}</th>
+            <th data-sort="rtt" style="text-align:right">${t('conn.col.rtt')}</th>
             <th class="act">${t('conn.col.actions')}</th>
           </tr></thead>
           <tbody></tbody>
@@ -574,12 +576,13 @@
     function buildRow() {
       const tr = document.createElement('tr');
       const cells = [];
-      for (let i = 0; i < 9; i++) {
+      for (let i = 0; i < 10; i++) {
         const td = document.createElement('td');
         if (i === 2) td.className = 'dst';
         if (i === 3) td.className = 'out';
         if (i === 5 || i === 6) td.className = 'num';
-        if (i === 8) td.className = 'act';
+        if (i === 8) td.className = 'num rtt';
+        if (i === 9) td.className = 'act';
         tr.appendChild(td);
         cells.push(td);
       }
@@ -616,7 +619,7 @@
         });
       });
       // 第 9 格: 单条关闭按钮. 点击行为只在 buildRow 里绑一次, 数据每次从 row.conn 取.
-      const actCell = cells[8];
+      const actCell = cells[9];
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.className = 'close-one';
@@ -702,7 +705,7 @@
     }
 
     function updateRow(row, c, closedAt) {
-      const [net, src, dst, out, dialer, up, down, age] = row.cells;
+      const [net, src, dst, out, dialer, up, down, age, rtt] = row.cells;
       const sa = splitHostPort(c.src);
       const da = splitHostPort(c.dst);
       net.textContent = c.network || '';
@@ -733,6 +736,10 @@
       dialer.textContent = c.dialer || '';
       up.textContent = CHART.fmtBytes(c.up);
       down.textContent = CHART.fmtBytes(c.down);
+      // RTT = 这条连接的首写->首读往返 (dae 在 relay 里量, 每条连接一个样本);
+      // 还没观察到往返时显示破折号
+      rtt.textContent = c.rtt_ms > 0 ? Math.round(c.rtt_ms) + 'ms' : '—';
+      rtt.title = c.rtt_ms > 0 ? t('conn.rttTitle') : '';
       if (closedAt) {
         // 已关闭的行: 时长列换成"关闭多久了", 整行置灰 (数据是关闭时的终值)
         age.textContent = t('conn.closedAgo', {t: fmtDur(Date.now() - closedAt)});
@@ -781,7 +788,7 @@
     // 只排活着的连接; "最近关闭"的行仍按关闭时间倒序附在后面.
     // 排序选择记在 localStorage 里 (刷新/换页回来还是同一列、同一方向)
     const SORT_PREF_KEY = 'dae.connSort';
-    const SORT_KEYS = ['net', 'src', 'dst', 'out', 'dialer', 'up', 'down', 'age'];
+    const SORT_KEYS = ['net', 'src', 'dst', 'out', 'dialer', 'up', 'down', 'age', 'rtt'];
     let sortKey = null;     // net/src/dst/out/dialer/up/down/age
     let sortDir = 'asc';
 
@@ -822,6 +829,7 @@
         case 'down': return Number(c.down) || 0;
         // 时长 = now - start; 升序 = 时长最短 (最新) 在前
         case 'age': return -(Number(c.start_unix_ms) || 0);
+        case 'rtt': return Number(c.rtt_ms) || 0;
         default: return '';
       }
     }
@@ -1143,6 +1151,7 @@
         c.down = ch.down;
         // dialer_retired 只在翻转时随 changes 下发; 没有该字段表示未变
         if (ch.dialer_retired !== undefined) c.dialer_retired = !!ch.dialer_retired;
+        if (ch.rtt_ms !== undefined) c.rtt_ms = ch.rtt_ms;
         dirty = true;
       }
       const gone = new Set(msg.removed || []);

@@ -451,3 +451,43 @@ func TestConnectionDifferReportsDialerRetire(t *testing.T) {
 		}
 	}
 }
+
+// TestConnectionDifferReportsRTT pins that a connection's post-dial round trip
+// travels in the snapshot row and, once observed, in the delta's changes (the
+// first write -> first read sample arrives after the row was added).
+func TestConnectionDifferReportsRTT(t *testing.T) {
+	entry := newTestEntry("tcp", "192.168.1.30:1234", "rtt.example:443", "", "", "", [6]uint8{})
+	id := registerConnection(entry)
+	defer unregisterConnection(id)
+	entry.rttMS.Store(83)
+	differ := NewConnectionDiffer()
+
+	snapshot := differ.Snapshot()
+	var row *controlapi.ConnectionEntry
+	for i := range snapshot {
+		if snapshot[i].ID == id {
+			row = &snapshot[i]
+		}
+	}
+	if row == nil || row.RTTMs != 83 {
+		t.Fatalf("snapshot row rtt = %+v, want 83", row)
+	}
+	if changes, added, _ := differ.Next(nil, nil, nil); len(changes) != 0 || len(added) != 0 {
+		t.Fatalf("unchanged tick reported rows: %v %v", changes, added)
+	}
+
+	entry.rttMS.Store(120)
+	changes, _, _ := differ.Next(nil, nil, nil)
+	var got *controlapi.ConnectionUpdate
+	for i := range changes {
+		if changes[i].ID == id {
+			got = &changes[i]
+		}
+	}
+	if got == nil || got.RTTMs == nil || *got.RTTMs != 120 {
+		t.Fatalf("rtt change not reported: %+v (all: %v)", got, changes)
+	}
+	if changes, _, _ := differ.Next(nil, nil, nil); len(changes) != 0 {
+		t.Fatalf("rtt change reported twice: %v", changes)
+	}
+}

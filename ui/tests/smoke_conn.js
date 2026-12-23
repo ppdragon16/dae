@@ -196,7 +196,7 @@ mod.setConns([
 mod.render();
 const connTable = mod.els();
 eq('表格有 2 行', connTable.tbody.children.length, 2);
-eq('每行 9 个单元格 (第 9 格是关闭按钮)', connTable.tbody.children[0].children.length, 9);
+eq('每行 10 个单元格 (第 9 格是 RTT, 第 10 格是关闭按钮)', connTable.tbody.children[0].children.length, 10);
 const rowsBefore = connTable.tbody.children.slice();
 mod.render();
 eq('数据不变时行对象复用', connTable.tbody.children[0] === rowsBefore[0], true);
@@ -346,6 +346,31 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
 
   search.value = '';
   search.oninput();
+}
+
+// ---- RTT 列: 每条连接首写→首读的往返, 来自 rtt_ms (snapshot 或 delta 的 changes) ----
+{
+  mod.setConns([
+    { id: 41, network: 'tcp', src: '192.168.16.14:1234', dst: 'a.example:443', domain: 'a.example',
+      outbound: 'us', dialer: 'd', up: 0, down: 0, start_unix_ms: 0, rtt_ms: 83 },
+    { id: 42, network: 'tcp', src: '192.168.16.14:1235', dst: 'b.example:443', domain: 'b.example',
+      outbound: 'us', dialer: 'd', up: 0, down: 0, start_unix_ms: 0 },
+  ]);
+  mod.render();
+  eq('RTT 列: 有样本显示 ms, 没有样本显示破折号',
+     [mod.els().rows.get(41).cells[8].textContent, mod.els().rows.get(42).cells[8].textContent], ['83ms', '—']);
+  // 首写→首读的样本在行加进来之后才到: delta 的 changes 带着 rtt_ms
+  mod.applyDelta({ added: [], changes: [{ id: 42, up: 0, down: 0, rtt_ms: 88 }], removed: [] });
+  eq('delta 的 rtt_ms 更新 RTT 列', mod.els().rows.get(42).cells[8].textContent, '88ms');
+  mod.toggleSort('rtt');
+  eq('按 RTT 升序排序', mod.visibleOrder(), [41, 42]);
+  mod.toggleSort('rtt'); mod.toggleSort('rtt');
+  mod.setConns([]);
+  mod.setPrev(new Map());
+  mod.render();
+  const htmlRTT = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
+  eq('表头有 RTT 列 (可排序)', /data-sort="rtt"[^>]*>[^<]*conn\.col\.rtt/.test(htmlRTT), true);
+  eq('窄屏表格加宽容纳 10 列', /\.scroll table \{ min-width: 780px/.test(htmlRTT), true);
 }
 
 // dst: 是 IP 时点开反查域名
