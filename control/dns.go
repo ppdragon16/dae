@@ -200,9 +200,14 @@ const dnsUpstreamPhaseTimeout = 10 * time.Second
 
 func getHttpRoundTripper(hostname string, dialer *dialer.Dialer, target netip.AddrPort) *http.Transport {
 	httpTransport := http.Transport{
+		// A custom DialContext/TLSClientConfig otherwise makes net/http fall
+		// back to HTTP/1.1. DoH benefits from multiplexing concurrent DNS
+		// queries over one inner TLS connection (and one AnyTLS stream).
+		ForceAttemptHTTP2: true,
 		TLSClientConfig: &tls.Config{
 			ServerName:         hostname,
 			InsecureSkipVerify: false,
+			ClientSessionCache: tls.NewLRUClientSessionCache(8),
 		},
 		TLSHandshakeTimeout:   dnsUpstreamPhaseTimeout,
 		ResponseHeaderTimeout: dnsUpstreamPhaseTimeout,
@@ -260,6 +265,12 @@ type DoQ struct {
 	conn         quic.Connection
 }
 
+// doqTLSClientSessionCache keeps TLS session tickets for DoQ reconnects. DoQ
+// connections are normally long-lived, but an idle timeout or a transient
+// stream failure otherwise forces a full handshake on the next query. 0-RTT is
+// intentionally not enabled; only ordinary session resumption is used.
+var doqTLSClientSessionCache = utls.NewLRUClientSessionCache(8)
+
 func NewDoQ(upstream *dns.Upstream, dialArgument dialArgument) *DoQ {
 	return &DoQ{
 		Upstream:     *upstream,
@@ -280,6 +291,7 @@ func (d *DoQ) createConnection(ctx context.Context) (quic.EarlyConnection, error
 		NextProtos:         []string{"doq"},
 		InsecureSkipVerify: false,
 		ServerName:         d.Upstream.Hostname,
+		ClientSessionCache: doqTLSClientSessionCache,
 	}
 	addr := net.UDPAddrFromAddrPort(d.dialArgument.Target)
 	qc, err := quic.DialEarly(ctx, conn, addr, tlsCfg, nil)
