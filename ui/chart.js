@@ -1121,8 +1121,138 @@
     },
   };
 
+  // ---------- 增量历史: schema hash + 时间戳合并 ----------
+  //
+  // 面板都通过 historyClient 取 /api/metrics/history:
+  //  - 首次 / 切时间范围 / 缺口 (页面被隐藏、请求失败、daemon 重启) -> 取满整个窗口;
+  //  - 其余每 15s 只取最近 HISTORY_INCR_WINDOW 的增量, 按时间戳并进累计块:
+  //    只收比已有点更新的行 (增量窗口会重叠返回最近几个样本), 列取并集
+  //    (新列追加到 schema, 老行缺的列读作 undefined), 丢掉早于 now - range 的点;
+  //  - 响应带 #schema-hash <hash> 时记住 hash -> 列名; 增量请求带上
+  //    &schema=<hash>, 命中时服务器只回 #schema-reuse (不带 ident 行).
+  // 累计数据始终是一个块 {schema, rows}, 每行第一个字段是 unix 秒时间戳.
+  const HISTORY_INCR_WINDOW = '2m';
+
+  function rangeSeconds(range) {
+    const m = /^(\d+)([mh])$/.exec(String(range || ''));
+    if (!m) return 3600;
+    const n = Number(m[1]);
+    return m[2] === 'h' ? n * 3600 : n * 60;
+  }
+
+  // 丢掉 ts < cutoff 的行 (rows 按时间升序).
+  function pruneRows(acc, cutoff) {
+    let i = 0;
+    while (i < acc.rows.length && acc.rows[i][0] < cutoff) i++;
+    if (i > 0) acc.rows.splice(0, i);
+  }
+
+  // 把一次响应里的块并进累计块 acc: 返回 {gap: true} 表示新数据与已有点之间
+  // 没有重叠 (页面被隐藏 / 请求失败 / daemon 重启), 调用方应改为取整个窗口.
+  function mergeBlocks(acc, fresh, nowSec, rangeSec) {
+    let minTs = 0, maxTs = 0;
+    for (const b of fresh) {
+      for (const r of b.rows) {
+        if (!minTs || r[0] < minTs) minTs = r[0];
+        if (r[0] > maxTs) maxTs = r[0];
+      }
+    }
+    const lastTs = acc.rows.length ? acc.rows[acc.rows.length - 1][0] : 0;
+    if (lastTs && minTs && minTs > lastTs) return { gap: true };
+    if (maxTs) {
+      const pos = new Map();
+      for (let i = 0; i < acc.schema.length; i++) pos.set(acc.schema[i], i);
+      for (const b of fresh) {
+        for (const id of b.schema) {
+          if (!pos.has(id)) { pos.set(id, acc.schema.length); acc.schema.push(id); }
+        }
+      }
+      for (const b of fresh) {
+        const cols = b.schema.map(id => pos.get(id));
+        for (const r of b.rows) {
+          if (r[0] <= lastTs) continue;
+          const row = [r[0]];
+          for (let c = 0; c < cols.length; c++) {
+            const v = r[c + 1];
+            if (!Number.isFinite(v)) continue;
+            row[cols[c] + 1] = v;
+          }
+          acc.rows.push(row);
+        }
+      }
+    }
+    pruneRows(acc, nowSec - rangeSec);
+    return { gap: false };
+  }
+
+  // 一个面板的历史客户端. apiText(url) 返回响应文本; names 是请求的指标名.
+  // poll() 返回累计块 (永远是一块的数组), 供面板的 render 函数使用.
+  function historyClient(apiText, names) {
+    const schemas = new Map();   // schema hash -> [ident...]
+    let hint = '';               // 增量请求带的 schema hash (上次 2m 响应的)
+    let range = '';              // 累计数据对应的 RANGE.current
+    let acc = null;              // 累计块 {schema, rows}
+
+    function remember(hash, schema) {
+      if (!hash || !schema || !schema.length) return;
+      schemas.set(hash, schema);
+      while (schemas.size > 8) schemas.delete(schemas.keys().next().value);
+    }
+
+    // 文本 -> {blocks, hash, stale}. #schema-reuse 时用缓存的列名展开再解析;
+    // 不认识这个 hash 时 stale (不该发生), 让调用方回退全量.
+    function parse(text) {
+      const src = String(text || '');
+      const reuse = /^#schema-reuse$/m.test(src);
+      let body = src;
+      if (reuse) {
+        const schema = schemas.get(hint);
+        if (!schema) return { blocks: [], hash: '', stale: true };
+        body = src.replace(/^#schema-reuse$/m, () =>
+          '#schema ' + schema.length + '\n' + schema.join('\n'));
+      }
+      const parsed = blocks(body);
+      const m = /^#schema-hash (\S+)$/m.exec(body);
+      const hash = m ? m[1] : '';
+      if (hash && parsed.length) remember(hash, parsed[0].schema);
+      return { blocks: parsed, hash: hash, stale: false };
+    }
+
+    async function fetchWindow(win, schemaHint) {
+      let url = '/api/metrics/history?window=' + win + '&names=' + names;
+      if (schemaHint) url += '&schema=' + encodeURIComponent(schemaHint);
+      return parse(await apiText(url));
+    }
+
+    async function full() {
+      const r = RANGE.current;
+      const res = await fetchWindow(r, '');
+      hint = '';
+      acc = { schema: [], rows: [] };
+      mergeBlocks(acc, res.blocks, Date.now() / 1000, rangeSeconds(r));
+      range = r;
+      return [acc];
+    }
+
+    async function poll() {
+      if (!acc || range !== RANGE.current) return full();
+      const res = await fetchWindow(HISTORY_INCR_WINDOW, hint);
+      if (res.stale) {
+        hint = '';
+        return full();
+      }
+      // 命中时响应里没有 hash (还是同一个 schema); 不命中时带回新的 hash
+      if (res.hash) hint = res.hash;
+      if (mergeBlocks(acc, res.blocks, Date.now() / 1000, rangeSeconds(range)).gap) return full();
+      return [acc];
+    }
+
+    return { poll, state: () => acc, range: () => range };
+  }
+
   global.HIST = {
     fillTail,
+    historyClient,
     blocks, series, rate, delta, groupedSeries, groupedRates,
     groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey, groupKeyBy,
   };

@@ -80,7 +80,10 @@ const metricsText = [
   'dae_check_latency{outbound="us",subtag="btf",dialer="b_us_any_v6",network="tcp4"} 200',
   'dae_check_moving_latency{outbound="us",subtag="btf",dialer="b_us_any_v6",network="tcp4"} 210',
 ].join('\n');
-const historyText = '#schema 2\ndae_check_moving_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}\ndae_check_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}\n#samples\n1000 130 120\n1030 132 121\n';
+// 时间戳用近期的: 累计历史会裁剪掉窗口 (默认 1h) 以外的点
+const hbase = Math.floor(Date.now() / 1000) - 120;
+const historyText = '#schema 2\ndae_check_moving_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}\ndae_check_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}\n#samples\n' +
+  hbase + ' 130 120\n' + (hbase + 30) + ' 132 121\n';
 
 const calls = [];
 let redirectsData = [];

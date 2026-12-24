@@ -611,6 +611,9 @@
     let trendBlocks = null;
     let trendBusy = false;
     let trendStarted = false;
+    // 增量历史 (schema hash + 时间戳合并) 在 chart.js 的 HIST.historyClient 里:
+    // 首次/切范围/缺口取全量, 其余每 15s 只取 2m 增量
+    const histClient = HIST.historyClient(apiText, 'dae_check_latency');
 
     function renderTrend() {
       const svg = document.getElementById('trend-chart');
@@ -811,9 +814,7 @@
       if (trendBusy) return;
       trendBusy = true;
       try {
-        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
-          '&names=dae_check_latency');
-        trendBlocks = HIST.blocks(text);
+        trendBlocks = await histClient.poll();
         renderTrend();
       } catch (err) {
         console.debug('dialer history unavailable:', err.message);
@@ -828,9 +829,8 @@
     function startTimers() {
       if (trendTimer) clearInterval(trendTimer);
       if (listTimer) clearInterval(listTimer);
-      // 时延指标的每个值在 4 个 network 标签下重复, 6h 窗口响应可达数百 KB,
-      // 所以 60s 一次足够
-      trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
+      // 历史 15s 一次 (增量 2m + schema hash); 页面隐藏时跳过
+      trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 15000);
       // 5s 自动刷新 (与流量页一致); 范围控件与趋势卡片常驻, 不会被重建
       listTimer = setInterval(() => { if (!document.hidden) load(); }, 5000);
     }

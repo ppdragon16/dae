@@ -529,6 +529,9 @@
     let blocks = [];
     let historyBusy = false;
     let historyStarted = false;
+    // 增量历史 (schema hash + 时间戳合并) 在 chart.js 的 HIST.historyClient 里:
+    // 首次/切范围/缺口取全量, 其余每 15s 只取 2m 增量
+    const histClient = HIST.historyClient(apiText, NAMES);
     // 图例里被点掉的系列 (按 key)。Query rate 默认只显示总量: 三条分解线
     // 加进来以后图太密, 想看细节再点图例把它们打开。
     const hidden = new Set(['rate:hit', 'rate:stale', 'rate:miss']);
@@ -912,8 +915,7 @@
       if (historyBusy) return;
       historyBusy = true;
       try {
-        const text = await apiText('/api/metrics/history?window=' + RANGE.current + '&names=' + NAMES);
-        blocks = HIST.blocks(text);
+        blocks = await histClient.poll();
         renderAll();
       } catch (err) {
         console.debug('dns history unavailable:', err.message);
@@ -1420,8 +1422,8 @@
         windows: RANGE.windows.filter(w => w !== '48h'),
       });
       refreshHistory();
-      // 历史 60s 重取一次; 页面隐藏时跳过
-      setInterval(() => { if (!document.hidden) refreshHistory(); }, 60000);
+      // 历史 15s 一次 (增量 2m + schema hash); 页面隐藏时跳过
+      setInterval(() => { if (!document.hidden) refreshHistory(); }, 15000);
     }
 
     document.addEventListener('DOMContentLoaded', () => {
@@ -1438,7 +1440,7 @@
       // 排行变化慢, 一分钟一次就够
       setInterval(() => { if (!document.hidden) refreshTop(); }, 60000);
       // 标签页在后台时上面两个定时器都是跳过的: 切回前台立刻补一次,
-      // 否则最多要等 10s (数字) / 60s (图表) 才更新, 看起来像卡住了。
+      // 否则最多要等 10s (数字) / 15s (图表) 才更新, 看起来像卡住了。
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) return;
         pollLive();

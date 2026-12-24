@@ -49,7 +49,7 @@ function loadPanel(file, opts) {
     history: { replaceState() {} }, URLSearchParams, URL, addEventListener() {},
   };
   win.window = win;
-  for (const f of ['theme.js', 'i18n.js']) {
+  for (const f of ['theme.js', 'i18n.js', 'chart.js']) {   // chart.js: 页面顶层的 HIST.historyClient
     new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
       fs.readFileSync(UI + '/' + f, 'utf8'))(
       win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);

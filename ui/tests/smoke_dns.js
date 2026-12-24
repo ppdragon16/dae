@@ -57,6 +57,8 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 }
 
 // ---- 假数据: 与真机同一形状 (counter 递增 + gauge 抖动) ----
+// 时间戳用近期的: 累计历史会裁剪掉窗口 (默认 1h) 以外的点
+const hbase = Math.floor(Date.now() / 1000) - 120;
 const historyText = [
   '#dae-metrics-history v1', '#schema 16',
   'dae_dns_queries_total{qtype="A"}',
@@ -82,9 +84,9 @@ const historyText = [
   // 区间 1 (1000->1030): 300 = 180+20+40+60; 区间 2 (1030->1060): 240 = 140+15+35+50
   // 追加两列: 8.8.8.8 与 223.5.5.5 的上游请求数 (窗口内 +120 / +30)
   // 上游四列: 8.8.8.8 ok/error, 223.5.5.5 ok/error (窗口内 +57/+3 与 +27/+3)
-  '1000 2000 600 200 200 1800 200 400 100 10 20 5 500 100 4000 120000 35',
-  '1030 2200 660 220 220 1980 220 440 130 20 40 6 550 110 4200 118000 38',
-  '1060 2360 710 240 230 2120 235 475 160 25 50 7 590 120 4100 117000 41',
+  (hbase) + ' 2000 600 200 200 1800 200 400 100 10 20 5 500 100 4000 120000 35',
+  (hbase + 30) + ' 2200 660 220 220 1980 220 440 130 20 40 6 550 110 4200 118000 38',
+  (hbase + 60) + ' 2360 710 240 230 2120 235 475 160 25 50 7 590 120 4100 117000 41',
 ].join('\n');
 
 const metricsText = [
@@ -292,8 +294,8 @@ const eq = (label, got, want) => {
     'dae_dns_upstream_requests_total{upstream="udp://8.8.8.8:53",result="ok"}',
     '#samples',
     // 30s 内: hit +1, stale +7, miss +15 -> 2/min, 14/min, 30/min, 合计 46/min
-    '2000 100 40 20 10',
-    '2030 101 47 35 14',
+    (hbase + 30) + ' 100 40 20 10',
+    (hbase + 60) + ' 101 47 35 14',
   ].join('\n');
   const modFrac = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
     async () => fracText, async () => ({}), () => 0, () => {}, console, () => {}, () => {}, localStorage);

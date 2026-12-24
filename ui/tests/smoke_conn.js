@@ -64,12 +64,14 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
     win, doc, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
 }
 
+// 时间戳用近期的: 累计历史会裁剪掉窗口 (默认 1h) 以外的点
+const hbase = Math.floor(Date.now() / 1000) - 120;
 const historyText = [
   '#schema 3',
   'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
   'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp6"}',
   'dae_active_connections{outbound="mix",subtag="evo",dialer="d2",network="tcp4"}',
-  '#samples', '1000 3 4 7', '1030 5 6 9', '1060 6 8 11',
+  '#samples', (hbase) + ' 3 4 7', (hbase + 30) + ' 5 6 9', (hbase + 60) + ' 6 8 11',
 ].join('\n');
 
 // 模板里的元素桩解析不出来, 预先登记

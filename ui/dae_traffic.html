@@ -478,6 +478,9 @@
     let lastBlocks = null;
 
     const HISTORY_NAMES = 'dae_traffic_up_bytes,dae_traffic_down_bytes,dae_traffic_bytes';
+    // 增量历史 (schema hash + 时间戳合并) 在 chart.js 的 HIST.historyClient 里:
+    // 首次/切范围/缺口取全量, 其余每 15s 只取 2m 增量
+    const histClient = HIST.historyClient(apiText, HISTORY_NAMES);
 
     // 每个 outbound 一条线; 每个点的值 = 该采样间隔内的平均速率 (字节/秒),
     // 这样采样间隔有抖动 (29/30/31s) 时点之间依然可比。
@@ -675,9 +678,7 @@
       if (historyBusy) return;
       historyBusy = true;
       try {
-        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
-          '&names=' + HISTORY_NAMES);
-        lastBlocks = HIST.blocks(text);
+        lastBlocks = await histClient.poll();
         renderHistoryLabels();
         renderRateChart(lastBlocks);
         renderTrafficPie(lastBlocks);
@@ -696,8 +697,8 @@
     function startTimers() {
       if (historyTimer) clearInterval(historyTimer);
       if (pollTimer) clearInterval(pollTimer);
-      // 历史按 60s 重取即可 (6h 窗口的响应约 150KB); 页面隐藏时跳过
-      historyTimer = setInterval(() => { if (!document.hidden) refreshHistory(); }, 60000);
+      // 历史 15s 一次 (增量 2m + schema hash); 页面隐藏时跳过
+      historyTimer = setInterval(() => { if (!document.hidden) refreshHistory(); }, 15000);
       pollTimer = setInterval(poll, 1000);
     }
 

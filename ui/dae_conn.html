@@ -534,7 +534,7 @@
       trendFolded = !!next;
       try { localStorage.setItem(FOLD_KEY, trendFolded ? '1' : '0'); } catch (_) {}
       applyFold();
-      // 从收起变回展开: 立刻用可见宽度重画, 不然要等下一次 60s 刷新, 期间图上
+      // 从收起变回展开: 立刻用可见宽度重画, 不然要等下一次 15s 刷新, 期间图上
       // 还是按 0 宽度画的那一份 (看起来"特别小")
       if (was && !trendFolded && trendBlocks) renderTrend();
     }
@@ -945,6 +945,9 @@
     let trendBusy = false;
     let trendStarted = false;
     let trendDefaulted = false;
+    // 增量历史 (schema hash + 时间戳合并) 在 chart.js 的 HIST.historyClient 里:
+    // 首次/切范围/缺口取全量, 其余每 15s 只取 2m 增量
+    const histClient = HIST.historyClient(apiText, 'dae_active_connections');
     loadHiddenGroups();   // 在 let 声明之后调用 (函数里会写 trendDefaulted)
 
     function renderTrend() {
@@ -1023,9 +1026,7 @@
       if (trendBusy) return;
       trendBusy = true;
       try {
-        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
-          '&names=dae_active_connections');
-        trendBlocks = HIST.blocks(text);
+        trendBlocks = await histClient.poll();
         renderTrend();
       } catch (err) {
         console.debug('connections history unavailable:', err.message);
@@ -1035,14 +1036,15 @@
     }
 
     // 定时器集中在这里, 回到页面时重建: 后台标签页的 timer 会被节流, 不重建就得
-    // 等节流后的下一次 (最长一分钟), 用户会以为面板卡住了。
+    // 等节流后的下一次, 用户会以为面板卡住了。
     // 连接表不再定时拉: 它走 /api/connections?stream=1 的推送 (见 startConnStream);
     // 1s 定时器只负责刷新"已关闭 X 前"的相对时间与客户端名字表的 TTL。
     let trendTimer = null, listTimer = null;
     function startTimers() {
       if (trendTimer) clearInterval(trendTimer);
       if (listTimer) clearInterval(listTimer);
-      trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 60000);
+      // 历史 15s 一次 (增量 2m + schema hash); 页面隐藏时跳过
+      trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 15000);
       listTimer = setInterval(() => {
         if (document.hidden) return;
         loadClients().catch(() => {});
@@ -1108,7 +1110,7 @@
         : t('conn.closeAll');
       syncRows(visible, closed);
       fitScroll();
-      // 趋势图不跟列表一起刷新: 它只在 refreshTrend (60s) / 图例点击 / 换时间范围
+      // 趋势图不跟列表一起刷新: 它只在 refreshTrend (15s) / 图例点击 / 换时间范围
       // 时重画。以前这里每秒调一次 renderTrend, 图例节点被反复重建, 用户按下和抬起
       // 落在不同节点上, click 就不触发了 ("图例有时候点不动")。
       startTrend();

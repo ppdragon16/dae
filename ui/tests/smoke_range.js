@@ -75,7 +75,7 @@ const realT = (k, vars) => winForI18n.I18N.t(k, vars);
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
   return { startHistory, RANGE, current: () => RANGE.current, pollHistory,
-    historyState: () => histBlocks, historyRange: () => histRange };`);
+    historyState: () => histClient.state(), historyRange: () => histClient.range() };`);
 const mod = fn(document, winForI18n, realT, winForI18n.I18N, apiText, async () => ({}), () => 0, noop, console,
   noop, noop, localStorage, winForI18n.HIST, winForI18n.CHART, winForI18n.RANGE, winForI18n.PROM);
 
