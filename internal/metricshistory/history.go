@@ -696,7 +696,7 @@ func hasNameBytes(ident []byte, names map[string]struct{}) bool {
 		_, ok := names[""]
 		return ok
 	}
-	_, ok := names[unsafe.String(unsafe.SliceData(ident), len(ident))]
+	_, ok := names[unsafeString(ident)]
 	return ok
 }
 
