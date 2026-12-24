@@ -51,8 +51,8 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
     win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
 }
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
-  return { pollOutLatency, renderOutLatency, outLatSeries, syncRangeLabels, RANGE,
-    setOutGroups: g => { outboundGroups = g; } };`);
+  return { pollHistory, renderOutLatency, outLatSeries, syncRangeLabels, RANGE,
+    setOutRows: r => { outboundRows = r; } };`);
 let apiUrls = [];
 const apiText = async (url) => { apiUrls.push(url); return fetchText; };
 const mod = fn(document, win, win.t, win.I18N, apiText, async () => ({}), () => 0, noop, console, noop, noop,
@@ -68,10 +68,10 @@ const eq = (label, got, want) => {
 (async () => {
   // 两个出口: us 的排名在 1000/1030/1060 分别是 d1/d2/d1 (中间换过 dialer),
   // mix 一直是 d3; direct 是内置出口 (历史里没有系列, 自然跳过)
-  mod.setOutGroups([
-    { outbound: 'us', selected: { tcp4: 'd1' }, dialers: [{ name: 'd1', alive: true }, { name: 'd2', alive: true }] },
-    { outbound: 'mix', selected: { tcp4: 'd3' }, dialers: [{ name: 'd3', alive: true }] },
-    { outbound: 'direct', selected: { tcp4: 'direct' }, dialers: [{ name: 'direct', alive: true }] },
+  mod.setOutRows([
+    { outbound: 'us', dialer: 'd1', network: 'tcp4' },
+    { outbound: 'mix', dialer: 'd3', network: 'tcp4' },
+    { outbound: 'direct', dialer: 'direct', network: 'tcp4' },
   ]);
   fetchText = [
     '#dae-metrics-history v1', '#schema 6',
@@ -87,8 +87,8 @@ const eq = (label, got, want) => {
     '1060 130 110 0 1 90 0',
     '1090 140 120 999 999 95 0',
   ].join('\n');
-  await mod.pollOutLatency();
-  eq('请求带两个指标', /names=dae_check_latency,dae_dialer_select_index/.test(apiUrls[apiUrls.length - 1]), true);
+  await mod.pollHistory();
+  eq('合并后的历史请求带这两个指标', /dae_check_latency,dae_dialer_select_index/.test(apiUrls[apiUrls.length - 1]), true);
 
   // 按当时排名还原: 1000 d1=120, 1030 d2=100, 1060 d1=130, 1090 全 999 -> 不取
   const blocks = win.HIST.blocks(fetchText);
@@ -127,7 +127,7 @@ const eq = (label, got, want) => {
 
   // 空数据: 清空图
   fetchText = '';
-  await mod.pollOutLatency();
+  await mod.pollHistory();
   eq('无数据显示空图 + 空图例', [gid['spark-outlat'].children.length, gid['outLatLegend'].children.length], [0, 0]);
 
   // 窗口标签
@@ -137,8 +137,8 @@ const eq = (label, got, want) => {
 
   // 没有历史的 outbound 不画线
   fetchText = '';
-  await mod.pollOutLatency();
-  mod.setOutGroups([{ outbound: 'zz', selected: { tcp4: 'd' }, dialers: [{ name: 'd', alive: true }] }]);
+  await mod.pollHistory();
+  mod.setOutRows([{ outbound: 'zz', dialer: 'd', network: 'tcp4' }]);
   mod.renderOutLatency();
   eq('没有历史的出口不画线', [gid['spark-outlat'].children.length, gid['outLatLegend'].children.length], [0, 0]);
 

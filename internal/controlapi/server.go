@@ -63,10 +63,12 @@ type Plane interface {
 	// TrafficSnapshot reports the last second's bytes per direction plus the
 	// running totals (clash's /traffic shape).
 	TrafficSnapshot() TrafficSample
-	// RealtimeStats returns the per-second dashboard payload: connection count
-	// (total + per outbound|subtag), per-second traffic rate, memory gauges and
-	// the per-outbound RTT samples.
-	RealtimeStats() json.RawMessage
+	// WriteRealtime writes the per-second dashboard payload as JSON straight to
+	// w (the overview polls it every second): the memory gauges, the global
+	// per-second traffic rate and one row per outbound (connection count with
+	// its outbound|subtag breakdown, the selected dialer's RTT and the
+	// selection fields, the outbound's traffic rate).
+	WriteRealtime(w io.Writer) error
 	// NewConnectionDiffer starts a streaming view of the connection table: one
 	// snapshot, then per-second deltas. Every stream gets its own differ so
 	// concurrent dashboards never steal each other's changes.
@@ -493,7 +495,7 @@ func (s *Server) routes() http.Handler {
 	// token is configured; logout only clears a cookie).
 	api := http.NewServeMux()
 	mount(api, s.apiRoutes())
-	mux.Handle("/api/", withPrettyFlag(s.auth(api)))
+	mux.Handle("/api/", withNoStore(withPrettyFlag(s.auth(api))))
 	mount(mux, s.authRoutes())
 	return mux
 }
@@ -578,6 +580,18 @@ func (w *prettyResponseWriter) Flush() {
 }
 
 func (w *prettyResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// withNoStore marks every API response as uncacheable. The dashboards poll these
+// endpoints (often once a second) and a browser that heuristically caches a
+// response without any cache headers would keep showing a stale body — e.g. an
+// old /api/realtime payload after the daemon was upgraded. Handlers that want a
+// weaker policy (the Prometheus text) set their own header afterwards.
+func withNoStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
 
 // withPrettyFlag wraps the API handlers so writeJSON can see the request's choice.
 func withPrettyFlag(next http.Handler) http.Handler {

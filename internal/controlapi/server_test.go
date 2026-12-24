@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -173,8 +174,9 @@ func (p *stubPlane) TrafficSnapshot() TrafficSample {
 	return TrafficSample{UpTotal: 1 << 20, DownTotal: 2 << 20}
 }
 
-func (p *stubPlane) RealtimeStats() json.RawMessage {
-	return json.RawMessage(`{"connections":{"total":0}}`)
+func (p *stubPlane) WriteRealtime(w io.Writer) error {
+	_, err := io.WriteString(w, `{"outbound":[],"traffic":{"down":0,"up":0}}`)
+	return err
 }
 
 func (p *stubPlane) Connections() []ConnectionEntry {
@@ -1403,6 +1405,19 @@ func TestUINoCaching(t *testing.T) {
 		}
 		if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
 			t.Fatalf("%s: Cache-Control = %q, want no-cache", path, got)
+		}
+	}
+}
+
+// TestAPINoStore pins that API responses carry Cache-Control: no-store, so a
+// browser never serves a stale polled payload (e.g. an old /api/realtime after
+// a daemon upgrade).
+func TestAPINoStore(t *testing.T) {
+	s := New(Config{Listen: "127.0.0.1:0", Token: "k"}, &stubPlane{}, nil, nil)
+	for _, path := range []string{"/api/status", "/api/realtime", "/api/traffic", "/api/dialers"} {
+		rec := do(t, s, "GET", path, "k", "")
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s: Cache-Control = %q, want no-store", path, got)
 		}
 	}
 }

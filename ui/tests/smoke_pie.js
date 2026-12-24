@@ -150,18 +150,20 @@ eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
 // ---- 连接分布饼图: 当前活动连接按 outbound|subtag 汇总 (跟着每秒的实时轮询) ----
 {
   const m = mod.parseRealtime({
-    connections: [
-      { outbound: 'us', n: 5 },
-      { outbound: 'mix', n: 4 },
+    outbound: [
+      { outbound: 'us', connection: 5, subtags: [
+        { subtag: 'ddo', connection: 3 }, { subtag: 'btf', connection: 2 }] },
+      { outbound: 'mix', connection: 4, subtags: [{ subtag: 'evo', connection: 4 }] },
     ],
   });
   eq('连接总数', m.connections, 9);
-  eq('按 outbound 汇总连接数', [...m.connByGroup.entries()].sort(), [['mix', 4], ['us', 5]]);
+  eq('按 outbound|subtag 汇总连接数', [...m.connByGroup.entries()].sort(),
+     [['mix|evo', 4], ['us|btf', 2], ['us|ddo', 3]]);
   mod.renderConnPie(m.connByGroup);
   const svg2 = gid['connPie'];
-  eq('连接饼图: 环底色 1 + 扇区 2', svg2.children.filter(c => c.tagName === 'circle').length, 3);
+  eq('连接饼图: 环底色 1 + 扇区 3', svg2.children.filter(c => c.tagName === 'circle').length, 4);
   eq('连接饼图中心是总数', svg2.children.filter(c => c.tagName === 'text').pop().textContent, '9');
-  eq('连接图例 2 行', gid['connPieLegend'].children.length, 2);
+  eq('连接图例 3 行 (outbound|subtag)', gid['connPieLegend'].children.length, 3);
   const before2 = svg2.children.length;
   mod.renderConnPie(m.connByGroup);
   eq('连接饼图数据不变不重建', svg2.children.length, before2);

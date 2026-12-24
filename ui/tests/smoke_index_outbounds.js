@@ -51,25 +51,20 @@ const src = fs.readFileSync(UI + '/index.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
-  return { renderOutbounds, parseLatency, parseRealtime, coverageOf, firstSelected, pollOutbounds, pollLive,
-    groups: () => outboundGroups };`);
-let prioritiesCalls = 0;
-// 每秒的 /api/realtime：RTT 样本按 (outbound, dialer, dialer_id) 给出
+  return { renderOutbounds, historyCheckLatency, parseRealtime, pollLive };`);
+// 每秒的 /api/realtime：outbound 行 (daemon 已按 outbound 聚合, 选中 dialer 的 RTT
+// 就在行里)
 const realtime = {
-  connections: [],
-  traffic: { up: 0, down: 0, by_outbound: [] },
   memory: { rss_kb: 0, heap_inuse_kb: 0, mem_limit_bytes: 0 },
-  rtt: [
-    { outbound: 'mix', ms: 40 },
-    { outbound: 'us', ms: 120 },
-    { outbound: 'v4', ms: 88 },
+  traffic: { down: 0, up: 0 },
+  outbound: [
+    { outbound: 'mix', connection: 2, rtt: 40, dialer: 'evo', network: 'tcp6', cover: 't64u64', alive: true },
+    { outbound: 'us', connection: 1, rtt: 120, dialer: 'btf', network: 'tcp4', cover: 't4', alive: true },
+    { outbound: 'v4', connection: 1, rtt: 88, dialer: 'A', network: 'tcp4', cover: 't4u4', alive: true },
+    { outbound: 'work', connection: 0, dialer: 'direct', network: 'tcp4', cover: 't64u64', alive: true },
   ],
 };
-const apiJSONStub = async (url) => {
-  if (String(url) === '/api/realtime') return realtime;
-  prioritiesCalls++;
-  return groups;
-};
+const apiJSONStub = async (url) => (String(url) === '/api/realtime' ? realtime : {});
 const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N,
   async () => metrics, async () => ({}), apiJSONStub,
   () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
@@ -81,27 +76,25 @@ const eq = (label, got, want) => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${label}: ${JSON.stringify(got)}${ok ? '' : ' want ' + JSON.stringify(want)}`);
 };
 
-const metrics = [
-  'dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp4"} 45',
-  'dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp6"} 40',
-  'dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"} 120',
+// 检查时延现在来自历史块 (/api/metrics/history 的最新采样), 用一个最小的历史文本
+// 构造 HIST.blocks 的输入。
+function histCheck(entries) {
+  const lines = ['#schema ' + entries.length];
+  for (const [id] of entries) lines.push(id);
+  lines.push('1000 ' + entries.map(e => e[1]).join(' '));
+  return win.HIST.blocks(lines.join('\n'));
+}
+const metrics = mod.historyCheckLatency(histCheck([
+  ['dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp4"}', 45],
+  ['dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp6"}', 40],
+  ['dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"}', 120],
   // v4 的 t4 dialer (A) 只有 udp4 的采样: 用来验证"没有对应 network 就兜底"
-  'dae_check_latency{outbound="v4",subtag="c",dialer="A",network="udp4"} 88',
-].join('\n');
+  ['dae_check_latency{outbound="v4",subtag="c",dialer="A",network="udp4"}', 88],
+]));
 
-const groups = [
-  // t6/t4/u6/u4 全是同一个 dialer -> 覆盖 t64u64, 延迟取 t6
-  { outbound: 'mix', selected: { tcp4: 'evo', tcp6: 'evo', udp4: 'evo', udp6: 'evo' },
-    dialers: [{ name: 'evo', alive: true }] },
-  // 只有 t4: 取 t4 的延迟
-  { outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: true }] },
-  // t4 选中 A, u4 选中 B: 按顺序取 A, 覆盖 t4u4
-  { outbound: 'v4', selected: { tcp4: 'A', udp4: 'B' }, dialers: [{ name: 'A', alive: true }, { name: 'B', alive: true }] },
-  // direct 出口不显示
-  { outbound: 'work', selected: { tcp4: 'direct' }, dialers: [{ name: 'direct', alive: true }] },
-];
-
-mod.renderOutbounds(groups, mod.parseLatency(metrics));
+// 出口行现在由 /api/realtime 的 outbound 行驱动: dialer/network/cover/alive 由
+// daemon 算好 (按 t6->t4->u6->u4 取第一个选中的槽位); 前端只做渲染 + 检查时延兜底.
+mod.renderOutbounds(realtime.outbound, metrics);
 const rows = gid['v-outbounds'].children.map(c => ({
   k: c.children[0].textContent,
   v: c.children[1].textContent,
@@ -110,17 +103,24 @@ const rows = gid['v-outbounds'].children.map(c => ({
 }));
 eq('三个真出口 (direct 不显示)', rows.map(r => r.k), ['MIX', 'US', 'V4']);
 eq('覆盖串 t64u64', rows[0].sub, 't64u64');
-eq('延迟取 t6 的那条', rows[0].v, '40ms');
+eq('延迟取行里的 RTT', rows[0].v, '40ms');
 eq('只有 t4 时覆盖 t4', rows[1].sub, 't4');
 eq('t4 的延迟', rows[1].v, '120ms');
 eq('t4/u4 两个 dialer -> 覆盖 t4u4', rows[2].sub, 't4u4');
-// v4 的 A 没有 tcp4 采样: 兜底用该 dialer 的任意 network (udp4=88)
-eq('取 t4 选中的 dialer (没有对应采样则兜底)', rows[2].v, '88ms');
+eq('取 t4 选中的 dialer', rows[2].v, '88ms');
 
-// 出口行的 RTT 来自 /api/realtime (每出口一条, 服务端给的是当前选中的 dialer 的)
+// 行里没有 RTT 样本时退回检查时延 (按 outbound\0dialer 精确到 network, 再兜底)
 mod.renderOutbounds([
-  { outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: true }] },
-], mod.parseRealtime({ rtt: [{ outbound: 'us', ms: 15 }] }));
+  { outbound: 'us', dialer: 'btf', network: 'tcp4', cover: 't4', alive: true },
+  { outbound: 'v4', dialer: 'A', network: 'tcp4', cover: 't4', alive: true },
+], metrics);
+const fb = gid['v-outbounds'].children.map(c => c.children[1].textContent);
+eq('没有 RTT 时退回检查时延', [fb[0], fb[1]], ['120ms', '88ms']);   // v4 的 A 只有 udp4 采样 -> 兜底
+
+// 行里 RTT 优先于检查时延
+mod.renderOutbounds([
+  { outbound: 'us', rtt: 15, dialer: 'btf', network: 'tcp4', cover: 't4', alive: true },
+], metrics);
 eq('用 realtime 的每出口 RTT', gid['v-outbounds'].children[0].children[1].textContent, '15ms');
 
 // 延迟配色与 dialer 面板一致: <100 绿, <200 橙, >=200 红
@@ -128,39 +128,25 @@ eq('40ms 绿色', rows[0].cls, 'v lat-good');
 eq('120ms 橙色', rows[1].cls, 'v lat-mid');
 eq('88ms 绿色', rows[2].cls, 'v lat-good');
 
-// 偏好顺序: t6 > t4 > u6 > u4
-eq('t6 优先', mod.firstSelected({ tcp6: 'a', tcp4: 'b', udp6: 'c', udp4: 'd' }).net, 'tcp6');
-eq('没有 t6 取 t4', mod.firstSelected({ tcp4: 'b', udp6: 'c', udp4: 'd' }).net, 'tcp4');
-eq('没有 t64 取 u6', mod.firstSelected({ udp6: 'c', udp4: 'd' }).net, 'udp6');
-eq('只剩 u4', mod.firstSelected({ udp4: 'd' }).net, 'udp4');
-eq('全空', mod.firstSelected({}), null);
-
-// 覆盖串的拼法
-eq('t6', mod.coverageOf({ tcp6: 'x' }), 't6');
-eq('t64', mod.coverageOf({ tcp6: 'x', tcp4: 'y' }), 't64');
-eq('u4', mod.coverageOf({ udp4: 'y' }), 'u4');
-eq('t4u4', mod.coverageOf({ tcp4: 'x', udp4: 'y' }), 't4u4');
-eq('全空', mod.coverageOf({}), '');
-
 // 掉线 / 没有样本 -> 破折号
 mod.renderOutbounds([
-  { outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: false }] },
-  { outbound: 'v4', selected: { tcp4: 'hk04' }, dialers: [{ name: 'hk04', alive: true }] },
-], mod.parseLatency('dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"} 99'));
+  { outbound: 'us', rtt: 99, dialer: 'btf', network: 'tcp4', cover: 't4', alive: false },
+  { outbound: 'v4', dialer: 'hk04', network: 'tcp4', cover: 't4', alive: true },
+], mod.historyCheckLatency(histCheck([['dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"}', 99]])));
 const dead = gid['v-outbounds'].children.map(c => c.children[1].textContent);
 eq('掉线显示破折号, 没样本也显示', dead, ['—', '—']);
 eq('破折号不上色', gid['v-outbounds'].children.map(c => c.children[1].className), ['v none', 'v none']);
 
 // 230ms 属于"慢" (红)
-mod.renderOutbounds([{ outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: true }] }],
-  mod.parseLatency('dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"} 230'));
+mod.renderOutbounds([{ outbound: 'us', dialer: 'btf', network: 'tcp4', cover: 't4', alive: true }],
+  mod.historyCheckLatency(histCheck([['dae_check_latency{outbound="us",subtag="b",dialer="btf",network="tcp4"}', 230]])));
 eq('230ms 红色', gid['v-outbounds'].children[0].children[1].className, 'v lat-bad');
 
 // 全挂了: 显示 "故障" 而不是把出口整行藏起来
 mod.renderOutbounds([
-  { outbound: 'v4', selected: {}, dialers: [{ name: 'hk04', alive: false }, { name: 'hk05', alive: false }] },
-  { outbound: 'mix', selected: { tcp4: 'evo' }, dialers: [{ name: 'evo', alive: true }] },
-], mod.parseLatency('dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp4"} 40'));
+  { outbound: 'v4', broken: true, dialers: ['hk04', 'hk05'] },
+  { outbound: 'mix', dialer: 'evo', network: 'tcp4', cover: 't4', alive: true },
+], mod.historyCheckLatency(histCheck([['dae_check_latency{outbound="mix",subtag="a",dialer="evo",network="tcp4"}', 40]])));
 const brokenRow = gid['v-outbounds'].children.map(c => ({
   name: c.children[0].textContent,
   value: c.children[1].textContent,
@@ -173,16 +159,11 @@ eq('故障用红色样式', brokenRow[0].cls, 'v broken');
 eq('tooltip 列出挂掉的 dialer', /hk04, hk05/.test(brokenRow[0].title), true);
 eq('正常的出口不受影响', brokenRow[1].value, '40ms');
 
-// 还有活着的 dialer 只是还没选中 (首次探测): 不标故障, 等下一轮
+// 没有 dialer 的行 (daemon 不给: 首次探测中 / 内置出口) 直接跳过 -> 空态
 mod.renderOutbounds([
-  { outbound: 'v4', selected: {}, dialers: [{ name: 'hk04', alive: true }] },
+  { outbound: 'v4', cover: 't64u64', alive: true },
 ], null);
-eq('探测中不标故障', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSelection'));
-
-// 没有 dialer 的出口也算故障
-mod.renderOutbounds([{ outbound: 'empty', selected: {}, dialers: [] }], null);
-eq('没有 dialer 也算故障', gid['v-outbounds'].children[0].children[1].textContent,
-   '⚠ ' + win.I18N.t('live.outBroken'));
+eq('没选中的出口跳过 (空态)', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSelection'));
 
 // 一个都没有 -> 空态提示
 mod.renderOutbounds([], null);
@@ -202,27 +183,13 @@ eq('空态', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSele
   eq('两行各有一条分隔元素', [...card.matchAll(/class="live-sep"/g)].length, 2);
 }
 
-// 选中关系单独轮询: 取到后缓存下来, 供每秒的延迟刷新复用
+// 每秒的 /api/realtime 轮询: outbound 行直接驱动出口行, 不再轮询 /api/dialers
 (async () => {
-  // 1) 10s 的 priorities 轮询: 此时还没有延迟样本 -> 先显示破折号
-  await mod.pollOutbounds();
-  eq('pollOutbounds 取了一次 priorities', prioritiesCalls, 1);
-  eq('缓存的选中关系', mod.groups().length, 4);
-  eq('刚取到选中关系时还没有延迟', gid['v-outbounds'].children.map(c => c.children[1].textContent),
-     ['—', '—', '—']);
-
-  // 2) 每秒的 /api/realtime 轮询补上延迟
   await mod.pollLive();
-  eq('每秒轮询后有延迟', gid['v-outbounds'].children.map(c => c.children[1].textContent),
+  eq('realtime 轮询后出口行有延迟', gid['v-outbounds'].children.map(c => c.children[1].textContent),
      ['40ms', '120ms', '88ms']);
-
-  // 3) 再过 10s 重取 priorities: 重画必须带上刚才的延迟, 不能先闪成 "—"
-  await mod.pollOutbounds();
-  eq('pollOutbounds 又取了一次', prioritiesCalls, 2);
-  eq('重画后延迟仍在 (不闪成 —)', gid['v-outbounds'].children.map(c => c.children[1].textContent),
-     ['40ms', '120ms', '88ms']);
-  eq('重画后顺序不变', gid['v-outbounds'].children.map(c => c.children[0].textContent),
-     ['MIX', 'US', 'V4']);
+  eq('轮询后顺序与覆盖串不变', gid['v-outbounds'].children.map(c => c.children[0].textContent + c.children[2].textContent),
+     ['MIXt64u64', 'USt4', 'V4t4u4']);
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

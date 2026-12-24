@@ -86,7 +86,8 @@ function loadPage() {
     mod.onStatus({ state: 'ok' });
     await new Promise(r => setTimeout(r, 10));
     eq('收到 ok 后开始拉实时数据', calls.apiJSON.indexOf('/api/realtime') >= 0, true);
-    eq('30s 的累计/检查时延走 /api/metrics', calls.apiText.some(u => u.indexOf('/api/metrics?names=') === 0), true);
+    eq('历史图走一次合并的 /api/metrics/history', calls.apiText.some(u => u.indexOf('/api/metrics/history?window=') === 0), true);
+    eq('不再每秒/每 30s 打 /api/metrics 当前值', calls.apiText.some(u => u.indexOf('/api/metrics?names=') === 0), false);
   }
 
   // ---- 连不上: 页脚给原因 ----

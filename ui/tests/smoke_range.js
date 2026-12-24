@@ -71,7 +71,7 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 const realT = (k, vars) => winForI18n.I18N.t(k, vars);
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
-  return { startPie, startTrends, RANGE, current: () => RANGE.current };`);
+  return { startHistory, RANGE, current: () => RANGE.current };`);
 const mod = fn(document, winForI18n, realT, winForI18n.I18N, apiText, async () => ({}), () => 0, noop, console,
   noop, noop, localStorage, winForI18n.HIST, winForI18n.CHART, winForI18n.RANGE, winForI18n.PROM);
 
@@ -83,9 +83,8 @@ const eq = (label, got, want) => {
 };
 
 (async () => {
-  // 先开趋势(它会立刻取数), 再开饼图 —— 正是线上出现 window=null 的顺序
-  mod.startTrends();
-  mod.startPie();
+  // 历史图共用一个 15s 的轮询 (一次请求带全部指标)
+  mod.startHistory();
   await new Promise(r => setTimeout(r, 0));
 
   const box = gid['rangeWindow'];
@@ -94,7 +93,8 @@ const eq = (label, got, want) => {
 
   eq('默认窗口 1h', mod.current(), '1h');
   eq('先取数也不会发出 window=null', urls.some(u => /window=null/.test(u)), false);
-  eq('三个请求都用 1h', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['1h', '1h', '1h']);
+  eq('一个请求用 1h', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['1h']);
+  eq('合并后的 names 一次带齐', /names=dae_rss_kb,dae_active_connections,dae_traffic_up_bytes,dae_traffic_down_bytes,dae_traffic_bytes,dae_check_latency,dae_dialer_select_index/.test(urls[0]), true);
   eq('饼图标题范围 (不再带 up+down)', gid['pieRange'].textContent, '最近 1 小时');
   eq('出口时延范围', gid['outLatRange'].textContent, '最近 1 小时');
   eq('趋势范围 (三张趋势卡各一份)', ['trendRangeMem', 'trendRangeConn', 'trendRangeTraffic'].map(id => gid[id].textContent),
@@ -116,7 +116,7 @@ const eq = (label, got, want) => {
   await new Promise(r => setTimeout(r, 0));
 
   eq('切换后窗口 30m', mod.current(), '30m');
-  eq('切换后三个请求都是 30m', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['30m', '30m', '30m']);
+  eq('切换后一个请求 30m', urls.map(u => /window=([^&]+)/.exec(u)[1]), ['30m']);
   eq('持久化到 localStorage', store['dae.rangeWindow'], '30m');
   eq('选完自动收起', menu.hidden, true);
   eq('按钮文案跟随', btn.children[1].textContent, '最近 30 分钟');

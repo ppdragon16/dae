@@ -1234,12 +1234,12 @@ func setGauge(g *common.Gauge, v int64) {
 // one sample; with ?stream=1 it holds the connection open and writes one JSON
 // object per second (NDJSON), each carrying the totals -- a client diffs
 // consecutive lines to get a rate, so the server needs no rate sampler.
-// handleRealtime writes the control plane's per-second overview payload.
+// handleRealtime writes the control plane's per-second overview payload. The
+// payload is written straight to the response (one Write from a pooled buffer).
 func (s *Server) handleRealtime(w http.ResponseWriter, r *http.Request) {
-	raw := s.plane.RealtimeStats()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
+	_ = s.plane.WriteRealtime(w)
 }
 
 func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
