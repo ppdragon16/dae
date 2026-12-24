@@ -190,6 +190,20 @@
       cursor: pointer;
     }
     .redir-head button:not(.card-grip):disabled { opacity: 0.6; }
+    /* 卡片右上角的手动刷新按钮 (在展开/收起箭头左侧): 重定向变化很少, 不再跟着
+       5s 的列表轮询取, 需要时点它. */
+    .redir-head button.redir-refresh {
+      background: none;
+      color: var(--grey);
+      border: 1px solid var(--divider-color);
+      border-radius: 7px;
+      padding: 3px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .redir-head button.redir-refresh:hover { color: var(--primary-color); border-color: var(--primary-color); }
+    .redir-head button.redir-refresh:disabled { opacity: 0.6; }
     .chevron { display: inline-block; color: var(--grey); transition: transform 0.15s; font-size: 12px; }
     .chevron.open { transform: rotate(180deg); }
     .redir-body {
@@ -645,6 +659,7 @@
     let trendBusy = false;
     let trendStarted = false;
     let lastDialerData = null;   // 最近一次 /api/dialers (时延刷新要拿它重画)
+    let redirBusy = false;       // 手动刷新重定向中
     let lastLatency = null;      // 最近一次解析好的时延 {current, moving} (列表 5s 刷新复用)
     // 增量历史 (schema hash + 时间戳合并) 在 chart.js 的 HIST.historyClient 里:
     // 首次/切范围/缺口取全量, 其余每 15s 只取 2m 增量
@@ -860,17 +875,21 @@
 
     // 定时器集中在这里, 回到页面时重建: 后台标签页的 timer 会被浏览器节流, 不重建
     // 就得等节流后的下一次 —— 这就是"切回来要等半分钟才看到趋势图刷新"的原因。
-    let trendTimer = null, listTimer = null, latTimer = null;
+    let trendTimer = null, listTimer = null, latTimer = null, retiredTimer = null;
     function startTimers() {
       if (trendTimer) clearInterval(trendTimer);
       if (listTimer) clearInterval(listTimer);
       if (latTimer) clearInterval(latTimer);
+      if (retiredTimer) clearInterval(retiredTimer);
       // 历史 15s 一次 (增量 2m + schema hash); 页面隐藏时跳过
       trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 15000);
       // 时延 (current/moving) 15s 一次 (以前混在 5s 的列表轮询里)
       latTimer = setInterval(() => { if (!document.hidden) loadLatencies(); }, 15000);
-      // 5s 自动刷新 (与流量页一致); 范围控件与趋势卡片常驻, 不会被重建
-      listTimer = setInterval(() => { if (!document.hidden) load(); }, 5000);
+      // 列表 (alive / 优先级 / 选中关系) 只在 30s 一次的连通性检查后或配置变更时
+      // 才变, 30s 一次即可 (以前 5s)
+      listTimer = setInterval(() => { if (!document.hidden) load(); }, 30000);
+      // 底部只读的 retired dialers: 15s 一次
+      retiredTimer = setInterval(() => { if (!document.hidden) loadRetired(); }, 15000);
     }
 
     // 时延趋势卡折叠: 状态记在 localStorage, 刷新后保持; 展开时按可见宽度重画
@@ -1003,7 +1022,7 @@
       } else {
         alert(t('redir.savedN', { n: ok.length }));
       }
-      if (!failed.length && ok.length) await load();   // 重新拉一次, 让目标集合与服务器一致
+      if (!failed.length && ok.length) await refreshRedirects();   // 重新拉一次, 让目标集合与服务器一致
     }
 
     // 折线图下的 Redirects 卡片: 收起时只有一行 "Redirects · N groups",
@@ -1044,13 +1063,14 @@
           <span class="redir-pending" id="redirCount">${escHtml(t('redir.pending', {n: dirty}))}</span>
           <label class="persist"><input type="checkbox" id="redirPersist"${redirPersist ? ' checked' : ''}> ${escHtml(t('pri.persist'))}</label>
           <button id="redirSave" type="button">${escHtml(t('common.save'))}</button>` : ''}
+          <button id="redirRefresh" type="button" class="redir-refresh" title="${escAttr(t('common.refresh'))}" aria-label="${escAttr(t('common.refresh'))}">🗘</button>
           <span class="chevron${redirOpen ? ' open' : ''}" aria-hidden="true">▾</span>
         </div>
         <div class="redir-body"${redirOpen ? '' : ' hidden'}>${items}</div>`;
       const head = card.querySelector('.redir-head');
       if (head) {
         head.onclick = (e) => {
-          if (e && e.target && e.target.closest && e.target.closest('.persist, #redirSave')) return;
+          if (e && e.target && e.target.closest && e.target.closest('.persist, #redirSave, #redirRefresh')) return;
           redirOpen = !redirOpen;
           try { localStorage.setItem(REDIR_OPEN_KEY, redirOpen ? '1' : '0'); } catch (_) {}
           renderRedirCard();
@@ -1060,6 +1080,8 @@
       if (persistBox) persistBox.onchange = (e) => { redirPersist = !!(e.target && e.target.checked); };
       const save = card.querySelector('#redirSave');
       if (save) save.onclick = saveRedirects;
+      const refresh = card.querySelector('#redirRefresh');
+      if (refresh) refresh.onclick = refreshRedirects;
       layoutRedirItems();
       const selects = card.querySelectorAll ? card.querySelectorAll('.redir-select') : [];
       for (const sel of selects || []) {
@@ -1683,25 +1705,51 @@
     // 列表 (dialer / 优先级 / alive) 每 5s 刷; 时延 (current/moving) 单独每 15s
     // 取一次: 连通性检查 30s 才跑, 跟着 5s 的列表轮询重复拉同一份 ~18 KB 的指标
     // 没有意义. 时延刷新后用上一份列表数据重画, 所以这里缓存 lastDialerData.
+    // 重定向 (Redirects 卡片) 只在页面载入时取一次, 之后靠卡片右上角的"刷新"
+    // 按钮手动更新: 它变化很少, 跟着 5s 的列表轮询重复拉没有意义.
+    async function refreshRedirects() {
+      if (redirBusy) return;
+      redirBusy = true;
+      const btn = document.getElementById('redirRefresh');
+      if (btn) btn.disabled = true;
+      try {
+        const list = await apiJSON('/api/redirects');
+        if (Array.isArray(list)) redirects = list;
+        // 手动刷新 = 回到服务器的状态: 未保存的改动一起丢掉
+        redirDirty.clear();
+        redirDataSig = null;   // 数据没变也要重绘 (把下拉和"待保存"条复位)
+        syncRedirCard();
+      } catch (err) {
+        // 瞬时失败保留上一份, 下次点刷新再试
+      } finally {
+        redirBusy = false;
+        const b = document.getElementById('redirRefresh');
+        if (b) b.disabled = false;
+      }
+    }
+
     async function load() {
       try {
-        const [priorities, redirs, retired] = await Promise.all([
-          apiJSON('/api/dialers'),
-          // 重定向: 原 Redirects 面板的数据源; 失败不影响主列表
-          apiJSON('/api/redirects').catch(() => null),
-          // 底部只读的 retired dialers; 失败时保留上一份, 不影响主列表
-          apiJSON('/api/dialers/retired').catch(() => null),
-        ]);
-        if (Array.isArray(redirs)) redirects = redirs;
+        const priorities = await apiJSON('/api/dialers');
         lastDialerData = priorities;
         render(priorities, lastLatency);
         syncRedirCard();
-        if (retired) renderRetired(retired);
       } catch (err) {
         // 出错时保留趋势卡片, 只把错误写进列表区
         ensureLayout();
         clearGroupCards();
         setGroupsError(t('dialer.loadFailed', {msg: err.message}));
+      }
+    }
+
+    // 底部只读的 retired dialers: 单独一个 15s 的轮询 (原来混在 load() 里).
+    // 失败时保留上一份, 不影响主列表.
+    async function loadRetired() {
+      try {
+        const retired = await apiJSON('/api/dialers/retired');
+        if (retired) renderRetired(retired);
+      } catch (err) {
+        // 瞬时失败保留上一份
       }
     }
 
@@ -1735,9 +1783,11 @@
       I18N.apply(document);   // 静态文案先换
       load();
       loadLatencies();
+      loadRetired();
+      refreshRedirects();
       startTimers();
       // 切回页面: 立刻取一次列表/时延/趋势, 再重建定时器 (不等被节流的旧 timer)
-      onPageVisible(() => { load(); loadLatencies(); refreshTrend(); startTimers(); });
+      onPageVisible(() => { load(); loadLatencies(); loadRetired(); refreshRedirects(); refreshTrend(); startTimers(); });
     });
   </script>
 </body>

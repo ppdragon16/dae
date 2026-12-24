@@ -117,7 +117,7 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
     setRedirects: (r) => { redirects = r; },
     isRedirOpen: () => redirOpen,
     setRedirOpen: (v) => { redirOpen = !!v; },
-    parseLatencies, loadLatencies,
+    parseLatencies, loadLatencies, loadRetired, refreshRedirects,
     initTopCardDrag, initTrendFold, trendFolded: () => trendFolded };`);
 const textUrls = [];
 const apiText = async url => {
@@ -300,6 +300,27 @@ setTimeout(async () => {
      /let redirOpen = false;/.test(src) &&
      /localStorage\.getItem\(REDIR_OPEN_KEY\) === '1'/.test(src) &&
      /localStorage\.setItem\(REDIR_OPEN_KEY, redirOpen \? '1' : '0'\)/.test(src), true);
+
+  // 卡片右上角的手动刷新按钮 (在展开/收起箭头左侧): 重定向不再跟着 5s 的列表轮询
+  eq('刷新按钮在展开/收起箭头左侧',
+     /id="redirRefresh"[^>]*>[^<]*<\/button>\s*<span class="chevron/.test(gid['redirCard'].innerHTML), true);
+  eq('刷新按钮用 Unicode 图标 (🗘), 文案在 title/aria-label', /id="redirRefresh"[^>]*>🗘<\/button>/.test(gid['redirCard'].innerHTML), true);
+  calls.length = 0;
+  await mod.load();
+  eq('load() 不再请求 /api/redirects', calls.some(c => c[0] === '/api/redirects'), false);
+  calls.length = 0;
+  redirectsData = [{ outbound: 'us', redirect: 'hk' }, { outbound: 'hk', redirect: '' }];
+  await mod.refreshRedirects();
+  eq('点刷新请求 /api/redirects', calls.some(c => c[0] === '/api/redirects'), true);
+  eq('刷新后用新数据重绘', /data-redir="us"/.test(gid['redirCard'].innerHTML) &&
+     /<option value="hk" selected/.test(gid['redirCard'].innerHTML), true);
+  // 手动刷新 = 回到服务器状态: 未保存的改动一起丢掉
+  mod.redirDirty.set('us', 'hk');
+  mod.renderRedirCard();
+  eq('刷新前有未保存的改动', /class="redir-pending"/.test(gid['redirCard'].innerHTML), true);
+  await mod.refreshRedirects();
+  eq('刷新丢掉未保存的改动', [...mod.redirDirty.entries()], []);
+  eq('刷新后待保存条消失', /redir-pending/.test(gid['redirCard'].innerHTML), false);
 }
 
 // ---- 重定向项的均衡折行: 每行个数差 ≤1, 行内等宽 ----
@@ -356,9 +377,16 @@ setTimeout(async () => {
 
   // 加载时同时拉取 /api/dialers/retired 并渲染到页面底部
   retiredData = [{ name: 'b_us_any_v6', active_connections: 1 }];
+  await mod.loadRetired();
+  eq('loadRetired 请求 /api/dialers/retired', calls.some(c => c[0] === '/api/dialers/retired'), true);
+  eq('loadRetired 后底部显示 retired dialer', /b_us_any_v6/.test(gid['retired'].innerHTML), true);
+  calls.length = 0;
   await mod.load();
-  eq('load 请求 /api/dialers/retired', calls.some(c => c[0] === '/api/dialers/retired'), true);
-  eq('load 后底部显示 retired dialer', /b_us_any_v6/.test(gid['retired'].innerHTML), true);
+  eq('load() 只请求 /api/dialers (retired 另有 15s 轮询)',
+     calls.map(c => c[0]).filter(u => u === '/api/dialers'), ['/api/dialers']);
+  eq('列表轮询 30s, retired 15s',
+     /setInterval\(\(\) => \{ if \(!document\.hidden\) load\(\); \}, 30000\)/.test(src) &&
+     /setInterval\(\(\) => \{ if \(!document\.hidden\) loadRetired\(\); \}, 15000\)/.test(src), true);
 
 // ---- 组卡片拖动 (组成员变了就回到当前顺序) ----
 {
