@@ -232,9 +232,20 @@ type ControlPlane struct {
 	// old controller could prune series belonging to a just-published new DNS
 	// configuration.
 	metricsReconcileMu sync.Mutex
+	// outboundMetricsMu serializes outbound-table publication (including the
+	// retire/close handoff that follows it) with the metrics janitor's
+	// outbound and dialer keep-set calculation. Otherwise a janitor holding an
+	// old table snapshot could prune a just-created dialer's series.
+	outboundMetricsMu sync.Mutex
 	// dnsMetricsKeepScratch is reused by the janitor under metricsReconcileMu
 	// so the 30s reconcile does not allocate a fresh label-set map each pass.
 	dnsMetricsKeepScratch map[string]struct{}
+	// outboundMetricsKeepScratch is owned by the metrics janitor goroutine and
+	// reused while pruning series for retired outbounds.
+	outboundMetricsKeepScratch map[string]struct{}
+	// dialerMetricsKeepScratch is likewise janitor-owned and reused while
+	// pruning series for closed dialer wrappers.
+	dialerMetricsKeepScratch map[string]struct{}
 	// metricsJanitorWg tracks the metrics janitor goroutine so Close() waits
 	// for its current reconcile pass before a hot-reload successor starts.
 	metricsJanitorWg sync.WaitGroup
@@ -2195,10 +2206,16 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	if err != nil {
 		return err
 	}
+	// Publish the new table and finish the old-dialer handoff while the metrics
+	// janitor cannot observe an intermediate state. A janitor sweeping between
+	// the table store and closeReplacedDialerSet would see neither the old live
+	// dialers nor the retired wrapper, and could prune their series.
+	c.outboundMetricsMu.Lock()
 	retired, newInuse := c.applyPreparedOutbounds(layout, plans)
 
 	// Phase 4: redirects, retirement of removed outbounds and cleanup.
 	if err := c.rebuildOutboundRedirects(c.config.Group); err != nil {
+		c.outboundMetricsMu.Unlock()
 		return fmt.Errorf("redirect update failed: %w", err)
 	}
 	// A removed outbound is retired, not purged: its cached routing results
@@ -2212,6 +2229,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	}
 	c.retireOutboundConnectivity(layout.removed)
 	c.closeReplacedDialerSet(retired, oldInuse, created, newInuse, "update-sub")
+	c.outboundMetricsMu.Unlock()
 
 	if layout.groupSetChanged {
 		// Outbound ids changed (new/removed groups): recompile the routing
@@ -2229,13 +2247,6 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
 		old.Close()
 	}
-
-	// Clear connectivity check metrics — orphaned stale entries from removed dialers.
-	// Fresh metrics will be set by the ReactivateCheck goroutines.
-	common.Metrics.CheckLatency.Reset()
-	common.Metrics.CheckMovingLatency.Reset()
-	common.Metrics.CheckSelectLatency.Reset()
-	common.Metrics.DialerSelectIndex.Reset()
 
 	// Reactivate checks for every live dialer; new dialers get their first
 	// ActivateCheck through this path (checkActivated is false).

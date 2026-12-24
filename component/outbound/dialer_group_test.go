@@ -265,7 +265,7 @@ func TestLogCheckLatencyDeletesGaugeForUnsupportedType(t *testing.T) {
 		}
 		return buf.String()
 	}
-	needle := `dae_check_latency{outbound="stale-gauge",subtag="",dialer="mock",network="tcp4"}`
+	needle := `dae_check_latency{outbound="stale-gauge",subtag="",dialer="mock",network="tcp4",dialer_id="` + d.MetricID() + `"}`
 	if !strings.Contains(gaugeLine(), needle) {
 		t.Fatalf("the supported type's gauge should be written, got:\n%s", gaugeLine())
 	}

@@ -615,6 +615,9 @@ func ownerLineMap(dialers []*dialer.Dialer, byProperty map[dialer.Property]int) 
 // updated in place, new/changed groups are constructed, and a new atomic
 // outbound table is published. It returns the old groups that must be closed
 // after registration has moved to the new groups.
+// Callers must hold outboundMetricsMu across this call and the following
+// closeReplacedDialerSet so the metrics janitor cannot prune the old/new
+// dialer handoff.
 func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*preparedOutboundGroup) (retired []*outbound.DialerGroup, newInuse []*dialer.Dialer) {
 	oldTable := c.outboundTable()
 	maxID := consts.OutboundBlock
@@ -921,11 +924,13 @@ func (c *ControlPlane) reclaimRetiredOutbounds() {
 	// allocatable as soon as the pruned table is stored, so its old kernel
 	// state must already be gone by then.
 	c.deleteOutboundConnectivity(reclaimed)
+	c.outboundMetricsMu.Lock()
 	c.outbounds.Store(&outboundTable{
 		groups:  table.groups,
 		order:   table.order,
 		name2ID: table.name2ID,
 		retired: kept,
 	})
+	c.outboundMetricsMu.Unlock()
 	log.WithField("ids", outboundIDs(reclaimed)).Infoln("Reclaimed retired outbound ids")
 }

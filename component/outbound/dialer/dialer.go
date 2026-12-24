@@ -413,7 +413,6 @@ func (d *Dialer) Close() error {
 	}
 	d.closed.Store(true)
 	d.alive.Store(false)
-	metricsIdle := d.ActiveConnCount() == 0
 	listeners := make([]func(), 0, len(d.closeListeners))
 	for _, fn := range d.closeListeners {
 		listeners = append(listeners, fn)
@@ -434,9 +433,9 @@ func (d *Dialer) Close() error {
 	// config via update-sub, or the daemon is shutting down), so every
 	// relay using it must exit.
 	d.AbortConns()
-	if metricsIdle {
-		common.DeleteDialerMetrics(d.metricID)
-	}
+	// AbortConns closes the remaining relays even on a forced close; drop this
+	// wrapper's series now so shutdown/reload does not leave a stale generation.
+	common.DeleteDialerMetrics(d.metricID)
 	// Per-wrapper teardown is done; the underlying pool goes away only with
 	// the LAST wrapper. Clones share one underlying dialer: closing a
 	// discarded clone must not Disconnect the shared pool out from under
@@ -510,6 +509,7 @@ func (d *Dialer) Retire() {
 	// No group references this wrapper any more: stop probing it and cancel a
 	// pending abort so the connections we are draining are not cut by checks.
 	d.stopCheck()
+	common.DeleteDialerCheckMetrics(d.metricID)
 	d.cancelAbortConns()
 	d.closeRetiredIfIdle()
 }

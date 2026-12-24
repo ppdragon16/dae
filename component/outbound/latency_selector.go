@@ -240,16 +240,27 @@ func (s *LatencyBasedSelector) logDialerSelection(oldBestDialer *dialer.Dialer, 
 }
 
 func (s *LatencyBasedSelector) logCheckLatency(aliveDialers []*dialer.Dialer, dialer *dialer.Dialer, networkType *common.NetworkType) {
-	labels := [...]string{s.dialerGroup.Name, dialer.Property.SubscriptionTag, dialer.Name, networkType.String()}
+	if dialer.Retired() || dialer.Closed() {
+		// The check loop may already be mid-probe when Retire() clears the
+		// series. Do not resurrect a retired wrapper's check/selection gauges.
+		return
+	}
+	labels := [...]string{
+		s.dialerGroup.Name,
+		dialer.Property.SubscriptionTag,
+		dialer.Name,
+		networkType.String(),
+		dialer.MetricID(),
+	}
 	if !dialer.Supported(common.NetworkTypeToIndex(networkType)) {
 		// The type lost support (a discovery round probed it down). Delete the
 		// gauges instead of keeping them: the last value written before it died
 		// is usually a timeout-penalty sample that would otherwise sit there
 		// forever as a stale reading — observed as a udp4 gauge stuck at 5s
 		// while the healthy types kept updating.
-		common.Metrics.CheckLatency.Delete4(labels)
-		common.Metrics.CheckMovingLatency.Delete4(labels)
-		common.Metrics.CheckSelectLatency.Delete4(labels)
+		common.Metrics.CheckLatency.Delete5(labels)
+		common.Metrics.CheckMovingLatency.Delete5(labels)
+		common.Metrics.CheckSelectLatency.Delete5(labels)
 		return
 	}
 
@@ -257,7 +268,7 @@ func (s *LatencyBasedSelector) logCheckLatency(aliveDialers []*dialer.Dialer, di
 	if !ok {
 		return
 	}
-	common.Metrics.CheckLatency.With4(labels).Set(int64(lastLatency.Milliseconds()))
+	common.Metrics.CheckLatency.With5(labels).Set(int64(lastLatency.Milliseconds()))
 	// Keep the dashboard's realtime outbound latency fresh even when the
 	// outbound's selected dialer sees no new TCP connections for a while: the
 	// connectivity check's DNS exchange round trip (the dial excluded, measured
@@ -273,12 +284,12 @@ func (s *LatencyBasedSelector) logCheckLatency(aliveDialers []*dialer.Dialer, di
 
 	movingLatency := dialer.MovingAverageLatency(s.dialerGroup)
 	if movingLatency > 0 {
-		common.Metrics.CheckMovingLatency.With4(labels).Set(int64(movingLatency.Milliseconds()))
+		common.Metrics.CheckMovingLatency.With5(labels).Set(int64(movingLatency.Milliseconds()))
 	}
 
 	selectLatency := s.getSortingLatency(dialer)
 	if selectLatency > 0 {
-		common.Metrics.CheckSelectLatency.With4(labels).Set(int64(selectLatency.Milliseconds()))
+		common.Metrics.CheckSelectLatency.With5(labels).Set(int64(selectLatency.Milliseconds()))
 	}
 
 	found := false
@@ -286,11 +297,11 @@ func (s *LatencyBasedSelector) logCheckLatency(aliveDialers []*dialer.Dialer, di
 		if d == dialer {
 			found = true
 		}
-		lab := [...]string{s.dialerGroup.Name, d.Property.SubscriptionTag, d.Name, networkType.String()}
-		common.Metrics.DialerSelectIndex.With4(lab).Set(int64(i))
+		lab := [...]string{s.dialerGroup.Name, d.Property.SubscriptionTag, d.Name, networkType.String(), d.MetricID()}
+		common.Metrics.DialerSelectIndex.With5(lab).Set(int64(i))
 	}
 	if !found {
-		common.Metrics.DialerSelectIndex.With4(labels).Set(999)
+		common.Metrics.DialerSelectIndex.With5(labels).Set(999)
 	}
 }
 

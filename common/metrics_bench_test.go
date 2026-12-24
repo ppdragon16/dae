@@ -11,7 +11,7 @@ import (
 func benchRegistry(b *testing.B, n int) {
 	InitMetrics()
 	for i := 0; i < n; i++ {
-		Metrics.CheckLatency.With4([4]string{"outbound", "sub", strconv.Itoa(i), "tcp4"}).Set(int64(i))
+		Metrics.CheckLatency.With5([5]string{"outbound", "sub", "dialer", "tcp4", strconv.Itoa(i)}).Set(int64(i))
 	}
 }
 

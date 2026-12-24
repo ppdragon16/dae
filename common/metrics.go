@@ -206,6 +206,38 @@ func (g *Gauge) Delete4(v [4]string) bool {
 	return true
 }
 
+// Delete5 removes the series with the given labels and reports whether it
+// existed.
+func (g *Gauge) Delete5(v [5]string) bool {
+	var h maphash.Hash
+	h.SetSeed(metricSeed)
+	for i, s := range v {
+		if i > 0 {
+			_ = h.WriteByte(0)
+		}
+		h.WriteString(s)
+	}
+	key := h.Sum64()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.series.Load()
+	if cur == nil {
+		return false
+	}
+	if _, existed := (*cur)[key]; !existed {
+		return false
+	}
+	next := make(map[uint64]*Series, len(*cur)-1)
+	for k, s := range *cur {
+		if k != key {
+			next[k] = s
+		}
+	}
+	g.series.Store(&next)
+	return true
+}
+
 // Reset 清空所有 Series，用于重建前清除残余指标
 func (g *Gauge) Reset() {
 	g.mu.Lock()
@@ -255,13 +287,7 @@ func (g *Gauge) DeleteLabelNotIn(labelIndex int, keep map[string]struct{}) int {
 // has drained. The label key is resolved once, so callers do not need to know
 // the metric's label order.
 func (g *Gauge) DeleteLabelValue(labelKey, value string) int {
-	idx := -1
-	for i, key := range g.labelKeys {
-		if key == labelKey {
-			idx = i
-			break
-		}
-	}
+	idx := g.LabelIndex(labelKey)
 	if idx < 0 || idx >= 5 {
 		return 0
 	}
@@ -292,6 +318,37 @@ func (g *Gauge) DeleteLabelValue(labelKey, value string) int {
 		g.series.Store(&next)
 	}
 	return removed
+}
+
+// LabelIndex returns the position of labelKey in this Gauge's label order, or
+// -1 when the Gauge does not have that label.
+func (g *Gauge) LabelIndex(labelKey string) int {
+	for i, key := range g.labelKeys {
+		if key == labelKey {
+			return i
+		}
+	}
+	return -1
+}
+
+// Visit calls fn for every current series while the Gauge is locked. The
+// callback receives label values in label-key order and the current value. It
+// must not call back into the same Gauge (the lock is not reentrant); the
+// metrics janitor uses it to inspect outbound usage without parsing series
+// identifiers.
+func (g *Gauge) Visit(fn func(labels [5]string, value int64)) {
+	if g == nil || fn == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.series.Load()
+	if cur == nil {
+		return
+	}
+	for _, s := range *cur {
+		fn(s.labels, s.value.Load())
+	}
 }
 
 // getOrCreate 核心逻辑：显式参数传递，彻底规避切片逃逸
@@ -576,10 +633,10 @@ func InitMetrics() {
 	// Microseconds, not milliseconds: a LAN resolver answers in well under 1ms and
 	// an int64 gauge in ms would collapse those to zero.
 	Metrics.DnsUpstreamUs = NewGauge("dae_dns_upstream_latency_us", "upstream")
-	Metrics.CheckLatency = NewGauge("dae_check_latency", "outbound", "subtag", "dialer", "network")
-	Metrics.CheckMovingLatency = NewGauge("dae_check_moving_latency", "outbound", "subtag", "dialer", "network")
-	Metrics.CheckSelectLatency = NewGauge("dae_check_select_latency", "outbound", "subtag", "dialer", "network")
-	Metrics.DialerSelectIndex = NewGauge("dae_dialer_select_index", "outbound", "subtag", "dialer", "network")
+	Metrics.CheckLatency = NewGauge("dae_check_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
+	Metrics.CheckMovingLatency = NewGauge("dae_check_moving_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
+	Metrics.CheckSelectLatency = NewGauge("dae_check_select_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
+	Metrics.DialerSelectIndex = NewGauge("dae_dialer_select_index", "outbound", "subtag", "dialer", "network", LabelDialerID)
 	// DialerHandshakeMs is the measured time to establish a new proxy session
 	// through a dialer (connect + TLS/QUIC handshake, plus the auth frame where
 	// the protocol sends one), in milliseconds. Unlike dae_check_latency (the
@@ -629,7 +686,31 @@ func DeleteDialerMetrics(dialerID string) {
 		Metrics.TrafficBytes,
 		Metrics.ErrorCount,
 		Metrics.ConnRTTMs,
+		Metrics.CheckLatency,
+		Metrics.CheckMovingLatency,
+		Metrics.CheckSelectLatency,
+		Metrics.DialerSelectIndex,
 		Metrics.DialerHandshakeMs,
+	} {
+		if g != nil {
+			g.DeleteLabelValue(LabelDialerID, dialerID)
+		}
+	}
+}
+
+// DeleteDialerCheckMetrics drops the connectivity-check and selection metrics
+// for one wrapper. They describe the wrapper's current check state, so they
+// should disappear as soon as the wrapper stops checking, well before its
+// draining connections finish.
+func DeleteDialerCheckMetrics(dialerID string) {
+	if dialerID == "" {
+		return
+	}
+	for _, g := range []*Gauge{
+		Metrics.CheckLatency,
+		Metrics.CheckMovingLatency,
+		Metrics.CheckSelectLatency,
+		Metrics.DialerSelectIndex,
 	} {
 		if g != nil {
 			g.DeleteLabelValue(LabelDialerID, dialerID)
