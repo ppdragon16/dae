@@ -20,8 +20,13 @@
 // order. Identifiers are sorted, so a file's schema is stable for its lifetime:
 // when the set of series changes (a dialer or network appears), a NEW file is
 // started rather than rewriting the header inside a file. A reader therefore
-// never has to remap columns within a file, and a response may carry several
-// #schema blocks, one per file.
+// never has to remap columns within a file.
+//
+// A response carries ONE #schema block: the sorted union of the requested
+// columns across the files in the window. Files in one window usually have
+// slightly different schemas, and repeating the whole schema per file made a 1h
+// response mostly schema; with the union schema a row fills only the columns
+// its file had and leaves the rest empty (an empty field means "no value").
 package metricshistory
 
 import (
@@ -463,8 +468,11 @@ func (r *Recorder) warnLocked(now time.Time, err error) {
 
 // Stream writes the recorded samples with a timestamp at or after from, in the
 // dae-internal format, keeping only the series whose metric name is in names
-// (nil keeps every series). Each file contributes its own #schema block, so the
-// output may contain several.
+// (nil keeps every series). The response carries one #schema block — the sorted
+// union of the requested columns across the window — and a row fills only the
+// columns its file had, leaving the rest empty. The files in a window usually
+// have slightly different schemas, so repeating the schema per file used to be
+// most of the payload.
 func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}) error {
 	if r == nil || r.dir == "" {
 		return errors.New("metrics history is not configured")
@@ -490,6 +498,16 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	// yet, so without them the window would end at the last flush.
 	pendingSchema, pending := r.pendingSnapshot()
 
+	us, err := collectUnion(files[start:], pendingSchema, pending, fromUnix, names)
+	if err != nil {
+		return err
+	}
+	if len(us.spans) == 0 {
+		us.buf, us.spans = us.buf[:0], us.spans[:0]
+		unionScratchPool.Put(us)
+		return nil
+	}
+
 	bw := streamWriterPool.Get().(*bufio.Writer)
 	bw.Reset(w)
 	defer func() {
@@ -497,40 +515,71 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 		bw.Reset(io.Discard)
 		streamWriterPool.Put(bw)
 	}()
-	for _, f := range files[start:] {
-		if err := streamFile(bw, f.path, fromUnix, names); err != nil {
-			return err
+	err = writeUnionHeader(bw, us)
+	if err == nil {
+		for _, f := range files[start:] {
+			if err = streamFileUnion(bw, f.path, fromUnix, names, us); err != nil {
+				break
+			}
 		}
 	}
-	return streamSamples(bw, pendingSchema, pending, fromUnix, names)
+	if err == nil {
+		err = streamSamplesUnion(bw, pendingSchema, pending, fromUnix, names, us)
+	}
+	us.buf, us.spans = us.buf[:0], us.spans[:0]
+	unionScratchPool.Put(us)
+	return err
 }
 
-// pendingSnapshot copies the not-yet-written samples. The schema slice is
-// returned as-is: sampleLocked replaces r.schema wholesale and never mutates a
-// published one, so the reader cannot observe a torn schema.
+// pendingSnapshot returns the not-yet-written samples without copying: the
+// recorder never mutates a row once it is buffered (a schema change remaps into
+// a new slice, a flush only drops r.pending), so the reader can hold the slice
+// after the lock is released. The schema slice is returned as-is for the same
+// reason: sampleLocked replaces r.schema wholesale.
 func (r *Recorder) pendingSnapshot() ([]string, []sample) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.pending) == 0 || len(r.schema) == 0 {
 		return nil, nil
 	}
-	rows := make([]sample, len(r.pending))
-	copy(rows, r.pending)
-	return r.schema, rows
+	return r.schema, r.pending
 }
 
-// streamSamples writes one #schema block for a set of in-memory samples,
-// applying the same window and column filters as the on-disk reader.
-func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int64, names map[string]struct{}) error {
+// streamSamplesUnion writes the buffered (not yet on disk) samples remapped
+// onto the union schema, the same shape streamFileUnion emits.
+func streamSamplesUnion(w *bufio.Writer, schema []string, rows []sample, fromUnix int64, names map[string]struct{}, us *unionScratch) error {
 	if len(rows) == 0 || len(schema) == 0 {
 		return nil
 	}
-	keep := keepColumnsStrings(schema, names, nil)
-	if len(keep) == 0 {
-		return nil
+	scratch := streamScratchPool.Get().(*streamScratch)
+	defer streamScratchPool.Put(scratch)
+	unionN := len(us.spans)
+	src := scratch.src[:0]
+	if cap(src) < unionN {
+		src = make([]int32, unionN)
+	} else {
+		src = src[:unionN]
 	}
-	if err := writeBlockHeaderStrings(w, schema, keep); err != nil {
-		return err
+	for i := range src {
+		src[i] = -1
+	}
+	defer func() { scratch.src = src[:0] }()
+	last := -1
+	for col, id := range schema {
+		if names != nil && !hasName(id, names) {
+			continue
+		}
+		u, ok := unionFind(us, unsafe.Slice(unsafe.StringData(id), len(id)))
+		if !ok {
+			continue
+		}
+		src[u] = int32(col)
+		if u > last {
+			last = u
+		}
+	}
+	if last < 0 {
+		return nil
 	}
 	var buf []byte
 	for _, s := range rows {
@@ -539,10 +588,14 @@ func streamSamples(w *bufio.Writer, schema []string, rows []sample, fromUnix int
 		}
 		buf = buf[:0]
 		buf = strconv.AppendInt(buf, s.ts, 10)
-		for _, i := range keep {
+		for u := 0; u <= last; u++ {
 			buf = append(buf, ' ')
-			if i < len(s.vals) {
-				buf = strconv.AppendInt(buf, s.vals[i], 10)
+			c := src[u]
+			if c < 0 {
+				continue
+			}
+			if int(c) < len(s.vals) {
+				buf = strconv.AppendInt(buf, s.vals[c], 10)
 			} else {
 				buf = append(buf, '0')
 			}
@@ -575,7 +628,10 @@ func (r *Recorder) listHistoryFiles() ([]historyFile, error) {
 	}
 	r.dirMu.Lock()
 	defer r.dirMu.Unlock()
-	if len(r.dirCache) > 0 && r.dirMtime.Equal(st.ModTime()) {
+	// The scan time is recorded even for an empty directory (the first flush has
+	// not happened yet), so an empty list is cached too instead of re-scanning
+	// on every poll.
+	if !r.dirMtime.IsZero() && r.dirMtime.Equal(st.ModTime()) {
 		return r.dirCache, nil
 	}
 	entries, err := os.ReadDir(r.dir)
@@ -605,25 +661,6 @@ func (r *Recorder) listHistoryFiles() ([]historyFile, error) {
 	return files, nil
 }
 
-// schemaArena holds one #schema block as bytes plus per-name spans: the names
-// must survive the reused reader buffer, and one arena copy beats a string per
-// name (a 1h window carries hundreds of names per file).
-type schemaArena struct {
-	buf   []byte
-	spans []span
-}
-
-func (a *schemaArena) reset() {
-	a.buf = a.buf[:0]
-	a.spans = a.spans[:0]
-}
-
-func (a *schemaArena) append(b []byte) {
-	start := len(a.buf)
-	a.buf = append(a.buf, b...)
-	a.spans = append(a.spans, span{start, len(a.buf)})
-}
-
 // hasName reports whether an identifier's metric name (the part before any
 // label block) is selected by names.
 func hasName(ident string, names map[string]struct{}) bool {
@@ -649,46 +686,167 @@ func hasNameBytes(ident []byte, names map[string]struct{}) bool {
 	return ok
 }
 
-// streamScratch is the per-request working set of streamFile: grown slices are
-// returned to the pool and reused by the next history request.
+// streamScratch is the per-request working set of streamFileUnion: the row
+// buffer, its field spans and the union-column mapping, reused across files.
 type streamScratch struct {
-	schemaBuf   []byte
-	schemaSpans []span
-	rowBuf      []byte
-	spans       []span
-	keep        []int
+	rowBuf []byte
+	spans  []span
+	src    []int32 // union column -> file column (-1 = this file has no such column)
 }
 
 var streamScratchPool = sync.Pool{New: func() any { return new(streamScratch) }}
 
-// keepColumns returns the schema indexes a request keeps: all of them when names
-// is nil, otherwise the ones whose metric name is selected.
-func keepColumns(schema *schemaArena, names map[string]struct{}, keep []int) []int {
-	keep = keep[:0]
-	for i := range schema.spans {
-		id := schema.buf[schema.spans[i].start:schema.spans[i].end]
-		if names == nil || hasNameBytes(id, names) {
-			keep = append(keep, i)
-		}
+// unsafeString is a zero-copy view of b for map lookups. A map lookup does not
+// retain the key, so the view does not escape the call (creating new entries
+// from it must copy the bytes first).
+func unsafeString(b []byte) string {
+	if len(b) == 0 {
+		return ""
 	}
-	return keep
+	return unsafe.String(unsafe.SliceData(b), len(b))
 }
 
-// keepColumnsStrings is keepColumns for the in-memory schema, which is already
-// a []string: no arena is needed for the buffered block.
-func keepColumnsStrings(schema []string, names map[string]struct{}, keep []int) []int {
-	keep = keep[:0]
-	for i, id := range schema {
-		if names == nil || hasName(id, names) {
-			keep = append(keep, i)
-		}
-	}
-	return keep
+// unionScratch is the union schema of one response: the identifier bytes in
+// one arena plus their spans, kept in sorted (byte) order — the same order the
+// recorder writes a file's schema in. Pooled and reused, so building the
+// response schema allocates nothing.
+type unionScratch struct {
+	buf   []byte
+	spans []span
 }
 
-// writeBlockHeaderStrings is writeBlockHeader for a []string schema: the names
-// are written straight from the strings, without a name+"\n" allocation.
-func writeBlockHeaderStrings(w *bufio.Writer, schema []string, keep []int) error {
+var unionScratchPool = sync.Pool{New: func() any { return new(unionScratch) }}
+
+// unionFind binary-searches the sorted union for id and reports its column
+// position. id may be a zero-copy view of a reader buffer: only the comparison
+// reads it.
+func unionFind(us *unionScratch, id []byte) (int, bool) {
+	lo, hi := 0, len(us.spans)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		sp := us.spans[mid]
+		switch c := bytes.Compare(us.buf[sp.start:sp.end], id); {
+		case c < 0:
+			lo = mid + 1
+		case c > 0:
+			hi = mid
+		default:
+			return mid, true
+		}
+	}
+	return lo, false
+}
+
+// unionAdd inserts id into the sorted union unless it is already there; the
+// bytes are copied into the arena only for a new identifier.
+func unionAdd(us *unionScratch, id []byte) {
+	i, ok := unionFind(us, id)
+	if ok {
+		return
+	}
+	start := len(us.buf)
+	us.buf = append(us.buf, id...)
+	us.spans = append(us.spans, span{})
+	copy(us.spans[i+1:], us.spans[i:])
+	us.spans[i] = span{start, len(us.buf)}
+}
+
+// collectUnion builds the one schema a response carries: the sorted union of
+// the requested identifiers across the files in the window and the buffered
+// samples. Only the file headers are read (the cheap first pass).
+func collectUnion(files []historyFile, pendingSchema []string, pending []sample, fromUnix int64, names map[string]struct{}) (*unionScratch, error) {
+	us := unionScratchPool.Get().(*unionScratch)
+	us.buf, us.spans = us.buf[:0], us.spans[:0]
+	for _, f := range files {
+		if err := addFileSchema(us, f.path, names); err != nil {
+			us.buf, us.spans = us.buf[:0], us.spans[:0]
+			unionScratchPool.Put(us)
+			return nil, err
+		}
+	}
+	hasPending := false
+	for _, s := range pending {
+		if s.ts >= fromUnix {
+			hasPending = true
+			break
+		}
+	}
+	if hasPending {
+		for _, id := range pendingSchema {
+			if names != nil && !hasName(id, names) {
+				continue
+			}
+			unionAdd(us, unsafe.Slice(unsafe.StringData(id), len(id)))
+		}
+	}
+	return us, nil
+}
+
+// addFileSchema reads one history file's schema and adds its requested
+// identifiers to the union, then stops: the samples are not read. It is the
+// cheap first pass that builds the union schema before any rows are written.
+func addFileSchema(us *unionScratch, path string, names map[string]struct{}) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	br := streamReaderPool.Get().(*bufio.Reader)
+	br.Reset(f)
+	defer func() {
+		br.Reset(nil)
+		streamReaderPool.Put(br)
+	}()
+	expect := 0
+	for {
+		line, readErr := br.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			for readErr == bufio.ErrBufferFull {
+				_, readErr = br.ReadSlice('\n')
+			}
+			if readErr != nil && readErr != io.EOF {
+				return readErr
+			}
+			if readErr == io.EOF {
+				return nil
+			}
+			continue
+		}
+		if readErr != nil && readErr != io.EOF {
+			return readErr
+		}
+		line = bytes.TrimRight(line, "\r\n")
+		switch {
+		case expect > 0:
+			if names == nil || hasNameBytes(line, names) {
+				unionAdd(us, line)
+			}
+			expect--
+			if expect == 0 {
+				return nil
+			}
+		case bytes.HasPrefix(line, schemaMarkerBytes):
+			n, perr := parseIntBytes(line[len(schemaMarkerBytes):])
+			if perr != nil || n < 0 {
+				return fmt.Errorf("%s: bad schema header %q", path, line)
+			}
+			expect = int(n)
+			if n == 0 {
+				return nil
+			}
+		case bytes.Equal(line, samplesMarkerBytes):
+			return nil
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+	}
+}
+
+// writeUnionHeader writes the response header: the format line, the one
+// #schema block (the union columns) and the #samples marker.
+func writeUnionHeader(w *bufio.Writer, us *unionScratch) error {
 	if _, err := w.Write(formatHeaderBytes); err != nil {
 		return err
 	}
@@ -699,14 +857,14 @@ func writeBlockHeaderStrings(w *bufio.Writer, schema []string, keep []int) error
 		return err
 	}
 	var n [16]byte
-	if _, err := w.Write(strconv.AppendInt(n[:0], int64(len(keep)), 10)); err != nil {
+	if _, err := w.Write(strconv.AppendInt(n[:0], int64(len(us.spans)), 10)); err != nil {
 		return err
 	}
 	if err := w.WriteByte('\n'); err != nil {
 		return err
 	}
-	for _, i := range keep {
-		if _, err := w.WriteString(schema[i]); err != nil {
+	for _, sp := range us.spans {
+		if _, err := w.Write(us.buf[sp.start:sp.end]); err != nil {
 			return err
 		}
 		if err := w.WriteByte('\n'); err != nil {
@@ -719,47 +877,10 @@ func writeBlockHeaderStrings(w *bufio.Writer, schema []string, keep []int) error
 	return w.WriteByte('\n')
 }
 
-// writeBlockHeader writes one "#schema N" block header followed by the selected
-// column names, the framing both the in-memory and the on-disk readers emit.
-func writeBlockHeader(w *bufio.Writer, schema *schemaArena, keep []int) error {
-	if _, err := w.Write(formatHeaderBytes); err != nil {
-		return err
-	}
-	if err := w.WriteByte('\n'); err != nil {
-		return err
-	}
-	if _, err := w.Write(schemaMarkerBytes); err != nil {
-		return err
-	}
-	var n [16]byte
-	if _, err := w.Write(strconv.AppendInt(n[:0], int64(len(keep)), 10)); err != nil {
-		return err
-	}
-	if err := w.WriteByte('\n'); err != nil {
-		return err
-	}
-	for _, i := range keep {
-		if _, err := w.Write(schema.buf[schema.spans[i].start:schema.spans[i].end]); err != nil {
-			return err
-		}
-		if err := w.WriteByte('\n'); err != nil {
-			return err
-		}
-	}
-	if _, err := w.Write(samplesMarkerBytes); err != nil {
-		return err
-	}
-	return w.WriteByte('\n')
-}
-
-// streamFile copies one history file to w, keeping only the columns (and samples)
-// the request asked for.
-//
-// The file is read through a pooled bufio.Reader and each line is parsed in place:
-// a 1h window is ~25 KB of output, but a naive read (Scanner.Text copies the line,
-// strings.Fields allocates a slice of it) threw away close to a megabyte per
-// request. Only the schema names are copied out, because they are kept and compared.
-func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]struct{}) error {
+// streamFileUnion copies one history file's rows, remapped onto the union
+// schema: every union column this file has gets its value, the others stay
+// empty. Rows before fromUnix are skipped.
+func streamFileUnion(w *bufio.Writer, path string, fromUnix int64, names map[string]struct{}, us *unionScratch) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -776,20 +897,28 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 	scratch := streamScratchPool.Get().(*streamScratch)
 	defer streamScratchPool.Put(scratch)
 
-	var (
-		schema  schemaArena
-		writing bool
-	)
-	schema.buf, schema.spans = scratch.schemaBuf[:0], scratch.schemaSpans[:0]
+	unionN := len(us.spans)
+	src := scratch.src[:0]
+	if cap(src) < unionN {
+		src = make([]int32, unionN)
+	} else {
+		src = src[:unionN]
+	}
+	for i := range src {
+		src[i] = -1
+	}
 	rowBuf, spans := scratch.rowBuf[:0], scratch.spans[:0]
-	keep := scratch.keep[:0]
 	defer func() {
-		// Keep the grown backing arrays for the next request.
-		scratch.schemaBuf, scratch.schemaSpans = schema.buf[:0], schema.spans[:0]
 		scratch.rowBuf, scratch.spans = rowBuf[:0], spans[:0]
-		scratch.keep = keep[:0]
+		scratch.src = src[:0]
 	}()
-	expectSchema := 0
+
+	var (
+		writing bool
+		last    = -1 // highest union column this file has (trailing trim)
+		col     = -1 // file column being read
+		expect  = 0
+	)
 	for {
 		line, readErr := br.ReadSlice('\n')
 		if readErr == bufio.ErrBufferFull {
@@ -800,32 +929,36 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 			if readErr != nil && readErr != io.EOF {
 				return readErr
 			}
+			if readErr == io.EOF {
+				return nil
+			}
 			continue
 		}
 		if readErr != nil && readErr != io.EOF {
 			return readErr
 		}
-		// Trim the newline (and a stray CR).
 		line = bytes.TrimRight(line, "\r\n")
 
 		switch {
-		case expectSchema > 0:
-			// The line points into the reused reader buffer, so the name is
-			// copied into the arena; spans index it without per-name strings.
-			schema.append(line)
-			expectSchema--
-			if expectSchema > 0 {
+		case expect > 0:
+			// A schema line: map this file column onto its union column.
+			col++
+			if names == nil || hasNameBytes(line, names) {
+				if u, ok := unionFind(us, line); ok {
+					src[u] = int32(col)
+					if u > last {
+						last = u
+					}
+				}
+			}
+			expect--
+			if expect > 0 {
 				goto nextLine
 			}
-			// Schema complete: decide which columns this window keeps.
-			keep = keepColumns(&schema, names, keep)
-			if len(keep) == 0 {
+			if last < 0 {
 				return nil // nothing from this file is wanted
 			}
 			writing = true
-			if err := writeBlockHeader(w, &schema, keep); err != nil {
-				return err
-			}
 		case bytes.Equal(line, samplesMarkerBytes):
 			// Marker line: nothing to do.
 		case bytes.HasPrefix(line, schemaMarkerBytes):
@@ -833,11 +966,11 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 			if err != nil || n < 0 {
 				return fmt.Errorf("%s: bad schema header %q", path, line)
 			}
-			schema.reset()
-			expectSchema = int(n)
-			if n == 0 {
-				writing = false
+			for i := range src {
+				src[i] = -1
 			}
+			col, last, writing = -1, -1, false
+			expect = int(n)
 		case len(line) > 0 && line[0] == '#':
 			// Comment / format header.
 		case !writing:
@@ -847,16 +980,7 @@ func streamFile(w *bufio.Writer, path string, fromUnix int64, names map[string]s
 			if !ok || ts < fromUnix {
 				goto nextLine
 			}
-			if names == nil {
-				if _, err := w.Write(line); err != nil {
-					return err
-				}
-				if err := w.WriteByte('\n'); err != nil {
-					return err
-				}
-				goto nextLine
-			}
-			rowBuf, spans = appendSampleRow(rowBuf, spans, line, keep)
+			rowBuf, spans = appendUnionRow(rowBuf, spans, line, src, last)
 			if _, err := w.Write(rowBuf); err != nil {
 				return err
 			}
@@ -892,9 +1016,11 @@ func parseLeadingTimestamp(line []byte) (int64, bool) {
 // span is one whitespace-separated field of a sample line.
 type span struct{ start, end int }
 
-// appendSampleRow renders "<ts> <kept columns...>" into dst (reused across lines).
-// Caller has already validated the leading timestamp via parseLeadingTimestamp.
-func appendSampleRow(dst []byte, spans []span, line []byte, keep []int) ([]byte, []span) {
+// appendUnionRow renders "<ts> <union columns...>" into dst (reused across
+// lines). Columns this file does not have are left empty; the line stops at the
+// last column the file has. An empty field parses as "no value" on the reader
+// side, so the response keeps the contract of a value per column.
+func appendUnionRow(dst []byte, spans []span, line []byte, src []int32, last int) ([]byte, []span) {
 	spans = spans[:0]
 	i := 0
 	for i < len(line) {
@@ -912,11 +1038,14 @@ func appendSampleRow(dst []byte, spans []span, line []byte, keep []int) ([]byte,
 	}
 	dst = dst[:0]
 	dst = append(dst, line[spans[0].start:spans[0].end]...)
-	for _, col := range keep {
+	for u := 0; u <= last; u++ {
 		dst = append(dst, ' ')
-		// Column i lives at field i+1 because field 0 is the timestamp.
-		if col+1 < len(spans) {
-			dst = append(dst, line[spans[col+1].start:spans[col+1].end]...)
+		c := src[u]
+		if c < 0 {
+			continue
+		}
+		if col := int(c) + 1; col < len(spans) {
+			dst = append(dst, line[spans[col].start:spans[col].end]...)
 		} else {
 			dst = append(dst, '0')
 		}

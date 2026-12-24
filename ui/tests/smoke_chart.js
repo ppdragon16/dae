@@ -89,6 +89,25 @@ const bl = HIST.blocks(text);
 eq('块数', bl.length, 2);
 eq('第二块行', bl[1].rows, [[1060, 7, 42000]]);
 
+// ---- union schema: 一行里空字段 = 该行没有这一列的值 ----
+// 响应最后只有一块 #schema (并集), 某个文件没有的列就留空; 解析成 NaN 后
+// 所有取值函数都应把它当成"没有值"。
+const unionText = [
+  '#dae-metrics-history v1', '#schema 3',
+  'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  'dae_rss_kb',
+  'dae_check_latency{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
+  '#samples',
+  '1000 3  55',
+  '1030 5 41000 60',
+].join('\n');
+const ubl = HIST.blocks(unionText);
+eq('union schema 只有一块', ubl.length, 1);
+eq('空字段是 NaN (不是 0)', Number.isNaN(ubl[0].rows[0][2]), true);
+eq('空列不计入序列', HIST.series(ubl, 'dae_rss_kb'), [{ t: 1030, v: 41000 }]);
+eq('空列不影响其它指标', HIST.series(ubl, 'dae_check_latency', { match: { dialer: 'd1' } }),
+   [{ t: 1000, v: 55 }, { t: 1030, v: 60 }]);
+
 // ---- series ----
 eq('单值指标', HIST.series(bl, 'dae_rss_kb'), [{ t: 1000, v: 40000 }, { t: 1030, v: 41000 }, { t: 1060, v: 42000 }]);
 eq('求和指标', HIST.series(bl, 'dae_active_connections', { sum: true }), [{ t: 1000, v: 3 }, { t: 1030, v: 5 }, { t: 1060, v: 7 }]);

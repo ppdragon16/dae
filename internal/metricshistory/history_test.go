@@ -197,7 +197,8 @@ func TestRecorderRecordsEveryMetric(t *testing.T) {
 }
 
 // TestStreamFiltersAndBlocks pins the reader contract: samples at or after the
-// window only, columns filtered by name, and one schema block per file.
+// window only and columns filtered by name (the response carries one union
+// schema block, see TestStreamUnionsSchemas).
 func TestStreamFiltersAndBlocks(t *testing.T) {
 	a, b := gauges(t)
 	a.With0().Set(5)
@@ -238,6 +239,73 @@ func TestStreamFiltersAndBlocks(t *testing.T) {
 		if strings.Count(row, " ") != 1 {
 			t.Fatalf("row %q is not <ts> <v>", row)
 		}
+	}
+}
+
+// TestStreamUnionsSchemas pins the response shape when the files in the window
+// have different schemas (a series appeared mid-window): the response carries a
+// single #schema block with the sorted union of the requested columns, and a row
+// fills only the columns its file had, leaving the rest empty (the reader treats
+// an empty field as "no value"). Repeating the schema per file used to be most of
+// a 1h response.
+func TestStreamUnionsSchemas(t *testing.T) {
+	a, c := common.NewGauge("test_hist_union_a"), common.NewGauge("test_hist_union_c")
+	a.With0().Set(1)
+	c.With0().Set(3)
+
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64)
+	base := time.Unix(1795927744, 0)
+	// Flush a first file whose schema has a and c but not b.
+	for i := 0; i < bufferSamples; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A new series appears: the next sample starts a new file.
+	b := common.NewGauge("test_hist_union_b")
+	b.With0().Set(2)
+	for i := bufferSamples; i < 2*bufferSamples; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if files := historyFiles(t, dir); len(files) != 2 {
+		t.Fatalf("files = %v, want two (the schema change starts a new file)", files)
+	}
+
+	var buf bytes.Buffer
+	only := map[string]struct{}{"test_hist_union_a": {}, "test_hist_union_b": {}, "test_hist_union_c": {}}
+	if err := rec.Stream(&buf, base.Add(-time.Minute), only); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if n := strings.Count(out, schemaMarker); n != 1 {
+		t.Fatalf("schema blocks = %d, want 1 (union):\n%s", n, out)
+	}
+	if !strings.Contains(out, schemaMarker+"3\ntest_hist_union_a\ntest_hist_union_b\ntest_hist_union_c\n") {
+		t.Fatalf("union schema wrong:\n%s", out)
+	}
+	var rows []string
+	for _, line := range strings.Split(out, "\n") {
+		if line != "" && line[0] >= '0' && line[0] <= '9' {
+			rows = append(rows, line)
+		}
+	}
+	if len(rows) != 2*bufferSamples {
+		t.Fatalf("rows = %d, want %d:\n%s", len(rows), 2*bufferSamples, out)
+	}
+	// The first file has no test_hist_union_b (union column 1): the field is empty and
+	// the row stops at test_hist_union_c.
+	if got, want := rows[0], strconv.FormatInt(base.Unix(), 10)+" 1  3"; got != want {
+		t.Fatalf("first row = %q, want %q", got, want)
+	}
+	last := base.Add(time.Duration(2*bufferSamples-1) * time.Second)
+	if got, want := rows[len(rows)-1], strconv.FormatInt(last.Unix(), 10)+" 1 2 3"; got != want {
+		t.Fatalf("last row = %q, want %q", got, want)
 	}
 }
 
