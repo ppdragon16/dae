@@ -74,6 +74,10 @@ func (s *Server) apiRoutes() []route {
 		{"DELETE", "/api/static/{name}", s.guardPlane, s.handleStaticDelete},
 		{"GET", "/api/buffer", s.guardPlane, s.handleBuffer},
 		{"GET", "/api/traffic", s.guardPlane, s.handleTraffic},
+		// Per-second overview payload: connection count, traffic rate, memory
+		// and RTT samples (the overview polls this every second; cumulative
+		// totals and the check latency come from /api/metrics every 30s).
+		{"GET", "/api/realtime", s.guardPlane, s.handleRealtime},
 		// Native same-origin Prometheus output: no separate listener and no port
 		// config, token-checked like every other /api route.
 		{"GET", "/api/metrics", nil, s.handleMetrics},
@@ -1230,6 +1234,14 @@ func setGauge(g *common.Gauge, v int64) {
 // one sample; with ?stream=1 it holds the connection open and writes one JSON
 // object per second (NDJSON), each carrying the totals -- a client diffs
 // consecutive lines to get a rate, so the server needs no rate sampler.
+// handleRealtime writes the control plane's per-second overview payload.
+func (s *Server) handleRealtime(w http.ResponseWriter, r *http.Request) {
+	raw := s.plane.RealtimeStats()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
 func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("stream") == "" {
 		writeJSON(w, http.StatusOK, s.plane.TrafficSnapshot())

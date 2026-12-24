@@ -173,6 +173,10 @@ func (p *stubPlane) TrafficSnapshot() TrafficSample {
 	return TrafficSample{UpTotal: 1 << 20, DownTotal: 2 << 20}
 }
 
+func (p *stubPlane) RealtimeStats() json.RawMessage {
+	return json.RawMessage(`{"connections":{"total":0}}`)
+}
+
 func (p *stubPlane) Connections() []ConnectionEntry {
 	return []ConnectionEntry{{
 		ID: 1, Network: "tcp", Src: "192.168.1.10:1234",

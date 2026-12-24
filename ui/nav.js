@@ -451,7 +451,8 @@
         if (els.text) els.text.textContent = t('status.needToken');
         // 新浏览器: 直接弹 token 输入框; 只重试一次, 登录后仍 401 就停在提示上
         if (!retried && typeof global.ensureSession === 'function') {
-          return global.ensureSession().then(function () {
+          // 强制重新探测/登录: 顶栏自己收到 401 说明缓存的会话已失效
+          return global.ensureSession(true).then(function () {
             return probeStatus(true);
           }).catch(function () {
             if (els.dot) els.dot.className = 'dot bad';

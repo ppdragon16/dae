@@ -451,8 +451,6 @@
     // 每秒轮询得到的实时状态
     const lastTraffic = { up: 0, down: 0, upTotal: 0, downTotal: 0 };
     let lastConnCount = 0;
-    // 速率由两次采样求差 / 实际间隔算出 (服务端只给累计值)
-    let prevTotals = null;   // {up, down, at}
 
     // 所有容量/速率走 chart.js 的 CHART.fmtBytes / fmtRate (binary 单位),
     // 面板之间不再各写一套 "MB" / "M"。
@@ -627,6 +625,7 @@
     // 三个端点都很小(内存 ~200B, 连接数是计数, 流量四个整数), 一次 1s 轮询
     // 在局域网上代价可以忽略; 页面切到后台时暂停, 回来立刻补一次。
     let liveTimer = null;
+    let slowTimer = null;
     let outboundTimer = null;
     let liveBusy = false;
 
@@ -920,45 +919,34 @@
       ['udp6', 'u', '6'], ['udp4', 'u', '4'],
     ];
 
-    // 实时"出口"行的数值: 优先连接数据往返 dae_conn_rtt_ms (outbound/subtag/dialer
-    // + 当前 wrapper 的 dialer_id, 不分 network), 这条连接还没有样本时退回周期
-    // 检查时延 dae_check_latency (按 outbound|dialer 精确到 network, 再按
-    // outbound|dialer 兜底).
-    // (出口时延折线图走 HIST 历史里的 dae_check_latency, 不用这个。)
+    // 30s 的 /api/metrics 文本里的周期检查时延: dae_check_latency{outbound,subtag,
+    // dialer,network} -> 精确索引 + 按 outbound|dialer 的兜底 (选中 dialer 可能
+    // 没有对应 network 的采样, 例如只探了 tcp4)。出口行的实时 RTT 来自
+    // /api/realtime (每出口一条), 这里只做兜底。
     function parseLatency(text) {
-      const rtt = new Map();          // out\0dialer\0dialer_id -> 连接往返
-      const rttLegacy = new Map();    // out\0dialer -> 兼容旧 API/无 ID 的样本
       const checkExact = new Map();   // out\0dialer\0network -> 周期检查时延
       const checkAny = new Map();     // out\0dialer -> 第一条检查时延
       PROM.walk(text, (name, labels, v) => {
-        if (name !== 'dae_conn_rtt_ms' && name !== 'dae_check_latency') return;
+        if (name !== 'dae_check_latency') return;
         const get = k => (labels.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
         const out = get('outbound'), dialer = get('dialer'), net = get('network');
-        const id = get('dialer_id');
         if (!out || !dialer) return;
         const key = out + '\u0000' + dialer;
-        if (name === 'dae_conn_rtt_ms') {
-          rtt.set(key + '\u0000' + id, v);
-          rttLegacy.set(key, v);
-        } else {
-          checkExact.set(key + '\u0000' + net, v);
-          if (!checkAny.has(key)) checkAny.set(key, v);
-        }
+        checkExact.set(key + '\u0000' + net, v);
+        if (!checkAny.has(key)) checkAny.set(key, v);
       });
-      return { rtt: rtt, rttLegacy: rttLegacy, checkExact: checkExact, checkAny: checkAny };
+      return { checkExact: checkExact, checkAny: checkAny };
     }
 
-    function outLatValue(lat, outbound, dialer, dialerID, net) {
+    // 实时"出口"行的数值: 优先 /api/realtime 里该出口的 RTT (服务端给出的是当前
+    // 选中 dialer 的那条), 没有样本时退回周期检查时延。
+    function outLatValue(lat, outbound, dialer, net) {
       if (!lat) return { v: undefined, rtt: false };
-      const key = outbound + '\u0000' + dialer;
-      // 同名 dialer 被替换时，旧 wrapper 的 RTT series 可能仍在；优先匹配当前
-      // wrapper 的 metric_id，避免旧值覆盖实时值。旧 API 没有 id 时退回 legacy。
-      const v = dialerID
-        ? lat.rtt.get(key + '\u0000' + dialerID)
-        : lat.rttLegacy.get(key);
+      const v = lat.rtt ? lat.rtt.get(outbound) : undefined;
       if (v > 0) return { v: v, rtt: true };
-      let c = lat.checkExact.get(key + '\u0000' + net);
-      if (c === undefined) c = lat.checkAny.get(key);
+      const key = outbound + '\u0000' + dialer;
+      let c = lat.checkExact ? lat.checkExact.get(key + '\u0000' + net) : undefined;
+      if (c === undefined && lat.checkAny) c = lat.checkAny.get(key);
       if (c > 0) return { v: c, rtt: false };
       return { v: undefined, rtt: false };
     }
@@ -1015,7 +1003,7 @@
 
         const d = (g.dialers || []).find(x => x.name === first.name) || {};
         // 优先连接数据往返 (dae_conn_rtt_ms), 没有样本时退回周期检查时延.
-        const v = outLatValue(lat, g.outbound, first.name, d.metric_id || '', first.net).v;
+        const v = outLatValue(lat, g.outbound, first.name, first.net).v;
         // 没样本 / 不在线 / 0ms 都显示破折号 (0ms 是"还没测出来", 不是真延迟)
         const ok = d.alive !== false && v > 0;
         const text = ok ? Math.round(v) + 'ms' : '—';
@@ -1063,27 +1051,60 @@
       }
     }
 
-    function renderLive(m) {
-      const upTotal = m.totals.up || 0;
-      const downTotal = m.totals.down || 0;
-      const now = Date.now();
-
-      // 速率 = 两次采样的差值 / 实际间隔秒数。间隔不是恰好 1s（轮询抖动、
-      // 后台标签页跳过）时这样算依然正确。
-      if (prevTotals) {
-        const dt = (now - prevTotals.at) / 1000;
-        if (dt > 0) {
-          lastTraffic.up = Math.max(0, Math.round((upTotal - prevTotals.up) / dt));
-          lastTraffic.down = Math.max(0, Math.round((downTotal - prevTotals.down) / dt));
-        }
+    // /api/realtime 的 JSON -> 实时状态。连接数/连接分布、每秒流量速率、内存值、
+    // 出口 RTT 都是每秒的；累计流量与周期检查时延走 30s 的 /api/metrics。
+    function parseRealtime(rt) {
+      rt = rt || {};
+      const out = {
+        connections: 0,
+        connByGroup: new Map(), // outbound -> n
+        rssKb: 0,
+        heapKb: 0,
+        memLimit: 0,
+        up: 0,
+        down: 0,
+        rtt: new Map(),         // outbound -> ms (当前选中 dialer 的 RTT)
+      };
+      // 服务端已按出口聚合: connections = [{outbound, n}]
+      for (const g of rt.connections || []) {
+        const key = g.outbound || '';
+        const n = Number(g.n) || 0;
+        out.connections += n;
+        out.connByGroup.set(key, (out.connByGroup.get(key) || 0) + n);
       }
-      prevTotals = { up: upTotal, down: downTotal, at: now };
-      lastTraffic.upTotal = upTotal;
-      lastTraffic.downTotal = downTotal;
+      const mem = rt.memory || {};
+      out.rssKb = Number(mem.rss_kb) || 0;
+      out.heapKb = Number(mem.heap_inuse_kb) || 0;
+      out.memLimit = Number(mem.mem_limit_bytes) || 0;
+      const tr = rt.traffic || {};
+      out.up = Math.max(0, Number(tr.up) || 0);
+      out.down = Math.max(0, Number(tr.down) || 0);
+      // rtt = [{outbound, ms}] (服务端选中的 dialer 的那条)
+      for (const r of rt.rtt || []) {
+        if (!r.outbound) continue;
+        out.rtt.set(r.outbound, Number(r.ms) || 0);
+      }
+      return out;
+    }
+
+    // 合并实时 RTT 与 30s 的检查时延兜底：各自只覆盖自己有的那份。
+    function mergeLatency(prev, next) {
+      const p = prev || {};
+      const n = next || {};
+      return {
+        rtt: n.rtt || p.rtt || new Map(),
+        checkExact: n.checkExact || p.checkExact || new Map(),
+        checkAny: n.checkAny || p.checkAny || new Map(),
+      };
+    }
+
+    function renderRealtime(m) {
       lastConnCount = m.connections || 0;
+      lastTraffic.up = m.up || 0;
+      lastTraffic.down = m.down || 0;
 
       document.getElementById('v-rss').textContent = m.rssKb ? CHART.fmtBytes(m.rssKb * 1024) : '—';
-      // 细分: 堆 / 缓冲池驻留 / Go 软上限
+      // 细分: 堆 / Go 软上限
       const parts = [];
       if (m.heapKb) parts.push(t('live.heap') + ' ' + CHART.fmtBytes(m.heapKb * 1024));
       if (m.memLimit > 0) parts.push(t('live.limit') + ' ' + CHART.fmtBytes(m.memLimit));
@@ -1092,44 +1113,26 @@
       document.getElementById('v-conn').textContent = lastConnCount;
       document.getElementById('v-up').textContent = CHART.fmtRate(lastTraffic.up);
       document.getElementById('v-down').textContent = CHART.fmtRate(lastTraffic.down);
-      document.getElementById('s-total').textContent =
-        '↑' + CHART.fmtBytes(lastTraffic.upTotal) + ' ↓' + CHART.fmtBytes(lastTraffic.downTotal);
       document.getElementById('liveErr').textContent = '';
     }
 
-    // 所有实时数据都来自一次 /api/metrics（Prometheus 文本）:
-    //   dae_active_connections{...}  求和 = 当前连接数
-    //   dae_rss_kb / dae_heap_inuse_kb / dae_mem_limit_bytes
-    //   dae_traffic_up_bytes / dae_traffic_down_bytes = 累计字节
-    //   dae_conn_rtt_ms = 实时出口 latency (连接往返 / connectivity check 都会刷新)
-    // 实时卡片只读这几个指标, ?names= 让 daemon 跳过其余 (整份约 16 KB).
-    // dae_check_latency (每个 dialer x network 一条, 约 7.7 KB) 不再每秒取: 出口行
-    // 只用 dae_conn_rtt_ms, 检查时延的历史由"出口时延"折线图单独按 60s 取.
-    // dae_buffer_retained_bytes 这个指标已经不存在 (0 字节), 一并去掉.
-    const LIVE_NAMES = [
-      'dae_active_connections', 'dae_rss_kb', 'dae_heap_inuse_kb', 'dae_mem_limit_bytes',
-      'dae_traffic_up_bytes', 'dae_traffic_down_bytes',
-      'dae_conn_rtt_ms',
-    ].join(',');
+    // 30s 的 /api/metrics：累计流量（s-total）与周期检查时延（出口行的兜底值）。
+    // 每秒的实时卡片数据来自 /api/realtime，累计值不需要每秒刷新。
+    const SLOW_NAMES = 'dae_traffic_up_bytes,dae_traffic_down_bytes,dae_check_latency';
+
+    function renderTotals(m) {
+      lastTraffic.upTotal = m.totals.up || 0;
+      lastTraffic.downTotal = m.totals.down || 0;
+      document.getElementById('s-total').textContent =
+        '↑' + CHART.fmtBytes(lastTraffic.upTotal) + ' ↓' + CHART.fmtBytes(lastTraffic.downTotal);
+    }
 
     // /api/metrics 的 Prometheus 文本 -> 当前值。按行遍历用的是 chart.js 的
     // PROM.walk (dae_dns 面板也在用同一份)。
     function parseMetrics(text) {
-      const out = { connections: 0, totals: {}, connByGroup: new Map() };
+      const out = { totals: {} };
       PROM.walk(text, (name, labels, value) => {
-        if (name === 'dae_active_connections') {
-          out.connections += value;
-          // 当前活动连接按 outbound|subtag 汇总 (连接分布饼图)
-          const get = k => (labels.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
-          const key = get('outbound') + '|' + get('subtag');
-          out.connByGroup.set(key, (out.connByGroup.get(key) || 0) + value);
-        } else if (name === 'dae_rss_kb') {
-          out.rssKb = value;
-        } else if (name === 'dae_heap_inuse_kb') {
-          out.heapKb = value;
-        } else if (name === 'dae_mem_limit_bytes') {
-          out.memLimit = value;
-        } else if (name === 'dae_traffic_up_bytes') {
+        if (name === 'dae_traffic_up_bytes') {
           out.totals.up = value;
         } else if (name === 'dae_traffic_down_bytes') {
           out.totals.down = value;
@@ -1154,13 +1157,13 @@
       if (liveBusy) return;
       liveBusy = true;
       try {
-        const text = await apiText('/api/metrics?names=' + LIVE_NAMES);
-        const m = parseMetrics(text);
-        renderLive(m);
+        const rt = await apiJSON('/api/realtime');
+        const m = parseRealtime(rt);
+        renderRealtime(m);
         renderConnPie(m.connByGroup);
-        // 延迟在 metrics 里, 每秒都是新的; 选中关系 (priorities) 变化慢, 另用 10s 的
-        // 定时器取, 这里只拿缓存的那份重算一次。
-        outboundLat = parseLatency(text);
+        // RTT 每秒都是新的; 选中关系 (priorities) 变化慢, 另用 10s 的定时器取,
+        // 这里只拿缓存的那份重算一次。检查时延兜底来自 30s 的 /api/metrics。
+        outboundLat = mergeLatency(outboundLat, { rtt: m.rtt });
         renderOutbounds(outboundGroups, outboundLat);
       } catch (err) {
         document.getElementById('liveErr').textContent = '实时数据获取失败: ' + err.message;
@@ -1169,10 +1172,29 @@
       }
     }
 
+    // 30s 的慢数据: 累计流量 + 周期检查时延 (出口行的兜底与历史同源)。
+    let slowBusy = false;
+    async function pollSlow() {
+      if (slowBusy) return;
+      slowBusy = true;
+      try {
+        const text = await apiText('/api/metrics?names=' + SLOW_NAMES);
+        renderTotals(parseMetrics(text));
+        const lat = parseLatency(text);
+        outboundLat = mergeLatency(outboundLat, { checkExact: lat.checkExact, checkAny: lat.checkAny });
+        renderOutbounds(outboundGroups, outboundLat);
+      } catch (err) {
+        // 瞬态失败保留上一份累计值/兜底时延
+      } finally {
+        slowBusy = false;
+      }
+    }
+
     function startLive() {
       if (liveTimer) return;
       ensureRange();   // 先定好窗口, 再让取数函数去取
       pollLive();
+      pollSlow();
       startTrends();
       startPie();
       pollOutbounds();
@@ -1180,6 +1202,11 @@
         if (document.hidden) return; // 后台标签页不必每秒打三个请求
         pollLive();
       }, 1000);
+      // 累计流量与周期检查时延变化慢: 30s 一次即可 (之前每秒的 Prometheus 取数)
+      slowTimer = setInterval(() => {
+        if (document.hidden) return;
+        pollSlow();
+      }, 30000);
       // 选中关系 (哪个 dialer 服务哪个 network) 只在健康检查后变化, 10s 足够
       outboundTimer = setInterval(() => {
         if (document.hidden) return;
@@ -1189,6 +1216,7 @@
         if (document.hidden) return;
         // 回到前台立即各补一次; 后台期间定时器被浏览器节流, 不能等它自己醒
         pollLive();
+        pollSlow();
         pollOutbounds();
         pollTrends();
         pollPie();

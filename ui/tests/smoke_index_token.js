@@ -68,12 +68,13 @@ const t = (k, v) => win.I18N.t(k, v);
 
 // 每次"打开页面"都重新加载脚本; 页面只负责消费 nav.js 派发的事件
 function loadPage() {
-  const calls = { apiText: [] };
+  const calls = { apiText: [], apiJSON: [] };
   const apiText = async url => { calls.apiText.push(String(url)); return ''; };
+  const apiJSON = async url => { calls.apiJSON.push(String(url)); return {}; };
   const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','fetch','ensureSession','NAV',
     'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM',
     inline + `return { onStatus: (detail) => document.dispatchEvent(new window.CustomEvent('dae-status', { detail })) };`);
-  const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, apiText, async () => ({}), async () => [],
+  const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, apiText, async () => ({}), apiJSON,
     async () => ({ ok: false, status: 401 }), async () => {}, { setStartedAt() {} },
     () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
   return { mod, calls };
@@ -84,7 +85,8 @@ function loadPage() {
     const { mod, calls } = loadPage();
     mod.onStatus({ state: 'ok' });
     await new Promise(r => setTimeout(r, 10));
-    eq('收到 ok 后开始拉实时数据', calls.apiText.some(u => u.indexOf('/api/metrics') === 0), true);
+    eq('收到 ok 后开始拉实时数据', calls.apiJSON.indexOf('/api/realtime') >= 0, true);
+    eq('30s 的累计/检查时延走 /api/metrics', calls.apiText.some(u => u.indexOf('/api/metrics?names=') === 0), true);
   }
 
   // ---- 连不上: 页脚给原因 ----

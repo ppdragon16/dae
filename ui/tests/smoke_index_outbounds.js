@@ -51,11 +51,27 @@ const src = fs.readFileSync(UI + '/index.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
-  return { renderOutbounds, parseLatency, coverageOf, firstSelected, pollOutbounds, pollLive,
+  return { renderOutbounds, parseLatency, parseRealtime, coverageOf, firstSelected, pollOutbounds, pollLive,
     groups: () => outboundGroups };`);
 let prioritiesCalls = 0;
+// 每秒的 /api/realtime：RTT 样本按 (outbound, dialer, dialer_id) 给出
+const realtime = {
+  connections: [],
+  traffic: { up: 0, down: 0, by_outbound: [] },
+  memory: { rss_kb: 0, heap_inuse_kb: 0, mem_limit_bytes: 0 },
+  rtt: [
+    { outbound: 'mix', ms: 40 },
+    { outbound: 'us', ms: 120 },
+    { outbound: 'v4', ms: 88 },
+  ],
+};
+const apiJSONStub = async (url) => {
+  if (String(url) === '/api/realtime') return realtime;
+  prioritiesCalls++;
+  return groups;
+};
 const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N,
-  async () => metrics, async () => ({}), async () => { prioritiesCalls++; return groups; },
+  async () => metrics, async () => ({}), apiJSONStub,
   () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
 
 let fail = 0;
@@ -101,15 +117,11 @@ eq('t4/u4 两个 dialer -> 覆盖 t4u4', rows[2].sub, 't4u4');
 // v4 的 A 没有 tcp4 采样: 兜底用该 dialer 的任意 network (udp4=88)
 eq('取 t4 选中的 dialer (没有对应采样则兜底)', rows[2].v, '88ms');
 
-// 同名 dialer 被替换时，旧 wrapper 的 RTT series 仍在 Prometheus 输出里；
-// 出口行必须按当前 dialer 的 metric_id 取，不能被旧值覆盖。
+// 出口行的 RTT 来自 /api/realtime (每出口一条, 服务端给的是当前选中的 dialer 的)
 mod.renderOutbounds([
-  { outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: true, metric_id: '2' }] },
-], mod.parseLatency([
-  'dae_conn_rtt_ms{outbound="us",subtag="b",dialer="btf",network="tcp4",dialer_id="1"} 500',
-  'dae_conn_rtt_ms{outbound="us",subtag="b",dialer="btf",network="tcp4",dialer_id="2"} 15',
-].join('\n')));
-eq('当前 dialer metric_id 的 RTT 优先', gid['v-outbounds'].children[0].children[1].textContent, '15ms');
+  { outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: true }] },
+], mod.parseRealtime({ rtt: [{ outbound: 'us', ms: 15 }] }));
+eq('用 realtime 的每出口 RTT', gid['v-outbounds'].children[0].children[1].textContent, '15ms');
 
 // 延迟配色与 dialer 面板一致: <100 绿, <200 橙, >=200 红
 eq('40ms 绿色', rows[0].cls, 'v lat-good');
@@ -199,7 +211,7 @@ eq('空态', gid['v-outbounds'].children[0].textContent, win.I18N.t('live.noSele
   eq('刚取到选中关系时还没有延迟', gid['v-outbounds'].children.map(c => c.children[1].textContent),
      ['—', '—', '—']);
 
-  // 2) 每秒的 metrics 轮询补上延迟
+  // 2) 每秒的 /api/realtime 轮询补上延迟
   await mod.pollLive();
   eq('每秒轮询后有延迟', gid['v-outbounds'].children.map(c => c.children[1].textContent),
      ['40ms', '120ms', '88ms']);

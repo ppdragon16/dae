@@ -5,14 +5,23 @@
 // POST /api/auth/login 换一个 HttpOnly cookie; 之后浏览器对每个 /api 请求
 // 自动附带, 脚本本身不再接触 token (HttpOnly 也读不到)。
 let sessionPending = null;
+// 已确认有有效会话: 一次成功探测(或 401 失效)之后, 后面的 api() 不再每次都先发
+// 一个 /api/status 探针。面板每秒轮询时, 之前每次都会多带一个探针请求
+// (traffic/index 都是每秒 2 个请求而不是 1 个)。会话失效时由 api() 的 401 分支
+// 把这里清回未知, 下一次调用再走探测/登录流程。
+let sessionOk = false;
 
 // 多个调用方同时发现"没有会话"时只登录一次: 顶栏的状态探测和页面第一次 api()
 // 会在加载时几乎同时触发, 否则会连着弹两个输入框。
-async function ensureSession() {
+async function ensureSession(force = false) {
+  if (sessionOk && !force) return;
   if (sessionPending) return sessionPending;
   sessionPending = (async () => {
     const probe = await fetch('/api/status');
-    if (probe.ok) return; // 已有有效会话
+    if (probe.ok) { // 已有有效会话
+      sessionOk = true;
+      return;
+    }
     const token = prompt('请输入 API Token（api_token，将与服务端换取 HttpOnly 会话 cookie）:');
     if (!token) throw new Error('需要 API Token');
     const resp = await fetch('/api/auth/login', {
@@ -25,6 +34,7 @@ async function ensureSession() {
       try { const b = await resp.json(); if (b && b.message) msg = b.message; } catch (_) {}
       throw new Error('登录失败: ' + msg);
     }
+    sessionOk = true;
   })();
   try {
     return await sessionPending;
@@ -48,6 +58,7 @@ async function api(path, opts = {}) {
   const resp = await fetch(path, opts);
   if (resp.status === 401) {
     // 会话失效（如服务端换了 api_token）: 清掉本地状态让下次重新登录。
+    sessionOk = false;
     await fetch('/api/auth/logout', { method: 'POST' });
     throw new Error('会话已失效，刷新页面重新登录');
   }
@@ -92,6 +103,7 @@ function apiStream(path, handlers) {
     try {
       await ensureSession();
       const resp = await fetch(path, { signal: ctrl.signal });
+      if (resp.status === 401) sessionOk = false;
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       notifyApiOk();
       const reader = resp.body.getReader();

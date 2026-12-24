@@ -63,6 +63,10 @@ type Plane interface {
 	// TrafficSnapshot reports the last second's bytes per direction plus the
 	// running totals (clash's /traffic shape).
 	TrafficSnapshot() TrafficSample
+	// RealtimeStats returns the per-second dashboard payload: connection count
+	// (total + per outbound|subtag), per-second traffic rate, memory gauges and
+	// the per-outbound RTT samples.
+	RealtimeStats() json.RawMessage
 	// NewConnectionDiffer starts a streaming view of the connection table: one
 	// snapshot, then per-second deltas. Every stream gets its own differ so
 	// concurrent dashboards never steal each other's changes.

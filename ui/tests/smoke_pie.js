@@ -53,7 +53,7 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 }
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
-  return { renderPie, initPieBy, sig: () => pieSignature, renderConnPie, parseMetrics,
+  return { renderPie, initPieBy, sig: () => pieSignature, renderConnPie, parseRealtime,
     initCardDrag,
     setPieBlocks: (b) => { lastPieBlocks = b; } };`);
 const mod = fn(document, win, win.t, win.I18N, async () => '', async () => ({}), () => 0, noop, console,
@@ -149,13 +149,14 @@ eq('fmtPct 6.24', win.CHART.fmtPct(6.24), '6.2%');
 
 // ---- 连接分布饼图: 当前活动连接按 outbound|subtag 汇总 (跟着每秒的实时轮询) ----
 {
-  const m = mod.parseMetrics([
-    'dae_active_connections{outbound="us",subtag="ddo",dialer="d1",network="tcp4"} 3',
-    'dae_active_connections{outbound="us",subtag="ddo",dialer="d2",network="tcp6"} 2',
-    'dae_active_connections{outbound="mix",subtag="evo",dialer="d1",network="tcp4"} 4',
-  ].join('\n'));
+  const m = mod.parseRealtime({
+    connections: [
+      { outbound: 'us', n: 5 },
+      { outbound: 'mix', n: 4 },
+    ],
+  });
   eq('连接总数', m.connections, 9);
-  eq('按 outbound|subtag 汇总连接数', [...m.connByGroup.entries()].sort(), [['mix|evo', 4], ['us|ddo', 5]]);
+  eq('按 outbound 汇总连接数', [...m.connByGroup.entries()].sort(), [['mix', 4], ['us', 5]]);
   mod.renderConnPie(m.connByGroup);
   const svg2 = gid['connPie'];
   eq('连接饼图: 环底色 1 + 扇区 2', svg2.children.filter(c => c.tagName === 'circle').length, 3);
