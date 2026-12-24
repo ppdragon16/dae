@@ -73,6 +73,9 @@ const eq = (label, got, want) => {
     { outbound: 'mix', dialer: 'd3', network: 'tcp4' },
     { outbound: 'direct', dialer: 'direct', network: 'tcp4' },
   ]);
+  // 时间戳用"刚过去几分钟"的: 累计数据会按当前时间范围裁剪掉窗口外的点.
+  const hbase = Math.floor(Date.now() / 1000) - 300;
+  const T = n => String(hbase + n * 30);
   fetchText = [
     '#dae-metrics-history v1', '#schema 6',
     'dae_check_latency{outbound="us",subtag="ddo",dialer="d1",network="tcp4"}',
@@ -82,21 +85,21 @@ const eq = (label, got, want) => {
     'dae_check_latency{outbound="mix",subtag="evo",dialer="d3",network="tcp4"}',
     'dae_dialer_select_index{outbound="mix",subtag="evo",dialer="d3",network="tcp4"}',
     '#samples',
-    '1000 120 90 0 1 80 0',
-    '1030 150 100 1 0 85 0',
-    '1060 130 110 0 1 90 0',
-    '1090 140 120 999 999 95 0',
+    T(0) + ' 120 90 0 1 80 0',
+    T(1) + ' 150 100 1 0 85 0',
+    T(2) + ' 130 110 0 1 90 0',
+    T(3) + ' 140 120 999 999 95 0',
   ].join('\n');
   await mod.pollHistory();
   eq('合并后的历史请求带这两个指标', /dae_check_latency,dae_dialer_select_index/.test(apiUrls[apiUrls.length - 1]), true);
 
-  // 按当时排名还原: 1000 d1=120, 1030 d2=100, 1060 d1=130, 1090 全 999 -> 不取
+  // 按当时排名还原: T(0) d1=120, T(1) d2=100, T(2) d1=130, T(3) 全 999 -> 不取
   const blocks = win.HIST.blocks(fetchText);
   eq('us: 取当时排第一的 dialer 的时延',
      mod.outLatSeries(blocks, 'us').map(p => [p.t, p.v]),
-     [[1000, 120], [1030, 100], [1060, 130]]);
+     [[hbase, 120], [hbase + 30, 100], [hbase + 60, 130]]);
   eq('mix: 一直是 d3', mod.outLatSeries(blocks, 'mix').map(p => [p.t, p.v]),
-     [[1000, 80], [1030, 85], [1060, 90], [1090, 95]]);
+     [[hbase, 80], [hbase + 30, 85], [hbase + 60, 90], [hbase + 90, 95]]);
 
   const svg = gid['spark-outlat'];
   eq('两条线 (面积+描边 各 2)', svg.children.filter(c => c.tagName === 'path').length, 4);
@@ -125,7 +128,8 @@ const eq = (label, got, want) => {
   // 窗口尺寸变化 (拖卡片/转屏): resize 时出口时延也要重画
   eq('resize 时重画出口时延', /addEventListener\('resize'[\s\S]{0,300}?if \(outLatBlocks\) renderOutLatency\(\)/.test(fs.readFileSync(UI + '/index.html', 'utf8')), true);
 
-  // 空数据: 清空图
+  // 空数据: 切范围会重新全量取 (增量轮询会保留已有点), 换成空响应 -> 清空图
+  mod.RANGE.current = '30m';
   fetchText = '';
   await mod.pollHistory();
   eq('无数据显示空图 + 空图例', [gid['spark-outlat'].children.length, gid['outLatLegend'].children.length], [0, 0]);

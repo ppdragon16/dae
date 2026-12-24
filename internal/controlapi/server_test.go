@@ -1551,6 +1551,28 @@ func TestMetricsHistoryEndpoint(t *testing.T) {
 	if strings.Contains(body, "dae_active_connections") {
 		t.Fatalf("unrequested column leaked:\n%s", body)
 	}
+	// schema=<hash>: 已经知道这个 schema 的客户端不再收 ident 行
+	hash := ""
+	for _, line := range strings.Split(body, "\n") {
+		if rest, ok := strings.CutPrefix(line, "#schema-hash "); ok {
+			hash = rest
+			break
+		}
+	}
+	if len(hash) != 16 {
+		t.Fatalf("no #schema-hash in the history response:\n%s", body)
+	}
+	resp = do(t, hs, "GET", "/api/metrics/history?window=24h&names=dae_rss_kb&schema="+hash, "k", "")
+	body = resp.Body.String()
+	if !strings.Contains(body, "#schema-reuse\n#samples\n") {
+		t.Fatalf("schema hint did not switch to the reuse header:\n%s", body)
+	}
+	if strings.Contains(body, "dae_rss_kb") {
+		t.Fatalf("reuse response still carries the schema lines:\n%s", body)
+	}
+	if !strings.Contains(body, strconv.FormatInt(fresh, 10)) {
+		t.Fatalf("reuse response lost the samples:\n%s", body)
+	}
 
 	// 48h 现在是合法上限, 49h 才超界
 	for _, q := range []string{"window=abc", "window=-1h", "window=49h"} {

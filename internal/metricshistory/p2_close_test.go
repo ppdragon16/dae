@@ -45,7 +45,7 @@ func TestRecorderCloseFlushesPendingSamples(t *testing.T) {
 	rec2 := New(dir, time.Second, 1)
 	defer rec2.Close()
 	var buf bytes.Buffer
-	if err := rec2.Stream(&buf, t0.Add(-time.Minute), nil); err != nil {
+	if err := rec2.Stream(&buf, t0.Add(-time.Minute), nil, ""); err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
 	if buf.Len() == 0 {

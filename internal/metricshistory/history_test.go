@@ -220,7 +220,7 @@ func TestStreamFiltersAndBlocks(t *testing.T) {
 
 	var buf bytes.Buffer
 	// Window starts in the middle: only later rows are kept.
-	if err := rec.Stream(&buf, base.Add(5*time.Second), map[string]struct{}{"test_hist_a": {}}); err != nil {
+	if err := rec.Stream(&buf, base.Add(5*time.Second), map[string]struct{}{"test_hist_a": {}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -279,7 +279,7 @@ func TestStreamUnionsSchemas(t *testing.T) {
 
 	var buf bytes.Buffer
 	only := map[string]struct{}{"test_hist_union_a": {}, "test_hist_union_b": {}, "test_hist_union_c": {}}
-	if err := rec.Stream(&buf, base.Add(-time.Minute), only); err != nil {
+	if err := rec.Stream(&buf, base.Add(-time.Minute), only, ""); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -306,6 +306,84 @@ func TestStreamUnionsSchemas(t *testing.T) {
 	last := base.Add(time.Duration(2*bufferSamples-1) * time.Second)
 	if got, want := rows[len(rows)-1], strconv.FormatInt(last.Unix(), 10)+" 1 2 3"; got != want {
 		t.Fatalf("last row = %q, want %q", got, want)
+	}
+}
+
+// TestStreamSchemaHashAndReuse pins the schema-hash header and the reuse form:
+// the full response carries "#schema-hash <hash>" and the ident lines; a request
+// with that hash gets "#schema-reuse" and no idents (the caller already has
+// them); an unknown hash gets the full schema again with the same hash.
+func TestStreamSchemaHashAndReuse(t *testing.T) {
+	common.NewGauge("test_hist_hash_a").With0().Set(1)
+	common.NewGauge("test_hist_hash_b").With0().Set(2)
+	dir := t.TempDir()
+	rec := New(dir, time.Second, 64)
+	base := time.Unix(1795927744, 0)
+	for i := 0; i < 2; i++ {
+		if err := rec.sampleNow(base.Add(time.Duration(i) * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	only := map[string]struct{}{"test_hist_hash_a": {}, "test_hist_hash_b": {}}
+
+	rows := func(out string) []string {
+		t.Helper()
+		i := strings.Index(out, samplesMarker+"\n")
+		if i < 0 {
+			return nil
+		}
+		var out2 []string
+		for _, line := range strings.Split(out[i+len(samplesMarker)+1:], "\n") {
+			if line != "" {
+				out2 = append(out2, line)
+			}
+		}
+		return out2
+	}
+
+	var buf bytes.Buffer
+	if err := rec.Stream(&buf, base.Add(-time.Minute), only, ""); err != nil {
+		t.Fatal(err)
+	}
+	full := buf.String()
+	hash := ""
+	for _, line := range strings.Split(full, "\n") {
+		if rest, ok := strings.CutPrefix(line, "#schema-hash "); ok {
+			hash = rest
+			break
+		}
+	}
+	if len(hash) != 16 || strings.Trim(hash, "0123456789abcdef") != "" {
+		t.Fatalf("schema hash = %q, want 16 hex chars:\n%s", hash, full)
+	}
+	if !strings.Contains(full, "#schema 2\ntest_hist_hash_a\ntest_hist_hash_b\n") {
+		t.Fatalf("full schema block missing:\n%s", full)
+	}
+
+	// 带上同一个 hash: 不再发 ident 行, 头部是 #schema-reuse
+	buf.Reset()
+	if err := rec.Stream(&buf, base.Add(-time.Minute), only, hash); err != nil {
+		t.Fatal(err)
+	}
+	reuse := buf.String()
+	if strings.Contains(reuse, "test_hist_hash_") {
+		t.Fatalf("reuse response repeats the schema:\n%s", reuse)
+	}
+	if !strings.Contains(reuse, "#schema-reuse\n"+samplesMarker+"\n") || strings.Contains(reuse, "#schema ") {
+		t.Fatalf("reuse header wrong:\n%s", reuse)
+	}
+	if got, want := rows(reuse), rows(full); len(got) != len(want) || got[0] != want[0] {
+		t.Fatalf("reuse rows = %v, want %v", got, want)
+	}
+
+	// hash 不对: 回到全量, 并且同一个 hash (确定性)
+	buf.Reset()
+	if err := rec.Stream(&buf, base.Add(-time.Minute), only, "0123456789abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	bad := buf.String()
+	if !strings.Contains(bad, "#schema-hash "+hash+"\n") || !strings.Contains(bad, "#schema 2\n") {
+		t.Fatalf("a mismatched hint should get the full schema:\n%s", bad)
 	}
 }
 
@@ -396,7 +474,7 @@ func TestStreamIncludesBufferedSamples(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := rec.Stream(&buf, base.Add(-time.Minute), map[string]struct{}{"test_hist_buf": {}}); err != nil {
+	if err := rec.Stream(&buf, base.Add(-time.Minute), map[string]struct{}{"test_hist_buf": {}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -440,7 +518,7 @@ func TestBufferRemapKeepsValuesAligned(t *testing.T) {
 	var buf bytes.Buffer
 	// 只读这两个指标: 现在记录的是全部指标, 不过滤的话每行会有几十列
 	only := map[string]struct{}{"test_hist_first": {}, "test_hist_second": {}}
-	if err := rec.Stream(&buf, base.Add(-time.Minute), only); err != nil {
+	if err := rec.Stream(&buf, base.Add(-time.Minute), only, ""); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()

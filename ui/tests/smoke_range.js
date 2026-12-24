@@ -51,7 +51,10 @@ const document = {
 const noop = () => {};
 const store = {};
 const localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); } };
-const apiText = async url => { urls.push(url); return ''; };
+// 按 window 参数回放响应 (空 = 没数据)
+const responses = {};
+const apiText = async url => { urls.push(url); return responses[windowOf(url)] || ''; };
+const windowOf = u => { const m = /[?&]window=([^&]+)/.exec(String(u)); return m ? m[1] : ''; };
 const winForI18n = {
   document, localStorage,
   location: { pathname: '/ui/', search: '', href: '', reload() {} },
@@ -71,7 +74,8 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 const realT = (k, vars) => winForI18n.I18N.t(k, vars);
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
-  return { startHistory, RANGE, current: () => RANGE.current };`);
+  return { startHistory, RANGE, current: () => RANGE.current, pollHistory,
+    historyState: () => histBlocks, historyRange: () => histRange };`);
 const mod = fn(document, winForI18n, realT, winForI18n.I18N, apiText, async () => ({}), () => 0, noop, console,
   noop, noop, localStorage, winForI18n.HIST, winForI18n.CHART, winForI18n.RANGE, winForI18n.PROM);
 
@@ -138,6 +142,93 @@ const eq = (label, got, want) => {
   btn._handlers.click({ stopPropagation() {} });
   menu._handlers.keydown({ key: 'Escape', preventDefault() {} });
   eq('Escape 关闭', menu.hidden, true);
+
+  // ---- 增量拉取: 首次/切范围全量, 之后只取 2m 增量并按时间戳并入 ----
+  {
+    const base = Math.floor(Date.now() / 1000) - 240;
+    const T = n => String(base + n * 30);
+    const hist = (schema, rows) => ['#dae-metrics-history v1', '#schema ' + schema.length,
+      ...schema, '#samples', ...rows].join('\n');
+    const pick = w => {
+      const o = menu.children.find(x => x.getAttribute('data-window') === w);
+      menu._handlers.click({ stopPropagation() {}, target: { closest: () => o } });
+    };
+
+    // 切回 1h: 取满窗口 (全量)
+    urls.length = 0;
+    responses['1h'] = hist(['dae_a', 'dae_b'], [T(0) + ' 1 2', T(1) + ' 3 4']);
+    pick('1h');
+    await new Promise(r => setTimeout(r, 0));
+    eq('切回 1h 取全量', urls.map(windowOf), ['1h']);
+    eq('累计范围是 1h', mod.historyRange(), '1h');
+
+    // 第二次: 只取 2m; 响应里带重叠点 T(1) + 新点 T(2) + 新列 dae_c
+    urls.length = 0;
+    responses['2m'] = hist(['dae_a', 'dae_b', 'dae_c'], [T(1) + ' 3 4', T(2) + ' 5 6 7']);
+    await mod.pollHistory();
+    eq('第二次只取 2m', urls.map(windowOf), ['2m']);
+    const acc = mod.historyState();
+    eq('列取并集 (新列追加到末尾)', acc.schema, ['dae_a', 'dae_b', 'dae_c']);
+    eq('按时间戳去重并追加', acc.rows.map(r => [r[0], r[1], r[2], r[3]]), [
+      [base, 1, 2, undefined],
+      [base + 30, 3, 4, undefined],
+      [base + 60, 5, 6, 7],
+    ]);
+    eq('新列只有新点有值', winForI18n.HIST.series([acc], 'dae_c').map(p => [p.t, p.v]),
+       [[base + 60, 7]]);
+    eq('旧列传给图表', winForI18n.HIST.series([acc], 'dae_a').map(p => p.v), [1, 3, 5]);
+
+    // 第三次: 只重叠、没有新点 -> 只取 2m, 不追加
+    urls.length = 0;
+    responses['2m'] = hist(['dae_a', 'dae_b'], [T(2) + ' 5 6']);
+    await mod.pollHistory();
+    eq('没有新样本时仍只取 2m', urls.map(windowOf), ['2m']);
+    eq('没有新样本时不追加', mod.historyState().rows.length, 3);
+
+    // 时间范围缩小: 全量重取, 窗口外 (now - range) 的点被淘汰
+    const old = String(Math.floor(Date.now() / 1000) - 400);
+    urls.length = 0;
+    responses['5m'] = hist(['dae_a'], [old + ' 9', T(2) + ' 5']);
+    pick('5m');
+    await new Promise(r => setTimeout(r, 0));
+    eq('切到 5m 重新全量', urls.map(windowOf), ['5m']);
+    eq('窗口外的点被淘汰', mod.historyState().rows.map(r => r[0]), [base + 60]);
+
+    // 缺口: 增量窗口最早的样本比已有点还晚 -> 回退全量
+    const nowSec = Math.floor(Date.now() / 1000);
+    responses['5m'] = hist(['dae_a'], [nowSec + ' 9']);
+    responses['2m'] = hist(['dae_a'], [String(nowSec - 10) + ' 8']);
+    urls.length = 0;
+    await mod.pollHistory();
+    eq('缺口时先 2m 再回退全量', urls.map(windowOf), ['2m', '5m']);
+    eq('全量后数据被替换', mod.historyState().rows.map(r => r[0]), [nowSec]);
+
+    // schema 哈希: 全量响应带 #schema-hash <hash>, 增量不命中时也带; 命中时只回
+    // #schema-reuse, 客户端用缓存的列名展开, 不再下载 ident 行.
+    const H = '0123456789abcdef';
+    const now2 = Math.floor(Date.now() / 1000);
+    responses['1h'] = '#dae-metrics-history v1\n#schema-hash ' + H +
+      '\n#schema 1\ndae_a\n#samples\n' + now2 + ' 9';
+    pick('1h');
+    await new Promise(r => setTimeout(r, 0));
+    eq('全量响应按 hash 正常解析', mod.historyState().rows.map(r => [r[0], r[1]]), [[now2, 9]]);
+    // 全量后第一次增量不带 hint: 服务器发全量 schema + hash (带重叠的上一个点)
+    responses['2m'] = '#dae-metrics-history v1\n#schema-hash ' + H +
+      '\n#schema 1\ndae_a\n#samples\n' + now2 + ' 9\n' + (now2 + 30) + ' 8';
+    urls.length = 0;
+    await mod.pollHistory();
+    eq('全量后第一次增量不带 schema hint', /schema=/.test(urls[0]), false);
+    // 再下一次增量带 hint: 服务器只回 #schema-reuse (带重叠的上一个点)
+    responses['2m'] = '#dae-metrics-history v1\n#schema-reuse\n#samples\n' +
+      (now2 + 30) + ' 8\n' + (now2 + 60) + ' 7';
+    urls.length = 0;
+    await mod.pollHistory();
+    eq('增量请求带上 schema hash', /schema=0123456789abcdef/.test(urls[0]), true);
+    eq('增量请求仍只取 2m', windowOf(urls[0]), '2m');
+    eq('reuse 响应按缓存列名解析', mod.historyState().rows.map(r => [r[0], r[1]]),
+       [[now2, 9], [now2 + 30, 8], [now2 + 60, 7]]);
+    eq('reuse 没有新增列', mod.historyState().schema, ['dae_a']);
+  }
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);

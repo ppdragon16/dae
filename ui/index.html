@@ -470,15 +470,22 @@
     // ---- 迷你趋势: 最近 10 分钟的 metrics history ----
     // 数据来自 /api/metrics/history（dae 内部的列式文本）：每个 #schema 块给出一组
     // 列，随后的行是 <unix> 值...。趋势按时间戳聚合成一条序列后再画。
-    // 所有历史图共用一次请求: 每 15s 重拉同一个窗口 (数据本身是 30s 采样,
-    // 见 api.metrics_history_step)。趋势图 / 出站流量饼图 / 出口时延折线 /
-    // 累计流量 / 检查时延兜底都从这一次响应里取, 不再分三个定时器各拉各的。
+    // 所有历史图共用一份数据: 每 15s 取一次 (数据本身是 30s 采样, 见
+    // api.metrics_history_step)。首次、切时间范围、以及中间有缺口时才取满整个
+    // 窗口; 其余时候只取最近 HISTORY_INCR_WINDOW 的增量, 按时间戳并进累计块,
+    // 省掉每 15s 重复下载一小时的样本。趋势图 / 出站流量饼图 / 出口时延折线 /
+    // 累计流量 / 检查时延兜底都从这份累计数据里取。
     const HISTORY_POLL_MS = 15000;
     const HISTORY_NAMES = 'dae_rss_kb,dae_active_connections,dae_traffic_up_bytes,dae_traffic_down_bytes,dae_traffic_bytes,dae_check_latency,dae_dialer_select_index';
+    const HISTORY_INCR_WINDOW = '2m';
     // 时间窗口记在 localStorage, 刷新后保持; 后端支持 30m/1h/6h/24h
     // 页面级时间范围: 趋势图 / 出站流量 / DNS 缓存共用同一个窗口
     let historyTimer = null;
     let historyBusy = false;
+    let histBlocks = null;   // 累计数据: {schema, rows}, 行按时间升序 (稀疏, 缺列为 undefined)
+    let histRange = '';      // 累计数据对应的 RANGE.current
+    const histSchemas = new Map();   // schema hash -> [ident...], 服务器回的 #schema-hash 对应的列名
+    let histSchemaHint = '';         // 增量请求带的 schema hash (上次 2m 响应的)
 
     // metrics history -> 按时间戳对齐的行 {t, rss, conn, up, down}。
     // 解析、按标签聚合、差分都来自 chart.js 的 HIST, 这里只负责"多条序列按
@@ -591,14 +598,126 @@
     const trendHidden = { up: false, down: false };
     let trendResizeTimer = null;
 
+    // "1h" -> 3600 (RANGE 的取值都是 <n>m / <n>h)。
+    function rangeSeconds(range) {
+      const m = /^(\d+)([mh])$/.exec(String(range || ''));
+      if (!m) return 3600;
+      const n = Number(m[1]);
+      return m[2] === 'h' ? n * 3600 : n * 60;
+    }
+
+    // 丢掉 ts < cutoff 的行 (rows 按时间升序)。
+    function pruneHistory(acc, cutoff) {
+      let i = 0;
+      while (i < acc.rows.length && acc.rows[i][0] < cutoff) i++;
+      if (i > 0) acc.rows.splice(0, i);
+    }
+
+    // 把一次响应里的历史块并进累计块 acc ({schema, rows})：
+    //  - 列按 ident 对齐，新出现的列追加到 schema（老行缺的列读作 undefined，
+    //    HIST 的取值函数本来就按 Number.isFinite 过滤）；
+    //  - 只收时间戳比已有点更新的行（增量窗口会重叠返回最近几个样本）；
+    //  - 丢掉早于 now - range 的点。
+    // 返回 {gap: true} 表示新数据与已有点之间没有重叠（页面被隐藏/请求失败/
+    // daemon 重启），调用方应改为取整个窗口。
+    function mergeHistory(acc, fresh, nowSec, rangeSec) {
+      let minTs = 0, maxTs = 0;
+      for (const b of fresh) {
+        for (const r of b.rows) {
+          if (!minTs || r[0] < minTs) minTs = r[0];
+          if (r[0] > maxTs) maxTs = r[0];
+        }
+      }
+      const lastTs = acc.rows.length ? acc.rows[acc.rows.length - 1][0] : 0;
+      if (lastTs && minTs && minTs > lastTs) return { gap: true };
+      if (maxTs) {
+        const pos = new Map();
+        for (let i = 0; i < acc.schema.length; i++) pos.set(acc.schema[i], i);
+        for (const b of fresh) {
+          for (const id of b.schema) {
+            if (!pos.has(id)) { pos.set(id, acc.schema.length); acc.schema.push(id); }
+          }
+        }
+        for (const b of fresh) {
+          const cols = b.schema.map(id => pos.get(id));
+          for (const r of b.rows) {
+            if (r[0] <= lastTs) continue;
+            const row = [r[0]];
+            for (let c = 0; c < cols.length; c++) {
+              const v = r[c + 1];
+              if (!Number.isFinite(v)) continue;
+              row[cols[c] + 1] = v;
+            }
+            acc.rows.push(row);
+          }
+        }
+      }
+      pruneHistory(acc, nowSec - rangeSec);
+      return { gap: false };
+    }
+
+    function rememberSchema(hash, schema) {
+      if (!hash || !schema || !schema.length) return;
+      histSchemas.set(hash, schema);
+      while (histSchemas.size > 8) histSchemas.delete(histSchemas.keys().next().value);
+    }
+
+    // 文本 -> {blocks, hash, reuse, stale}. 服务端可以回 #schema-reuse（省掉
+    // ident 行）：用上次缓存的列名展开成普通格式再解析；不认识这个 hash 时
+    // stale（不该发生），让调用方回退全量。全量/不命中的响应带
+    // #schema-hash <hash>，记下 hash -> 列名，下次增量请求带上它。
+    function parseHistory(text) {
+      const src = String(text || '');
+      const reuse = /^#schema-reuse$/m.test(src);
+      let body = src;
+      if (reuse) {
+        const schema = histSchemas.get(histSchemaHint);
+        if (!schema) return { blocks: [], hash: '', reuse: true, stale: true };
+        body = src.replace(/^#schema-reuse$/m, () =>
+          '#schema ' + schema.length + '\n' + schema.join('\n'));
+      }
+      const blocks = HIST.blocks(body);
+      const m = /^#schema-hash (\S+)$/m.exec(body);
+      const hash = m ? m[1] : '';
+      if (hash && blocks.length) rememberSchema(hash, blocks[0].schema);
+      return { blocks: blocks, hash: hash, reuse: reuse, stale: false };
+    }
+
+    async function fetchHistoryBlocks(window, schemaHint) {
+      let url = '/api/metrics/history?window=' + window + '&names=' + HISTORY_NAMES;
+      if (schemaHint) url += '&schema=' + encodeURIComponent(schemaHint);
+      return parseHistory(await apiText(url));
+    }
+
     async function pollHistory() {
       ensureRange();
       if (historyBusy) return;
       historyBusy = true;
       try {
-        const text = await apiText('/api/metrics/history?window=' + RANGE.current +
-          '&names=' + HISTORY_NAMES);
-        const blocks = HIST.blocks(text);
+        const range = RANGE.current;
+        const rangeSec = rangeSeconds(range);
+        const nowSec = Date.now() / 1000;
+        let full = histRange !== range || !histBlocks;
+        if (!full) {
+          const res = await fetchHistoryBlocks(HISTORY_INCR_WINDOW, histSchemaHint);
+          if (res.stale) {
+            histSchemaHint = '';
+            full = true;
+          } else {
+            // 命中时响应里没有 hash（还是同一个 schema）；不命中时带回新的 hash
+            if (res.hash) histSchemaHint = res.hash;
+            if (mergeHistory(histBlocks, res.blocks, nowSec, rangeSec).gap) full = true;
+          }
+        }
+        if (full) {
+          const res = await fetchHistoryBlocks(range, '');
+          // 整个窗口的 schema 与 2m 窗口的不是一套，增量下次从无 hint 开始
+          histSchemaHint = '';
+          histBlocks = { schema: [], rows: [] };
+          mergeHistory(histBlocks, res.blocks, nowSec, rangeSec);
+          histRange = range;
+        }
+        const blocks = [histBlocks];
         trendRows = rowsFromHistory(blocks);
         renderTrends(trendRows);
         lastPieBlocks = blocks;

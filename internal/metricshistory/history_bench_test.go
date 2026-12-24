@@ -52,7 +52,7 @@ func BenchmarkStreamHistory(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := r.Stream(io.Discard, from, names); err != nil {
+		if err := r.Stream(io.Discard, from, names, ""); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -67,7 +67,7 @@ func BenchmarkStreamHistoryAllColumns(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := r.Stream(io.Discard, from, nil); err != nil {
+		if err := r.Stream(io.Discard, from, nil, ""); err != nil {
 			b.Fatal(err)
 		}
 	}

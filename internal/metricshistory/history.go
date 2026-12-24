@@ -53,7 +53,12 @@ const (
 	formatHeader  = "#dae-metrics-history v1"
 	schemaMarker  = "#schema "
 	samplesMarker = "#samples"
-	fileSuffix    = ".mh"
+	// Response header lines that identify the union schema: the full form
+	// carries "#schema-hash <hash>" (and the #schema block), the reuse form
+	// "#schema-reuse" (the caller already has that schema).
+	schemaHashMarker  = "#schema-hash "
+	schemaReuseMarker = "#schema-reuse"
+	fileSuffix        = ".mh"
 
 	// streamReadBuf is the reader size for either history file: one sample line
 	// is ~7 bytes per column and the largest realistic schema is a few thousand
@@ -473,7 +478,14 @@ func (r *Recorder) warnLocked(now time.Time, err error) {
 // columns its file had, leaving the rest empty. The files in a window usually
 // have slightly different schemas, so repeating the schema per file used to be
 // most of the payload.
-func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}) error {
+//
+// schemaHint is the schema hash the caller already has (from an earlier
+// response). When it matches this response's union schema the ident lines are
+// omitted and the header says "#schema-reuse" instead; otherwise the header
+// carries the new hash as "#schema-hash <hex>". A hint is only ever sent by
+// clients that know the format, so a request without one always gets the full
+// schema block (and older parsers never see the new lines).
+func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}, schemaHint string) error {
 	if r == nil || r.dir == "" {
 		return errors.New("metrics history is not configured")
 	}
@@ -507,6 +519,8 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 		unionScratchPool.Put(us)
 		return nil
 	}
+	unionHash(us)
+	reuse := schemaHint != "" && hashMatches(us.hash, schemaHint)
 
 	bw := streamWriterPool.Get().(*bufio.Writer)
 	bw.Reset(w)
@@ -515,7 +529,7 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 		bw.Reset(io.Discard)
 		streamWriterPool.Put(bw)
 	}()
-	err = writeUnionHeader(bw, us)
+	err = writeUnionHeader(bw, us, reuse)
 	if err == nil {
 		for _, f := range files[start:] {
 			if err = streamFileUnion(bw, f.path, fromUnix, names, us); err != nil {
@@ -713,6 +727,8 @@ func unsafeString(b []byte) string {
 type unionScratch struct {
 	buf   []byte
 	spans []span
+	hash  [16]byte // FNV-1a over the identifiers (in sorted order, newline-terminated)
+	num   [16]byte // scratch for the decimal column count
 }
 
 var unionScratchPool = sync.Pool{New: func() any { return new(unionScratch) }}
@@ -844,10 +860,75 @@ func addFileSchema(us *unionScratch, path string, names map[string]struct{}) err
 	}
 }
 
-// writeUnionHeader writes the response header: the format line, the one
-// #schema block (the union columns) and the #samples marker.
-func writeUnionHeader(w *bufio.Writer, us *unionScratch) error {
+// unionHash fills us.hash with the schema hash: FNV-1a over the union
+// identifiers (in their sorted order, newline-terminated) as 16 lowercase hex
+// characters. It is deterministic, so the same union schema always has the same
+// hash and a client can hand it back to skip the ident lines. The hash lives in
+// the pooled scratch so writing it to the response does not allocate.
+func unionHash(us *unionScratch) {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, sp := range us.spans {
+		for _, c := range us.buf[sp.start:sp.end] {
+			h ^= uint64(c)
+			h *= prime64
+		}
+		h ^= '\n'
+		h *= prime64
+	}
+	const digits = "0123456789abcdef"
+	for i := range 16 {
+		us.hash[15-i] = digits[h&0xf]
+		h >>= 4
+	}
+}
+
+// hashMatches reports whether s is the 16-character hex form of hash. It
+// compares bytes instead of building a string from the array: taking the
+// array's address for a string view makes it escape to the heap.
+func hashMatches(hash [16]byte, s string) bool {
+	if len(s) != len(hash) {
+		return false
+	}
+	for i := range len(hash) {
+		if s[i] != hash[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// writeUnionHeader writes the response header. The full form carries the schema
+// hash and the #schema block (the union columns); the reuse form — sent only
+// when the caller's schemaHint matched — omits the ident lines and says
+// "#schema-reuse". Both end with the #samples marker.
+func writeUnionHeader(w *bufio.Writer, us *unionScratch, reuse bool) error {
 	if _, err := w.Write(formatHeaderBytes); err != nil {
+		return err
+	}
+	if err := w.WriteByte('\n'); err != nil {
+		return err
+	}
+	if reuse {
+		if _, err := w.WriteString(schemaReuseMarker); err != nil {
+			return err
+		}
+		if err := w.WriteByte('\n'); err != nil {
+			return err
+		}
+		if _, err := w.Write(samplesMarkerBytes); err != nil {
+			return err
+		}
+		return w.WriteByte('\n')
+	}
+	if _, err := w.WriteString(schemaHashMarker); err != nil {
+		return err
+	}
+	// The array lives in the pooled scratch, so its slice does not escape.
+	if _, err := w.Write(us.hash[:]); err != nil {
 		return err
 	}
 	if err := w.WriteByte('\n'); err != nil {
@@ -856,8 +937,7 @@ func writeUnionHeader(w *bufio.Writer, us *unionScratch) error {
 	if _, err := w.Write(schemaMarkerBytes); err != nil {
 		return err
 	}
-	var n [16]byte
-	if _, err := w.Write(strconv.AppendInt(n[:0], int64(len(us.spans)), 10)); err != nil {
+	if _, err := w.Write(strconv.AppendInt(us.num[:0], int64(len(us.spans)), 10)); err != nil {
 		return err
 	}
 	if err := w.WriteByte('\n'); err != nil {

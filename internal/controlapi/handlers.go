@@ -1168,7 +1168,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 // handleMetricsHistory streams the recorded samples in the dae-internal
 // column-oriented format. window is a duration (30m, 1h, 6h, 24h, 48h; default 1h)
-// and names narrows the columns by metric name.
+// and names narrows the columns by metric name. schema is the schema hash the
+// caller already has (from an earlier response): when it still matches this
+// response's union schema the ident lines are omitted ("#schema-reuse").
 func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.History == nil || !s.cfg.History.Enabled() {
 		writeErr(w, http.StatusServiceUnavailable, "history_unavailable",
@@ -1181,13 +1183,15 @@ func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "history_unavailable", err.Error())
 		return
 	}
-	window, err := parseHistoryWindow(r.URL.Query().Get("window"))
+	// Parse the query once: URL.Query() re-parses the raw query on every call.
+	q := r.URL.Query()
+	window, err := parseHistoryWindow(q.Get("window"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_window", err.Error())
 		return
 	}
 	var names map[string]struct{}
-	if raw := r.URL.Query().Get("names"); raw != "" {
+	if raw := q.Get("names"); raw != "" {
 		names = map[string]struct{}{}
 		for _, n := range strings.Split(raw, ",") {
 			if n = strings.TrimSpace(n); n != "" {
@@ -1197,7 +1201,7 @@ func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	if err := s.cfg.History.Stream(w, time.Now().Add(-window), names); err != nil {
+	if err := s.cfg.History.Stream(w, time.Now().Add(-window), names, q.Get("schema")); err != nil {
 		// Headers may already be out; the client sees a truncated body, which
 		// its parser handles as "stops at the last complete file".
 		return
