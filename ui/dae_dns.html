@@ -354,7 +354,7 @@
       <div class="range-dd" id="rangeWindow"></div>
     </div>
 
-    <!-- 当前值: 直接来自 /api/metrics 的瞬时 gauge -->
+    <!-- 当前值: 取历史最新采样里的三列 (与图表同一份数据) -->
     <div class="live-card" data-card-id="live">
       <div class="live-row">
         <div class="live-item">
@@ -499,7 +499,7 @@
   </div>
 
   <script>
-    // DNS 面板: 数据全部来自 /api/metrics 与 /api/metrics/history, 没有专门的
+    // DNS 面板: 历史与当前值都来自 /api/metrics/history (排行来自 /api/dns), 没有专门的
     // DNS 接口 —— daemon 只把这些数字记成指标, 面板负责画。
     const NAMES = [
       'dae_dns_queries_total',
@@ -564,47 +564,32 @@
       return i < 0 ? name : name.slice(i + 3);
     }
 
-    // 实时区只要这三个: 带上 ?names= 让 daemon 只输出它们 (整份 exposition
-    // 约 16 KB, 这三个不到 1 KB, 而面板每 10s 取一次)。
-    const LIVE_NAMES = [
-      'dae_dns_cache_size',
-      'dae_dns_upstream_latency_us',
-      'dae_dns_queries_total',
-    ].join(',');
-
-    // "/api/metrics" 的 Prometheus 文本: 这里只要三个当前值, 顺手做个极简解析
-    function parseLive(text) {
-      const out = { cache: null, upstreams: new Set(), queries: 0 };
-      for (const line of (text || '').split('\n')) {
-        if (!line || line.charCodeAt(0) === 35) continue;   // '#' 注释
-        const sp = line.lastIndexOf(' ');
-        if (sp < 0) continue;
-        const v = Number.parseInt(line.slice(sp + 1), 10);
-        if (!Number.isFinite(v)) continue;
-        const brace = line.indexOf('{');
-        const name = brace < 0 ? line.slice(0, sp) : line.slice(0, brace);
-        if (name === 'dae_dns_cache_size') {
-          out.cache = v;
-        } else if (name === 'dae_dns_upstream_latency_us') {
-          const m = /upstream="([^"]*)"/.exec(line);
-          if (m) out.upstreams.add(m[1]);
-        } else if (name === 'dae_dns_queries_total') {
-          out.queries += v;
-        }
-      }
-      return out;
-    }
-
     function setText(id, value) {
       const el = document.getElementById(id);
       if (el) el.textContent = value;
     }
 
-    function renderLive(text) {
-      const live = parseLive(text);
-      setText('v-cache', live.cache === null ? '—' : CHART.fmtCount(live.cache));
-      setText('v-upstreams', live.upstreams.size ? String(live.upstreams.size) : '—');
-      setText('v-queries', live.queries ? CHART.fmtCount(live.queries) : '—');
+    // 顶部当前值 (缓存条目 / 上游个数 / 累计查询) 直接取历史最新采样里的三列:
+    // dae_dns_cache_size、dae_dns_queries_total (各 qtype 求和)、
+    // dae_dns_upstream_latency_us (有值的是上游个数)。历史 30s 采样一次, 所以这几
+    // 个数字和图表的节奏一致; 不再另走 /api/metrics 每 10s 取一次当前值。
+    function renderLiveFromBlocks(blocks) {
+      const b = blocks && blocks[0];
+      const last = b && b.rows.length ? b.rows[b.rows.length - 1] : null;
+      let cache = null, queries = 0, upstreams = 0;
+      if (last) {
+        for (let i = 0; i < b.schema.length; i++) {
+          const v = last[i + 1];
+          if (!Number.isFinite(v)) continue;
+          const name = HIST.nameOf(b.schema[i]);
+          if (name === 'dae_dns_cache_size') cache = v;
+          else if (name === 'dae_dns_queries_total') queries += v;
+          else if (name === 'dae_dns_upstream_latency_us') upstreams++;
+        }
+      }
+      setText('v-cache', cache === null ? '—' : CHART.fmtCount(cache));
+      setText('v-upstreams', upstreams ? String(upstreams) : '—');
+      setText('v-queries', queries ? CHART.fmtCount(queries) : '—');
     }
 
     // ---- 可点图例开关的折线: 四张卡片共用 ----
@@ -916,6 +901,7 @@
       historyBusy = true;
       try {
         blocks = await histClient.poll();
+        renderLiveFromBlocks(blocks);
         renderAll();
       } catch (err) {
         console.debug('dns history unavailable:', err.message);
@@ -1046,14 +1032,6 @@
         });
       }
       refreshTop();
-    }
-
-    async function pollLive() {
-      try {
-        renderLive(await apiText('/api/metrics?names=' + LIVE_NAMES));
-      } catch (err) {
-        // 瞬时失败不影响图表, 下一轮再试
-      }
     }
 
     // 窗口尺寸变化后重画: viewBox 是绘制时的宽度, 不重画会被拉伸
@@ -1433,17 +1411,14 @@
       initLogToggle();
       initStaticCard();
       loadStatic();
-      pollLive();
-      setInterval(() => { if (!document.hidden) pollLive(); }, 10000);
       startHistory();
       initTop();
       // 排行变化慢, 一分钟一次就够
       setInterval(() => { if (!document.hidden) refreshTop(); }, 60000);
-      // 标签页在后台时上面两个定时器都是跳过的: 切回前台立刻补一次,
-      // 否则最多要等 10s (数字) / 15s (图表) 才更新, 看起来像卡住了。
+      // 标签页在后台时定时器都是跳过的: 切回前台立刻补一次, 否则最多要等
+      // 15s (图表/数字) / 60s (排行) 才更新, 看起来像卡住了。
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) return;
-        pollLive();
         refreshHistory();
         refreshTop();
       });

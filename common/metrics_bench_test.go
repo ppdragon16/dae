@@ -3,8 +3,10 @@
 package common
 
 import (
+	"bytes"
 	"io"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +40,45 @@ func BenchmarkSnapshot(b *testing.B) {
 		idents, values := Snapshot()
 		if len(idents) == 0 || len(idents) != len(values) {
 			b.Fatal("empty snapshot")
+		}
+	}
+}
+
+// BenchmarkGatherColumns pins the compact /api/metrics?format=columns writer:
+// the full form sorts the (ident, value) list from a pool and the reuse form
+// only writes the values — both allocate nothing in steady state.
+func BenchmarkGatherColumns(b *testing.B) {
+	benchRegistry(b, 250)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := GatherColumns(io.Discard, nil, ""); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGatherColumnsReuse(b *testing.B) {
+	benchRegistry(b, 250)
+	var buf bytes.Buffer
+	if err := GatherColumns(&buf, nil, ""); err != nil {
+		b.Fatal(err)
+	}
+	hash := ""
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if rest, ok := strings.CutPrefix(line, "#schema-hash "); ok {
+			hash = rest
+			break
+		}
+	}
+	if hash == "" {
+		b.Fatal("no schema hash")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := GatherColumns(io.Discard, nil, hash); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

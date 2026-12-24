@@ -591,13 +591,185 @@ func parseMetricsNames(csv string) map[string]struct{} {
 	return names
 }
 
+// Markers of the column format GatherColumns writes (the dashboard's compact
+// /api/metrics?format=columns view).
+const (
+	columnsHeader     = "#dae-metrics v1"
+	columnsSchemaHash = "#schema-hash "
+	columnsSchema     = "#schema "
+	columnsReuse      = "#schema-reuse"
+	columnsValues     = "#values"
+)
+
+// columnsHash returns the 16-character hex FNV-1a of the identifier list (which
+// must already be sorted by identifier): the schema hash a client hands back to
+// skip the identifier lines.
+func columnsHash(pairs []snapshotPair) [16]byte {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := range pairs {
+		id := pairs[i].id
+		for j := 0; j < len(id); j++ {
+			h ^= uint64(id[j])
+			h *= prime64
+		}
+		h ^= '\n'
+		h *= prime64
+	}
+	const digits = "0123456789abcdef"
+	var out [16]byte
+	for i := range 16 {
+		out[15-i] = digits[h&0xf]
+		h >>= 4
+	}
+	return out
+}
+
+// hashMatchesString reports whether s is the 16-character hex form of hash.
+func hashMatchesString(hash [16]byte, s string) bool {
+	if len(s) != len(hash) {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		if s[i] != hash[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// columnsBufPool reuses the output buffer of GatherColumns: a full response is
+// ~16 KB of identifiers for the dialer latencies, a reused one a few hundred
+// bytes.
+var columnsBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 1024); return &b }}
+
+// GatherColumns writes the current values of the requested gauges in the
+// compact column format: each identifier once, then one line with the values in
+// the same order. The schema hash lets a caller that already has the identifiers
+// ask for the values only:
+//
+//	#dae-metrics v1
+//	#schema-hash 9a1c2f...
+//	#schema 3
+//	dae_check_latency{...}
+//	...
+//	#values
+//	120 130 ...
+//
+// When schemaHint matches this response's identifier set the identifier lines
+// are omitted and the header says "#schema-reuse" instead. The identifiers are
+// sorted, so the hash is deterministic; the values are the same ones GatherAll
+// writes (a snapshot of the gauges). Unlike the Prometheus exposition this does
+// not repeat every identifier on every line.
+// columnsPairsPool reuses the (ident, value) list GatherColumns sorts: the
+// dialer latency gauges alone are a hundred-plus series and the endpoint is
+// polled by the dashboards every 15s.
+var columnsPairsPool = sync.Pool{New: func() any {
+	p := make([]snapshotPair, 0, 128)
+	return &p
+}}
+
+// GatherColumns writes the current values of the requested gauges in the
+// compact column format: each identifier once, then one line with the values in
+// the same order. The schema hash lets a caller that already has the identifiers
+// ask for the values only:
+//
+//	#dae-metrics v1
+//	#schema-hash 9a1c2f...
+//	#schema 3
+//	dae_check_latency{...}
+//	...
+//	#values
+//	120 130 ...
+//
+// When schemaHint matches this response's identifier set the identifier lines
+// are omitted and the header says "#schema-reuse" instead. The identifiers are
+// sorted, so the hash is deterministic; the values are the same ones GatherAll
+// writes (a snapshot of the gauges). Unlike the Prometheus exposition this does
+// not repeat every identifier on every line.
+//
+// Both the sorted (ident, value) list and the output buffer come from pools —
+// the same idea as the metrics history writer — so a steady-state response
+// allocates nothing.
+func GatherColumns(w io.Writer, only map[string]struct{}, schemaHint string) error {
+	pBuf := columnsPairsPool.Get().(*[]snapshotPair)
+	pairs := (*pBuf)[:0]
+	registryMu.RLock()
+	for _, g := range globalRegistry {
+		if only != nil {
+			if _, ok := only[g.name]; !ok {
+				continue
+			}
+		}
+		if m := g.series.Load(); m != nil {
+			for _, s := range *m {
+				pairs = append(pairs, snapshotPair{id: s.ident, v: s.value.Load()})
+			}
+		}
+	}
+	registryMu.RUnlock()
+	slices.SortFunc(pairs, func(a, b snapshotPair) int { return strings.Compare(a.id, b.id) })
+
+	hash := columnsHash(pairs)
+	reuse := schemaHint != "" && hashMatchesString(hash, schemaHint)
+
+	bBuf := columnsBufPool.Get().(*[]byte)
+	buf := (*bBuf)[:0]
+	buf = append(buf, columnsHeader...)
+	buf = append(buf, '\n')
+	if reuse {
+		buf = append(buf, columnsReuse...)
+		buf = append(buf, '\n')
+	} else {
+		buf = append(buf, columnsSchemaHash...)
+		buf = append(buf, hash[:]...)
+		buf = append(buf, '\n')
+		buf = append(buf, columnsSchema...)
+		buf = strconv.AppendInt(buf, int64(len(pairs)), 10)
+		buf = append(buf, '\n')
+		for i := range pairs {
+			buf = append(buf, pairs[i].id...)
+			buf = append(buf, '\n')
+		}
+	}
+	buf = append(buf, columnsValues...)
+	buf = append(buf, '\n')
+	for i := range pairs {
+		if i > 0 {
+			buf = append(buf, ' ')
+		}
+		buf = strconv.AppendInt(buf, pairs[i].v, 10)
+	}
+	buf = append(buf, '\n')
+	_, err := w.Write(buf)
+	*bBuf = buf[:0]
+	columnsBufPool.Put(bBuf)
+	*pBuf = pairs[:0]
+	columnsPairsPool.Put(pBuf)
+	return err
+}
+
 func MetricsHandler(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	names := parseMetricsNames(q.Get("names"))
+	// ?format=columns: 面板用的紧凑列格式 (ident 只出现一次, 值一行; 带 schema hash
+	// 复用), 见 GatherColumns. 不带这个参数时仍是 Prometheus 文本, 抓取照旧。
+	if q.Get("format") == "columns" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = GatherColumns(w, names, q.Get("schema"))
+		return
+	}
+
 	// 1. 设置标准 Prometheus 响应头
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 
 	// 2. 直接流式写入，不产生任何大块内存分配; ?names=a,b 只输出这几个指标
-	if err := GatherAll(w, parseMetricsNames(r.URL.Query().Get("names"))); err != nil {
+	if err := GatherAll(w, names); err != nil {
 		// 这里不需要返回错误给客户端，因为 Header 已经发送
 		// 可以记录到 dae 的日志中
 		return

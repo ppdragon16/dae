@@ -31,6 +31,29 @@ for (const page of PAGES) {
   }
 }
 
+// DNS 面板不再单独轮询 /api/metrics: 顶部三个当前值取自历史最新采样
+{
+  const dns = fs.readFileSync(path.join(UI, 'dae_dns.html'), 'utf8');
+  if (/api\/metrics\?names=/.test(dns)) bad('dae_dns.html: 仍在轮询 /api/metrics (当前值应从历史最新采样取)');
+  if (!/renderLiveFromBlocks\(/.test(dns)) bad('dae_dns.html: 缺少从历史采样取当前值的 renderLiveFromBlocks');
+}
+
+// Dialer 面板的 /api/metrics (时延 current/moving) 独立 15s 轮询, 不跟着 5s 的列表刷新
+{
+  const dialer = fs.readFileSync(path.join(UI, 'dae_dialer.html'), 'utf8');
+  const metricFetches = dialer.match(/api\/metrics\?names=/g) || [];
+  if (metricFetches.length !== 1) bad(`dae_dialer.html: /api/metrics 请求 ${metricFetches.length} 处, 应只有 loadLatencies 一处`);
+  if (!/loadLatencies\(\)[\s\S]{0,200}api\/metrics\?names=/.test(dialer)) bad('dae_dialer.html: /api/metrics 请求不在 loadLatencies 里');
+  if (!/setInterval\(\(\) => \{ if \(!document\.hidden\) loadLatencies\(\); \}, 15000\)/.test(dialer)) {
+    bad('dae_dialer.html: loadLatencies 应每 15s 轮询一次');
+  }
+  if (!/format=columns/.test(dialer)) bad('dae_dialer.html: 时延请求没有走 format=columns 的列格式');
+  if (!/schema-reuse/.test(dialer)) bad('dae_dialer.html: 没有处理 #schema-reuse (列名复用)');
+  // load() (5s 的列表刷新) 里不应再带 metrics
+  const loadBody = /async function load\(\) \{[\s\S]*?\n    \}/.exec(dialer);
+  if (loadBody && /api\/metrics/.test(loadBody[0])) bad('dae_dialer.html: load() 里仍有 /api/metrics (应为 15s 的 loadLatencies)');
+}
+
 const chart = fs.readFileSync(path.join(UI, 'chart.js'), 'utf8');
 for (const needle of ['function historyClient(', 'HISTORY_INCR_WINDOW', '#schema-reuse', '#schema-hash']) {
   if (!chart.includes(needle)) bad(`chart.js: 缺少 ${needle}`);

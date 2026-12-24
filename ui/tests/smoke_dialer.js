@@ -74,11 +74,17 @@ const priorities = [{
     { name: 'ddo_us_any_v6', current_priority: 2, cond_priority: '', add_latency_ms: 0, alive: true, networks: 't64u64' },
   ],
 }];
+// /api/metrics?format=columns: ident 只写一次, 后面跟一行值 (与 ident 同序).
 const metricsText = [
-  'dae_check_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"} 120',
-  'dae_check_moving_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"} 130',
-  'dae_check_latency{outbound="us",subtag="btf",dialer="b_us_any_v6",network="tcp4"} 200',
-  'dae_check_moving_latency{outbound="us",subtag="btf",dialer="b_us_any_v6",network="tcp4"} 210',
+  '#dae-metrics v1',
+  '#schema-hash 0123456789abcdef',
+  '#schema 4',
+  'dae_check_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}',
+  'dae_check_moving_latency{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}',
+  'dae_check_latency{outbound="us",subtag="btf",dialer="b_us_any_v6",network="tcp4"}',
+  'dae_check_moving_latency{outbound="us",subtag="btf",dialer="b_us_any_v6",network="tcp4"}',
+  '#values',
+  '120 130 200 210',
 ].join('\n');
 // 时间戳用近期的: 累计历史会裁剪掉窗口 (默认 1h) 以外的点
 const hbase = Math.floor(Date.now() / 1000) - 120;
@@ -111,8 +117,13 @@ const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','T
     setRedirects: (r) => { redirects = r; },
     isRedirOpen: () => redirOpen,
     setRedirOpen: (v) => { redirOpen = !!v; },
+    parseLatencies, loadLatencies,
     initTopCardDrag, initTrendFold, trendFolded: () => trendFolded };`);
-const apiText = async url => (String(url).includes('/api/metrics/history') ? historyText : metricsText);
+const textUrls = [];
+const apiText = async url => {
+  textUrls.push(String(url));
+  return String(url).includes('/api/metrics/history') ? historyText : metricsText;
+};
 const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME,
   apiJSON, apiText, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
 
@@ -354,7 +365,7 @@ setTimeout(async () => {
   const cardCalls = [];
   let dragging = false;
   win.CARDS = { init: (o) => cardCalls.push(o), dragging: () => dragging };
-  const metricsText2 = metricsText.replace(' 120', ' 121');   // 数据变了才会重建组卡片
+  const metricsText2 = metricsText.replace('120 130', '121 130');   // 数据变了才会重建组卡片
   gid['main'] = el('div');   // 组的卡片现在挂在 #main 下
   mod.render(priorities, metricsText2);
   eq('组卡片带 data-card-id (outbound 名)', gid['main'].children.map(c => c.getAttribute('data-card-id')), ['us']);
@@ -364,7 +375,7 @@ setTimeout(async () => {
   // 拖动中不重建组卡片 (重建会把被拖的节点换掉)
   const first = gid['main'].children[0];
   dragging = true;
-  const metricsText3 = metricsText.replace(' 120', ' 122');
+  const metricsText3 = metricsText.replace('120 130', '122 130');
   mod.render(priorities, metricsText3);
   eq('拖动中不重建组卡片', gid['main'].children[0] === first, true);
   dragging = false;
@@ -423,14 +434,14 @@ setTimeout(async () => {
   eq('收起后箭头不旋转', gh._q['.chevron'].classList.contains('open'), false);
   // 重建后收起状态还在
   gid['main'] = el('div');
-  mod.render(priorities, metricsText.replace(' 120', ' 121'));
+  mod.render(priorities, metricsText.replace('120 130', '121 130'));
   const card2 = gid['main'].children[0];
   eq('重建后仍收起', [card2.classList.contains('group-folded'), /class="chevron open"/.test(card2.children[0]._html)], [true, false]);
   card2.children[0]._q['.group-head'].onclick();
   eq('再点展开 + 记住', [card2.classList.contains('group-folded'), JSON.parse(store['dae.dialerGroupsFolded'])], [false, []]);
   // 折叠时组头摘要仍随轮询更新
   gid['main'] = el('div');
-  mod.render(priorities, metricsText.replace(' 120', ' 250'));
+  mod.render(priorities, metricsText.replace('120 130', '250 130'));
   eq('组头时延随数据更新', /class="group-lat lat-bad"[^>]*>250ms</.test(gid['main'].children[0].children[0]._html), true);
   delete store['dae.dialerGroupsFolded'];
 
@@ -471,6 +482,23 @@ setTimeout(async () => {
   delete store['dae.dialerTrendFolded'];
   eq('resize 时重画趋势图 (拖卡片改宽度)', /addEventListener\('resize'[\s\S]{0,400}?if \(trendBlocks\) renderTrend\(\)/.test(html), true);
   eq('抓手上移到时间范围行 (cards.js 候选顺序)', /querySelector\('\.range-bar'\) \|\| card\.querySelector\('\.hd'\)/.test(fs.readFileSync(UI + '/cards.js', 'utf8')), true);
+}
+
+// ---- 时延的列格式 + schema 复用 ----
+{
+  const lat = mod.parseLatencies(metricsText);
+  eq('列格式: current 映射', [lat.current.get('ddo_us_any_v6'), lat.current.get('b_us_any_v6')], [120, 200]);
+  eq('列格式: moving 映射', [lat.moving.get('ddo_us_any_v6'), lat.moving.get('b_us_any_v6')], [130, 210]);
+
+  // 命中 (#schema-reuse): 列名用上次缓存的, 只读一行值
+  const reuse = mod.parseLatencies('#dae-metrics v1\n#schema-reuse\n#values\n121 131 201 211');
+  eq('reuse 响应按缓存的列名解析', [reuse.current.get('ddo_us_any_v6'), reuse.moving.get('ddo_us_any_v6')], [121, 131]);
+
+  // loadLatencies: 走 format=columns 并带上上次的 schema hash
+  await mod.loadLatencies();
+  eq('时延请求带 format=columns 与 schema hash',
+     /\/api\/metrics\?names=dae_check_latency,dae_check_moving_latency&format=columns&schema=0123456789abcdef/.test(textUrls[textUrls.length - 1]),
+     true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

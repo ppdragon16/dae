@@ -104,7 +104,7 @@ const src = fs.readFileSync(UI + '/dae_dns.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','PROM','apiText','api',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
-  inline + `return { renderLive, renderAll, refreshHistory, pollLive, startHistory, parseLive, renderLatency, initLogToggle,
+  inline + `return { renderLiveFromBlocks, renderAll, refreshHistory, startHistory, renderLatency, initLogToggle,
     renderTop, refreshTop, setTopWindow, initTop,
     shortUpstream, blocks: () => blocks, top: () => ({ report: topReport, window: topWindow }) };`);
 let historyCalls = 0;
@@ -154,13 +154,18 @@ const eq = (label, got, want) => {
 };
 
 (async () => {
-  // ---- 顶部当前值 (来自 /api/metrics) ----
-  mod.renderLive(metricsText);
-  eq('缓存条目', gid['v-cache'].textContent, '35');
-  eq('上游个数', gid['v-upstreams'].textContent, '2');
-  eq('累计查询 = 各 qtype 之和', gid['v-queries'].textContent, '38');
-  eq('解析器只算了 DNS 指标', Object.keys(mod.parseLive(metricsText)).sort(), ['cache', 'queries', 'upstreams']);
-  eq('实时取数只请求这三个指标', liveUrls.every(u => /names=dae_dns_cache_size%2Cdae_dns_upstream_latency_us%2Cdae_dns_queries_total|names=dae_dns_cache_size,dae_dns_upstream_latency_us,dae_dns_queries_total/.test(u)), true);
+  // ---- 顶部当前值: 直接取历史最新采样 (不再单独请求 /api/metrics) ----
+  const hblocks = win.HIST.blocks(historyText);
+  mod.renderLiveFromBlocks(hblocks);
+  eq('缓存条目 = 历史最新采样的 cache_size', gid['v-cache'].textContent, '41');
+  eq('上游个数 = 最新采样里有值的上游', gid['v-upstreams'].textContent, '2');
+  eq('累计查询 = 各 qtype 之和', gid['v-queries'].textContent, '3540');
+  eq('没有采样时显示破折号', (() => {
+    mod.renderLiveFromBlocks([]);
+    return [gid['v-cache'].textContent, gid['v-upstreams'].textContent, gid['v-queries'].textContent];
+  })(), ['—', '—', '—']);
+  mod.renderLiveFromBlocks(hblocks);
+  eq('历史取数之后不再请求 /api/metrics', liveCalls, 0);
 
   // ---- 历史图表 ----
   await mod.refreshHistory();
@@ -271,18 +276,18 @@ const eq = (label, got, want) => {
   document._handlers['DOMContentLoaded']();   // 模拟首次加载 (初次 pollLive + startHistory)
   await flush();
   const baseHist = historyCalls;
-  const baseLive = liveCalls;
   eq('加载时取了一次历史', baseHist > 0, true);
 
   document.hidden = true;
   document._handlers['visibilitychange']();
   await flush();
-  eq('在后台切走时不发请求', [historyCalls - baseHist, liveCalls - baseLive], [0, 0]);
+  eq('在后台切走时不发请求', historyCalls - baseHist, 0);
 
   document.hidden = false;
   document._handlers['visibilitychange']();
   await flush();
-  eq('切回前台立即刷新数字与图表', [historyCalls - baseHist, liveCalls - baseLive], [1, 1]);
+  eq('切回前台立即刷新图表与数字', historyCalls - baseHist, 1);
+  eq('整个面板都不再请求 /api/metrics', liveCalls, 0);
 
   // ---- 小数速率/每分钟: 图例三项之和必须等于右上角 ----
   const fracText = [

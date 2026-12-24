@@ -503,24 +503,57 @@
       return ds.length > 0 && ds.some(d => !RESERVED.has(d.name));
     };
 
-    // /api/metrics -> Map(dialer name -> {current, moving})。
-    // 延迟指标是 per-dialer 的(同一个值写在四个 network 标签下), 所以按名字
-    // 取一次即可; network 维度在面板里没有意义。
+    // /api/metrics?format=columns 的列格式 -> Map(dialer name -> {current, moving})。
+    // 列格式把 ident 只写一次, 后面跟一行值 (顺序与 ident 一致); 响应带
+    // #schema-hash <hash>, 增量请求带上 schema=<hash> 命中时服务器只回
+    // #schema-reuse (ident 行省略), 用上次缓存的列名展开。延迟指标是 per-dialer 的
+    // (同一个值写在四个 network 标签下), 按名字取一次即可。
+    const latSchemas = new Map();   // schema hash -> [ident...]
+    let latSchemaHint = '';         // 请求带的 schema hash
     function parseLatencies(text) {
       const current = new Map(), moving = new Map();
-      for (const line of text.split('\n')) {
+      const lines = String(text || '').split('\n');
+      let schemaNeed = 0, idents = null, values = null, hash = '', reuse = false;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line) continue;
+        if (schemaNeed > 0) {
+          idents.push(line);
+          schemaNeed--;
+          continue;
+        }
+        if (line.startsWith('#schema-hash ')) { hash = line.slice(13); continue; }
+        if (line.startsWith('#schema ')) {
+          idents = [];
+          schemaNeed = parseInt(line.slice(8), 10) || 0;
+          continue;
+        }
+        if (line === '#schema-reuse') { reuse = true; continue; }
+        if (line === '#values') {
+          if (i + 1 < lines.length && lines[i + 1]) {
+            values = lines[i + 1].split(' ').map(x => parseInt(x, 10));
+          }
+          break;
+        }
+      }
+      if (reuse) {
+        idents = latSchemas.get(latSchemaHint) || [];
+      } else if (hash) {
+        if (idents && idents.length) latSchemas.set(hash, idents);
+        while (latSchemas.size > 8) latSchemas.delete(latSchemas.keys().next().value);
+        latSchemaHint = hash;
+      }
+      if (!idents || !values) return { current, moving };
+      for (let i = 0; i < idents.length; i++) {
+        const v = values[i];
+        if (!Number.isFinite(v)) continue;
+        const id = idents[i];
         let target = null;
-        if (line.startsWith('dae_check_latency{')) target = current;
-        else if (line.startsWith('dae_check_moving_latency{')) target = moving;
+        if (id.startsWith('dae_check_latency{')) target = current;
+        else if (id.startsWith('dae_check_moving_latency{')) target = moving;
         else continue;
-        const brace = line.indexOf('} ');
-        if (brace < 0) continue;
-        const labels = line.slice(line.indexOf('{') + 1, brace);
-        const value = parseInt(line.slice(brace + 2), 10);
-        if (!Number.isFinite(value)) continue;
-        const get = k => (labels.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
-        const name = get('dialer');
-        if (name && !target.has(name)) target.set(name, value);
+        const m = /dialer="([^"]*)"/.exec(id);
+        if (m && m[1] && !target.has(m[1])) target.set(m[1], v);
       }
       return { current, moving };
     }
@@ -611,6 +644,8 @@
     let trendBlocks = null;
     let trendBusy = false;
     let trendStarted = false;
+    let lastDialerData = null;   // 最近一次 /api/dialers (时延刷新要拿它重画)
+    let lastLatency = null;      // 最近一次解析好的时延 {current, moving} (列表 5s 刷新复用)
     // 增量历史 (schema hash + 时间戳合并) 在 chart.js 的 HIST.historyClient 里:
     // 首次/切范围/缺口取全量, 其余每 15s 只取 2m 增量
     const histClient = HIST.historyClient(apiText, 'dae_check_latency');
@@ -825,12 +860,15 @@
 
     // 定时器集中在这里, 回到页面时重建: 后台标签页的 timer 会被浏览器节流, 不重建
     // 就得等节流后的下一次 —— 这就是"切回来要等半分钟才看到趋势图刷新"的原因。
-    let trendTimer = null, listTimer = null;
+    let trendTimer = null, listTimer = null, latTimer = null;
     function startTimers() {
       if (trendTimer) clearInterval(trendTimer);
       if (listTimer) clearInterval(listTimer);
+      if (latTimer) clearInterval(latTimer);
       // 历史 15s 一次 (增量 2m + schema hash); 页面隐藏时跳过
       trendTimer = setInterval(() => { if (!document.hidden) refreshTrend(); }, 15000);
+      // 时延 (current/moving) 15s 一次 (以前混在 5s 的列表轮询里)
+      latTimer = setInterval(() => { if (!document.hidden) loadLatencies(); }, 15000);
       // 5s 自动刷新 (与流量页一致); 范围控件与趋势卡片常驻, 不会被重建
       listTimer = setInterval(() => { if (!document.hidden) load(); }, 5000);
     }
@@ -1167,9 +1205,10 @@
       groupsErrorEl = el;
     }
 
-    function render(data, latencyText) {
+    function render(data, latency) {
       ensureLayout();
-      const { current: curLat, moving: movLat } = parseLatencies(latencyText || '');
+      const lat = typeof latency === 'string' ? parseLatencies(latency) : latency;
+      const { current: curLat, moving: movLat } = lat || { current: new Map(), moving: new Map() };
       curLatByName = curLat;
       aliveByKey = new Map();
       ((data || [])).forEach(g => (g.dialers || []).forEach(d => {
@@ -1641,19 +1680,21 @@
       }
     }
 
+    // 列表 (dialer / 优先级 / alive) 每 5s 刷; 时延 (current/moving) 单独每 15s
+    // 取一次: 连通性检查 30s 才跑, 跟着 5s 的列表轮询重复拉同一份 ~18 KB 的指标
+    // 没有意义. 时延刷新后用上一份列表数据重画, 所以这里缓存 lastDialerData.
     async function load() {
       try {
-        const [priorities, metrics, redirs, retired] = await Promise.all([
+        const [priorities, redirs, retired] = await Promise.all([
           apiJSON('/api/dialers'),
-          // 只要两个时延指标: 整份 exposition 约 16 KB, 这两个不到 2 KB
-          apiText('/api/metrics?names=dae_check_latency,dae_check_moving_latency'),
           // 重定向: 原 Redirects 面板的数据源; 失败不影响主列表
           apiJSON('/api/redirects').catch(() => null),
           // 底部只读的 retired dialers; 失败时保留上一份, 不影响主列表
           apiJSON('/api/dialers/retired').catch(() => null),
         ]);
         if (Array.isArray(redirs)) redirects = redirs;
-        render(priorities, metrics);
+        lastDialerData = priorities;
+        render(priorities, lastLatency);
         syncRedirCard();
         if (retired) renderRetired(retired);
       } catch (err) {
@@ -1661,6 +1702,19 @@
         ensureLayout();
         clearGroupCards();
         setGroupsError(t('dialer.loadFailed', {msg: err.message}));
+      }
+    }
+
+    async function loadLatencies() {
+      try {
+        // 只要两个时延指标, 列格式 (ident 只写一次, 值一行): 首次约 16 KB,
+        // 之后带 schema hash 命中时只有一行值 (~600 B)
+        let url = '/api/metrics?names=dae_check_latency,dae_check_moving_latency&format=columns';
+        if (latSchemaHint) url += '&schema=' + encodeURIComponent(latSchemaHint);
+        lastLatency = parseLatencies(await apiText(url));
+        if (lastDialerData) render(lastDialerData, lastLatency);
+      } catch (err) {
+        // 瞬时失败保留上一份时延, 下一轮再试
       }
     }
 
@@ -1680,9 +1734,10 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
       load();
+      loadLatencies();
       startTimers();
-      // 切回页面: 立刻取一次列表和趋势, 再重建定时器 (不等被节流的旧 timer)
-      onPageVisible(() => { load(); refreshTrend(); startTimers(); });
+      // 切回页面: 立刻取一次列表/时延/趋势, 再重建定时器 (不等被节流的旧 timer)
+      onPageVisible(() => { load(); loadLatencies(); refreshTrend(); startTimers(); });
     });
   </script>
 </body>

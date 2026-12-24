@@ -930,6 +930,30 @@ func TestMetricsNative(t *testing.T) {
 	if rec := do(t, s, "GET", "/api/metrics", "", ""); rec.Code != 401 {
 		t.Fatalf("no token: %d, want 401", rec.Code)
 	}
+
+	// ?format=columns: 列格式 (ident 一次 + 一行值) 和 schema hash; 带 hash 命中时
+	// 只回值, 不带 ident 行.
+	col := do(t, s, "GET", "/api/metrics?format=columns&names=test_heap_inuse_kb", "k", "")
+	body := col.Body.String()
+	if !strings.HasPrefix(body, "#dae-metrics v1\n#schema-hash ") ||
+		!strings.Contains(body, "#schema 1\ntest_heap_inuse_kb\n#values\n1234\n") {
+		t.Fatalf("column format wrong:\n%s", body)
+	}
+	hash := ""
+	for _, line := range strings.Split(body, "\n") {
+		if rest, ok := strings.CutPrefix(line, "#schema-hash "); ok {
+			hash = rest
+			break
+		}
+	}
+	if len(hash) != 16 {
+		t.Fatalf("no schema hash in the column format:\n%s", body)
+	}
+	reuse := do(t, s, "GET", "/api/metrics?format=columns&names=test_heap_inuse_kb&schema="+hash, "k", "")
+	rb := reuse.Body.String()
+	if !strings.Contains(rb, "#schema-reuse\n#values\n1234\n") || strings.Contains(rb, "test_heap_inuse_kb") {
+		t.Fatalf("reuse response wrong:\n%s", rb)
+	}
 }
 
 // TestAuthCookieSession covers the cookie channel end to end: login sets an
