@@ -101,6 +101,16 @@ eq('t4/u4 两个 dialer -> 覆盖 t4u4', rows[2].sub, 't4u4');
 // v4 的 A 没有 tcp4 采样: 兜底用该 dialer 的任意 network (udp4=88)
 eq('取 t4 选中的 dialer (没有对应采样则兜底)', rows[2].v, '88ms');
 
+// 同名 dialer 被替换时，旧 wrapper 的 RTT series 仍在 Prometheus 输出里；
+// 出口行必须按当前 dialer 的 metric_id 取，不能被旧值覆盖。
+mod.renderOutbounds([
+  { outbound: 'us', selected: { tcp4: 'btf' }, dialers: [{ name: 'btf', alive: true, metric_id: '2' }] },
+], mod.parseLatency([
+  'dae_conn_rtt_ms{outbound="us",subtag="b",dialer="btf",network="tcp4",dialer_id="1"} 500',
+  'dae_conn_rtt_ms{outbound="us",subtag="b",dialer="btf",network="tcp4",dialer_id="2"} 15',
+].join('\n')));
+eq('当前 dialer metric_id 的 RTT 优先', gid['v-outbounds'].children[0].children[1].textContent, '15ms');
+
 // 延迟配色与 dialer 面板一致: <100 绿, <200 橙, >=200 红
 eq('40ms 绿色', rows[0].cls, 'v lat-good');
 eq('120ms 橙色', rows[1].cls, 'v lat-mid');

@@ -268,7 +268,7 @@ func (s *LatencyBasedSelector) logCheckLatency(aliveDialers []*dialer.Dialer, di
 		if ms < 1 {
 			ms = 1
 		}
-		common.Metrics.ConnRTTMs.With3([3]string{labels[0], labels[1], labels[2]}).Set(ms)
+		common.Metrics.ConnRTTMs.With4([4]string{labels[0], labels[1], labels[2], dialer.MetricID()}).Set(ms)
 	}
 
 	movingLatency := dialer.MovingAverageLatency(s.dialerGroup)

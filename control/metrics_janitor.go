@@ -69,10 +69,10 @@ func (c *ControlPlane) reconcileDNSUpstreamMetricsLocked() {
 	}
 	populateDNSUpstreamMetricKeepLabels(dc, keep)
 	if common.Metrics.DnsUpstreamUs != nil {
-		common.Metrics.DnsUpstreamUs.DeleteLabel1NotIn(keep)
+		common.Metrics.DnsUpstreamUs.DeleteLabelNotIn(0, keep)
 	}
 	if common.Metrics.DnsUpstreamReqs != nil {
-		common.Metrics.DnsUpstreamReqs.DeleteLabel1NotIn(keep)
+		common.Metrics.DnsUpstreamReqs.DeleteLabelNotIn(0, keep)
 	}
 }
 

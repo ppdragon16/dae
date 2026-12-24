@@ -319,6 +319,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		dialOption.Dialer.Property.SubscriptionTag,
 		dialOption.Dialer.Name,
 		networkType.String(),
+		dialOption.Dialer.MetricID(),
 	}
 	// Routing resolved: publish raw MAC + dial metadata once without
 	// formatting strings on the hot path.
@@ -379,7 +380,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 				With("dst", dst.String()).
 				With("domain", sniffedDomain).
 				Wrapf(err, "failed to DialContext")
-			common.Metrics.ErrorCount.With4(labels).Inc()
+			common.Metrics.ErrorCount.With5(labels).Inc()
 			if !isNetError {
 				return err
 			}
@@ -427,7 +428,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			dialOption.Dialer.Name, dialOption.Outbound.Name)
 	}
 
-	activeConnectionsCounter := common.Metrics.ActiveConnections.With4(labels)
+	activeConnectionsCounter := common.Metrics.ActiveConnections.With5(labels)
 	activeConnectionsCounter.Inc()
 	defer activeConnectionsCounter.Dec()
 
@@ -446,12 +447,12 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// to the proxy stream -> the first upstream bytes read back after it.
 	rConnWithRTT := &rttConn{Conn: rConn, report: func(d time.Duration) {
 		ms := max(d.Milliseconds(), 1)
-		common.Metrics.ConnRTTMs.With3([3]string{labels[0], labels[1], labels[2]}).Set(ms)
+		common.Metrics.ConnRTTMs.With4([4]string{labels[0], labels[1], labels[2], labels[4]}).Set(ms)
 		if connEntry != nil {
 			connEntry.rttMS.Store(ms)
 		}
 	}}
-	rLogConn := NewTrafficLogConn(rConnWithRTT, common.Metrics.TrafficBytes.With4(labels), connEntry, onTraffic)
+	rLogConn := NewTrafficLogConn(rConnWithRTT, common.Metrics.TrafficBytes.With5(labels), connEntry, onTraffic)
 	defer rLogConn.Close()
 
 	// Relay
@@ -472,7 +473,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 				With("dst", dst.String()).
 				With("domain", sniffedDomain).
 				Wrapf(err, "failed to RelayTCP")
-			common.Metrics.ErrorCount.With4(labels).Inc()
+			common.Metrics.ErrorCount.With5(labels).Inc()
 			if !isNetError {
 				return err
 			}

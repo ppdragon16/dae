@@ -148,6 +148,7 @@ func (c *ControlPlane) PrioritiesSnapshot() []controlapi.OutboundPriorities {
 				PrioritySet:     anno.HasPriority,
 				Subtag:          d.SubscriptionTag,
 				Name:            d.Name,
+				MetricID:        d.MetricID(),
 				Priority:        anno.Priority,
 				CondPriority:    cond,
 				CurrentPriority: dg.CurrentPriority(d),

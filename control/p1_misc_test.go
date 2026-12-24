@@ -153,8 +153,8 @@ func TestHandlePktFastPathSkipsKeyLockerAndIsRaceFree(t *testing.T) {
 		UdpEndpointKey: key,
 		conn:           sendConn,
 		dialer:         d,
-		labels:         [4]string{"out", "sub", "fastpath", "udp4"},
-		counterTraffic: common.Metrics.TrafficBytes.With4([4]string{"out", "sub", "fastpath", "udp4"}),
+		labels:         [5]string{"out", "sub", "fastpath", "udp4", "test"},
+		counterTraffic: common.Metrics.TrafficBytes.With5([5]string{"out", "sub", "fastpath", "udp4", "test"}),
 	}
 	ue.connEntry = newTestEntry("udp", src.String(), dst.String(), "out", "fastpath", "", [6]uint8{})
 	connID := registerConnection(ue.connEntry)

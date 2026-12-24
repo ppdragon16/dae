@@ -125,6 +125,10 @@ type DialerPriority struct {
 	PrioritySpec string `json:"priority_spec"`
 	Subtag       string `json:"subtag,omitempty"`
 	Name         string `json:"name"`
+	// MetricID is the dialer wrapper instance ID present in dialer-scoped
+	// metrics. The dashboard uses it to prefer the live wrapper's RTT over a
+	// retired wrapper with the same dialer name.
+	MetricID string `json:"metric_id,omitempty"`
 	// Priority is the annotation's fixed value -- what SetPriority writes back,
 	// so an editor must use this one.
 	Priority int `json:"priority"`

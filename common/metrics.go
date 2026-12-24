@@ -35,7 +35,7 @@ type Series struct {
 	// history stores once per file. Computed at creation so a sample (every 30s)
 	// does not copy a string per series.
 	ident  string
-	label1 string       // first label value, used to prune stale labeled series
+	labels [5]string    // all label values; labels[0] also prunes stale labeled series
 	value  atomic.Int64 // 原子操作，确保高频更新无锁
 	_      [16]byte
 }
@@ -51,6 +51,12 @@ type Gauge struct {
 }
 
 var metricSeed = maphash.MakeSeed()
+
+// LabelDialerID identifies one dialer wrapper instance. A dialer name can be
+// reused after update-sub; the ID keeps the retired wrapper's cumulative
+// series separate from the replacement until the retired wrapper's metrics are
+// deleted at Close.
+const LabelDialerID = "dialer_id"
 
 // NewGauge 构造函数：预锁定定制标签键名
 func NewGauge(name string, labelKeys ...string) *Gauge {
@@ -85,7 +91,7 @@ func (g *Gauge) With0() *Series {
 	if s, ok := g.lookup(0); ok {
 		return s
 	}
-	return g.createSlow(0, "", "", "", "")
+	return g.createSlow(0, [5]string{})
 }
 
 func (g *Gauge) With1(v1 string) *Series {
@@ -97,7 +103,7 @@ func (g *Gauge) With1(v1 string) *Series {
 	if s, ok := g.lookup(key); ok {
 		return s
 	}
-	return g.createSlow(key, v1, "", "", "")
+	return g.createSlow(key, [5]string{v1})
 }
 
 func (g *Gauge) With2(v [2]string) *Series {
@@ -111,7 +117,7 @@ func (g *Gauge) With2(v [2]string) *Series {
 	if s, ok := g.lookup(key); ok {
 		return s
 	}
-	return g.createSlow(key, v[0], v[1], "", "")
+	return g.createSlow(key, [5]string{v[0], v[1]})
 }
 
 func (g *Gauge) With3(v [3]string) *Series {
@@ -127,7 +133,7 @@ func (g *Gauge) With3(v [3]string) *Series {
 	if s, ok := g.lookup(key); ok {
 		return s
 	}
-	return g.createSlow(key, v[0], v[1], v[2], "")
+	return g.createSlow(key, [5]string{v[0], v[1], v[2]})
 }
 
 func (g *Gauge) With4(v [4]string) *Series {
@@ -145,7 +151,24 @@ func (g *Gauge) With4(v [4]string) *Series {
 	if s, ok := g.lookup(key); ok {
 		return s
 	}
-	return g.createSlow(key, v[0], v[1], v[2], v[3])
+	return g.createSlow(key, [5]string{v[0], v[1], v[2], v[3]})
+}
+
+func (g *Gauge) With5(v [5]string) *Series {
+	var h maphash.Hash
+	h.SetSeed(metricSeed)
+	for i, s := range v {
+		if i > 0 {
+			_ = h.WriteByte(0)
+		}
+		h.WriteString(s)
+	}
+	key := h.Sum64()
+
+	if s, ok := g.lookup(key); ok {
+		return s
+	}
+	return g.createSlow(key, v)
 }
 
 // Delete4 removes the series with the given labels and reports whether it
@@ -190,10 +213,13 @@ func (g *Gauge) Reset() {
 	g.mu.Unlock()
 }
 
-// DeleteLabel1NotIn removes every series whose first label is not in keep.
-// It is used by the DNS metrics janitor to drop series for upstreams that are
-// no longer present in the active configuration.
-func (g *Gauge) DeleteLabel1NotIn(keep map[string]struct{}) int {
+// DeleteLabelNotIn removes every series whose label at labelIndex is not in
+// keep. It is used by the DNS metrics janitor to drop series for upstreams
+// that are no longer present in the active configuration.
+func (g *Gauge) DeleteLabelNotIn(labelIndex int, keep map[string]struct{}) int {
+	if labelIndex < 0 || labelIndex >= len(g.labelKeys) || labelIndex >= 5 {
+		return 0
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cur := g.series.Load()
@@ -202,7 +228,7 @@ func (g *Gauge) DeleteLabel1NotIn(keep map[string]struct{}) int {
 	}
 	removed := 0
 	for _, s := range *cur {
-		if _, ok := keep[s.label1]; ok {
+		if _, ok := keep[s.labels[labelIndex]]; ok {
 			continue
 		}
 		removed++
@@ -212,7 +238,51 @@ func (g *Gauge) DeleteLabel1NotIn(keep map[string]struct{}) int {
 	}
 	next := make(map[uint64]*Series, len(*cur)-removed)
 	for k, s := range *cur {
-		if _, ok := keep[s.label1]; ok {
+		if _, ok := keep[s.labels[labelIndex]]; ok {
+			next[k] = s
+		}
+	}
+	if len(next) == 0 {
+		g.series.Store(nil)
+	} else {
+		g.series.Store(&next)
+	}
+	return removed
+}
+
+// DeleteLabelValue removes every series whose given label equals value. It is
+// used to drop all metrics of a retired dialer ID after its last connection
+// has drained. The label key is resolved once, so callers do not need to know
+// the metric's label order.
+func (g *Gauge) DeleteLabelValue(labelKey, value string) int {
+	idx := -1
+	for i, key := range g.labelKeys {
+		if key == labelKey {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx >= 5 {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	cur := g.series.Load()
+	if cur == nil {
+		return 0
+	}
+	removed := 0
+	for _, s := range *cur {
+		if s.labels[idx] == value {
+			removed++
+		}
+	}
+	if removed == 0 {
+		return 0
+	}
+	next := make(map[uint64]*Series, len(*cur)-removed)
+	for k, s := range *cur {
+		if s.labels[idx] != value {
 			next[k] = s
 		}
 	}
@@ -225,7 +295,7 @@ func (g *Gauge) DeleteLabel1NotIn(keep map[string]struct{}) int {
 }
 
 // getOrCreate 核心逻辑：显式参数传递，彻底规避切片逃逸
-func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
+func (g *Gauge) createSlow(key uint64, vals [5]string) *Series {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -242,10 +312,9 @@ func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
 	buf := make([]byte, 0, 128)
 	buf = append(buf, g.name...)
 
-	numKeys := min(len(g.labelKeys), 4)
+	numKeys := min(len(g.labelKeys), 5)
 	if numKeys > 0 {
 		buf = append(buf, '{')
-		vals := [4]string{v1, v2, v3, v4}
 
 		for i := 0; i < numKeys; i++ {
 			buf = append(buf, g.labelKeys[i]...)
@@ -273,7 +342,11 @@ func (g *Gauge) createSlow(key uint64, v1, v2, v3, v4 string) *Series {
 	// 标准 Prometheus 格式：指标名与数值之间必须有一个空格
 	buf = append(buf, ' ')
 
-	newS := &Series{prefix: buf, ident: strings.TrimSuffix(string(buf), " "), label1: v1}
+	newS := &Series{
+		prefix: buf,
+		ident:  strings.TrimSuffix(string(buf), " "),
+		labels: vals,
+	}
 
 	next := make(map[uint64]*Series, len(cur)+1)
 	for k, s := range cur {
@@ -492,7 +565,7 @@ var Metrics = struct {
 }{}
 
 func InitMetrics() {
-	Metrics.ActiveConnections = NewGauge("dae_active_connections", "outbound", "subtag", "dialer", "network")
+	Metrics.ActiveConnections = NewGauge("dae_active_connections", "outbound", "subtag", "dialer", "network", LabelDialerID)
 	Metrics.CoreIpDomainBitmap = NewGauge("dae_ip_domain_bitmap")
 	Metrics.CoreBitmapCount = NewGauge("dae_core_bitmap_count")
 	Metrics.DnsCacheSize = NewGauge("dae_dns_cache_size")
@@ -512,7 +585,7 @@ func InitMetrics() {
 	// the protocol sends one), in milliseconds. Unlike dae_check_latency (the
 	// periodic DNS probe) it comes from real sessions, so the dashboard can show
 	// the dialer's live latency.
-	Metrics.DialerHandshakeMs = NewGauge("dae_dialer_handshake_ms", "dialer")
+	Metrics.DialerHandshakeMs = NewGauge("dae_dialer_handshake_ms", "dialer", LabelDialerID)
 	// ConnRTTMs is the latest post-dial round trip of a real proxied TCP
 	// connection: from the first client payload written to the proxy stream to
 	// the first upstream bytes read back. Unlike dae_check_latency (which
@@ -523,13 +596,13 @@ func InitMetrics() {
 	// writes its measured latency here too, so an outbound whose selected dialer
 	// sees no new TCP connections still refreshes (the check value includes the
 	// dial and a DNS round trip through the proxy).
-	Metrics.ConnRTTMs = NewGauge("dae_conn_rtt_ms", "outbound", "subtag", "dialer")
+	Metrics.ConnRTTMs = NewGauge("dae_conn_rtt_ms", "outbound", "subtag", "dialer", LabelDialerID)
 	// dae_error_count counts the forwarding failures that reach the client and
 	// its log line. A failure a DNS race absorbs is deliberately not counted:
 	// a sibling answered, so the client never saw it (the drop point in
 	// control/dns_control.go mirrors it at debug level instead).
-	Metrics.ErrorCount = NewGauge("dae_error_count", "outbound", "subtag", "dialer", "network")
-	Metrics.TrafficBytes = NewGauge("dae_traffic_bytes", "outbound", "subtag", "dialer", "network")
+	Metrics.ErrorCount = NewGauge("dae_error_count", "outbound", "subtag", "dialer", "network", LabelDialerID)
+	Metrics.TrafficBytes = NewGauge("dae_traffic_bytes", "outbound", "subtag", "dialer", "network", LabelDialerID)
 	Metrics.StackInuse = NewGauge("dae_stack_inuse_kb")
 	Metrics.HeapInuse = NewGauge("dae_heap_inuse_kb")
 	Metrics.HeapIdle = NewGauge("dae_heap_idle_kb")
@@ -541,6 +614,27 @@ func InitMetrics() {
 	Metrics.DatapathEvents = NewGauge("dae_datapath_events_total", "event", "site")
 	Metrics.DatapathEventLastErrno = NewGauge("dae_datapath_event_last_errno", "event", "site")
 	Metrics.RoutingTuplesEntries = NewGauge("dae_routing_tuples_entries")
+}
+
+// DeleteDialerMetrics drops every metric series belonging to one dialer
+// wrapper ID. It is called after the retired wrapper's last relay or UDP
+// endpoint has gone away, so the new wrapper (which may reuse the same dialer
+// name) cannot inherit the old cumulative counters.
+func DeleteDialerMetrics(dialerID string) {
+	if dialerID == "" {
+		return
+	}
+	for _, g := range []*Gauge{
+		Metrics.ActiveConnections,
+		Metrics.TrafficBytes,
+		Metrics.ErrorCount,
+		Metrics.ConnRTTMs,
+		Metrics.DialerHandshakeMs,
+	} {
+		if g != nil {
+			g.DeleteLabelValue(LabelDialerID, dialerID)
+		}
+	}
 }
 
 // ReadRSSKb reports the process' resident set size in KB, read from

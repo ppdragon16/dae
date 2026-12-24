@@ -256,6 +256,21 @@ eq('不等间隔按 dt 折算',
 eq('回绕不算负',
    HIST.rate([{ t: 1, v: 100 }, { t: 2, v: 300 }, { t: 3, v: 40 }]).map(p => p.v), [200, 0]);
 
+// retired dialer series 消失时，按 series 先 rate 再汇总不能把新流量钳成 0
+const retired = [
+  '#schema 2',
+  'dae_traffic_bytes{outbound="us",subtag="ddo",dialer="d1",network="tcp4",dialer_id="1"}',
+  'dae_traffic_bytes{outbound="us",subtag="ddo",dialer="d1",network="tcp4",dialer_id="2"}',
+  '#samples', '1000 100 50', '1030 200 100',
+  '#schema 1',
+  'dae_traffic_bytes{outbound="us",subtag="ddo",dialer="d1",network="tcp4",dialer_id="2"}',
+  '#samples', '1060 200',
+].join('\n');
+const retiredRates = HIST.groupedRates(HIST.blocks(retired), 'dae_traffic_bytes', 'outbound');
+eq('按 series rate 后汇总，旧 generation 消失不丢新流量',
+   retiredRates.get('us').map(p => [p.t, Math.round(p.v * 100) / 100]),
+   [[1030, 5], [1060, 3.33]]);
+
 // ---- legend ----
 const container = el('div');
 let toggled = null;

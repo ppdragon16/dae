@@ -1313,7 +1313,7 @@ func (c *DnsController) forwardOne(
 			if demote {
 				dialArg.Dialer.ReportUnavailable()
 			}
-			common.Metrics.ErrorCount.With4(dnsDialErrorLabels(dialArg)).Inc()
+			common.Metrics.ErrorCount.With5(dnsDialErrorLabels(dialArg)).Inc()
 			return err
 		}
 	}
@@ -1532,7 +1532,7 @@ func (c *DnsController) forwardDNSRaceGroup(
 	// No winner means error. The switch above guarantees at least one usable
 	// member, so reaching here means every result failed.
 	if hasFirstFailed {
-		common.Metrics.ErrorCount.With4(dnsDialErrorLabels(&firstFailedDialArg)).Inc()
+		common.Metrics.ErrorCount.With5(dnsDialErrorLabels(&firstFailedDialArg)).Inc()
 		// Only the failure actually reported moves its dialer: a member a
 		// sibling covered is left alone, and the others keep their own chances
 		// (or the connectivity checker) to be found unavailable.
@@ -1607,13 +1607,14 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 }
 
 // dnsDialErrorLabels builds the metric labels of a counted DNS forwarding
-// failure (outbound, subscription tag, dialer, network).
-func dnsDialErrorLabels(dialArg *dialArgument) [4]string {
-	return [4]string{
+// failure (outbound, subscription tag, dialer, network, dialer ID).
+func dnsDialErrorLabels(dialArg *dialArgument) [5]string {
+	return [5]string{
 		dialArg.Outbound.Name,
 		dialArg.Dialer.Property.SubscriptionTag,
 		dialArg.Dialer.Name,
 		dialArg.networkType.String(),
+		dialArg.Dialer.MetricID(),
 	}
 }
 

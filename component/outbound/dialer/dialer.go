@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +32,7 @@ import (
 var (
 	handshakeDialersMu sync.Mutex
 	handshakeDialers   = map[string][]*Dialer{}
+	nextMetricID       atomic.Uint64
 )
 
 func init() {
@@ -45,7 +47,10 @@ func init() {
 		list := append([]*Dialer(nil), handshakeDialers[addr]...)
 		handshakeDialersMu.Unlock()
 		for _, dialer := range list {
-			common.Metrics.DialerHandshakeMs.With1(dialer.Name).Set(ms)
+			common.Metrics.DialerHandshakeMs.With2([2]string{
+				dialer.Name,
+				dialer.metricID,
+			}).Set(ms)
 		}
 	})
 }
@@ -125,6 +130,12 @@ type Dialer struct {
 	*GlobalOption
 	netproxy.Dialer
 	*Property
+
+	// metricID is unique per wrapper instance, not per dialer name. update-sub
+	// can reuse a name for a replacement node; keeping the ID in dialer-scoped
+	// metrics prevents the retired wrapper's cumulative traffic/error counters
+	// from being mixed into the replacement.
+	metricID string
 
 	needAliveState bool
 	alive          atomic.Bool
@@ -271,6 +282,7 @@ func NewDialer(dialer netproxy.Dialer, option *GlobalOption, property *Property,
 		GlobalOption:           option,
 		Dialer:                 dialer,
 		Property:               property,
+		metricID:               strconv.FormatUint(nextMetricID.Add(1), 10),
 		needAliveState:         needAliveState,
 		Latencies10:            make(map[DialerGroup]*LatenciesN),
 		MovingAverage:          make(map[DialerGroup]time.Duration),
@@ -292,6 +304,11 @@ func NewDialer(dialer netproxy.Dialer, option *GlobalOption, property *Property,
 
 func (d *Dialer) NeedAliveState() bool {
 	return d.needAliveState
+}
+
+// MetricID returns the unique identity used by dialer-scoped metrics.
+func (d *Dialer) MetricID() string {
+	return d.metricID
 }
 
 // CheckRTT returns the last successful connectivity check's DNS exchange round
@@ -396,6 +413,7 @@ func (d *Dialer) Close() error {
 	}
 	d.closed.Store(true)
 	d.alive.Store(false)
+	metricsIdle := d.ActiveConnCount() == 0
 	listeners := make([]func(), 0, len(d.closeListeners))
 	for _, fn := range d.closeListeners {
 		listeners = append(listeners, fn)
@@ -416,6 +434,9 @@ func (d *Dialer) Close() error {
 	// config via update-sub, or the daemon is shutting down), so every
 	// relay using it must exit.
 	d.AbortConns()
+	if metricsIdle {
+		common.DeleteDialerMetrics(d.metricID)
+	}
 	// Per-wrapper teardown is done; the underlying pool goes away only with
 	// the LAST wrapper. Clones share one underlying dialer: closing a
 	// discarded clone must not Disconnect the shared pool out from under

@@ -56,6 +56,9 @@ func TestPrioritiesSnapshotReportsPrioritySet(t *testing.T) {
 	if unset.Priority != 0 {
 		t.Fatalf("unset line priority = %d, want 0", unset.Priority)
 	}
+	if set.MetricID == "" || unset.MetricID == "" || set.MetricID == unset.MetricID {
+		t.Fatalf("dialer metric IDs must be present and unique: %q, %q", set.MetricID, unset.MetricID)
+	}
 }
 
 // TestAnnotationLinesSurviveDialerRecycling pins the map that groups the panel's

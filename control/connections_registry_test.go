@@ -271,7 +271,7 @@ func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
 	common.InitMetrics()
 	ue := &UdpEndpoint{
 		conn:           pc,
-		counterTraffic: common.Metrics.TrafficBytes.With4([4]string{"udpout", "sub", "dns", "udp"}),
+		counterTraffic: common.Metrics.TrafficBytes.With5([5]string{"udpout", "sub", "dns", "udp", "test"}),
 	}
 	ue.connEntry = newTestEntry("udp", "10.7.7.7:5353", "8.8.8.8:53", "udpout", "dns", "", [6]uint8{})
 	ue.connEntry.conn.Store(&ConnRef{Conn: ue})

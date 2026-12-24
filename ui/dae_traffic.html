@@ -510,7 +510,9 @@
 
     function renderRateChart(blocks) {
       rateBlocks = blocks;
-      const per = HIST.groupedSeries(blocks, 'dae_traffic_bytes', 'outbound');
+      // 每个 series 单独 rate 后再汇总，避免 retired dialer 的累计 series 被删除时
+      // 分组累计值下跳，导致本次采样被 rate() 钳成 0。
+      const per = HIST.groupedRates(blocks, 'dae_traffic_bytes', 'outbound');
       const names = [...per.keys()].sort();
       // 某个出站不再有流量后, 它的累计值就不再出现在采样里: 补尾零, 否则图例还挂着
       // 最后一次看到的速率 (与连接页同一个问题)。
@@ -534,8 +536,8 @@
       const items = [];
 
       names.forEach((name, i) => {
-        // rate() = (本点累计 - 上一点累计) / 实际间隔秒数, 负值钳 0 (重启回绕)
-        const points = HIST.fillTail(HIST.rate(per.get(name)), times);
+        // groupedRates 已经按 series 算好速率并汇总。
+        const points = HIST.fillTail(per.get(name) || [], times);
         const color = CHART.pieColor(i);
         const hidden = hiddenOut.has(name);
         const last = points.length ? points[points.length - 1].v : 0;

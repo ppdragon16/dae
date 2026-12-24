@@ -64,12 +64,12 @@ func TestParseMetricsNames(t *testing.T) {
 	}
 }
 
-func TestGaugeDeleteLabel1NotIn(t *testing.T) {
-	g := NewGauge("test_delete_label1", "upstream")
+func TestGaugeDeleteLabelNotIn(t *testing.T) {
+	g := NewGauge("test_delete_label_notin", "upstream")
 	g.With1("keep").Set(7)
 	g.With1("stale").Set(9)
 
-	if removed := g.DeleteLabel1NotIn(map[string]struct{}{"keep": {}}); removed != 1 {
+	if removed := g.DeleteLabelNotIn(0, map[string]struct{}{"keep": {}}); removed != 1 {
 		t.Fatalf("removed = %d, want 1", removed)
 	}
 
@@ -78,10 +78,48 @@ func TestGaugeDeleteLabel1NotIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := out.String()
-	if !strings.Contains(got, `test_delete_label1{upstream="keep"} 7`) {
+	if !strings.Contains(got, `test_delete_label_notin{upstream="keep"} 7`) {
 		t.Fatalf("kept series missing:\n%s", got)
 	}
 	if strings.Contains(got, "stale") {
 		t.Fatalf("stale series remained:\n%s", got)
+	}
+}
+
+func TestGaugeDeleteLabelNotInUsesRequestedIndex(t *testing.T) {
+	g := NewGauge("test_delete_label_index", "outbound", "network")
+	g.With2([2]string{"keep-out", "keep-net"}).Set(1)
+	g.With2([2]string{"keep-out", "stale-net"}).Set(2)
+
+	if removed := g.DeleteLabelNotIn(1, map[string]struct{}{"keep-net": {}}); removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	if removed := g.DeleteLabelNotIn(0, map[string]struct{}{"keep-out": {}}); removed != 0 {
+		t.Fatalf("removed with valid labels = %d, want 0", removed)
+	}
+	if removed := g.DeleteLabelNotIn(-1, map[string]struct{}{"keep-out": {}}); removed != 0 {
+		t.Fatalf("removed with invalid index = %d, want 0", removed)
+	}
+}
+
+func TestGaugeDeleteLabelValue(t *testing.T) {
+	g := NewGauge("test_delete_label_value", "outbound", "subtag", "dialer", "network", LabelDialerID)
+	g.With5([5]string{"o", "s", "d", "tcp4", "1"}).Set(1)
+	g.With5([5]string{"o", "s", "d", "tcp4", "2"}).Set(2)
+
+	if removed := g.DeleteLabelValue(LabelDialerID, "1"); removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	if removed := g.DeleteLabelValue(LabelDialerID, "1"); removed != 0 {
+		t.Fatalf("removed on second pass = %d, want 0", removed)
+	}
+
+	var out bytes.Buffer
+	if err := g.GatherTo(&out, make([]byte, 1024)); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	if strings.Contains(got, `dialer_id="1"`) || !strings.Contains(got, `dialer_id="2"`) {
+		t.Fatalf("unexpected gauges after dialer ID delete:\n%s", got)
 	}
 }

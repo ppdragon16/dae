@@ -47,7 +47,7 @@ type UdpEndpoint struct {
 	closed atomic.Bool
 
 	dialer         *dialer.Dialer
-	labels         [4]string
+	labels         [5]string
 	counterTraffic *common.Series
 	sniffedDomain  string
 	receivedReply  bool
@@ -126,7 +126,7 @@ func (ue *UdpEndpoint) run() {
 		}
 	})
 
-	activeConnectionCounter := common.Metrics.ActiveConnections.With4(ue.labels)
+	activeConnectionCounter := common.Metrics.ActiveConnections.With5(ue.labels)
 	activeConnectionCounter.Inc()
 	defer activeConnectionCounter.Dec()
 	defer ue.runOnClose()
@@ -253,7 +253,7 @@ func (ue *UdpEndpoint) run() {
 				}
 				ue.connEntry.rttMS.Store(ms)
 				if ue.labels[0] != "" {
-					common.Metrics.ConnRTTMs.With3([3]string{ue.labels[0], ue.labels[1], ue.labels[2]}).Set(ms)
+					common.Metrics.ConnRTTMs.With4([4]string{ue.labels[0], ue.labels[1], ue.labels[2], ue.labels[4]}).Set(ms)
 				}
 			}
 		}
@@ -282,7 +282,7 @@ func (ue *UdpEndpoint) run() {
 				With("Dialer", ue.dialer.Name).
 				Wrap(readErr)
 			if !isNetError {
-				common.Metrics.ErrorCount.With4(ue.labels).Inc()
+				common.Metrics.ErrorCount.With5(ue.labels).Inc()
 				log.Warnf("%+v", readErr)
 			} else if isClosed {
 				// Endpoint was closed locally; normal termination. This runs
@@ -291,7 +291,7 @@ func (ue *UdpEndpoint) run() {
 					log.Debugf("%+v", readErr)
 				}
 			} else if !isTimeout && ue.dialer.NeedAliveState() {
-				common.Metrics.ErrorCount.With4(ue.labels).Inc()
+				common.Metrics.ErrorCount.With5(ue.labels).Inc()
 				ue.dialer.ReportUnavailable()
 				log.Warnf("%+v", readErr)
 			}

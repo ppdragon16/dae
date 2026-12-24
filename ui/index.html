@@ -920,34 +920,42 @@
       ['udp6', 'u', '6'], ['udp4', 'u', '4'],
     ];
 
-    // 实时"出口"行的数值: 优先连接数据往返 dae_conn_rtt_ms (outbound/subtag/dialer,
-    // 不分 network), 这条连接还没有样本时退回周期检查时延 dae_check_latency (按
-    // outbound|dialer 精确到 network, 再按 outbound|dialer 兜底).
+    // 实时"出口"行的数值: 优先连接数据往返 dae_conn_rtt_ms (outbound/subtag/dialer
+    // + 当前 wrapper 的 dialer_id, 不分 network), 这条连接还没有样本时退回周期
+    // 检查时延 dae_check_latency (按 outbound|dialer 精确到 network, 再按
+    // outbound|dialer 兜底).
     // (出口时延折线图走 HIST 历史里的 dae_check_latency, 不用这个。)
     function parseLatency(text) {
-      const rtt = new Map();          // out\0dialer -> 连接往返
+      const rtt = new Map();          // out\0dialer\0dialer_id -> 连接往返
+      const rttLegacy = new Map();    // out\0dialer -> 兼容旧 API/无 ID 的样本
       const checkExact = new Map();   // out\0dialer\0network -> 周期检查时延
       const checkAny = new Map();     // out\0dialer -> 第一条检查时延
       PROM.walk(text, (name, labels, v) => {
         if (name !== 'dae_conn_rtt_ms' && name !== 'dae_check_latency') return;
         const get = k => (labels.match(new RegExp(k + '="([^"]*)"')) || [])[1] || '';
         const out = get('outbound'), dialer = get('dialer'), net = get('network');
+        const id = get('dialer_id');
         if (!out || !dialer) return;
         const key = out + '\u0000' + dialer;
         if (name === 'dae_conn_rtt_ms') {
-          rtt.set(key, v);
+          rtt.set(key + '\u0000' + id, v);
+          rttLegacy.set(key, v);
         } else {
           checkExact.set(key + '\u0000' + net, v);
           if (!checkAny.has(key)) checkAny.set(key, v);
         }
       });
-      return { rtt: rtt, checkExact: checkExact, checkAny: checkAny };
+      return { rtt: rtt, rttLegacy: rttLegacy, checkExact: checkExact, checkAny: checkAny };
     }
 
-    function outLatValue(lat, outbound, dialer, net) {
+    function outLatValue(lat, outbound, dialer, dialerID, net) {
       if (!lat) return { v: undefined, rtt: false };
       const key = outbound + '\u0000' + dialer;
-      const v = lat.rtt.get(key);
+      // 同名 dialer 被替换时，旧 wrapper 的 RTT series 可能仍在；优先匹配当前
+      // wrapper 的 metric_id，避免旧值覆盖实时值。旧 API 没有 id 时退回 legacy。
+      const v = dialerID
+        ? lat.rtt.get(key + '\u0000' + dialerID)
+        : lat.rttLegacy.get(key);
       if (v > 0) return { v: v, rtt: true };
       let c = lat.checkExact.get(key + '\u0000' + net);
       if (c === undefined) c = lat.checkAny.get(key);
@@ -1007,7 +1015,7 @@
 
         const d = (g.dialers || []).find(x => x.name === first.name) || {};
         // 优先连接数据往返 (dae_conn_rtt_ms), 没有样本时退回周期检查时延.
-        const v = outLatValue(lat, g.outbound, first.name, first.net).v;
+        const v = outLatValue(lat, g.outbound, first.name, d.metric_id || '', first.net).v;
         // 没样本 / 不在线 / 0ms 都显示破折号 (0ms 是"还没测出来", 不是真延迟)
         const ok = d.alive !== false && v > 0;
         const text = ok ? Math.round(v) + 'ms' : '—';

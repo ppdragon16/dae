@@ -204,6 +204,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 		dialOption.Dialer.Property.SubscriptionTag,
 		dialOption.Dialer.Name,
 		networkType.String(),
+		dialOption.Dialer.MetricID(),
 	}
 
 	// Dial
@@ -227,7 +228,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 				With("dst", dst.String()).
 				With("domain", sniffingResult.domain).
 				Wrapf(err, "failed to ListenPacket")
-			common.Metrics.ErrorCount.With4(labels).Inc()
+			common.Metrics.ErrorCount.With5(labels).Inc()
 			if !isNetError {
 				return nil, err
 			}
@@ -250,7 +251,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	}
 	ue.dialer = dialOption.Dialer
 	ue.labels = labels
-	ue.counterTraffic = common.Metrics.TrafficBytes.With4(labels)
+	ue.counterTraffic = common.Metrics.TrafficBytes.With5(labels)
 	ue.sniffedDomain = sniffingResult.domain
 
 	// Expose the flow in the control API's connection table (same row type as
@@ -394,7 +395,7 @@ func (c *ControlPlane) handlePkt(data []byte, src, dst netip.AddrPort) (err erro
 				With("Is Timeout", isTimeout).
 				With("Dialer", ue.dialer.Name).
 				Wrapf(err, "failed to write UDP packet")
-			common.Metrics.ErrorCount.With4(ue.labels).Inc()
+			common.Metrics.ErrorCount.With5(ue.labels).Inc()
 			if !isNetError {
 				return err
 			}

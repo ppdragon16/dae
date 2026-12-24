@@ -181,6 +181,42 @@
     return out;
   }
 
+  // 先按 series 计算速率，再按标签汇总。不能先把累计值按 outbound 求和再 rate：
+  // retired dialer 的 series 被删除时，累计和会下降，rate 把负值钳成 0，会丢掉
+  // 那个采样点的真实流量。每个 series 的 rate 独立保留后求和即可避免这一跳变。
+  function groupedRates(bl, name, labelKey) {
+    const keyOf = typeof labelKey === 'function'
+      ? labelKey
+      : (id) => labelOf(id, labelKey) || id;
+    const perId = new Map();
+    for (const b of bl) {
+      for (const row of b.rows) {
+        for (let i = 0; i < b.schema.length; i++) {
+          const id = b.schema[i];
+          if (nameOf(id) !== name) continue;
+          const v = row[i + 1];
+          if (!Number.isFinite(v)) continue;
+          let arr = perId.get(id);
+          if (!arr) perId.set(id, arr = []);
+          arr.push({ t: row[0], v });
+        }
+      }
+    }
+    const out = new Map();
+    for (const [id, arr] of perId) {
+      arr.sort((a, b) => a.t - b.t);
+      const key = keyOf(id);
+      let m = out.get(key);
+      if (!m) out.set(key, m = new Map());
+      for (const p of rate(arr)) m.set(p.t, (m.get(p.t) || 0) + p.v);
+    }
+    const outSeries = new Map();
+    for (const [k, m] of out) {
+      outSeries.set(k, [...m.entries()].map(([t, v]) => ({ t, v })).sort((a, b) => a.t - b.t));
+    }
+    return outSeries;
+  }
+
   // 某条 series 在后面的采样里消失 = 该指标不再输出它 (连接数或流量归零、出口被
   // 移除)。给它补 0 点, 否则线停在消失那一刻, 而图例/右上角的"当前值"还挂着最后
   // 一次看到的值 (连接数归零后仍显示 43)。
@@ -1087,7 +1123,7 @@
 
   global.HIST = {
     fillTail,
-    blocks, series, rate, delta, groupedSeries,
+    blocks, series, rate, delta, groupedSeries, groupedRates,
     groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey, groupKeyBy,
   };
   global.CHART = {
