@@ -702,6 +702,16 @@ static __always_inline __u32 pkt_load32(const void *p)
 	return v.word;
 }
 
+// struct iphdr declares ihl as a bitfield whose layout follows the target's
+// endianness rather than the wire format: on a big-endian build `iph->ihl`
+// reads the version nibble. Read the first header byte directly so IPv4
+// header validation and L4 offsets are identical on little- and big-endian
+// builds.
+static __always_inline __u8 iphdr_ihl(const void *p)
+{
+	return ((const __u8 *)p)[0] & 0x0f;
+}
+
 // Fast-path packet parsing via bpf_skb_pull_data + direct access.
 // Populates pkt->ethh, pkt->tuples, the active L4 header, and metadata in place.
 // Returns 0 on success, -1 for slow-path fallback, -EFAULT for malformed,
@@ -778,11 +788,12 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		if ((void *)(iph_ptr + 1) > data_end)
 			return -1;
 		// Malformed IP header: ihl < 5 is invalid, no point falling back
-		if (iph_ptr->ihl < 5)
+		__u8 ihl = iphdr_ihl(iph_ptr);
+		if (ihl < 5)
 			return -EFAULT;
 
 		__u8 l4proto = iph_ptr->protocol;
-		__u32 ip_hdr_len = iph_ptr->ihl * 4;
+		__u32 ip_hdr_len = ihl * 4;
 		__u32 l4_offset = offset + ip_hdr_len;
 
 		pkt->l4proto = l4proto;
@@ -1001,7 +1012,8 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 					 sizeof(struct iphdr));
 		if (ret)
 			return -EFAULT;
-		if (iph->ihl < 5)
+		__u8 ihl = iphdr_ihl(iph);
+		if (ihl < 5)
 			return -EFAULT;
 		pkt->l4proto = iph->protocol;
 
@@ -1022,7 +1034,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		tuples->five.l4proto = iph->protocol;
 		tuples->dscp = ipv4_get_dscp(iph);
 
-		offset += iph->ihl * 4;
+		offset += ihl * 4;
 
 		switch (iph->protocol) {
 		case IPPROTO_TCP:
