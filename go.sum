@@ -117,8 +117,8 @@ github.com/onsi/gomega v1.45.0/go.mod h1:vBqSWf+GIMFRzr/kB1YAXm/6xEIPEBSUaxo2FuZ
 github.com/oschwald/maxminddb-golang/v2 v2.10.0 h1:Z7Cq8Dl9iiyQ9sBxzztBJhOqzq6lQMvomp4T5qYLP2s=
 github.com/oschwald/maxminddb-golang/v2 v2.10.0/go.mod h1:balJ80y0pK5I+gxCB0nuuLm0j3/HQFkS/Q6lqX0R76g=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
-github.com/ppdragon16/outbound v0.0.0-next.utls.96 h1:TutoAwP/Vtgmy60JVek1w+zICc93b5ATuB6HhjdlyXk=
-github.com/ppdragon16/outbound v0.0.0-next.utls.96/go.mod h1:QcxAP0IqXgj0nWGhR8NQX8TgxBlDZkEgZwHGwmLnTE4=
+github.com/ppdragon16/outbound v0.0.0-next.utls.97 h1:mvMdcCo9uXo9jE8QrLJgne/mwRQ7GDq7kL7cAqtXv8c=
+github.com/ppdragon16/outbound v0.0.0-next.utls.97/go.mod h1:tWVlhzH4I/gR116X4fXR/Sg7Qf/ITRsX4frS6pwYcFE=
 github.com/ppdragon16/quic-go v0.0.0-next.utls.32 h1:oJwfBJ8d7p21xFOPD+X+13Wr+8BpAy+ZzB6jCXEGgAk=
 github.com/ppdragon16/quic-go v0.0.0-next.utls.32/go.mod h1:ebctlq9QauwciXG3X9QGKeDpk5QP3ztlIXvw3Ht/8w0=
 github.com/ppdragon16/utls v1.8.2-pooled.21 h1:l52OEacYMp89qtqu13yYym5b6u+ZzAM+94LRudjOSfo=
