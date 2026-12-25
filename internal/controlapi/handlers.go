@@ -1374,6 +1374,10 @@ func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
 						line = append(line, `,"dialer_retired":false`...)
 					}
 				}
+				if c.RTTMs != nil {
+					line = append(line, `,"rtt_ms":`...)
+					line = strconv.AppendInt(line, *c.RTTMs, 10)
+				}
 				line = append(line, '}')
 			}
 			line = append(line, ']')

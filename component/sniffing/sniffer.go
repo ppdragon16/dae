@@ -29,6 +29,7 @@ type Sniffer struct {
 	stream bool
 
 	// Common
+	closed  bool
 	sniffed string
 	buf     *pool.PooledBuffer
 
@@ -275,9 +276,20 @@ func (s *Sniffer) IsDrained() bool {
 	return drained
 }
 
+func (s *Sniffer) IsClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.readMu.Lock()
+	closed := s.closed
+	s.readMu.Unlock()
+	return closed
+}
+
 func (s *Sniffer) Close() (err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
+	s.closed = true
 	s.needMore = false
 	if s.buf != nil {
 		s.buf.Reset()

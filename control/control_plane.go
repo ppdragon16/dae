@@ -1236,10 +1236,12 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	if err != nil {
 		return common.Errf("failed to retrieve copy of the underlying TCP connection file")
 	}
-	c.deferFuncs = append(c.deferFuncs, func() error {
+	if !c.addDeferFunc(func() error {
 		_ = tcpLn.SetDeadline(time.Unix(0, 1)) // unblock Accept on reload/close
 		return tcpFile.Close()
-	})
+	}) {
+		return nil
+	}
 	if err := c.core.bpf.ListenSocketMap.Update(consts.ZeroKey, uint64(tcpFile.Fd()), ebpf.UpdateAny); err != nil {
 		return err
 	}
@@ -1250,10 +1252,12 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		if err != nil {
 			return common.Errf("failed to retrieve copy of the underlying TCP connection file")
 		}
-		c.deferFuncs = append(c.deferFuncs, func() error {
+		if !c.addDeferFunc(func() error {
 			_ = tl.SetDeadline(time.Unix(0, 1)) // unblock Accept on reload/close
 			return f.Close()
-		})
+		}) {
+			return nil
+		}
 		key := consts.ParamKey(2 * (i + 1))
 		if err := c.core.bpf.ListenSocketMap.Update(key, uint64(f.Fd()), ebpf.UpdateAny); err != nil {
 			return err
@@ -1266,10 +1270,12 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	if err != nil {
 		return common.Errf("failed to retrieve copy of the underlying UDP connection file")
 	}
-	c.deferFuncs = append(c.deferFuncs, func() error {
+	if !c.addDeferFunc(func() error {
 		udpConn.SetDeadline(time.Unix(0, 1)) // unblock ReadMsgUDPAddrPort
 		return udpFile.Close()
-	})
+	}) {
+		return nil
+	}
 	if err := c.core.bpf.ListenSocketMap.Update(consts.OneKey, uint64(udpFile.Fd()), ebpf.UpdateAny); err != nil {
 		return err
 	}
@@ -1280,10 +1286,12 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		if err != nil {
 			return common.Errf("failed to retrieve copy of the underlying UDP connection file")
 		}
-		c.deferFuncs = append(c.deferFuncs, func() error {
+		if !c.addDeferFunc(func() error {
 			uc.SetDeadline(time.Unix(0, 1)) // unblock ReadMsgUDPAddrPort
 			return f.Close()
-		})
+		}) {
+			return nil
+		}
 		key := consts.ParamKey(2*(i+1) + 1)
 		if err := c.core.bpf.ListenSocketMap.Update(key, uint64(f.Fd()), ebpf.UpdateAny); err != nil {
 			return err
@@ -1344,7 +1352,11 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	// Datapath events (bounded-map write failures) are pushed over the event
 	// ring buffer; this control plane reacts to them while it is serving. The
 	// reader itself follows the bpf state, so a hot reload keeps it alive.
-	setDatapathEventSink(&datapathEventSink{owner: c, janitor: &c.bpfMapJanitor})
+	c.loopMu.Lock()
+	if !c.loopsClosed {
+		setDatapathEventSink(&datapathEventSink{owner: c, janitor: &c.bpfMapJanitor})
+	}
+	c.loopMu.Unlock()
 	startDatapathEventConsumer(c.core.bpf)
 
 	// Signal readiness only after accept/read loops and janitor are registered
@@ -1354,6 +1366,18 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 
 	<-c.ctx.Done()
 	return nil
+}
+
+func (c *ControlPlane) addDeferFunc(fn func() error) bool {
+	c.loopMu.Lock()
+	if c.loopsClosed {
+		c.loopMu.Unlock()
+		_ = fn()
+		return false
+	}
+	c.deferFuncs = append(c.deferFuncs, fn)
+	c.loopMu.Unlock()
+	return true
 }
 
 func (c *ControlPlane) startAcceptLoops(
@@ -2120,10 +2144,11 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 
 	log.Warnln("[update-sub] Starting subscription update...")
 
-	// Phase 0: Re-read group/node/subscription definitions from config file.
-	// Allows filter/policy/annotation edits without full reload; reuses the
-	// last parse when the files did not change.
-	if err := c.applyDynamicSections(); err != nil {
+	// Phase 0: Re-read group/node/subscription definitions from config file
+	// into a local snapshot without mutating live c.config / c.dynFP yet so a
+	// failed subscription fetch or validation never leaves half-applied state.
+	dyn, err := c.loadDynamicSections()
+	if err != nil {
 		return err
 	}
 
@@ -2142,12 +2167,12 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		Timeout: 30 * time.Second,
 	}
 	defer client.CloseIdleConnections()
-	nodeStrs := make([]string, len(c.config.Node))
-	for i, n := range c.config.Node {
+	nodeStrs := make([]string, len(dyn.nodes))
+	for i, n := range dyn.nodes {
 		nodeStrs[i] = string(n)
 	}
-	subStrs := make([]string, len(c.config.Sub))
-	for i, s := range c.config.Sub {
+	subStrs := make([]string, len(dyn.subs))
+	for i, s := range dyn.subs {
 		subStrs[i] = string(s)
 	}
 	newTagToNodeList := subscription.ResolveAllSubscriptionsContext(ctx, &client, c.subscriptionDir, nodeStrs, subStrs)
@@ -2163,8 +2188,9 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	// subscription must not reset connectivity-check state for every dialer.
 	// The hash is committed only after the phases below complete, so a
 	// failed round retries on the next trigger.
-	hash := c.subStateHash(newTagToNodeList, c.config.Group)
+	hash := c.subStateHash(newTagToNodeList, dyn.groups)
 	if !force && hash == c.lastSubHash {
+		c.commitDynamicSections(dyn, true)
 		log.Infoln("[update-sub] subscriptions unchanged; skipping dialer swap")
 		return nil
 	}
@@ -2176,7 +2202,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	c.reclaimRetiredOutbounds()
 	oldTable := c.outboundTable()
 	oldInuse := oldTable.liveDialers()
-	layout, err := planOutboundLayout(oldTable.groups, oldTable.retired, c.groupDefHashes, c.config.Group)
+	layout, err := planOutboundLayout(oldTable.groups, oldTable.retired, c.groupDefHashes, dyn.groups)
 	if err != nil {
 		return fmt.Errorf("plan outbound layout: %w", err)
 	}
@@ -2202,7 +2228,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	// Phase 3: build and commit groups/dialers.
 	log.Infoln("[update-sub] Phase 3: applying outbound groups and dialers...")
 	forceRebuild := computeTransportForceRebuild(oldTable, option)
-	plans, created, err := c.prepareOutboundGroupsWith(layout, c.config.Group, newDialerSet, option, forceRebuild, nil)
+	plans, created, err := c.prepareOutboundGroupsWith(layout, dyn.groups, newDialerSet, option, forceRebuild, nil)
 	if err != nil {
 		return err
 	}
@@ -2214,15 +2240,9 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	retired, newInuse := c.applyPreparedOutbounds(layout, plans)
 
 	// Phase 4: redirects, retirement of removed outbounds and cleanup.
-	if err := c.rebuildOutboundRedirects(c.config.Group); err != nil {
-		c.outboundMetricsMu.Unlock()
-		return fmt.Errorf("redirect update failed: %w", err)
-	}
-	// A removed outbound is retired, not purged: its cached routing results
-	// stay so existing relays keep reaching the control plane, and its id
-	// stays reserved until reclaimRetiredOutbounds sees no references. Keep
-	// the connectivity shortcut on the control plane so an existing UDP flow
-	// is not short-circuited to direct/block now that the rule is gone.
+	// Always retire removed outbounds and close replaced dialers even if
+	// rebuildOutboundRedirects fails, because newInuse is already published.
+	redirErr := c.rebuildOutboundRedirects(dyn.groups)
 	if len(layout.removed) > 0 {
 		log.WithField("ids", outboundIDs(layout.removed)).Infoln(
 			"[update-sub] outbounds retired; cached routing results and draining connections keep their verdict until they end")
@@ -2230,6 +2250,19 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	c.retireOutboundConnectivity(layout.removed)
 	c.closeReplacedDialerSet(retired, oldInuse, created, newInuse, "update-sub")
 	c.outboundMetricsMu.Unlock()
+
+	// Sync c.config with the now-live outbound table and guarantee every live
+	// dialer has its check loop reactivated even if a late phase returns an error.
+	c.commitDynamicSections(dyn, false)
+	defer func() {
+		for _, d := range newInuse {
+			d.ReactivateCheck()
+		}
+	}()
+
+	if redirErr != nil {
+		return fmt.Errorf("redirect update failed: %w", redirErr)
+	}
 
 	if layout.groupSetChanged {
 		// Outbound ids changed (new/removed groups): recompile the routing
@@ -2248,17 +2281,68 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		old.Close()
 	}
 
-	// Reactivate checks for every live dialer; new dialers get their first
-	// ActivateCheck through this path (checkActivated is false).
-	for _, d := range newInuse {
-		d.ReactivateCheck()
-	}
-
+	c.commitDynamicSections(dyn, true)
 	log.Warnln("[update-sub] Subscription update completed successfully")
 	c.resolvedLinks = newDialerSet.SelectedLinks()
 	c.lastSubHash = hash
 	runtime.GC()
 	return nil
+}
+
+type dynamicSectionsSnapshot struct {
+	groups   []config.Group
+	nodes    []config.KeyableString
+	subs     []config.KeyableString
+	fp       uint64
+	fpValid  bool
+	entries  []string
+	reparsed bool
+}
+
+func (c *ControlPlane) loadDynamicSections() (dynamicSectionsSnapshot, error) {
+	if c.dynFPValid {
+		if fp, ok := config.Fingerprint(c.dynEntries); ok && fp == c.dynFP {
+			log.Infoln("[update-sub] config unchanged; reusing parsed sections")
+			return dynamicSectionsSnapshot{
+				groups: c.config.Group,
+				nodes:  c.config.Node,
+				subs:   c.config.Sub,
+			}, nil
+		}
+	}
+	newGroups, newNodes, newSubs, entries, err := c.reparseDynamicSections()
+	if err != nil {
+		return dynamicSectionsSnapshot{}, fmt.Errorf("re-reading config failed (use SIGUSR1 for full reload): %w", err)
+	}
+	fp, fpValid := config.Fingerprint(entries)
+	return dynamicSectionsSnapshot{
+		groups:   newGroups,
+		nodes:    newNodes,
+		subs:     newSubs,
+		fp:       fp,
+		fpValid:  fpValid,
+		entries:  entries,
+		reparsed: true,
+	}, nil
+}
+
+func (c *ControlPlane) commitDynamicSections(dyn dynamicSectionsSnapshot, updateFingerprint bool) {
+	if !dyn.reparsed {
+		return
+	}
+	c.config.Group = dyn.groups
+	c.config.Node = dyn.nodes
+	c.config.Sub = dyn.subs
+	if !updateFingerprint {
+		return
+	}
+	if dyn.fpValid {
+		c.dynFP, c.dynFPValid = dyn.fp, true
+		c.dynEntries = dyn.entries
+	} else {
+		c.dynFP, c.dynFPValid = 0, false
+		c.dynEntries = nil
+	}
 }
 
 // applyDynamicSections refreshes the group, node and subscription sections of
@@ -2267,26 +2351,11 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 // grammar parse again; filter/policy/annotation edits still take effect because
 // any content change invalidates the fingerprint.
 func (c *ControlPlane) applyDynamicSections() error {
-	if c.dynFPValid {
-		if fp, ok := config.Fingerprint(c.dynEntries); ok && fp == c.dynFP {
-			log.Infoln("[update-sub] config unchanged; reusing parsed sections")
-			return nil
-		}
-	}
-	newGroups, newNodes, newSubs, entries, err := c.reparseDynamicSections()
+	dyn, err := c.loadDynamicSections()
 	if err != nil {
-		return fmt.Errorf("re-reading config failed (use SIGUSR1 for full reload): %w", err)
+		return err
 	}
-	c.config.Group = newGroups
-	c.config.Node = newNodes
-	c.config.Sub = newSubs
-	// Fingerprint the files this merge read, not the previous set: an include
-	// edit changes the set, and the next check must compare against it.
-	if c.dynFP, c.dynFPValid = config.Fingerprint(entries); c.dynFPValid {
-		c.dynEntries = entries
-	} else {
-		c.dynEntries = nil
-	}
+	c.commitDynamicSections(dyn, true)
 	return nil
 }
 
@@ -2545,6 +2614,12 @@ func (c *ControlPlane) reparseDnsSection() (*config.Dns, error) {
 			config.ApplyEmptyDnsDefaults(&dnsCfg)
 			// The hot path parses only this section, so it must run the same
 			// value checks a full config load applies through its patches.
+			if _, err := config.FunctionOrStringToFunctionE(dnsCfg.Routing.Request.Fallback); err != nil {
+				return nil, fmt.Errorf("dns.routing.request: %w", err)
+			}
+			if _, err := config.FunctionOrStringToFunctionE(dnsCfg.Routing.Response.Fallback); err != nil {
+				return nil, fmt.Errorf("dns.routing.response: %w", err)
+			}
 			if err := config.CheckDnsCachePolicy(&dnsCfg); err != nil {
 				return nil, err
 			}
@@ -3015,11 +3090,38 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 	}
 	defer plan.close()
 
+	// Apply fallible BPF global updates and publish the new runtimeStore
+	// BEFORE updateSubscriptionsLocked so newly activated dialer check loops
+	// observe the new CheckOptions immediately (and a BPF failure aborts
+	// before swapping subscriptions).
+	var prevCrash uint8
+	var havePrevCrash bool
+	if plan.crashBehaviorChanged {
+		if c.core == nil || c.core.bpf == nil {
+			return nil, fmt.Errorf("eBPF objects are not available")
+		}
+		havePrevCrash = c.core.bpf.CrashBehaviorMap.Lookup(uint32(0), &prevCrash) == nil
+		if err := c.core.bpf.CrashBehaviorMap.Update(uint32(0), uint8(plan.crashBehavior), ebpf.UpdateAny); err != nil {
+			return nil, fmt.Errorf("updating crash_behavior_map: %w", err)
+		}
+	}
+	prevRuntime := c.runtimeStore.load()
+	c.runtimeStore.store(plan.runtimeSnapshot)
+
 	option := dialer.NewGlobalOption(plan.trimmed)
 	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
+	oldTable := c.outboundTable()
 	if err := c.updateSubscriptionsLocked(option, plan.transportChanged); err != nil {
+		// Roll back global runtime/BPF state only if the outbound table was not swapped.
+		if c.outboundTable() == oldTable {
+			c.runtimeStore.store(prevRuntime)
+			if plan.crashBehaviorChanged && havePrevCrash && c.core != nil && c.core.bpf != nil {
+				_ = c.core.bpf.CrashBehaviorMap.Update(uint32(0), prevCrash, ebpf.UpdateAny)
+			}
+		}
 		return nil, err
 	}
+	plan.crashBehaviorChanged = false
 	if err := c.commitGlobalUpdate(plan, nil); err != nil {
 		return nil, err
 	}
@@ -3219,12 +3321,19 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 		rm.Release()
 	}
 
-	// Stop reacting to datapath events; a successor installed by a hot reload
-	// keeps its own registration.
+	// Fence Serve() registrations atomically with close(): mark loopsClosed,
+	// unhook datapathEventSink, and take ownership of deferFuncs under loopMu
+	// so concurrent Serve() startup cannot race on deferFuncs or re-register
+	// a dead sink after close().
+	c.loopMu.Lock()
+	c.loopsClosed = true
 	clearDatapathEventSink(c)
+	deferFuncs := c.deferFuncs
+	c.deferFuncs = nil
+	c.loopMu.Unlock()
 
 	// Invoke defer funcs in reverse order.
-	for _, v := range slices.Backward(c.deferFuncs) {
+	for _, v := range slices.Backward(deferFuncs) {
 		if e := v(); e != nil {
 			// Combine errors.
 			if err != nil {
@@ -3237,9 +3346,6 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 	// Wait for all TCP accept/UDP read loops and the metrics janitor to exit
 	// after deferFuncs/cancel, so a reloaded successor plane does not race with
 	// zombie loops or a janitor holding the old DNS controller.
-	c.loopMu.Lock()
-	c.loopsClosed = true
-	c.loopMu.Unlock()
 	c.loopWg.Wait()
 	c.metricsJanitorWg.Wait()
 	table := c.outboundTable()

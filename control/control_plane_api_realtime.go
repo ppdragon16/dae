@@ -293,7 +293,13 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 			sc.buf = append(sc.buf, '}')
 		}
 	}
-	sc.buf = append(sc.buf, `],"traffic":{"down":`...)
+	var totalConns int64
+	for i := range sc.conns {
+		totalConns += sc.conns[i].n
+	}
+	sc.buf = append(sc.buf, `],"total_connections":`...)
+	sc.buf = strconv.AppendInt(sc.buf, totalConns, 10)
+	sc.buf = append(sc.buf, `,"traffic":{"down":`...)
 	sc.buf = strconv.AppendInt(sc.buf, downRate, 10)
 	sc.buf = append(sc.buf, `,"up":`...)
 	sc.buf = strconv.AppendInt(sc.buf, upRate, 10)

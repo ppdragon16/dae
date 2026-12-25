@@ -420,7 +420,7 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	if err = b.validateRules(); err != nil {
 		return err
 	}
-	if b.bpf == nil || b.bpf.LpmArrayMap == nil || b.bpf.RoutingMap == nil {
+	if b.bpf == nil || b.bpf.LpmArrayMap == nil || b.bpf.RoutingMap == nil || b.bpf.RoutingMetaMap == nil {
 		return fmt.Errorf("BPF routing maps are not initialized")
 	}
 	if maxLpm := b.bpf.LpmArrayMap.MaxEntries(); uint32(len(b.simulatedLpmTries)) > maxLpm {
@@ -460,36 +460,50 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	routingsLen := uint32(len(b.rules))
 	routingsKeys := common.ARangeU32(routingsLen)
 	b.bpf.routingMapMu.Lock()
-	// When growing the rule table, raise RoutingMetaMap[0] BEFORE updating
-	// RoutingMap so bpf_loop does not stop at oldLen before reaching the new
-	// fallback terminator once slot oldLen-1 is overwritten. (While old rules
-	// are still in place, the old fallback at oldLen-1 terminates bpf_loop early.)
 	var oldLen uint32
 	haveOldLen := b.bpf.RoutingMetaMap.Lookup(uint32(0), &oldLen) == nil
 	growing := haveOldLen && oldLen > 0 && routingsLen > oldLen
 	if growing {
-		_ = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny)
-	}
-	if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys, b.rules, &ebpf.BatchOptions{
-		ElemFlags: uint64(ebpf.UpdateAny),
-	}); err != nil {
-		if growing {
-			_ = b.bpf.RoutingMetaMap.Update(uint32(0), oldLen, ebpf.UpdateAny)
+		// When growing the rule table:
+		// 1. Populate the new tail [oldLen..routingsLen-1] (including the new
+		//    fallback terminator) while RoutingMetaMap[0] is still oldLen and
+		//    the old fallback at oldLen-1 stops bpf_loop before the tail.
+		if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys[oldLen:], b.rules[oldLen:], &ebpf.BatchOptions{
+			ElemFlags: uint64(ebpf.UpdateAny),
+		}); err != nil {
+			b.bpf.routingMapMu.Unlock()
+			return fmt.Errorf("BpfMapBatchUpdate tail: %w", err)
 		}
-		b.bpf.routingMapMu.Unlock()
-		return fmt.Errorf("BpfMapBatchUpdate: %w", err)
+		// 2. Raise RoutingMetaMap[0] to routingsLen so bpf_loop reaches the
+		//    already-populated new fallback as soon as oldLen-1 is overwritten.
+		if err = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny); err != nil {
+			b.bpf.routingMapMu.Unlock()
+			return fmt.Errorf("update RoutingMetaMap: %w", err)
+		}
+		// 3. Overwrite the head [0..oldLen-1].
+		if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys[:oldLen], b.rules[:oldLen], &ebpf.BatchOptions{
+			ElemFlags: uint64(ebpf.UpdateAny),
+		}); err != nil {
+			_ = b.bpf.RoutingMetaMap.Update(uint32(0), oldLen, ebpf.UpdateAny)
+			b.bpf.routingMapMu.Unlock()
+			return fmt.Errorf("BpfMapBatchUpdate head: %w", err)
+		}
+	} else {
+		if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys, b.rules, &ebpf.BatchOptions{
+			ElemFlags: uint64(ebpf.UpdateAny),
+		}); err != nil {
+			b.bpf.routingMapMu.Unlock()
+			return fmt.Errorf("BpfMapBatchUpdate: %w", err)
+		}
+		// Notify eBPF of active rules count when initializing or shrinking so
+		// bpf_loop only iterates used entries instead of always scanning MAX_MATCH_SET_LEN.
+		_ = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny)
 	}
 	// Fence stale ifname callbacks from the previous routing table only after
 	// RoutingMap is updated so a failed batch update keeps live callbacks working.
 	gen := b.bpf.routingGen.Add(1)
 	b.bpf.routingMapMu.Unlock()
 	log.Infof("Routing match set len: %v/%v", len(b.rules), consts.MaxMatchSetLen)
-
-	// Notify eBPF of active rules count when initializing or shrinking so
-	// bpf_loop only iterates used entries instead of always scanning MAX_MATCH_SET_LEN.
-	if !growing {
-		_ = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny)
-	}
 
 	b.bpf.activeLpmTrieCount = uint32(len(b.simulatedLpmTries))
 

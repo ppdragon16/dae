@@ -640,10 +640,28 @@ static __always_inline __u8 ipv6_get_dscp_word0(__u32 word0)
 	return ((version_and_tc[0] & 0x0f) << 2) | (version_and_tc[1] >> 6);
 }
 
+#define TCP_FLAG_FIN 0x01
+#define TCP_FLAG_SYN 0x02
+#define TCP_FLAG_RST 0x04
+#define TCP_FLAG_ACK 0x10
+
+/* Read the TCP flags byte (RFC 793 offset 13) directly so bpfeb and bpfel
+ * decode identical bits without relying on host-endian bitfield layout. */
+static __always_inline __u8 tcphdr_flags(const struct tcphdr *tcph)
+{
+	return ((const __u8 *)tcph)[13];
+}
+
 static __always_inline __u8
 tcp_listener_l4proto(const struct tcphdr *tcph)
 {
-	return tcph && tcph->syn && !tcph->ack ? IPPROTO_TCP : 0;
+	if (!tcph)
+		return 0;
+	__u8 flags = tcphdr_flags(tcph);
+
+	return (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN
+		       ? IPPROTO_TCP
+		       : 0;
 }
 
 static __always_inline bool equal16(const __be32 x[4], const __be32 y[4])
@@ -1651,7 +1669,8 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 	__u32 *rules_len_ptr =
 		bpf_map_lookup_elem(&routing_meta_map, &zero_key);
 
-	if (rules_len_ptr && *rules_len_ptr <= MAX_MATCH_SET_LEN)
+	if (rules_len_ptr && *rules_len_ptr > 0 &&
+	    *rules_len_ptr <= MAX_MATCH_SET_LEN)
 		active_rules_len = *rules_len_ptr;
 
 	ret = bpf_loop(active_rules_len, route_loop_cb, &loop_ctx, 0);
@@ -2052,14 +2071,17 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	if (crashed && crash_behavior == CRASH_BEHAVIOR_BLOCK)
 		return TC_ACT_SHOT;
 
-	if (l4proto == IPPROTO_TCP && !(pkt->tcph.syn && !pkt->tcph.ack)) {
+	__u8 tcp_flags = l4proto == IPPROTO_TCP ? tcphdr_flags(&pkt->tcph) : 0;
+
+	if (l4proto == IPPROTO_TCP &&
+	    (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) != TCP_FLAG_SYN) {
 		// Established TCP Connection.
 		routing_result = bpf_map_lookup_elem(&routing_tuples_map, &pkt->tuples.five);
 
 		if (routing_result) {
 			touch_last_seen_at(&routing_result->last_seen_ns,
 					   get_now_ns(&now_ns));
-			if (pkt->tcph.fin || pkt->tcph.rst)
+			if (tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST))
 				routing_result->state = STATE_CLOSING;
 			if (routing_result->outbound == OUTBOUND_DIRECT)
 				goto direct;

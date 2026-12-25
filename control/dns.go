@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -155,6 +157,19 @@ func NewDoH(upstream *dns.Upstream, dialArgument dialArgument, http3 bool) *DoH 
 	} else {
 		roundTripper = getHttpRoundTripper(upstream.Hostname, dialArgument.Dialer, dialArgument.Target)
 	}
+	urlHost := dialArgument.Target.String()
+	if upstream.Hostname != "" {
+		port := dialArgument.Target.Port()
+		if port == 0 || port == 443 {
+			if strings.Contains(upstream.Hostname, ":") && !strings.HasPrefix(upstream.Hostname, "[") {
+				urlHost = "[" + upstream.Hostname + "]"
+			} else {
+				urlHost = upstream.Hostname
+			}
+		} else {
+			urlHost = net.JoinHostPort(upstream.Hostname, strconv.Itoa(int(port)))
+		}
+	}
 	return &DoH{
 		http3: http3,
 		client: &http.Client{
@@ -164,7 +179,7 @@ func NewDoH(upstream *dns.Upstream, dialArgument dialArgument, http3 bool) *DoH 
 		},
 		serverURL: &url.URL{
 			Scheme: "https",
-			Host:   dialArgument.Target.String(),
+			Host:   urlHost,
 			Path:   upstream.Path,
 		},
 	}

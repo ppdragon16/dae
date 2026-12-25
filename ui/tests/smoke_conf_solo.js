@@ -78,7 +78,7 @@ function run(files) {
   const fn = new Function('document','window','t','I18N','CHART','api','apiJSON','setTimeout','clearTimeout',
     'setInterval','clearInterval','console','localStorage', inline);
   fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, win.CHART, async () => ({}), apiJSON,
-    setTimeout, clearTimeout, () => 0, () => {}, console, localStorage);
+    setTimeout, clearTimeout, () => 0, () => {}, console, win.localStorage);
   if (doc._handlers && doc._handlers.DOMContentLoaded) doc._handlers.DOMContentLoaded();
   return calls;
 }

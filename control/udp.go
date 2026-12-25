@@ -57,6 +57,15 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 	// when NeedMore() is true. sniffPkt is already serialized per key under
 	// DefaultUdpEndpointPool.UdpEndpointKeyLocker.
 	sniffer := DefaultPacketSnifferSessionMgr.Get(key)
+	if sniffer != nil {
+		sniffer.Mu.Lock()
+		if sniffer.IsClosed() {
+			// Concurrent TTL expire closed this sniffer between Get and Lock;
+			// fall through to a fresh local sniffer instead of panicking on nil buf.
+			sniffer.Mu.Unlock()
+			sniffer = nil
+		}
+	}
 	if sniffer == nil {
 		local := sniffing.NewPacketSniffer(nil)
 		local.AppendData(data)
@@ -79,8 +88,7 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 		return nil, nil
 	}
 
-	// Existing multi-packet sniffer session.
-	sniffer.Mu.Lock()
+	// Existing multi-packet sniffer session (sniffer.Mu is already locked above).
 	defer sniffer.Mu.Unlock()
 	sniffer.AppendData(data)
 	domain, err = sniffer.SniffUdp()

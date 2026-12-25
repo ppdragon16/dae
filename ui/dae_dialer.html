@@ -524,7 +524,8 @@
     // (同一个值写在四个 network 标签下), 按名字取一次即可。
     const latSchemas = new Map();   // schema hash -> [ident...]
     let latSchemaHint = '';         // 请求带的 schema hash
-    function parseLatencies(text) {
+    let latReqGen = 0;              // 并发请求代号: 忽略过期的慢响应
+    function parseLatencies(text, sentHint) {
       const current = new Map(), moving = new Map();
       const lines = String(text || '').split('\n');
       let schemaNeed = 0, idents = null, values = null, hash = '', reuse = false;
@@ -550,14 +551,24 @@
           break;
         }
       }
+      let nextHint = sentHint !== undefined ? sentHint : latSchemaHint;
       if (reuse) {
-        idents = latSchemas.get(latSchemaHint) || [];
+        idents = latSchemas.get(nextHint) || [];
+        if (!idents.length) nextHint = '';
       } else if (hash) {
-        if (idents && idents.length) latSchemas.set(hash, idents);
-        while (latSchemas.size > 8) latSchemas.delete(latSchemas.keys().next().value);
-        latSchemaHint = hash;
+        if (idents && idents.length) {
+          latSchemas.set(hash, idents);
+          while (latSchemas.size > 8) latSchemas.delete(latSchemas.keys().next().value);
+          nextHint = hash;
+        } else {
+          nextHint = '';
+        }
+      } else if (idents !== null) {
+        // Explicit empty #schema 0 response without hash: clear stale hint.
+        nextHint = '';
       }
-      if (!idents || !values) return { current, moving };
+      if (sentHint === undefined) latSchemaHint = nextHint;
+      if (!idents || !values) return { current, moving, _nextHint: nextHint };
       for (let i = 0; i < idents.length; i++) {
         const v = values[i];
         if (!Number.isFinite(v)) continue;
@@ -569,7 +580,7 @@
         const m = /dialer="([^"]*)"/.exec(id);
         if (m && m[1] && !target.has(m[1])) target.set(m[1], v);
       }
-      return { current, moving };
+      return { current, moving, _nextHint: nextHint };
     }
 
     // 表格里的"current"时延与 alive 状态 (render 每次刷新时更新);
@@ -1754,12 +1765,15 @@
     }
 
     async function loadLatencies() {
+      const gen = ++latReqGen, sentHint = latSchemaHint;
       try {
-        // 只要两个时延指标, 列格式 (ident 只写一次, 值一行): 首次约 16 KB,
-        // 之后带 schema hash 命中时只有一行值 (~600 B)
+        // 列格式 (ident 只写一次): 首次约 16 KB, 命中 schema hash 时约 600 B
         let url = '/api/metrics?names=dae_check_latency,dae_check_moving_latency&format=columns';
-        if (latSchemaHint) url += '&schema=' + encodeURIComponent(latSchemaHint);
-        lastLatency = parseLatencies(await apiText(url));
+        if (sentHint) url += '&schema=' + encodeURIComponent(sentHint);
+        const parsed = parseLatencies(await apiText(url), sentHint);
+        if (gen !== latReqGen) return;
+        latSchemaHint = parsed._nextHint;
+        lastLatency = parsed;
         if (lastDialerData) render(lastDialerData, lastLatency);
       } catch (err) {
         // 瞬时失败保留上一份时延, 下一轮再试

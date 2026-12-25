@@ -131,6 +131,7 @@ type Recorder struct {
 	// files. Later schema changes rotate immediately, so the history never goes
 	// silent while it waits for a flush.
 	everFlushed bool
+	flushSeq    uint64 // bumped whenever flushLocked writes pending samples to disk
 	lastAt      time.Time
 	closed      bool
 	lastWarn    time.Time
@@ -325,6 +326,12 @@ func (r *Recorder) sampleLocked(now time.Time) error {
 	return r.flushLocked()
 }
 
+func (r *Recorder) invalidateDirCache() {
+	r.dirMu.Lock()
+	r.dirMtime = time.Time{}
+	r.dirMu.Unlock()
+}
+
 func (r *Recorder) flushLocked() error {
 	if len(r.pending) == 0 {
 		return nil
@@ -334,12 +341,19 @@ func (r *Recorder) flushLocked() error {
 			return err
 		}
 	}
+	flushed := 0
 	for _, s := range r.pending {
 		if err := r.appendLocked(s); err != nil {
+			if flushed > 0 {
+				r.pending = r.pending[flushed:]
+				r.flushSeq++
+			}
 			return err
 		}
+		flushed++
 	}
 	r.pending = nil
+	r.flushSeq++
 	return nil
 }
 
@@ -359,6 +373,7 @@ func (r *Recorder) openFileLocked(start int64) error {
 
 	r.file, r.fileStart, r.fileBytes = f, start, 0
 	r.everFlushed = true
+	r.invalidateDirCache()
 	r.buf = r.buf[:0]
 	r.buf = append(r.buf, formatHeader+"\n"...)
 	r.buf = append(r.buf, schemaMarker...)
@@ -414,6 +429,28 @@ func (r *Recorder) closeFileLocked() error {
 	return err
 }
 
+func parseHistoryFileName(name string) (ts int64, seq int64, ok bool) {
+	if !strings.HasSuffix(name, fileSuffix) {
+		return 0, 0, false
+	}
+	base := strings.TrimSuffix(name, fileSuffix)
+	if dash := strings.IndexByte(base, '-'); dash > 0 {
+		var err error
+		if ts, err = strconv.ParseInt(base[:dash], 10, 64); err != nil {
+			return 0, 0, false
+		}
+		if seq, err = strconv.ParseInt(base[dash+1:], 10, 64); err != nil || seq < 0 {
+			return 0, 0, false
+		}
+		return ts, seq, true
+	}
+	ts, err := strconv.ParseInt(base, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return ts, 0, true
+}
+
 func (r *Recorder) enforceRetentionLocked() error {
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
@@ -422,32 +459,33 @@ func (r *Recorder) enforceRetentionLocked() error {
 	type file struct {
 		path string
 		ts   int64
+		seq  int64
 		size int64
 	}
 	files := make([]file, 0, len(entries))
 	var total int64
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), fileSuffix) {
+		if e.IsDir() {
+			continue
+		}
+		ts, seq, ok := parseHistoryFileName(e.Name())
+		if !ok {
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		ts, err := strconv.ParseInt(strings.TrimSuffix(e.Name(), fileSuffix), 10, 64)
-		if err != nil {
-			// "1234-1.mh" variants from a same-second rotation.
-			if dash := strings.IndexByte(e.Name(), '-'); dash > 0 {
-				ts, err = strconv.ParseInt(e.Name()[:dash], 10, 64)
-			}
-			if err != nil {
-				continue
-			}
-		}
-		files = append(files, file{filepath.Join(r.dir, e.Name()), ts, info.Size()})
+		files = append(files, file{filepath.Join(r.dir, e.Name()), ts, seq, info.Size()})
 		total += info.Size()
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].ts < files[j].ts })
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].ts != files[j].ts {
+			return files[i].ts < files[j].ts
+		}
+		return files[i].seq < files[j].seq
+	})
+	removedAny := false
 	for _, f := range files {
 		if total <= r.maxBytes {
 			break
@@ -455,7 +493,11 @@ func (r *Recorder) enforceRetentionLocked() error {
 		if err := os.Remove(f.path); err != nil {
 			continue
 		}
+		removedAny = true
 		total -= f.size
+	}
+	if removedAny {
+		r.invalidateDirCache()
 	}
 	return nil
 }
@@ -489,9 +531,24 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	if r == nil || r.dir == "" {
 		return errors.New("metrics history is not configured")
 	}
+	// Snapshot buffered samples BEFORE listing disk files so a concurrent
+	// flushLocked cannot fall in the gap between listHistoryFiles and
+	// pendingSnapshot. If a flush actually occurred during listHistoryFiles
+	// (flushSeq advanced), re-snapshot and re-list so the flushed samples are
+	// read from disk once with neither drops nor duplicates.
+	pendingSchema, pending, flushSeq := r.pendingSnapshot()
 	files, err := r.listHistoryFiles()
 	if err != nil {
 		return err
+	}
+	if len(pending) > 0 {
+		if pSchema2, p2, seq2 := r.pendingSnapshot(); seq2 != flushSeq {
+			pendingSchema, pending = pSchema2, p2
+			files, err = r.listHistoryFiles()
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	// The file that started just before the window may still contain samples
@@ -505,10 +562,6 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 		}
 		break
 	}
-
-	// Samples still buffered in memory are the newest ones; they are not on disk
-	// yet, so without them the window would end at the last flush.
-	pendingSchema, pending := r.pendingSnapshot()
 
 	us, err := collectUnion(files[start:], pendingSchema, pending, fromUnix, names)
 	if err != nil {
@@ -550,13 +603,13 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 // a new slice, a flush only drops r.pending), so the reader can hold the slice
 // after the lock is released. The schema slice is returned as-is for the same
 // reason: sampleLocked replaces r.schema wholesale.
-func (r *Recorder) pendingSnapshot() ([]string, []sample) {
+func (r *Recorder) pendingSnapshot() ([]string, []sample, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.pending) == 0 || len(r.schema) == 0 {
-		return nil, nil
+		return nil, nil, r.flushSeq
 	}
-	return r.schema, r.pending
+	return r.schema, r.pending, r.flushSeq
 }
 
 // streamSamplesUnion writes the buffered (not yet on disk) samples remapped
@@ -622,10 +675,11 @@ func streamSamplesUnion(w *bufio.Writer, schema []string, rows []sample, fromUni
 	return nil
 }
 
-// historyFile is one recorded file, sorted by its start timestamp.
+// historyFile is one recorded file, sorted by its start timestamp and sequence.
 type historyFile struct {
 	path string
 	ts   int64
+	seq  int64
 }
 
 // listHistoryFiles returns the directory's history files sorted by start time,
@@ -657,20 +711,21 @@ func (r *Recorder) listHistoryFiles() ([]historyFile, error) {
 	}
 	files := make([]historyFile, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), fileSuffix) {
+		if e.IsDir() {
 			continue
 		}
-		name := strings.TrimSuffix(e.Name(), fileSuffix)
-		if dash := strings.IndexByte(name, '-'); dash > 0 {
-			name = name[:dash]
-		}
-		ts, err := strconv.ParseInt(name, 10, 64)
-		if err != nil {
+		ts, seq, ok := parseHistoryFileName(e.Name())
+		if !ok {
 			continue
 		}
-		files = append(files, historyFile{filepath.Join(r.dir, e.Name()), ts})
+		files = append(files, historyFile{filepath.Join(r.dir, e.Name()), ts, seq})
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].ts < files[j].ts })
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].ts != files[j].ts {
+			return files[i].ts < files[j].ts
+		}
+		return files[i].seq < files[j].seq
+	})
 	r.dirCache, r.dirMtime = files, st.ModTime()
 	return files, nil
 }
@@ -804,6 +859,9 @@ func collectUnion(files []historyFile, pendingSchema []string, pending []sample,
 func addFileSchema(us *unionScratch, path string, names map[string]struct{}) error {
 	f, err := os.Open(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	defer f.Close()
@@ -963,6 +1021,9 @@ func writeUnionHeader(w *bufio.Writer, us *unionScratch, reuse bool) error {
 func streamFileUnion(w *bufio.Writer, path string, fromUnix int64, names map[string]struct{}, us *unionScratch) error {
 	f, err := os.Open(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	defer f.Close()

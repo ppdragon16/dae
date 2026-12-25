@@ -35,7 +35,7 @@ var (
 type DaeNetns struct {
 	setupDone          atomic.Bool
 	handlesInitialized bool
-	mu                 sync.Mutex
+	mu                 sync.RWMutex
 
 	dae0, dae0peer netlink.Link
 	hostNs, daeNs  netns.NsHandle
@@ -55,14 +55,23 @@ func GetDaeNetns() *DaeNetns {
 }
 
 func (ns *DaeNetns) NetnsID() (int, error) {
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
+	if !ns.handlesInitialized || !ns.daeNs.IsOpen() {
+		return -1, fmt.Errorf("dae netns is closed")
+	}
 	return netlink.GetNetNsIdByFd(int(ns.daeNs))
 }
 
 func (ns *DaeNetns) Dae0() netlink.Link {
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
 	return ns.dae0
 }
 
 func (ns *DaeNetns) Dae0Peer() netlink.Link {
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
 	return ns.dae0peer
 }
 
@@ -89,6 +98,9 @@ func (ns *DaeNetns) Close() (err error) {
 	}
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
+	ns.setupDone.Store(false)
+	ns.dae0 = nil
+	ns.dae0peer = nil
 	DeleteNamedNetns(NsName)
 	DeleteLink(HostVethName)
 	if ns.handlesInitialized {
@@ -112,6 +124,12 @@ func (ns *DaeNetns) Close() (err error) {
 func (ns *DaeNetns) With(f func() error) (err error) {
 	if err = ns.Setup(); err != nil {
 		return fmt.Errorf("failed to setup dae netns: %v", err)
+	}
+
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
+	if !ns.handlesInitialized || !ns.daeNs.IsOpen() || !ns.hostNs.IsOpen() {
+		return fmt.Errorf("dae netns is closed")
 	}
 
 	runtime.LockOSThread()

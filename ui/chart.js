@@ -1192,6 +1192,7 @@
     let hint = '';               // 增量请求带的 schema hash (上次 2m 响应的)
     let range = '';              // 累计数据对应的 RANGE.current
     let acc = null;              // 累计块 {schema, rows}
+    let reqGen = 0;              // 并发请求代号: 过期的慢响应不覆盖最新状态
 
     function remember(hash, schema) {
       if (!hash || !schema || !schema.length) return;
@@ -1199,14 +1200,15 @@
       while (schemas.size > 8) schemas.delete(schemas.keys().next().value);
     }
 
-    // 文本 -> {blocks, hash, stale}. #schema-reuse 时用缓存的列名展开再解析;
-    // 不认识这个 hash 时 stale (不该发生), 让调用方回退全量.
-    function parse(text) {
+    // 文本 -> {blocks, hash, stale}. #schema-reuse 时按发起请求时携带的 sentHint
+    // 展开列名, 避免并发请求改写 hint 导致错配; 不认识这个 hash 时 stale, 回退全量.
+    function parse(text, sentHint) {
       const src = String(text || '');
       const reuse = /^#schema-reuse$/m.test(src);
       let body = src;
       if (reuse) {
-        const schema = schemas.get(hint);
+        const key = sentHint !== undefined ? sentHint : hint;
+        const schema = schemas.get(key);
         if (!schema) return { blocks: [], hash: '', stale: true };
         body = src.replace(/^#schema-reuse$/m, () =>
           '#schema ' + schema.length + '\n' + schema.join('\n'));
@@ -1221,12 +1223,14 @@
     async function fetchWindow(win, schemaHint) {
       let url = '/api/metrics/history?window=' + win + '&names=' + names;
       if (schemaHint) url += '&schema=' + encodeURIComponent(schemaHint);
-      return parse(await apiText(url));
+      return parse(await apiText(url), schemaHint);
     }
 
     async function full() {
+      const gen = ++reqGen;
       const r = RANGE.current;
       const res = await fetchWindow(r, '');
+      if (gen !== reqGen) return acc ? [acc] : [];
       hint = '';
       acc = { schema: [], rows: [] };
       mergeBlocks(acc, res.blocks, Date.now() / 1000, rangeSeconds(r));
@@ -1236,7 +1240,10 @@
 
     async function poll() {
       if (!acc || range !== RANGE.current) return full();
-      const res = await fetchWindow(HISTORY_INCR_WINDOW, hint);
+      const gen = ++reqGen;
+      const sentHint = hint;
+      const res = await fetchWindow(HISTORY_INCR_WINDOW, sentHint);
+      if (gen !== reqGen) return acc ? [acc] : [];
       if (res.stale) {
         hint = '';
         return full();

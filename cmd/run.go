@@ -490,12 +490,10 @@ func cleanupDaemon(c *control.ControlPlane, keepDatapath bool) {
 	if err := os.Remove(PidFilePath); err != nil {
 		std.Errorf("%+v", common.Wrap(err, "failed to remove pid file"))
 	}
-	if err := control.GetDaeNetns().Close(); err != nil {
-		std.Errorf("%+v", common.Wrap(err, "failed to close netns"))
-	}
-	if err := control.GetSysctlManager().Close(); err != nil {
-		std.Errorf("%+v", common.Wrap(err, "failed to close sysctl manager"))
-	}
+	// Close the control plane BEFORE tearing down DaeNetns/SysctlManager so
+	// running workers (e.g. anyfrom_pool) never observe closed netns handles.
+	// When keepDatapath is true (unexpected_exit_behavior), leave DaeNetns and
+	// sysctl intact alongside the eBPF datapath.
 	var err error
 	if keepDatapath {
 		err = c.CloseUserspaceOnly()
@@ -504,6 +502,14 @@ func cleanupDaemon(c *control.ControlPlane, keepDatapath bool) {
 	}
 	if err != nil {
 		std.Errorf("%+v", common.Wrap(err, "failed to close control plane"))
+	}
+	if !keepDatapath {
+		if err := control.GetDaeNetns().Close(); err != nil {
+			std.Errorf("%+v", common.Wrap(err, "failed to close netns"))
+		}
+		if err := control.GetSysctlManager().Close(); err != nil {
+			std.Errorf("%+v", common.Wrap(err, "failed to close sysctl manager"))
+		}
 	}
 }
 

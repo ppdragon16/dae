@@ -45,7 +45,10 @@ func (s *FixedSelector) Select(networkType *common.NetworkType) (dialer *dialer.
 	if !dialer.Alive() {
 		return nil
 	}
-	return
+	if dialer.NeedAliveState() && networkType != nil && !dialer.Supported(common.NetworkTypeToIndex(networkType)) {
+		return nil
+	}
+	return dialer
 }
 
 func (s *FixedSelector) updateAliveState(dialer *dialer.Dialer, alive bool) {

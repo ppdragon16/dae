@@ -110,7 +110,7 @@ const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
 const fn = new Function('document','window','t','I18N','CHART','api','apiJSON','setTimeout','clearTimeout',
   'setInterval','clearInterval','console','localStorage', inline);
 fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, win.CHART, api, apiJSON,
-  setTimeout, clearTimeout, () => 0, () => {}, console, localStorage);
+  setTimeout, clearTimeout, () => 0, () => {}, console, win.localStorage);
 // 页面代码都在 DOMContentLoaded 回调里, 从这里启动
 const boot = () => { if (doc._handlers && doc._handlers.DOMContentLoaded) doc._handlers.DOMContentLoaded(); };
 const fire = (node, ev, arg) => {

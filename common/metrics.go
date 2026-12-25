@@ -818,56 +818,60 @@ var Metrics = struct {
 	RoutingTuplesEntries   *Gauge
 }{}
 
+var initMetricsOnce sync.Once
+
 func InitMetrics() {
-	Metrics.ActiveConnections = NewGauge("dae_active_connections", "outbound", "subtag", "dialer", "network", LabelDialerID)
-	Metrics.CoreIpDomainBitmap = NewGauge("dae_ip_domain_bitmap")
-	Metrics.CoreBitmapCount = NewGauge("dae_core_bitmap_count")
-	Metrics.DnsCacheSize = NewGauge("dae_dns_cache_size")
-	Metrics.DnsQueries = NewGauge("dae_dns_queries_total", "qtype")
-	Metrics.DnsCacheLookups = NewGauge("dae_dns_cache_lookups_total", "result")
-	Metrics.DnsRejects = NewGauge("dae_dns_rejects_total", "reason")
-	Metrics.DnsUpstreamReqs = NewGauge("dae_dns_upstream_requests_total", "upstream", "result")
-	// Microseconds, not milliseconds: a LAN resolver answers in well under 1ms and
-	// an int64 gauge in ms would collapse those to zero.
-	Metrics.DnsUpstreamUs = NewGauge("dae_dns_upstream_latency_us", "upstream")
-	Metrics.CheckLatency = NewGauge("dae_check_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
-	Metrics.CheckMovingLatency = NewGauge("dae_check_moving_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
-	Metrics.CheckSelectLatency = NewGauge("dae_check_select_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
-	Metrics.DialerSelectIndex = NewGauge("dae_dialer_select_index", "outbound", "subtag", "dialer", "network", LabelDialerID)
-	// DialerHandshakeMs is the measured time to establish a new proxy session
-	// through a dialer (connect + TLS/QUIC handshake, plus the auth frame where
-	// the protocol sends one), in milliseconds. Unlike dae_check_latency (the
-	// periodic DNS probe) it comes from real sessions, so the dashboard can show
-	// the dialer's live latency.
-	Metrics.DialerHandshakeMs = NewGauge("dae_dialer_handshake_ms", "dialer", LabelDialerID)
-	// ConnRTTMs is the latest post-dial round trip of a real proxied TCP
-	// connection: from the first client payload written to the proxy stream to
-	// the first upstream bytes read back. Unlike dae_check_latency (which
-	// includes the dial and a DNS round trip through the proxy) it measures
-	// only the data round trip, so it reads slightly lower for the same target.
-	// No network label: tcp4 and tcp6 connections report into the same series,
-	// the value is the latest sample from either family. The connectivity check
-	// writes its measured latency here too, so an outbound whose selected dialer
-	// sees no new TCP connections still refreshes (the check value includes the
-	// dial and a DNS round trip through the proxy).
-	Metrics.ConnRTTMs = NewGauge("dae_conn_rtt_ms", "outbound", "subtag", "dialer", LabelDialerID)
-	// dae_error_count counts the forwarding failures that reach the client and
-	// its log line. A failure a DNS race absorbs is deliberately not counted:
-	// a sibling answered, so the client never saw it (the drop point in
-	// control/dns_control.go mirrors it at debug level instead).
-	Metrics.ErrorCount = NewGauge("dae_error_count", "outbound", "subtag", "dialer", "network", LabelDialerID)
-	Metrics.TrafficBytes = NewGauge("dae_traffic_bytes", "outbound", "subtag", "dialer", "network", LabelDialerID)
-	Metrics.StackInuse = NewGauge("dae_stack_inuse_kb")
-	Metrics.HeapInuse = NewGauge("dae_heap_inuse_kb")
-	Metrics.HeapIdle = NewGauge("dae_heap_idle_kb")
-	Metrics.HeapReleased = NewGauge("dae_heap_released_kb")
-	Metrics.RssKb = NewGauge("dae_rss_kb")
-	Metrics.MemLimit = NewGauge("dae_mem_limit_bytes")
-	Metrics.TrafficUpBytes = NewGauge("dae_traffic_up_bytes")
-	Metrics.TrafficDownBytes = NewGauge("dae_traffic_down_bytes")
-	Metrics.DatapathEvents = NewGauge("dae_datapath_events_total", "event", "site")
-	Metrics.DatapathEventLastErrno = NewGauge("dae_datapath_event_last_errno", "event", "site")
-	Metrics.RoutingTuplesEntries = NewGauge("dae_routing_tuples_entries")
+	initMetricsOnce.Do(func() {
+		Metrics.ActiveConnections = NewGauge("dae_active_connections", "outbound", "subtag", "dialer", "network", LabelDialerID)
+		Metrics.CoreIpDomainBitmap = NewGauge("dae_ip_domain_bitmap")
+		Metrics.CoreBitmapCount = NewGauge("dae_core_bitmap_count")
+		Metrics.DnsCacheSize = NewGauge("dae_dns_cache_size")
+		Metrics.DnsQueries = NewGauge("dae_dns_queries_total", "qtype")
+		Metrics.DnsCacheLookups = NewGauge("dae_dns_cache_lookups_total", "result")
+		Metrics.DnsRejects = NewGauge("dae_dns_rejects_total", "reason")
+		Metrics.DnsUpstreamReqs = NewGauge("dae_dns_upstream_requests_total", "upstream", "result")
+		// Microseconds, not milliseconds: a LAN resolver answers in well under 1ms and
+		// an int64 gauge in ms would collapse those to zero.
+		Metrics.DnsUpstreamUs = NewGauge("dae_dns_upstream_latency_us", "upstream")
+		Metrics.CheckLatency = NewGauge("dae_check_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
+		Metrics.CheckMovingLatency = NewGauge("dae_check_moving_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
+		Metrics.CheckSelectLatency = NewGauge("dae_check_select_latency", "outbound", "subtag", "dialer", "network", LabelDialerID)
+		Metrics.DialerSelectIndex = NewGauge("dae_dialer_select_index", "outbound", "subtag", "dialer", "network", LabelDialerID)
+		// DialerHandshakeMs is the measured time to establish a new proxy session
+		// through a dialer (connect + TLS/QUIC handshake, plus the auth frame where
+		// the protocol sends one), in milliseconds. Unlike dae_check_latency (the
+		// periodic DNS probe) it comes from real sessions, so the dashboard can show
+		// the dialer's live latency.
+		Metrics.DialerHandshakeMs = NewGauge("dae_dialer_handshake_ms", "dialer", LabelDialerID)
+		// ConnRTTMs is the latest post-dial round trip of a real proxied TCP
+		// connection: from the first client payload written to the proxy stream to
+		// the first upstream bytes read back. Unlike dae_check_latency (which
+		// includes the dial and a DNS round trip through the proxy) it measures
+		// only the data round trip, so it reads slightly lower for the same target.
+		// No network label: tcp4 and tcp6 connections report into the same series,
+		// the value is the latest sample from either family. The connectivity check
+		// writes its measured latency here too, so an outbound whose selected dialer
+		// sees no new TCP connections still refreshes (the check value includes the
+		// dial and a DNS round trip through the proxy).
+		Metrics.ConnRTTMs = NewGauge("dae_conn_rtt_ms", "outbound", "subtag", "dialer", LabelDialerID)
+		// dae_error_count counts the forwarding failures that reach the client and
+		// its log line. A failure a DNS race absorbs is deliberately not counted:
+		// a sibling answered, so the client never saw it (the drop point in
+		// control/dns_control.go mirrors it at debug level instead).
+		Metrics.ErrorCount = NewGauge("dae_error_count", "outbound", "subtag", "dialer", "network", LabelDialerID)
+		Metrics.TrafficBytes = NewGauge("dae_traffic_bytes", "outbound", "subtag", "dialer", "network", LabelDialerID)
+		Metrics.StackInuse = NewGauge("dae_stack_inuse_kb")
+		Metrics.HeapInuse = NewGauge("dae_heap_inuse_kb")
+		Metrics.HeapIdle = NewGauge("dae_heap_idle_kb")
+		Metrics.HeapReleased = NewGauge("dae_heap_released_kb")
+		Metrics.RssKb = NewGauge("dae_rss_kb")
+		Metrics.MemLimit = NewGauge("dae_mem_limit_bytes")
+		Metrics.TrafficUpBytes = NewGauge("dae_traffic_up_bytes")
+		Metrics.TrafficDownBytes = NewGauge("dae_traffic_down_bytes")
+		Metrics.DatapathEvents = NewGauge("dae_datapath_events_total", "event", "site")
+		Metrics.DatapathEventLastErrno = NewGauge("dae_datapath_event_last_errno", "event", "site")
+		Metrics.RoutingTuplesEntries = NewGauge("dae_routing_tuples_entries")
+	})
 }
 
 // DeleteDialerMetrics drops every metric series belonging to one dialer

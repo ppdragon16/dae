@@ -1001,6 +1001,9 @@
           out.connByGroup.set(name, (out.connByGroup.get(name) || 0) + n);
         }
       }
+      if (rt.total_connections != null && Number.isFinite(Number(rt.total_connections))) {
+        out.connections = Math.max(0, Number(rt.total_connections));
+      }
       const mem = rt.memory || {};
       out.rssKb = Number(mem.rss_kb) || 0;
       out.heapKb = Number(mem.heap_inuse_kb) || 0;
