@@ -854,7 +854,7 @@ eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true
   eq('半宽行: 同行两张卡都标 card-resized (内容跟着缩/裁, 不溢出盖住下一行)',
      [c1.classList.contains('card-resized'), c2.classList.contains('card-resized')], [true, true]);
   win.fire('pointerup', { pointerId: 90, type: 'pointerup' });
-  eq('半宽行: 记的是拖的那张卡的高度', JSON.parse(store['dae.cardHeights.rszrow']), { c1: 280 });
+  eq('半宽行: 整行的高度记到行里每张卡上', JSON.parse(store['dae.cardHeights.rszrow']), { c1: 280, c2: 280 });
   split.style.height = '';
   CARDS.init({ container: box, orderKey: 'dae.cardOrder.rszrow', title: '拖动' });
   eq('半宽行: 重新初始化把高度恢复到整行', split.style.height, '280px');
@@ -891,6 +891,75 @@ eq('交换用注释标记占位', /createComment\('card-slot'\)/.test(src), true
   CARDS.init({ container: box, orderKey: 'dae.cardOrder.rszstack', title: '拖动' });
   eq('堆叠时刷新恢复的高度落在卡片自己(不是 .split)上', [split.style.height || '', c1.style.height], ['', '260px']);
   delete store['dae.cardHeights.rszstack']; delete store['dae.cardOrder.rszstack'];
+}
+
+// 窄屏拖过高度 (落在卡片上) 后再变宽 (两张卡并排成一行): resize 时高度按新布局
+// 重套 —— 卡片上的内联高度必须清掉、行高设在 .split 上, 否则同一行对不齐、再拖
+// 整行时带内联高度的那张卡不跟随; 变窄回来后 .split 上的行高也要清掉.
+{
+  const box = makeNode('div');
+  const split = makeNode('div'); split.className = 'split';
+  box.appendChild(split);
+  const c1 = makeNode('div'); c1.className = 'card'; c1.setAttribute('data-card-id', 'c1');
+  c1._rect = { left: 0, top: 0, width: 340, height: 300 };
+  c1.appendChild(makeNode('svg'));
+  const c2 = makeNode('div'); c2.className = 'card'; c2.setAttribute('data-card-id', 'c2');
+  c2._rect = { left: 0, top: 312, width: 340, height: 200 };   // 堆在下面
+  c2.appendChild(makeNode('svg'));
+  split.appendChild(c1); split.appendChild(c2);
+  store['dae.cardHeights.rszmode'] = JSON.stringify({ c1: 300 });
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rszmode', title: '拖动' });
+  eq('窄屏: 高度只在卡片自己上', [split.style.height || '', c1.style.height], ['', '300px']);
+  eq('窄屏: 只标卡片自己', [c1.classList.contains('card-resized'), c2.classList.contains('card-resized')], [true, false]);
+
+  // 变宽: 两张卡并排 (同一 top)
+  c1._rect = { left: 0, top: 0, width: 380, height: 300 };
+  c2._rect = { left: 400, top: 0, width: 380, height: 200 };
+  win.fire('resize');
+  eq('变宽: 高度移到整行, 卡片上的内联高度清掉 (两张卡由 stretch 对齐)',
+     [split.style.height, c1.style.height || '', c2.style.height || ''], ['300px', '', '']);
+  eq('变宽: 同行两张卡都标 card-resized',
+     [c1.classList.contains('card-resized'), c2.classList.contains('card-resized')], [true, true]);
+
+  // 变宽后再拖整行: 行里每张卡都记同一个高度, 两张卡一起跟随
+  const h = c1.querySelector('[data-card-resize]');
+  c1._rect.height = 300; c2._rect.height = 300;
+  h.fire('pointerdown', { pointerId: 95, button: 0, clientX: 5, clientY: 300 });
+  win.fire('pointermove', { pointerId: 95, clientX: 5, clientY: 360 });
+  eq('变宽后拖高度: 高度设在整行上, 卡片自己不设高度',
+     [split.style.height, c1.style.height || '', c2.style.height || ''], ['360px', '', '']);
+  win.fire('pointerup', { pointerId: 95, type: 'pointerup' });
+  eq('变宽后拖高度: 记到行里每张卡', JSON.parse(store['dae.cardHeights.rszmode']), { c1: 360, c2: 360 });
+
+  // 变窄回来: 行高清掉, 高度回到每张卡自己 (当初两张卡同高 -> 都是 360)
+  c1._rect = { left: 0, top: 0, width: 340, height: 360 };
+  c2._rect = { left: 0, top: 372, width: 340, height: 360 };
+  win.fire('resize');
+  eq('变窄: .split 上的行高清掉, 高度回到卡片自己',
+     [split.style.height || '', c1.style.height, c2.style.height], ['', '360px', '360px']);
+
+  // 窄屏各自拖: 两张卡可以不同高; 再变宽时行高取两者的最大值
+  store['dae.cardHeights.rszmode'] = JSON.stringify({ c1: 300, c2: 220 });
+  CARDS.init({ container: box, orderKey: 'dae.cardOrder.rszmode', title: '拖动' });
+  eq('窄屏: 两张卡各自的高度', [c1.style.height, c2.style.height], ['300px', '220px']);
+  c1._rect = { left: 0, top: 0, width: 380, height: 300 };
+  c2._rect = { left: 400, top: 0, width: 380, height: 220 };
+  win.fire('resize');
+  eq('变宽: 行高 = 各卡记住的高度的最大值', [split.style.height, c1.style.height || '', c2.style.height || ''],
+     ['300px', '', '']);
+
+  // 拖动/拖高度过程中触发的 resize 不重套 (否则会把正在拖的高度清掉)
+  c1._rect = { left: 0, top: 0, width: 380, height: 300 };
+  c2._rect = { left: 400, top: 0, width: 380, height: 300 };
+  h.fire('pointerdown', { pointerId: 96, button: 0, clientX: 5, clientY: 300 });
+  win.fire('pointermove', { pointerId: 96, clientX: 5, clientY: 340 });
+  win.fire('resize');
+  eq('拖高度中触发 resize 不清掉当前高度', split.style.height, '340px');
+  win.fire('pointerup', { pointerId: 96, type: 'pointerup' });
+  eq('松手后按新布局重套 (行高 = 记下的值)', split.style.height, '340px');
+  delete store['dae.cardHeights.rszmode']; delete store['dae.cardOrder.rszmode'];
+  eq('响应窗口 resize 的重套已注册', /addEventListener\('resize', reflowHeights\)/.test(
+     fs.readFileSync(UI + '/cards.js', 'utf8')), true);
 }
 
 // 控制台可用的清记忆函数: 清掉本面板的布局 + 高度 (返回删掉的 key)

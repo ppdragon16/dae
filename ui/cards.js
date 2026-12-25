@@ -758,19 +758,64 @@
     for (const c of cards) if (c.classList) c.classList.add('card-resized');
   }
 
+  // 高度随手套到当前布局的单位上:
+  //   - .split 并排成一行 (宽屏): 套在整行 (.split) 上, 行高 = 行里各卡记住的高度的
+  //     最大值 (窄屏时可能两张卡各拖各的); 行里的卡都标 card-resized 由 stretch 跟随;
+  //   - 卡片上下堆叠 (窄屏) 或整行的单卡: 套在卡片自己身上.
+  // 每次套之前都把上一次布局留在卡片/.split 上的 height 与 card-resized 清掉:
+  // 窗口宽窄一变, 旧的单位就不对了 —— 窄屏留在卡片上的 height 会挡住 stretch
+  // (变宽后同一行对不齐, 再拖整行另一张卡也不跟随); 宽屏留在 .split 上的行高在
+  // 变窄后会把堆叠的两张卡挤进同一个高度, 内容溢出/盖住下面一行.
   function applyHeights(container, direct, orderKey) {
     const saved = readHeights(orderKey);
-    for (const card of cardsOf(container, direct)) {
-      const h = Number(saved[card.getAttribute('data-card-id')]);
-      if (h > 0) {
-        // height 按 border-box 算 = 量到的高度 (否则会多出 padding 那么高);
-        // 刷新后仍能往上/往下拖 (下限是 RESIZE_MIN_H, 不是记着的这个高度)
-        const target = resizeTarget(card, container);
-        target.style.boxSizing = 'border-box';
-        target.style.height = Math.max(RESIZE_MIN_H, Math.round(h)) + 'px';
-        markRowResized(target, card);
+    const cards = cardsOf(container, direct);
+    for (const card of cards) {
+      if (card.style) card.style.height = '';
+      if (card.classList) card.classList.remove('card-resized');
+    }
+    if (!direct && container.children) {
+      for (const ch of Array.from(container.children)) {
+        if (ch && ch.style && ch.classList && ch.classList.contains('split')) ch.style.height = '';
       }
     }
+    const handledRows = new Set();
+    for (const card of cards) {
+      const h = Number(saved[card.getAttribute('data-card-id')]);
+      const target = resizeTarget(card, container);
+      if (target === card) {
+        if (h > 0) {
+          // height 按 border-box 算 = 量到的高度 (否则会多出 padding 那么高);
+          // 刷新后仍能往上/往下拖 (下限是 RESIZE_MIN_H, 不是记着的这个高度)
+          card.style.boxSizing = 'border-box';
+          card.style.height = Math.max(RESIZE_MIN_H, Math.round(h)) + 'px';
+          if (card.classList) card.classList.add('card-resized');
+        }
+        continue;
+      }
+      if (handledRows.has(target)) continue;
+      handledRows.add(target);
+      let rowH = 0;
+      const rowCards = target.querySelectorAll ? Array.from(target.querySelectorAll('[data-card-id]')) : [];
+      for (const c of rowCards) {
+        const v = Number(saved[c.getAttribute('data-card-id')]);
+        if (v > rowH) rowH = v;
+      }
+      if (rowH > 0) {
+        target.style.boxSizing = 'border-box';
+        target.style.height = Math.max(RESIZE_MIN_H, Math.round(rowH)) + 'px';
+        markRowResized(target, rowCards[0] || card);
+      }
+    }
+  }
+
+  // 窗口宽窄变化 -> 布局的"行"会变 (并排 <-> 堆叠), 高度要按新布局重套一次.
+  // 注册一次全局 resize; 每个 init 过的容器记下 orderKey/direct 供重套使用.
+  const layouts = new Map();
+  let layoutResizeBound = false;
+
+  function reflowHeights() {
+    if (drag || resize) return;   // 拖动/拖高度中: 松手后那一下 resize 会再套
+    for (const [container, l] of layouts) applyHeights(container, l.direct, l.orderKey);
   }
 
   function injectResizeHandle(card, container, orderKey) {
@@ -841,7 +886,14 @@
       r.target.style.height = Math.round(r.h0) + 'px';
     } else {
       const saved = readHeights(r.orderKey);
-      saved[r.card.getAttribute('data-card-id')] = r.h;
+      if (r.target !== r.card && r.target.querySelectorAll) {
+        // 整行的高度: 行里每张卡都记同一个高度, 变窄成堆叠时两张卡还是同高
+        for (const c of Array.from(r.target.querySelectorAll('[data-card-id]'))) {
+          saved[c.getAttribute('data-card-id')] = r.h;
+        }
+      } else {
+        saved[r.card.getAttribute('data-card-id')] = r.h;
+      }
       writeHeights(r.orderKey, saved);
     }
     fireResize();
@@ -889,6 +941,11 @@
     restore(container, orderKey, direct);
     pruneEmptySplits(container);
     applyHeights(container, direct, orderKey);
+    layouts.set(container, { orderKey, direct });
+    if (!layoutResizeBound && typeof global.addEventListener === 'function') {
+      layoutResizeBound = true;
+      global.addEventListener('resize', reflowHeights);
+    }
     return {
       ids: () => cardsOf(container, direct).map(c => c.getAttribute('data-card-id')),
       rows: () => layoutOf(container, direct),
