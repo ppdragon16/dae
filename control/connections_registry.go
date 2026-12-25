@@ -114,13 +114,6 @@ func (e *connectionEntry) dstString(routed bool) string {
 	return e.dstStr
 }
 
-func (e *connectionEntry) domainString() string {
-	if dp := e.domain.Load(); dp != nil {
-		return *dp
-	}
-	return ""
-}
-
 // ConnRef wraps whatever DELETE /api/connections/<id> should close for one
 // registry entry: the UDP endpoint, or for TCP a tcpRelayConn closing both
 // halves of the relay. The API closes through this without knowing the

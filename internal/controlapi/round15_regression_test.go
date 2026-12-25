@@ -169,4 +169,3 @@ func TestFindChildBlockSkipsQuotedBraces(t *testing.T) {
 		t.Fatalf("findChildBlock body = %q, want real target block", got)
 	}
 }
-

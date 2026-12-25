@@ -104,6 +104,18 @@ function loadPanel(file, opts) {
   eq('static 保存成功后更新 from.a', okFrom.a, ['2.2.2.2']);
   eq('static 保存成功后更新 from.ttl', okFrom.ttl, 300);
 
+  // persist=false 仅内存保存: 更新运行态 cur, 但不能污染磁盘 CAS 基准 diskFrom
+  const stMem = loadPanel('dae_dns.html', { reply: { status: 'ok', created: false } });
+  const memFields = { a: { value: '3.3.3.3' }, aaaa: { value: '' }, txt: { value: '' }, ttl: { value: '120' } };
+  const diskBase = { a: ['1.1.1.1'], aaaa: [], txt: [], ttl: 600 };
+  const runtimeCur = { a: ['1.1.1.1'], aaaa: [], txt: [], ttl: 600 };
+  const memOk = await stMem.mod.putEntry('op', diskBase, runtimeCur, memFields, false, { textContent: '', disabled: false });
+  eq('static 仅内存保存返回 true', memOk, true);
+  eq('static 仅内存保存不改磁盘 from.a', diskBase.a, ['1.1.1.1']);
+  eq('static 仅内存保存不改磁盘 from.ttl', diskBase.ttl, 600);
+  eq('static 仅内存保存更新运行态 cur.a', runtimeCur.a, ['3.3.3.3']);
+  eq('static 仅内存保存更新运行态 cur.ttl', runtimeCur.ttl, 120);
+
   // ---- 保存"未设置": 清空已设置的行 -> priority="" (服务端删除注解) ----
   const pclr = loadPanel('dae_dialer.html', { reply: { persisted: { file: 'g.dae', dialers_on_line: 1 } } });
   const unitSet = { set: true, spec: '1', dialers: [{ name: 'btf', subtag: '' }] };

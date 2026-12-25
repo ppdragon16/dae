@@ -20,12 +20,12 @@ const (
 )
 
 type timeWheelColdLayout struct {
-	mu                 sync.RWMutex
-	data               map[int]int
-	slots              []byte
-	readHitsSinceWrite atomic.Int32
-	count              atomic.Int32
-	cursor             uint32
+	_      sync.RWMutex
+	_      map[int]int
+	_      []byte
+	_      atomic.Int32
+	_      atomic.Int32
+	cursor uint32
 }
 
 const (

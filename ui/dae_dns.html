@@ -1122,14 +1122,23 @@
             from: persist ? (from || {}) : undefined
           })
         });
-        if (!res.created && from && typeof from === 'object') {
-          // 同步最新已保存的记录，避免连续二次 Save / Clear 仍携带旧 from 触发 409。
-          from.a = next.a;
-          from.aaaa = next.aaaa;
-          from.txt = next.txt;
-          if (next.ttl > 0) from.ttl = next.ttl;
-          if (fields.ttl && typeof fields.ttl === 'object' && next.ttl === 0 && from.ttl) {
-            fields.ttl.value = String(from.ttl);
+        if (!res.created) {
+          const syncTarget = obj => {
+            obj.a = next.a;
+            obj.aaaa = next.aaaa;
+            obj.txt = next.txt;
+            if (next.ttl > 0) obj.ttl = next.ttl;
+          };
+          if (res.persisted && from && typeof from === 'object') {
+            // 仅在真正写回配置后同步磁盘 CAS 基准，避免 persist=false 内存保存污染 from 导致后续 Save/Clear 触发 409。
+            syncTarget(from);
+          }
+          if (original && typeof original === 'object' && original !== from) {
+            syncTarget(original);
+          }
+          const resolvedTTL = (original && original.ttl) || (from && from.ttl) || 0;
+          if (fields.ttl && typeof fields.ttl === 'object' && next.ttl === 0 && resolvedTTL) {
+            fields.ttl.value = String(resolvedTTL);
           }
         }
         if (res.created && res.dns_updated) {
@@ -1163,8 +1172,8 @@
       fields.ttl.value = String(entry.ttl || 0);
     }
 
-    function save(name, from, aInput, aaaaInput, txtInput, ttlInput, persist, btn) {
-      return putEntry(name, from, from, {
+    function save(name, from, original, aInput, aaaaInput, txtInput, ttlInput, persist, btn) {
+      return putEntry(name, from, original, {
         a: aInput, aaaa: aaaaInput, txt: txtInput, ttl: ttlInput
       }, persist, btn);
     }
@@ -1362,17 +1371,25 @@
 
       const btn = document.createElement('button');
       btn.textContent = t('static.save');
-      // e 是 /api/static 里该条目的记录, 写回时作为 CAS 的期望值
-      btn.onclick = () => save(name, e, aInput, aaaaInput, txtInput, ttlInput, persistBox.checked, btn).then(ok => {
+      // 拆分运行态展示对象 cur 与磁盘 CAS 基准 diskFrom：仅内存保存更新 cur，写回配置成功才更新 diskFrom。
+      const cloneEntry = src => ({
+        a: (src.a || []).slice(),
+        aaaa: (src.aaaa || []).slice(),
+        txt: (src.txt || []).slice(),
+        ttl: src.ttl || 0
+      });
+      const cur = cloneEntry(e);
+      const diskFrom = cloneEntry(e);
+      btn.onclick = () => save(name, diskFrom, cur, aInput, aaaaInput, txtInput, ttlInput, persistBox.checked, btn).then(ok => {
         if (!ok) return;
-        fields.textContent = summaryText(e);
+        fields.textContent = summaryText(cur);
         fields.title = fields.textContent;
       });
 
       const clearBtn = document.createElement('button');
       clearBtn.className = 'ghost';
       clearBtn.textContent = t('static.clear');
-      clearBtn.onclick = () => clearEntry(name, e, persistBox.checked, clearBtn);
+      clearBtn.onclick = () => clearEntry(name, diskFrom, persistBox.checked, clearBtn);
 
       actions.appendChild(btn);
       actions.appendChild(clearBtn);

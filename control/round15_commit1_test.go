@@ -99,8 +99,8 @@ func TestConnectionDifferReEmitsPostAcceptMetadata(t *testing.T) {
 	// Subsequent counter update must emit only changes, not added.
 	entry.Up.Store(512)
 	changes, added, removed = differ.Next(changes[:0], added[:0], removed[:0])
-	if len(added) != 0 || len(changes) != 1 || changes[0].ID != id || changes[0].Up != 512 {
-		t.Fatalf("expected counter-only change, got changes=%+v added=%+v", changes, added)
+	if len(added) != 0 || len(removed) != 0 || len(changes) != 1 || changes[0].ID != id || changes[0].Up != 512 {
+		t.Fatalf("expected counter-only change, got changes=%+v added=%+v removed=%+v", changes, added, removed)
 	}
 }
 

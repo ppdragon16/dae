@@ -7,12 +7,16 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/daeuniverse/dae/config"
+	"github.com/daeuniverse/dae/control"
 )
 
 func TestSignalUpdateApiRejectsInvalidConfig(t *testing.T) {
@@ -64,4 +68,74 @@ routing {}
 	if controlAPIServer == nil {
 		t.Fatal("previous API server was not restored after failed update")
 	}
+}
+
+func TestRunDeferredReloadAPIRestartSyncsConfAndLogLevel(t *testing.T) {
+	oldApi := config.Api{Listen: "127.0.0.1:1111", Token: "old"}
+	newApi := config.Api{Listen: "127.0.0.1:2222", Token: "new"}
+
+	t.Run("canceled restart leaves conf.Api at oldApi", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var confMu sync.RWMutex
+		conf := &config.Config{Api: oldApi}
+		plane := &control.ControlPlane{}
+		called := false
+		runDeferredReloadAPIRestart(ctx, 50*time.Millisecond, "cfg", "sub", plane, conf, &confMu, newApi, "", func(_, _ string, _ *control.ControlPlane, _, _ config.Api, _, _ string) error {
+			called = true
+			return nil
+		})
+		if called {
+			t.Fatal("apply should not run after cancellation")
+		}
+		if conf.Api != oldApi {
+			t.Fatalf("conf.Api = %+v, want %+v", conf.Api, oldApi)
+		}
+	})
+
+	t.Run("failed restart keeps conf.Api at oldApi", func(t *testing.T) {
+		var confMu sync.RWMutex
+		conf := &config.Config{Api: oldApi, Global: config.Global{LogLevel: "info"}}
+		plane := &control.ControlPlane{}
+		runDeferredReloadAPIRestart(context.Background(), time.Millisecond, "cfg", "sub", plane, conf, &confMu, newApi, "", func(_, _ string, _ *control.ControlPlane, gotOld, gotNew config.Api, gotLog, _ string) error {
+			if gotOld != oldApi || gotNew != newApi || gotLog != "info" {
+				t.Errorf("unexpected args: old=%+v new=%+v log=%q", gotOld, gotNew, gotLog)
+			}
+			return errors.New("port busy")
+		})
+		if conf.Api != oldApi {
+			t.Fatalf("conf.Api = %+v after failed restart, want %+v", conf.Api, oldApi)
+		}
+	})
+
+	t.Run("successful restart reads latest logLevel and commits conf.Api", func(t *testing.T) {
+		var confMu sync.RWMutex
+		conf := &config.Config{Api: oldApi, Global: config.Global{LogLevel: "info"}}
+		plane := &control.ControlPlane{}
+		done := make(chan struct{})
+		var gotOld, gotNew config.Api
+		var gotLog string
+		go func() {
+			defer close(done)
+			runDeferredReloadAPIRestart(context.Background(), 20*time.Millisecond, "cfg", "sub", plane, conf, &confMu, newApi, "", func(_, _ string, _ *control.ControlPlane, o, n config.Api, l, _ string) error {
+				gotOld, gotNew, gotLog = o, n, l
+				return nil
+			})
+		}()
+		// Simulate SIGHUP update-global changing log_level during the deferred window.
+		confMu.Lock()
+		conf.Global.LogLevel = "debug"
+		confMu.Unlock()
+		<-done
+
+		if gotOld != oldApi || gotNew != newApi || gotLog != "debug" {
+			t.Fatalf("apply got old=%+v new=%+v log=%q, want old=%+v new=%+v log=debug", gotOld, gotNew, gotLog, oldApi, newApi)
+		}
+		confMu.RLock()
+		finalApi := conf.Api
+		confMu.RUnlock()
+		if finalApi != newApi {
+			t.Fatalf("conf.Api = %+v after successful restart, want %+v", finalApi, newApi)
+		}
+	})
 }

@@ -362,9 +362,6 @@ loop:
 				// Prepare new context.
 				oldC := c
 				c = newC
-				confMu.Lock()
-				conf = newConf
-				confMu.Unlock()
 
 				// Store config state for subscription updates.
 				reloadSubscriptionDir := os.Getenv("DAE_LOCATION_SUBSCRIPTION")
@@ -380,6 +377,17 @@ loop:
 				// observe ReloadDone instead of returning HTTP 500 context canceled.
 				apiSwapped := swapControlAPIPlane(c, newConf.Global.LogLevel)
 
+				// Keep conf.Api at the currently running API config until any
+				// deferred API restart actually succeeds, so rapid back-to-back
+				// reloads, failed restarts, and SIGHUP updates stay synchronized.
+				desiredApi := newConf.Api
+				if apiSwapped && oldConf.Api != desiredApi {
+					newConf.Api = oldConf.Api
+				}
+				confMu.Lock()
+				conf = newConf
+				confMu.Unlock()
+
 				// Ready to close.
 				if abortConnections {
 					oldC.AbortConnections()
@@ -389,38 +397,26 @@ loop:
 
 				startPprofServer(newConf.Global.PprofPort)
 				if !apiSwapped {
-					if err := startControlAPIServer(cfgFile, reloadSubscriptionDir, c, newConf.Api, newConf.Global.LogLevel, logFile); err != nil {
+					if err := startControlAPIServer(cfgFile, reloadSubscriptionDir, c, desiredApi, newConf.Global.LogLevel, logFile); err != nil {
 						std.Errorf("Failed to start the control API: %v", err)
+						confMu.Lock()
+						conf.Api = oldConf.Api
+						confMu.Unlock()
 					}
-				} else if oldConf.Api != newConf.Api {
+				} else if oldConf.Api != desiredApi {
 					restartCtx := planeCtx
 					restartPlane := c
-					oldApi := oldConf.Api
-					newApi := newConf.Api
-					logLevel := newConf.Global.LogLevel
+					restartConf := conf
 					subDir := reloadSubscriptionDir
 					pendingReloadAPIRestart = func() {
 						asyncUpdateWg.Add(1)
 						go func() {
 							defer asyncUpdateWg.Done()
-							timer := time.NewTimer(250 * time.Millisecond)
-							defer timer.Stop()
-							select {
-							case <-restartCtx.Done():
-								return
-							case <-timer.C:
-							}
-							if restartCtx.Err() != nil {
-								return
-							}
-							if !restartPlane.UpdatingApi.CompareAndSwap(false, true) {
-								std.Warnln("[Reload] API update already in progress; skipping deferred API restart")
-								return
-							}
-							defer restartPlane.UpdatingApi.Store(false)
-							if err := updateControlAPIServer(cfgFile, subDir, restartPlane, oldApi, newApi, logLevel, logFile); err != nil {
-								std.Errorf("[Reload] Failed to restart the control API: %v", err)
-							}
+							runDeferredReloadAPIRestart(
+								restartCtx, 250*time.Millisecond,
+								cfgFile, subDir, restartPlane, restartConf, &confMu,
+								desiredApi, logFile, updateControlAPIServer,
+							)
 						}()
 					}
 				}
@@ -527,6 +523,45 @@ loop:
 
 func exit(c *control.ControlPlane) {
 	cleanupDaemon(c, false)
+}
+
+func runDeferredReloadAPIRestart(
+	ctx context.Context,
+	delay time.Duration,
+	cfgFile, subDir string,
+	plane *control.ControlPlane,
+	conf *config.Config,
+	confMu *sync.RWMutex,
+	newApi config.Api,
+	logFile string,
+	apply func(cfgFile, subscriptionDir string, c *control.ControlPlane, oldApi, newApi config.Api, logLevel, logFile string) error,
+) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if !plane.UpdatingApi.CompareAndSwap(false, true) {
+		std.Warnln("[Reload] API update already in progress; skipping deferred API restart")
+		return
+	}
+	defer plane.UpdatingApi.Store(false)
+	confMu.RLock()
+	oldApi := conf.Api
+	logLevel := conf.Global.LogLevel
+	confMu.RUnlock()
+	if err := apply(cfgFile, subDir, plane, oldApi, newApi, logLevel, logFile); err != nil {
+		std.Errorf("[Reload] Failed to restart the control API: %v", err)
+		return
+	}
+	confMu.Lock()
+	conf.Api = newApi
+	confMu.Unlock()
 }
 
 // cleanupDaemon removes process resources and closes the control plane. When
