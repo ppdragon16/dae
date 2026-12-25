@@ -94,6 +94,22 @@ func (s *FixedSelector) NotifyStatusChange(d *dialer.Dialer) {
 			s.handleAliveStateChange(alive && target.Supported(i), networkType)
 		}
 	}
+	if d != nil {
+		// 选路是 fixed 的, 但每个 dialer 的检查时延/移动平均仍要发布 (面板的
+		// current/moving 列、实时 RTT 都读它们). 排名列表里只有选中且存活的
+		// target (rank 0), 其余 dialer 记 999: 出口时延折线只画 target.
+		alive := target.Alive()
+		var one [1]*dialer.Dialer
+		for i := range 4 {
+			networkType := common.IndexToNetworkType(i)
+			var ranks []*dialer.Dialer
+			if alive && target.Supported(i) {
+				one[0] = target
+				ranks = one[:]
+			}
+			logCheckMetrics(s.dialerGroup, d, networkType, 0, ranks)
+		}
+	}
 }
 
 func (s *FixedSelector) PrintLatencies(networkType *common.NetworkType, logfn func(args ...any)) {

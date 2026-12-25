@@ -143,6 +143,11 @@ func (s *RandomSelector) NotifyStatusChange(dialer *dialer.Dialer) {
 		alive := s.getSortedHighestPriorityAliveDialers(networkType)
 		s.networkIndexToDialers[i].Store(&alive)
 		s.handleAliveStateChange(len(alive) > 0, networkType)
+		if dialer != nil {
+			// 选路是随机的, 但检查时延/移动平均仍要发布 (面板的 current/moving 列、
+			// 实时 RTT 都读它们); 随机没有排名, 所以 aliveDialers 传 nil.
+			logCheckMetrics(s.dialerGroup, dialer, networkType, 0, nil)
+		}
 	}
 }
 
