@@ -198,6 +198,14 @@ type afRequest struct {
 }
 
 func (p *AnyfromPool) Start(ctx context.Context) {
+	if ctx.Err() != nil {
+		p.stopOnce.Do(func() {
+			if p.done != nil {
+				close(p.done)
+			}
+		})
+		return
+	}
 	lc := net.ListenConfig{
 		Control: func(network string, address string, c syscall.RawConn) error {
 			return dialer.TransparentControl(c)

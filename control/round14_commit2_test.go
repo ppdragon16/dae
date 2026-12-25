@@ -2,6 +2,7 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -138,6 +139,20 @@ func TestWriteRealtimeIncludesTrafficTotals(t *testing.T) {
 	}
 	if doc.Traffic.UpTotal < wantUp || doc.Traffic.DownTotal < wantDown {
 		t.Fatalf("traffic totals = %+v, want >= (%d, %d)", doc.Traffic, wantUp, wantDown)
+	}
+}
+
+func TestAnyfromPoolStartCanceledContextExitsWithoutTouchingNetns(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	afPool := NewAnyfromPool()
+	afPool.Start(ctx)
+
+	select {
+	case <-afPool.done:
+	case <-time.After(time.Second):
+		t.Fatal("AnyfromPool.Start did not close done on pre-canceled context")
 	}
 }
 

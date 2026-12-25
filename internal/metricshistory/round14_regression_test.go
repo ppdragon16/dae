@@ -66,6 +66,20 @@ func TestSameSecondSequenceSortingAndMissingFileTolerance(t *testing.T) {
 	if !(i1 >= 0 && i1 < i2 && i2 < i10) {
 		t.Fatalf("unexpected row order in stream output:\n%s", s)
 	}
+
+	// Querying from exact timestamp 1000 must still include all same-second rotated files
+	// (1000.mh, 1000-2.mh, 1000-10.mh), not skip to the last one.
+	buf.Reset()
+	if err := r.Stream(&buf, time.Unix(1000, 0), nil, ""); err != nil {
+		t.Fatalf("Stream(from=1000): %v", err)
+	}
+	sExact := buf.String()
+	j1 := strings.Index(sExact, "1000 1\n")
+	j2 := strings.Index(sExact, "1000 2\n")
+	j10 := strings.Index(sExact, "1000 10\n")
+	if !(j1 >= 0 && j1 < j2 && j2 < j10) {
+		t.Fatalf("Stream(from=1000) dropped earlier same-second files:\n%s", sExact)
+	}
 }
 
 func TestOpenFileInvalidatesDirCacheRegardlessOfMtime(t *testing.T) {

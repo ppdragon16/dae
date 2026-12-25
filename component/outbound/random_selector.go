@@ -111,7 +111,7 @@ func (s *RandomSelector) getSortedHighestPriorityAliveDialers(networkType *commo
 			continue
 		}
 		lat, _ := s.getLatencyData(d)
-		pri := s.dialerGroup.GetPriority(d, lat)
+		pri := s.dialerGroup.GetPriority(d, lat+s.dialerGroup.GetAddLatency(d))
 		if pri > highestPriority {
 			highestPriority = pri
 			aliveDialers = append(aliveDialers[:0], d)

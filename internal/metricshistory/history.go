@@ -556,7 +556,7 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	fromUnix := from.Unix()
 	start := 0
 	for i, f := range files {
-		if f.ts <= fromUnix {
+		if f.ts < fromUnix {
 			start = i
 			continue
 		}

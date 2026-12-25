@@ -1319,7 +1319,21 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 
 	afPool := NewAnyfromPool()
 	setDefaultAnyfromPool(afPool)
-	go afPool.Start(c.ctx)
+	c.loopMu.Lock()
+	if !c.loopsClosed {
+		c.loopWg.Add(1)
+		go func() {
+			defer c.loopWg.Done()
+			afPool.Start(c.ctx)
+		}()
+	} else {
+		afPool.stopOnce.Do(func() {
+			if afPool.done != nil {
+				close(afPool.done)
+			}
+		})
+	}
+	c.loopMu.Unlock()
 
 	// DNS gets its own workers so a slow proxied lookup (dial timeout, dead
 	// upstream) cannot starve static/domestic lookups and the rest of the UDP
@@ -3112,11 +3126,20 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
 	oldTable := c.outboundTable()
 	if err := c.updateSubscriptionsLocked(option, plan.transportChanged); err != nil {
-		// Roll back global runtime/BPF state only if the outbound table was not swapped.
 		if c.outboundTable() == oldTable {
+			// Roll back global runtime/BPF state only if the outbound table was not swapped.
 			c.runtimeStore.store(prevRuntime)
 			if plan.crashBehaviorChanged && havePrevCrash && c.core != nil && c.core.bpf != nil {
 				_ = c.core.bpf.CrashBehaviorMap.Update(uint32(0), prevCrash, ebpf.UpdateAny)
+			}
+		} else {
+			// Phase 3 already swapped dialers built with plan.trimmed and
+			// runtimeStore/CrashBehaviorMap hold the new global values; finish
+			// committing the remaining global state so subsequent updates do
+			// not observe stale c.globalConfig / c.config.Global.
+			plan.crashBehaviorChanged = false
+			if commitErr := c.commitGlobalUpdate(plan, nil); commitErr != nil {
+				log.WithError(commitErr).Warn("[update-global] failed to commit global state after partial subscription swap")
 			}
 		}
 		return nil, err

@@ -63,4 +63,29 @@ func TestRandomSelectorHonorsConditionalPriorityAndNilAnnotation(t *testing.T) {
 			t.Fatalf("RandomSelector with ConditionalPriority picked (%v, %v), want fast dialer", got, err)
 		}
 	}
+
+	// ConditionalPriority must incorporate add_latency, matching LatencyBasedSelector and CurrentPriority.
+	dAdjusted := mkDialer("adjusted")
+	dBaseline := mkDialer("baseline")
+	annoAdjusted := &dialer.Annotation{
+		Priority:   0,
+		AddLatency: -50 * time.Millisecond,
+		ConditionalPriority: []*dialer.Priority{
+			{Pri: 10, Low: 0, High: 100 * time.Millisecond},
+		},
+	}
+	annoBaseline := &dialer.Annotation{Priority: 5}
+	gAdj := NewDialerGroup(option, "rnd-add-lat", []*dialer.Dialer{dAdjusted, dBaseline}, []*dialer.Annotation{annoAdjusted, annoBaseline},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Random},
+		func(bool, *common.NetworkType) {})
+	defer gAdj.Close()
+	// Raw 120ms + (-50ms) = 70ms <= 100ms -> conditional priority 10 > baseline 5.
+	dAdjusted.Update(true, 120*time.Millisecond, common.NETWORK_TCP4, nil)
+	dBaseline.Update(true, 20*time.Millisecond, common.NETWORK_TCP4, nil)
+	for range 10 {
+		got, err := gAdj.Select(common.NETWORK_TCP4)
+		if err != nil || got != dAdjusted {
+			t.Fatalf("RandomSelector with add_latency picked (%v, %v), want adjusted dialer", got, err)
+		}
+	}
 }

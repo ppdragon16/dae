@@ -602,18 +602,25 @@ func (c *controlPlaneCore) _bindWan(ifname string) error {
 
 func (c *controlPlaneCore) bindDaens() (err error) {
 	daens := GetDaeNetns()
+	if err = daens.Setup(); err != nil {
+		return err
+	}
+	peer := daens.Dae0Peer()
+	if peer == nil {
+		return common.Errf("dae0 peer link not initialized")
+	}
 
 	// tproxy_dae0peer_ingress@eth0 at dae netns
 	daens.With(func() error {
-		err := netlink.LinkSetTxQLen(daens.Dae0Peer(), 1000)
+		err := netlink.LinkSetTxQLen(peer, 1000)
 		if err == nil {
-			err = c.addQdisc(daens.Dae0Peer().Attrs().Name)
+			err = c.addQdisc(peer.Attrs().Name)
 		}
 		return err
 	})
 	filterDae0peerIngress := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: daens.Dae0Peer().Attrs().Index,
+			LinkIndex: peer.Attrs().Index,
 			Parent:    netlink.HANDLE_MIN_INGRESS,
 			Handle:    netlink.MakeHandle(0x2022, 0b010+uint16(c.flip)),
 			Protocol:  unix.ETH_P_ALL,
