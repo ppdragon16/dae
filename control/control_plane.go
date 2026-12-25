@@ -2671,6 +2671,26 @@ func (c *ControlPlane) RefreshOutboundConnectivity() error {
 	return errors.Join(errs...)
 }
 
+// FinalizeReloadCutover runs after the previous ControlPlane has fully closed
+// (its DNS lookup workers and dialer connectivity probes have stopped) and
+// before the new plane begins serving. It re-wipes the shared BPF domain maps,
+// re-flushes any domain states already recorded on this core, and refreshes
+// outbound_connectivity_map so late writes from the old plane during the reload
+// window cannot leave permanent stale BPF entries.
+func (c *ControlPlane) FinalizeReloadCutover() error {
+	if c == nil || c.core == nil {
+		return nil
+	}
+	var errs []error
+	if err := c.core.reconcileDomainMapsAfterReload(); err != nil {
+		errs = append(errs, err)
+	}
+	if err := c.RefreshOutboundConnectivity(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
 // refreshAllOutboundConnectivity replays every non-redirected active user
 // group's selector alive state into outbound_connectivity_map under the
 // current runtimeConfigStore (used after UpdateGlobal changes

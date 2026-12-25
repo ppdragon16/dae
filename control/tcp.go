@@ -597,23 +597,17 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 	smallReads := 0
 	buf := pool.GetBuffer(curSize)
 	var lastReadArmNs int64
-	var lastReadArm time.Time
 	var lastReadIdle time.Duration
 	var lastWriteArmNs int64
 	for {
 		idle := time.Duration(readIdle.Load())
 		if idle < relayDeadlineArmInterval {
-			// Short-timeout path (e.g. unit tests): arm at most every idle/2
-			// (or on every read if idle <= 0) so active flows with idle < 1s
-			// never hit an expired read deadline before 1s elapses.
-			now := time.Now()
-			armInterval := idle / 2
-			if lastReadArm.IsZero() || idle < lastReadIdle || armInterval <= 0 || now.Sub(lastReadArm) >= armInterval {
-				src.SetReadDeadline(now.Add(idle))
-				lastReadArm = now
-				lastReadArmNs = 0
-				lastReadIdle = idle
-			}
+			// Short-timeout path (e.g. unit tests): re-arm on every read so
+			// active flows with idle < 1s never hit a stale deadline early while
+			// genuinely idle flows still time out accurately at idle.
+			src.SetReadDeadline(time.Now().Add(idle))
+			lastReadArmNs = 0
+			lastReadIdle = idle
 		} else {
 			coarse := relayCoarseNowNs()
 			if lastReadArmNs == 0 || idle < lastReadIdle || coarse-lastReadArmNs >= int64(relayDeadlineArmInterval) {
@@ -623,7 +617,6 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 					slack = relayDeadlineArmInterval
 				}
 				src.SetReadDeadline(now.Add(idle + slack))
-				lastReadArm = now
 				lastReadArmNs = coarse
 				lastReadIdle = idle
 			}

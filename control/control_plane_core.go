@@ -1104,6 +1104,35 @@ func (c *controlPlaneCore) ClearDomainStates() error {
 	return nil
 }
 
+// reconcileDomainMapsAfterReload wipes any stale entries left in the shared
+// BPF domain maps by the previous ControlPlane during reload cutover, then
+// resets BPF tracking flags and re-flushes any domainStates already recorded on
+// this core.
+func (c *controlPlaneCore) reconcileDomainMapsAfterReload() error {
+	c.domainStateMu.Lock()
+	defer c.domainStateMu.Unlock()
+	var errs []error
+	if c.domainMapOps == nil && c.bpf != nil && c.bpf.DomainRoutingMap != nil && c.bpf.DomainBumpMap != nil {
+		if failed, err := wipeDomainMaps(c.bpf.DomainRoutingMap, c.bpf.DomainBumpMap); failed > 0 {
+			errs = append(errs, common.Errf("wipe %d stale domain map entries: %w", failed, err))
+		}
+	}
+	for ip, s := range c.domainStates {
+		s.bumpInBpf = false
+		s.routingInBpf = false
+		s.lastBump64 = 0
+		s.lastRouting64 = 0
+		if s.lastExt != nil {
+			s.lastExt.lastBump = bpfDomainRouting{}
+			s.lastExt.lastRouting = bpfDomainRouting{}
+		}
+		if err := c.flushDomainState(ip, s); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // BatchNewDomain registers a new (ip, domain) mapping discovered via DNS.
 // domainBitmap describes which routing rules the domain matches.
 func (c *controlPlaneCore) BatchNewDomain(ip netip.Addr, domainBitmap *[32]uint32) error {

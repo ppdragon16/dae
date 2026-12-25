@@ -525,25 +525,31 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 	// Find the priority annotation inside any bracket group.
 	for _, span := range annotationSpans(val) {
 		inner := val[span[0]:span[1]]
-		// Find `priority:` inside the annotation.
-		off := 0
-		for {
-			k := strings.Index(inner[off:], "priority")
-			if k < 0 {
-				break
-			}
-			abs := off + k
-			// Must be a standalone key followed by ':'.
-			if abs > 0 && isWordChar(inner[abs-1]) {
-				off = abs + len("priority")
+		// Scan for standalone `priority:` inside the annotation, skipping
+		// quoted strings and `#...` comments so commented-out or quoted keys
+		// are never matched or overwritten.
+		for i := 1; i < len(inner)-1; {
+			switch inner[i] {
+			case '\'', '"':
+				i = skipQuoted(inner, i)
+				continue
+			case '#':
+				for i < len(inner)-1 && inner[i] != '\n' {
+					i++
+				}
 				continue
 			}
+			if !strings.HasPrefix(inner[i:], "priority") || (i > 0 && isWordChar(inner[i-1])) {
+				i++
+				continue
+			}
+			abs := i
 			after := abs + len("priority")
 			for after < len(inner) && (inner[after] == ' ' || inner[after] == '\t') {
 				after++
 			}
 			if after >= len(inner) || inner[after] != ':' {
-				off = abs + len("priority")
+				i = after
 				continue
 			}
 			vStart := after + 1
@@ -554,7 +560,7 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 			if vEnd < len(inner) && (inner[vEnd] == '\'' || inner[vEnd] == '"') {
 				vEnd = skipQuoted(inner, vEnd)
 			} else {
-				for vEnd < len(inner) && !strings.ContainsRune(" \t\n,]", rune(inner[vEnd])) {
+				for vEnd < len(inner) && !strings.ContainsRune(" \t\r\n,#]", rune(inner[vEnd])) {
 					vEnd++
 				}
 			}

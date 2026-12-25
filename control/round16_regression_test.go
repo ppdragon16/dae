@@ -236,7 +236,9 @@ func (localUDPDialer) Alive() bool       { return true }
 func (localUDPDialer) Connect() error    { return nil }
 func (localUDPDialer) Disconnect() error { return nil }
 func (localUDPDialer) Name() string      { return "local-udp" }
-func (localUDPDialer) Dial(network, address string) (net.Conn, error) { return net.Dial(network, address) }
+func (localUDPDialer) Dial(network, address string) (net.Conn, error) {
+	return net.Dial(network, address)
+}
 func (localUDPDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	var d net.Dialer
 	return d.DialContext(ctx, network, address)
@@ -361,5 +363,167 @@ func TestDnsControllerIpVersionPreferAlternateErrorPreservesPrimary(t *testing.T
 	gotIPs, _ := dnsAnswersInto(dnsResp.respData, ips[:0])
 	if len(gotIPs) != 1 || gotIPs[0] != netip.MustParseAddr("93.184.216.34") {
 		t.Fatalf("got A answers %v, want [93.184.216.34]", gotIPs)
+	}
+}
+
+func TestDnsManagerStreamHealthySurvivesConcurrentSlowQueryOverTCP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	// Server replies immediately to "fast.example." and ignores "slow.example.".
+	go func() {
+		srv, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer srv.Close()
+		var lenBuf [2]byte
+		for {
+			if _, err := io.ReadFull(srv, lenBuf[:]); err != nil {
+				return
+			}
+			n := int(binary.BigEndian.Uint16(lenBuf[:]))
+			msg := make([]byte, n)
+			if _, err := io.ReadFull(srv, msg); err != nil {
+				return
+			}
+			var q dnsmessage.Msg
+			if err := q.Unpack(msg); err != nil || len(q.Question) == 0 {
+				continue
+			}
+			if q.Question[0].Name == "slow.example." {
+				continue
+			}
+			resp := new(dnsmessage.Msg)
+			resp.SetReply(&q)
+			wire, err := resp.Pack()
+			if err != nil {
+				continue
+			}
+			var hdr [2]byte
+			binary.BigEndian.PutUint16(hdr[:], uint16(len(wire)))
+			_, _ = srv.Write(append(hdr[:], wire...))
+		}
+	}()
+
+	cli, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	dm := NewDnsManager(cli, true, "test-tcp")
+	defer dm.Close()
+
+	slowQ := new(dnsmessage.Msg)
+	slowQ.SetQuestion("slow.example.", dnsmessage.TypeA)
+	slowWire, _ := slowQ.Pack()
+
+	fastQ := new(dnsmessage.Msg)
+	fastQ.SetQuestion("fast.example.", dnsmessage.TypeA)
+	fastWire, _ := fastQ.Pack()
+
+	// Launch slow query and immediately send a fast query without sleeping so
+	// both arm deadlines at ~T0; the socket read deadline must stay past the
+	// 2s per-query timer so the healthy TCP stream survives slow's timeout.
+	slowDone := make(chan error, 1)
+	go func() {
+		_, err := dm.Resolve(context.Background(), slowWire)
+		slowDone <- err
+	}()
+	if _, err := dm.Resolve(context.Background(), fastWire); err != nil {
+		t.Fatalf("fast query failed: %v", err)
+	}
+	if err := <-slowDone; err == nil {
+		t.Fatal("expected slow query to time out")
+	}
+
+	// Stream must still be alive for subsequent queries.
+	if _, err := dm.Resolve(context.Background(), fastWire); err != nil {
+		t.Fatalf("healthy TCP stream was torn down by single slow query: %v", err)
+	}
+}
+
+func TestRelayDirectionShortIdleActiveNearHalfIntervalDoesNotTimeout(t *testing.T) {
+	srcR, srcW := net.Pipe()
+	dstR, dstW := net.Pipe()
+	defer srcR.Close()
+	defer srcW.Close()
+	defer dstR.Close()
+	defer dstW.Close()
+
+	var idle atomic.Int64
+	idle.Store(int64(100 * time.Millisecond))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- relayDirectionWithBuf(dstW, srcR, &idle, 512, 2)
+	}()
+	gotCh := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(dstR)
+		gotCh <- b
+	}()
+
+	// Write at t=0, t=40ms (< idle/2), then t=105ms (65ms gap < 100ms idle):
+	// previously the t=40ms read skipped re-arming, expiring the t=0 deadline at t=100ms.
+	if _, err := srcW.Write([]byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if _, err := srcW.Write([]byte("2")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(65 * time.Millisecond)
+	if _, err := srcW.Write([]byte("3")); err != nil {
+		t.Fatal(err)
+	}
+	_ = srcW.Close()
+
+	if err := <-done; err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("active short-idle relay timed out prematurely: %v", err)
+	}
+	_ = dstW.Close()
+	if got := string(<-gotCh); got != "123" {
+		t.Fatalf("relayed payload = %q, want 123", got)
+	}
+}
+
+func TestReconcileDomainMapsAfterReloadReFlushesStates(t *testing.T) {
+	var bumpUpdates, routingUpdates int
+	core := &controlPlaneCore{
+		domainStates:    make(map[netip.Addr]*domainState),
+		domainBitLength: 8,
+		domainMapOps: &domainMapOps{
+			updateBump:    func([4]uint32, bpfDomainRouting) error { bumpUpdates++; return nil },
+			deleteBump:    func([4]uint32) error { return nil },
+			updateRouting: func([4]uint32, bpfDomainRouting) error { routingUpdates++; return nil },
+			deleteRouting: func([4]uint32) error { return nil },
+		},
+	}
+
+	var nonZero [32]uint32
+	nonZero[0] = 1
+	var zero [32]uint32
+	ip1 := netip.MustParseAddr("1.1.1.1")
+	ip2 := netip.MustParseAddr("2.2.2.2")
+	if err := core.BatchNewDomain(ip1, &nonZero); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.BatchNewDomain(ip2, &zero); err != nil {
+		t.Fatal(err)
+	}
+	if bumpUpdates != 1 || routingUpdates != 1 {
+		t.Fatalf("initial updates = (%d, %d), want (1, 1)", bumpUpdates, routingUpdates)
+	}
+
+	// Reconcile resets cached BPF presence flags and re-flushes non-zero states
+	// (while keeping all-zero states absent from BPF).
+	if err := core.reconcileDomainMapsAfterReload(); err != nil {
+		t.Fatal(err)
+	}
+	if bumpUpdates != 2 || routingUpdates != 2 {
+		t.Fatalf("post-reconcile updates = (%d, %d), want (2, 2)", bumpUpdates, routingUpdates)
 	}
 }

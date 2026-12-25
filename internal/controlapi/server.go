@@ -380,10 +380,10 @@ type Server struct {
 	tokenHash   [32]byte // precomputed sha256.Sum256([]byte(cfg.Token))
 	authLimiter *loginBuckets
 	planeMu     sync.RWMutex
-	plane     Plane
-	ops       Ops
-	files     Files
-	clients   *clientsResolver // address -> name for the panels
+	plane       Plane
+	ops         Ops
+	files       Files
+	clients     *clientsResolver // address -> name for the panels
 
 	// endpoints is the static "METHOD /path" listing served by /api/status.
 	// The route table never changes after construction, so it is built once
@@ -560,11 +560,17 @@ func (s *Server) auth(next http.Handler) http.Handler {
 					"too many authentication attempts; retry later")
 				return
 			}
-			if s.tokenOk(r) {
+			ok := s.tokenOk(r)
+			if !lim.commitAttempt(ip, now, ok) {
+				time.Sleep(250 * time.Millisecond)
+				writeErr(w, http.StatusTooManyRequests, "too_many_attempts",
+					"too many authentication attempts; retry later")
+				return
+			}
+			if ok {
 				next.ServeHTTP(w, r)
 				return
 			}
-			lim.consume(ip, now)
 		}
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "bad or missing token")
 	})

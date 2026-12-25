@@ -397,6 +397,9 @@ loop:
 				}
 				oldC.Close()
 				oldC = nil
+				if err := c.FinalizeReloadCutover(); err != nil {
+					std.Warnf("[Reload] Failed to finalize BPF state after closing old control plane: %v", err)
+				}
 
 				startPprofServer(newConf.Global.PprofPort)
 				if !apiSwapped {

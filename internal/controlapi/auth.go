@@ -58,9 +58,46 @@ func (l *loginBuckets) hasToken(ip string, now time.Time) bool {
 	return tokens >= 1
 }
 
-// consume deducts one token for ip after a failed credential check.
-func (l *loginBuckets) consume(ip string, now time.Time) {
-	l.allow(ip, now)
+// commitAttempt atomically checks whether ip has at least 1 token available
+// and, when valid is false, deducts 1 token under l.mu. It returns true when
+// the request may proceed (as authenticated if valid, or 401 if !valid) and
+// false when ip is rate-limited (429), closing the TOCTOU burst bypass window
+// without throttling concurrent valid requests.
+func (l *loginBuckets) commitAttempt(ip string, now time.Time, valid bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	tokens, exists := l.tokensLocked(ip, now)
+	if tokens < 1 {
+		if exists && now.After(l.lastTry[ip]) {
+			l.byIP[ip] = tokens
+			l.lastTry[ip] = now
+		}
+		return false
+	}
+	if valid {
+		return true
+	}
+	if !exists {
+		if len(l.byIP) >= loginBucketCap {
+			var oldestIP string
+			var oldest time.Time
+			for k, t := range l.lastTry {
+				if oldestIP == "" || t.Before(oldest) {
+					oldestIP, oldest = k, t
+				}
+			}
+			if oldestIP != "" {
+				delete(l.byIP, oldestIP)
+				delete(l.lastTry, oldestIP)
+			}
+		}
+		tokens = loginBurst
+	}
+	if !exists || now.After(l.lastTry[ip]) {
+		l.lastTry[ip] = now
+	}
+	l.byIP[ip] = tokens - 1
+	return true
 }
 
 // allow reports whether this IP may attempt a login now. The map is capped:

@@ -410,16 +410,20 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 	if m.stream {
 		// TCP is already reliable and ordered: retransmitting the same query
 		// over the same stream causes duplicate upstream replies. Send once and
-		// wait up to the full attempt timeout budget.
+		// wait up to the full attempt timeout budget. Give the socket read
+		// deadline headroom past the per-query timer so a healthy shared stream's
+		// read loop does not time out and close before the timed-out query's
+		// defer can observe recvSeq progress and clear the deadline.
 		if err := m.writeFrame(wireBuf); err != nil {
 			writeFailed = true
 			return nil, err
 		}
+		streamBudget := time.Duration(dnsRetryCount) * dnsRetryInterval
 		m.mu.Lock()
-		_ = m.conn.SetReadDeadline(time.Now().Add(defaultDNSAttemptDeadline))
+		_ = m.conn.SetReadDeadline(time.Now().Add(streamBudget + dnsRetryInterval))
 		m.mu.Unlock()
 		timer = resolveTimerPool.Get().(*time.Timer)
-		timer.Reset(time.Duration(dnsRetryCount) * dnsRetryInterval)
+		timer.Reset(streamBudget)
 
 		select {
 		case <-m.ctx.Done():
