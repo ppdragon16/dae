@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/bits"
 	"net/netip"
+	"slices"
 	"sort"
 
 	"github.com/daeuniverse/dae/common/bitlist"
@@ -27,7 +28,13 @@ type ValidChars struct {
 
 func NewValidChars(validChars []byte) (v *ValidChars) {
 	v = new(ValidChars)
-	for _, c := range validChars {
+	// Sort validChars in ascending byte order so packed label indices preserve
+	// the lexicographical byte ordering of outgoing edges in NewTrie, allowing
+	// HasPrefix / HasSuffix to stop scanning as soon as label > target.
+	sorted := append([]byte(nil), validChars...)
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	for _, c := range sorted {
 		if v.n == 0 {
 			v.zeroChar = c
 		}
@@ -381,14 +388,19 @@ func (ss *Trie) HasPrefix(word string) bool {
 		if !ss.chars.IsValidChar(c) {
 			return false
 		}
+		charIndex := ss.chars.table[c]
 		for ; ; bmIdx++ {
 			if getBit(ss.labelBitmap, bmIdx) != 0 {
 				// no more labels in this node
 				return false
 			}
 
-			if byte(ss.labels.Get(bmIdx-nodeId)) == ss.chars.table[c] {
-				break
+			lbl := byte(ss.labels.Get(bmIdx - nodeId))
+			if lbl >= charIndex {
+				if lbl == charIndex {
+					break
+				}
+				return false
 			}
 		}
 
@@ -445,8 +457,12 @@ func (ss *Trie) HasSuffix(word []byte) bool {
 					v |= labelsRaw[wordIdx+1] << (16 - bitShift)
 				}
 
-				if byte(v&0x3F) == charIndex {
-					break
+				lbl := byte(v & 0x3F)
+				if lbl >= charIndex {
+					if lbl == charIndex {
+						break
+					}
+					return false
 				}
 			}
 
@@ -476,8 +492,12 @@ func (ss *Trie) HasSuffix(word []byte) bool {
 				return false
 			}
 
-			if byte(ss.labels.Get(bmIdx-nodeId)) == charIndex {
-				break
+			lbl := byte(ss.labels.Get(bmIdx - nodeId))
+			if lbl >= charIndex {
+				if lbl == charIndex {
+					break
+				}
+				return false
 			}
 		}
 

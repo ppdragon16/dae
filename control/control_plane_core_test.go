@@ -6,7 +6,9 @@
 package control
 
 import (
+	"net/netip"
 	"testing"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/common"
 )
@@ -52,13 +54,144 @@ func TestDomainRoutingBitmapRequiresAllDomainsToMatch(t *testing.T) {
 }
 
 func TestNewDomainStateSizesMatched(t *testing.T) {
+	if sz := unsafe.Sizeof(domainState{}); sz > 64 {
+		t.Fatalf("sizeof(domainState) = %d bytes, want <= 64", sz)
+	}
 	c := &controlPlaneCore{domainBitLength: 46}
 	s := c.newDomainState()
-	if len(s.matched) != 46 {
-		t.Fatalf("expected matched len 46, got %d", len(s.matched))
+	if s.bitLength != 46 {
+		t.Fatalf("expected bitLength 46, got %d", s.bitLength)
 	}
-	if len(c.newDomainState().matched) != 46 {
-		t.Fatal("every new domainState must size matched to domainBitLength")
+	if s.matched != nil {
+		t.Fatal("new domainState should allocate matched lazily")
+	}
+	bm := &[32]uint32{}
+	setBit(bm[:], 5)
+	s.add(bm)
+	if s.matched != nil {
+		t.Fatal("single-domain IP with <=64 rules should stay inline without allocating matched")
+	}
+	s.add(&[32]uint32{})
+	if len(s.matched) != 46 {
+		t.Fatalf("expected materialized matched len 46, got %d", len(s.matched))
+	}
+}
+
+func TestFlushDomainStateSkipsAllZeroAndDeletesOnAmbiguity(t *testing.T) {
+	bumpMap := make(map[[4]uint32]bpfDomainRouting)
+	routingMap := make(map[[4]uint32]bpfDomainRouting)
+	var bumpUpdates, bumpDeletes, routingUpdates, routingDeletes int
+
+	core := &controlPlaneCore{
+		domainStates:    make(map[netip.Addr]*domainState),
+		domainBitLength: 32,
+		domainMapOps: &domainMapOps{
+			updateBump: func(key [4]uint32, val bpfDomainRouting) error {
+				bumpUpdates++
+				bumpMap[key] = val
+				return nil
+			},
+			deleteBump: func(key [4]uint32) error {
+				bumpDeletes++
+				delete(bumpMap, key)
+				return nil
+			},
+			updateRouting: func(key [4]uint32, val bpfDomainRouting) error {
+				routingUpdates++
+				routingMap[key] = val
+				return nil
+			},
+			deleteRouting: func(key [4]uint32) error {
+				routingDeletes++
+				delete(routingMap, key)
+				return nil
+			},
+		},
+	}
+
+	ipZero := netip.MustParseAddr("203.0.113.1")
+	zeroBM := &[32]uint32{}
+
+	// 1. All-zero domain must NOT write to BPF maps at all, nor call Delete on removal.
+	if err := core.BatchNewDomain(ipZero, zeroBM); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.BatchNewDomain(ipZero, zeroBM); err != nil {
+		t.Fatal(err)
+	}
+	if bumpUpdates != 0 || routingUpdates != 0 {
+		t.Fatalf("all-zero domains wrote to BPF: bump=%d routing=%d", bumpUpdates, routingUpdates)
+	}
+	if err := core.BatchRemoveDomain(ipZero, zeroBM); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.BatchRemoveDomain(ipZero, zeroBM); err != nil {
+		t.Fatal(err)
+	}
+	if bumpDeletes != 0 || routingDeletes != 0 {
+		t.Fatalf("removing all-zero domains called BPF Delete: bump=%d routing=%d", bumpDeletes, routingDeletes)
+	}
+
+	// 2. Shared IP transitions:
+	//    +rule3 -> inserts both bump & routing
+	//    +zero  -> keeps bump unchanged (0 updates), deletes routing (became all-zero)
+	//    -zero  -> restores routing, keeps bump unchanged
+	//    -rule3 -> deletes both
+	ipShared := netip.MustParseAddr("2001:db8::1")
+	rule3 := &[32]uint32{}
+	setBit(rule3[:], 3)
+
+	if err := core.BatchNewDomain(ipShared, rule3); err != nil {
+		t.Fatal(err)
+	}
+	if len(bumpMap) != 1 || len(routingMap) != 1 || bumpUpdates != 1 || routingUpdates != 1 {
+		t.Fatalf("after +rule3: len(bump)=%d len(routing)=%d updates=(%d,%d)", len(bumpMap), len(routingMap), bumpUpdates, routingUpdates)
+	}
+
+	if err := core.BatchNewDomain(ipShared, zeroBM); err != nil {
+		t.Fatal(err)
+	}
+	if len(bumpMap) != 1 || len(routingMap) != 0 || bumpUpdates != 1 || routingDeletes != 1 {
+		t.Fatalf("after +zero: len(bump)=%d len(routing)=%d bumpUpdates=%d routingDeletes=%d",
+			len(bumpMap), len(routingMap), bumpUpdates, routingDeletes)
+	}
+
+	if err := core.BatchRemoveDomain(ipShared, zeroBM); err != nil {
+		t.Fatal(err)
+	}
+	if len(bumpMap) != 1 || len(routingMap) != 1 || bumpUpdates != 1 || routingUpdates != 2 {
+		t.Fatalf("after -zero: len(bump)=%d len(routing)=%d updates=(%d,%d)", len(bumpMap), len(routingMap), bumpUpdates, routingUpdates)
+	}
+
+	if err := core.BatchRemoveDomain(ipShared, rule3); err != nil {
+		t.Fatal(err)
+	}
+	if len(bumpMap) != 0 || len(routingMap) != 0 || bumpDeletes != 1 || routingDeletes != 2 {
+		t.Fatalf("after -rule3: len(bump)=%d len(routing)=%d deletes=(%d,%d)", len(bumpMap), len(routingMap), bumpDeletes, routingDeletes)
+	}
+
+	// 3. Wide config (> 64 domain rules) works identically via lastExt.
+	core.setDomainBitLength(128)
+	ipWide := netip.MustParseAddr("198.51.100.7")
+	rule99 := &[32]uint32{}
+	setBit(rule99[:], 99)
+	if err := core.BatchNewDomain(ipWide, rule99); err != nil {
+		t.Fatal(err)
+	}
+	if len(bumpMap) != 1 || len(routingMap) != 1 {
+		t.Fatalf("wide +rule99: len(bump)=%d len(routing)=%d", len(bumpMap), len(routingMap))
+	}
+	if err := core.BatchNewDomain(ipWide, zeroBM); err != nil {
+		t.Fatal(err)
+	}
+	if len(bumpMap) != 1 || len(routingMap) != 0 {
+		t.Fatalf("wide +zero: len(bump)=%d len(routing)=%d", len(bumpMap), len(routingMap))
+	}
+	if err := core.ClearDomainStates(); err != nil {
+		t.Fatal(err)
+	}
+	if len(bumpMap) != 0 || len(routingMap) != 0 {
+		t.Fatalf("after ClearDomainStates: len(bump)=%d len(routing)=%d", len(bumpMap), len(routingMap))
 	}
 }
 

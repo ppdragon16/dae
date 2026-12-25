@@ -425,3 +425,77 @@ func TestTrieV4FastPathEdgeCases(t *testing.T) {
 		t.Fatalf("labelBitSize(ValidCidrChars) = %d, want 1", got)
 	}
 }
+
+func TestValidCharsSortedEarlyExit(t *testing.T) {
+	// Deliberately pass unsorted + duplicate characters (matching domain alphabet
+	// order where '-', '.', '^', '_' follow digits/letters).
+	unsorted6Bit := []byte("0123456789abcdefghijklmnopqrstuvwxyz-.^_aa--")
+	vc6 := NewValidChars(unsorted6Bit)
+	if vc6.Size() != 40 {
+		t.Fatalf("vc6.Size() = %d, want 40", vc6.Size())
+	}
+	// Verify strict monotonicity in ASCII order.
+	var prev byte
+	first := true
+	for b := 0; b < 256; b++ {
+		if !vc6.IsValidChar(byte(b)) {
+			continue
+		}
+		idx := vc6.table[b]
+		if !first && idx <= prev {
+			t.Fatalf("non-monotonic table index for byte %q: %d <= %d", byte(b), idx, prev)
+		}
+		prev = idx
+		first = false
+	}
+
+	// Test both 6-bit fast path (vc6) and generic path (vcGen, 4-bit).
+	for _, tc := range []struct {
+		name  string
+		vc    *ValidChars
+		rules []string
+		words []string
+	}{
+		{
+			name:  "6bit_domain",
+			vc:    vc6,
+			rules: []string{"moc.elgoog.", "moc.elgoog^", "gro.aidepikiw.", "nc.udieb.", "ten.1-a_b."},
+			words: []string{
+				"^www.google.com", "^google.com", "^a.google.com", "^evilgoogle.com",
+				"^a.wikipedia.org", "^b.wikipedia.com", "^0.0.0", "^z.z.z", "^x.b_a-1.net", "^-._.com",
+			},
+		},
+		{
+			name:  "generic_4bit",
+			vc:    NewValidChars([]byte("zyxwvutsrq.")),
+			rules: []string{"z.y.", "x.w.", "r.q."},
+			words: []string{"u.y.z", "q.r", "s.w.x", "z.z.z", "q.q.q", "t.v.w"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, err := NewTrie(append([]string(nil), tc.rules...), tc.vc)
+			if err != nil {
+				t.Fatalf("NewTrie: %v", err)
+			}
+			for _, w := range tc.words {
+				rev := make([]byte, len(w))
+				for i := range w {
+					rev[len(w)-1-i] = w[i]
+				}
+				want := false
+				for _, r := range tc.rules {
+					if strings.HasPrefix(string(rev), r) {
+						want = true
+						break
+					}
+				}
+				if got := tr.HasSuffix([]byte(w)); got != want {
+					t.Fatalf("HasSuffix(%q) = %v, want %v", w, got, want)
+				}
+				if got := tr.HasPrefix(string(rev)); got != want {
+					t.Fatalf("HasPrefix(%q) = %v, want %v", string(rev), got, want)
+				}
+			}
+		})
+	}
+}

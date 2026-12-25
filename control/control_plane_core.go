@@ -64,6 +64,9 @@ type controlPlaneCore struct {
 	// once it is built; sized lazily per domainState so a small config does
 	// not waste ~4KB per IP.
 	domainBitLength int
+	// domainMapOps is an optional test hook replacing BPF map updates/deletes
+	// for domain_bump_map and domain_routing_map.
+	domainMapOps *domainMapOps
 
 	closed context.Context
 	close  context.CancelFunc
@@ -734,27 +737,119 @@ func setBit(bitmap []uint32, index int) {
 	bitmap[index/32] |= 1 << (index % 32)
 }
 
+// domainMapOps is a test hook for observing BPF domain_bump_map and
+// domain_routing_map mutations without loading real kernel eBPF maps.
+type domainMapOps struct {
+	updateBump    func(key [4]uint32, val bpfDomainRouting) error
+	deleteBump    func(key [4]uint32) error
+	updateRouting func(key [4]uint32, val bpfDomainRouting) error
+	deleteRouting func(key [4]uint32) error
+}
+
+// domainStateLastExt holds the full 1024-bit last-pushed bitmaps only when
+// domainBitLength > 64. Configs with <= 64 domain rules keep both cached
+// bitmaps inline in domainState as uint64 fields.
+type domainStateLastExt struct {
+	lastBump    bpfDomainRouting
+	lastRouting bpfDomainRouting
+}
+
 // domainState tracks the per-rule match counts for a single IP. It is the
 // sole source of truth for the two eBPF maps (domain_bump_map and
 // domain_routing_map): every mutation recomputes both bitmaps from this
-// struct and pushes them to the kernel, so user space and BPF stay in sync.
+// struct and pushes non-zero changes (or deletes entries that became all-zero)
+// so user space and BPF stay in sync while saving both Go heap and BPF map
+// capacity.
 type domainState struct {
 	// matched[i] = number of currently cached domains for this IP whose
-	// match bitmap has rule i set. Sized to the highest domain rule index
-	// (+1) actually used by the config; see controlPlaneCore.domainBitLength.
+	// match bitmap has rule i set. Lazily allocated only when total > 1 with
+	// a non-zero bitmap or when bitLength > 64.
 	matched []uint32
+	// lastExt is lazily allocated only when bitLength > 64.
+	lastExt *domainStateLastExt
+	// singleBits stores the first 64 rule bits inline by value when
+	// matched == nil && total == 1 && bitLength <= 64 (zero heap allocs,
+	// zero pointer aliasing with caller buffers).
+	singleBits uint64
+	// Cached last-pushed eBPF bitmaps (low 64 bits) when bitLength <= 64.
+	lastBump64    uint64
+	lastRouting64 uint64
 	// total = number of currently cached domains for this IP.
-	total uint32
-	// Cached last-pushed eBPF bitmaps to skip unchanged BPF map update syscalls.
-	hasLast     bool
-	lastBump    bpfDomainRouting
-	lastRouting bpfDomainRouting
+	total        uint32
+	bitLength    uint16
+	bumpInBpf    bool
+	routingInBpf bool
+}
+
+func packBitmap64(bitmap *[32]uint32, bitLength int) uint64 {
+	if bitLength <= 0 {
+		return 0
+	}
+	v := uint64(bitmap[0]) | (uint64(bitmap[1]) << 32)
+	if bitLength < 64 {
+		v &= (uint64(1) << uint(bitLength)) - 1
+	}
+	return v
+}
+
+func packBpfRouting64(b *bpfDomainRouting) uint64 {
+	return uint64(b.Bitmap[0]) | (uint64(b.Bitmap[1]) << 32)
+}
+
+func isBpfDomainRoutingZero(b *bpfDomainRouting) bool {
+	for _, w := range b.Bitmap {
+		if w != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *domainState) effectiveBitLength() int {
+	if len(s.matched) > 0 {
+		return len(s.matched)
+	}
+	return int(s.bitLength)
+}
+
+func (s *domainState) ensureMatched() {
+	if s.matched != nil {
+		return
+	}
+	n := max(int(s.bitLength), 1)
+	s.matched = make([]uint32, n)
+	if bits64 := s.singleBits; bits64 != 0 {
+		for bits64 != 0 {
+			idx := bits.TrailingZeros64(bits64)
+			if idx < n {
+				s.matched[idx] = 1
+			}
+			bits64 &= bits64 - 1
+		}
+		s.singleBits = 0
+	}
 }
 
 // add applies a domain's match bitmap to the per-IP state. An all-zero bitmap
 // still increments total (it does not touch matched), which is what keeps the
 // domain_routing_map invariant (matched[i] == total) correct.
 func (s *domainState) add(bitmap *[32]uint32) {
+	if s.matched == nil {
+		n := int(s.bitLength)
+		if n > 0 && n <= 64 {
+			b64 := packBitmap64(bitmap, n)
+			if s.total == 0 {
+				s.total = 1
+				s.singleBits = b64
+				return
+			}
+			if s.singleBits == 0 && b64 == 0 {
+				s.total++
+				return
+			}
+		}
+		s.ensureMatched()
+	}
 	s.total++
 	n := len(s.matched)
 	for w, word := range bitmap {
@@ -775,6 +870,13 @@ func (s *domainState) add(bitmap *[32]uint32) {
 
 // remove undoes add for the same bitmap.
 func (s *domainState) remove(bitmap *[32]uint32) {
+	if s.matched == nil {
+		s.total--
+		if s.total == 0 {
+			s.singleBits = 0
+		}
+		return
+	}
 	s.total--
 	n := len(s.matched)
 	for w, word := range bitmap {
@@ -811,6 +913,15 @@ func computeDomainBitmaps(s *domainState) (bump, routing bpfDomainRouting) {
 	if consts.MaxMatchSetLen/32 != len(bump.Bitmap) {
 		panic("domain bitmap length not sync with kern program")
 	}
+	if s.matched == nil {
+		if s.total == 1 && s.singleBits != 0 {
+			lo := uint32(s.singleBits)
+			hi := uint32(s.singleBits >> 32)
+			bump.Bitmap[0], bump.Bitmap[1] = lo, hi
+			routing.Bitmap[0], routing.Bitmap[1] = lo, hi
+		}
+		return bump, routing
+	}
 	for i := range s.matched {
 		if s.matched[i] == 0 {
 			continue
@@ -823,40 +934,157 @@ func computeDomainBitmaps(s *domainState) (bump, routing bpfDomainRouting) {
 	return bump, routing
 }
 
-// flushDomainState pushes the bitmaps derived from s to the eBPF maps for ip,
-// skipping updates whose bitmap did not change since the last push.
-func (c *controlPlaneCore) flushDomainState(ip netip.Addr, s *domainState) error {
-	ip = ip.Unmap()
-	bump, routing := computeDomainBitmaps(s)
-
-	ip6 := ip.As16()
-	key := common.Ipv6ByteSliceToUint32Array(ip6[:])
-	if !s.hasLast || bump != s.lastBump {
-		if err := c.bpf.DomainBumpMap.Update(key, bump, ebpf.UpdateAny); err != nil {
-			return err
-		}
-		s.lastBump = bump
+func (c *controlPlaneCore) updateDomainBumpMap(key [4]uint32, val bpfDomainRouting) error {
+	if c.domainMapOps != nil {
+		return c.domainMapOps.updateBump(key, val)
 	}
-	if !s.hasLast || routing != s.lastRouting {
-		if err := c.bpf.DomainRoutingMap.Update(key, routing, ebpf.UpdateAny); err != nil {
-			return err
-		}
-		s.lastRouting = routing
-	}
-	s.hasLast = true
-	return nil
+	return c.bpf.DomainBumpMap.Update(key, val, ebpf.UpdateAny)
 }
 
-// deleteDomainState removes ip from both eBPF maps.
-func (c *controlPlaneCore) deleteDomainState(ip netip.Addr) error {
-	ip = ip.Unmap()
-	ip6 := ip.As16()
-	key := common.Ipv6ByteSliceToUint32Array(ip6[:])
+func (c *controlPlaneCore) deleteDomainBumpMap(key [4]uint32) error {
+	if c.domainMapOps != nil {
+		return c.domainMapOps.deleteBump(key)
+	}
 	if err := c.bpf.DomainBumpMap.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return err
 	}
+	return nil
+}
+
+func (c *controlPlaneCore) updateDomainRoutingMap(key [4]uint32, val bpfDomainRouting) error {
+	if c.domainMapOps != nil {
+		return c.domainMapOps.updateRouting(key, val)
+	}
+	return c.bpf.DomainRoutingMap.Update(key, val, ebpf.UpdateAny)
+}
+
+func (c *controlPlaneCore) deleteDomainRoutingMap(key [4]uint32) error {
+	if c.domainMapOps != nil {
+		return c.domainMapOps.deleteRouting(key)
+	}
 	if err := c.bpf.DomainRoutingMap.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return err
+	}
+	return nil
+}
+
+// flushDomainState pushes the bitmaps derived from s to the eBPF maps for ip.
+// Because an absent entry in domain_bump_map / domain_routing_map is
+// semantically identical to an all-zero bitmap in tproxy.c (and faster, via
+// negative lookup flags), all-zero entries are never inserted and entries that
+// become all-zero are deleted from BPF while total remains tracked in Go.
+func (c *controlPlaneCore) flushDomainState(ip netip.Addr, s *domainState) error {
+	ip = ip.Unmap()
+	bump, routing := computeDomainBitmaps(s)
+	wide := s.effectiveBitLength() > 64
+
+	ip6 := ip.As16()
+	key := common.Ipv6ByteSliceToUint32Array(ip6[:])
+
+	if !wide {
+		bump64 := packBpfRouting64(&bump)
+		if bump64 == 0 {
+			if s.bumpInBpf {
+				if err := c.deleteDomainBumpMap(key); err != nil {
+					return err
+				}
+				s.bumpInBpf = false
+				s.lastBump64 = 0
+			}
+		} else if !s.bumpInBpf || bump64 != s.lastBump64 {
+			if err := c.updateDomainBumpMap(key, bump); err != nil {
+				return err
+			}
+			s.bumpInBpf = true
+			s.lastBump64 = bump64
+		}
+
+		routing64 := packBpfRouting64(&routing)
+		if routing64 == 0 {
+			if s.routingInBpf {
+				if err := c.deleteDomainRoutingMap(key); err != nil {
+					return err
+				}
+				s.routingInBpf = false
+				s.lastRouting64 = 0
+			}
+		} else if !s.routingInBpf || routing64 != s.lastRouting64 {
+			if err := c.updateDomainRoutingMap(key, routing); err != nil {
+				return err
+			}
+			s.routingInBpf = true
+			s.lastRouting64 = routing64
+		}
+		return nil
+	}
+
+	if isBpfDomainRoutingZero(&bump) {
+		if s.bumpInBpf {
+			if err := c.deleteDomainBumpMap(key); err != nil {
+				return err
+			}
+			s.bumpInBpf = false
+			if s.lastExt != nil {
+				s.lastExt.lastBump = bpfDomainRouting{}
+			}
+		}
+	} else if !s.bumpInBpf || s.lastExt == nil || bump != s.lastExt.lastBump {
+		if err := c.updateDomainBumpMap(key, bump); err != nil {
+			return err
+		}
+		if s.lastExt == nil {
+			s.lastExt = &domainStateLastExt{}
+		}
+		s.lastExt.lastBump = bump
+		s.bumpInBpf = true
+	}
+
+	if isBpfDomainRoutingZero(&routing) {
+		if s.routingInBpf {
+			if err := c.deleteDomainRoutingMap(key); err != nil {
+				return err
+			}
+			s.routingInBpf = false
+			if s.lastExt != nil {
+				s.lastExt.lastRouting = bpfDomainRouting{}
+			}
+		}
+	} else if !s.routingInBpf || s.lastExt == nil || routing != s.lastExt.lastRouting {
+		if err := c.updateDomainRoutingMap(key, routing); err != nil {
+			return err
+		}
+		if s.lastExt == nil {
+			s.lastExt = &domainStateLastExt{}
+		}
+		s.lastExt.lastRouting = routing
+		s.routingInBpf = true
+	}
+	return nil
+}
+
+// deleteDomainState removes ip from whichever eBPF maps currently hold it.
+func (c *controlPlaneCore) deleteDomainState(ip netip.Addr, s *domainState) error {
+	if s != nil && !s.bumpInBpf && !s.routingInBpf {
+		return nil
+	}
+	ip = ip.Unmap()
+	ip6 := ip.As16()
+	key := common.Ipv6ByteSliceToUint32Array(ip6[:])
+	if s == nil || s.bumpInBpf {
+		if err := c.deleteDomainBumpMap(key); err != nil {
+			return err
+		}
+		if s != nil {
+			s.bumpInBpf = false
+		}
+	}
+	if s == nil || s.routingInBpf {
+		if err := c.deleteDomainRoutingMap(key); err != nil {
+			return err
+		}
+		if s != nil {
+			s.routingInBpf = false
+		}
 	}
 	return nil
 }
@@ -867,8 +1095,8 @@ func (c *controlPlaneCore) deleteDomainState(ip netip.Addr) error {
 func (c *controlPlaneCore) ClearDomainStates() error {
 	c.domainStateMu.Lock()
 	defer c.domainStateMu.Unlock()
-	for ip := range c.domainStates {
-		if err := c.deleteDomainState(ip); err != nil {
+	for ip, s := range c.domainStates {
+		if err := c.deleteDomainState(ip, s); err != nil {
 			return err
 		}
 	}
@@ -900,12 +1128,12 @@ func (c *controlPlaneCore) setDomainBitLength(n int) {
 	c.domainStateMu.Unlock()
 }
 
-// newDomainState allocates a domainState with its matched slice sized to the
-// current domainBitLength. domainState entries live as long as the IP stays
-// cached (min_sniffing_ttl), so no pooling is needed.
+// newDomainState creates a compact domainState sized for the current
+// domainBitLength. matched is allocated lazily only when >1 domains share an IP
+// with at least one matching rule (or when domainBitLength > 64).
 func (c *controlPlaneCore) newDomainState() *domainState {
 	n := max(c.domainBitLength, 1)
-	return &domainState{matched: make([]uint32, n)}
+	return &domainState{bitLength: uint16(min(n, consts.MaxMatchSetLen))}
 }
 
 // BatchRemoveDomain unregisters a previously registered (ip, domain) mapping.
@@ -924,7 +1152,7 @@ func (c *controlPlaneCore) BatchRemoveDomain(ip netip.Addr, domainBitmap *[32]ui
 	s.remove(domainBitmap)
 	if s.total == 0 {
 		delete(c.domainStates, ip)
-		return c.deleteDomainState(ip)
+		return c.deleteDomainState(ip, s)
 	}
 	return c.flushDomainState(ip, s)
 }

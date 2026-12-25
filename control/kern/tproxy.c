@@ -2807,7 +2807,8 @@ static __always_inline int _update_map_elem_by_cookie(const __u64 cookie,
 	return 0;
 }
 
-static __always_inline int update_map_elem_by_cookie(const __u64 cookie)
+static __always_inline int update_map_elem_by_cookie(const __u64 cookie,
+						     bool refresh_last_seen)
 {
 	if (unlikely(!cookie)) {
 		bpf_printk("zero cookie");
@@ -2816,7 +2817,8 @@ static __always_inline int update_map_elem_by_cookie(const __u64 cookie)
 	struct pid_pname *existing =
 		bpf_map_lookup_elem(&cookie_pid_map, &cookie);
 	if (likely(existing != NULL)) {
-		touch_last_seen(&existing->last_seen_ns);
+		if (refresh_last_seen)
+			touch_last_seen(&existing->last_seen_ns);
 		return 0;
 	}
 
@@ -2843,11 +2845,19 @@ static __always_inline int update_map_elem_by_cookie(const __u64 cookie)
 	return 0;
 }
 
+static __always_inline bool is_dae_marked_sock(struct bpf_sock_addr *ctx)
+{
+	if (!PARAM.dae_socket_mark)
+		return false;
+	struct bpf_sock *sk = ctx->sk;
+	return sk && sk->mark == PARAM.dae_socket_mark;
+}
+
 // Create cookie to pid, pname mapping.
 SEC("cgroup/sock_create")
 int tproxy_wan_cg_sock_create(struct bpf_sock *sk)
 {
-	update_map_elem_by_cookie(bpf_get_socket_cookie(sk));
+	update_map_elem_by_cookie(bpf_get_socket_cookie(sk), true);
 	return 1;
 }
 
@@ -2868,28 +2878,38 @@ int tproxy_wan_cg_sock_release(struct bpf_sock *sk)
 SEC("cgroup/connect4")
 int tproxy_wan_cg_connect4(struct bpf_sock_addr *ctx)
 {
-	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx));
+	if (is_dae_marked_sock(ctx))
+		return 1;
+	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx), true);
 	return 1;
 }
 
 SEC("cgroup/connect6")
 int tproxy_wan_cg_connect6(struct bpf_sock_addr *ctx)
 {
-	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx));
+	if (is_dae_marked_sock(ctx))
+		return 1;
+	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx), true);
 	return 1;
 }
 
 SEC("cgroup/sendmsg4")
 int tproxy_wan_cg_sendmsg4(struct bpf_sock_addr *ctx)
 {
-	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx));
+	if (is_dae_marked_sock(ctx))
+		return 1;
+	// Hit fast path avoids per-datagram bpf_ktime_get_ns(); TC egress refreshes
+	// last_seen_ns for WAN traffic and a janitor eviction transparently re-inserts.
+	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx), false);
 	return 1;
 }
 
 SEC("cgroup/sendmsg6")
 int tproxy_wan_cg_sendmsg6(struct bpf_sock_addr *ctx)
 {
-	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx));
+	if (is_dae_marked_sock(ctx))
+		return 1;
+	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx), false);
 	return 1;
 }
 
