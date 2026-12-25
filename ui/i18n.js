@@ -344,10 +344,8 @@
 
     // ---- 缓冲池页 ----
     'buffer.summary': '缓冲池总览',
-    'buffer.retained': 'Retained（当前驻留）',
-    'buffer.inUse': 'In use（借用中）',
-    'buffer.userspacePart': '中转池 {v}',
-    'buffer.quicPart': 'QUIC 池 {v}',
+    'buffer.retained': 'Retained',
+    'buffer.inUse': 'In use',
     'buffer.budgetPart': '预算 {v}',
     'buffer.total': '总计',
     'buffer.transit': '中转缓冲池（按字节档位）',
@@ -723,10 +721,8 @@
     'dialer.priShared': '{group} · {n} dialers share this annotation',
 
     'buffer.summary': 'Buffer pools',
-    'buffer.retained': 'Retained (currently held)',
-    'buffer.inUse': 'In use (borrowed)',
-    'buffer.userspacePart': 'Relay pool {v}',
-    'buffer.quicPart': 'QUIC pool {v}',
+    'buffer.retained': 'Retained',
+    'buffer.inUse': 'In use',
     'buffer.budgetPart': 'Budget {v}',
     'buffer.total': 'Total',
     'buffer.transit': 'Relay buffer pool (by size class)',

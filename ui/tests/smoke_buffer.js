@@ -59,6 +59,7 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 // 响应里没有 in_use: 面板要用 gets/puts 自己算
 const DATA = {
   retained: { buffers: 2535, bytes: 8524340, userspace_bytes: 8450624, quic_bytes: 73716 },
+  budget: { total_bytes: 16 * 1024 * 1024, reserved_bytes: 65536, actual_bytes: 8524340 },
   total: { gets: 8072659, puts: 8066071, L1_hit: 6500000, L2_hit: 500000, pool_hit: 44000, alloc: 78772, demoted: 23339, occupancy: 2491 },
   pools: [
     { class: '4096B', gets: 23568, puts: 18606, L1_hit: 18000, L2_hit: 602, pool_hit: 0, alloc: 4966, demoted: 0, occupancy: 4, l1_occupancy: 1, l2_occupancy: 3, l1_cap: 128, max: 128, bytes: 16384 },
@@ -104,15 +105,24 @@ eq('汇总卡标题', summaryHtml.includes(t('buffer.summary')), true);
 // 刷新按钮与标题同一行、靠右: 标题 h3 和按钮都在 .card-head 里
 eq('标题行含刷新按钮', /<div class="card-head">[\s\S]*?<h3>[^<]*<\/h3>[\s\S]*?<button class="refresh" id="refreshBtn"/.test(summaryHtml), true);
 eq('两个分栏标题', [summaryHtml.includes(t('buffer.retained')), summaryHtml.includes(t('buffer.inUse'))], [true, true]);
-eq('Retained 数值', /2,535/.test(summaryHtml) && /8\.13 MiB/.test(summaryHtml), true);
-// 计数 + buffers + 圆点绑在一组里, 折行只会落在字节数之前
-eq('计数与圆点成组', (summaryHtml.match(/class="summary-count"/g) || []).length, 2);
+// 只显示总字节数 (buffer 个数不再显示)
+eq('Retained 只显示字节数', /8\.13 MiB/.test(summaryHtml) && !/2,535/.test(summaryHtml), true);
 // 4962*4096 + 24*1492 = 20,360,960 B ≈ 19.4 MiB (面板自己算的)
-eq('In use 数值', /4,986/.test(summaryHtml) && /19\.4 MiB/.test(summaryHtml), true);
+eq('In use 只显示字节数', /19\.4 MiB/.test(summaryHtml) && !/4,986/.test(summaryHtml), true);
+eq('没有 buffers 计数与圆点', /summary-count|class="label"|class="sep"|>buffers</.test(summaryHtml), false);
+eq('左右两侧字节数用颜色区分',
+   /class="value" style="color:var\(--primary-color\)">8\.13 MiB/.test(summaryHtml) &&
+   /class="value" style="color:var\(--orange\)">19\.4 MiB/.test(summaryHtml), true);
 {
-  // 拆分行现在是两个 nowrap span, 中间是分隔符: 两栏各有一份
-  const parts = (summaryHtml.match(/中转池|QUIC 池/g) || []);
-  eq('两栏都有中转/QUIC 拆分', parts.length, 4);
+  // 汇总卡不再单独列出中转池/QUIC 池 (上部太高): 两栏都没有那行 meta
+  eq('汇总卡不再有中转池/QUIC 池拆分行',
+     /userspacePart|quicPart|class="meta/.test(summaryHtml), false);
+  // 预算挂在 Retained 标题行上
+  eq('预算在 Retained 标题行',
+     /<div class="summary-title">[^<]*<span class="summary-budget">[^<]*预算/.test(summaryHtml), true);
+  // In use 栏标题行没有预算
+  eq('预算只在 Retained 栏',
+     summaryHtml.split('class="summary-budget"').length - 1, 1);
 }
 
 // ---- 中转表: 档位 | 在用 | L1 cache | L2 cache | 命中% | alloc | 降级 (7 列, 已删 cap 列) ----

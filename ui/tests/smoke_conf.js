@@ -313,6 +313,12 @@ const opts = () => gid['fileSelect'].children;
     // 文件卡挪走后网格只剩编辑区: 行定义为单行 1fr
     eq('文件卡挪走后编辑区独占一行',
        /@media \(max-width: 860px\)[\s\S]*?body\.file-merged \.conf-layout\s*\{[^}]*grid-template-rows:\s*minmax\(0, 1fr\)/.test(src), true);
+    // 触屏打字时收掉文件卡 -> 网格只剩编辑区: 列也要变单列, 否则在"桌面版网页"
+    // (宽布局) 下编辑区会掉进 240px 的第一列
+    eq('打字收文件卡时网格变单列',
+       /@media \(max-width: 620px\), \(hover: none\) and \(pointer: coarse\)[\s\S]*?body\.conf-typing \.conf-layout\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\)/.test(src), true);
+    eq('打字状态切换后重新量行',
+       /function setTyping\(on\)[\s\S]*?if \(was !== on\) refreshEditor\(\);/.test(src), true);
     // 行号按内容坐标绝对定位, 盒子只有可视那么高: gutter 不能自己裁剪,
     // 否则被 max-height 压住时往下滚, 后面的行号永远出不来 (手机上的"行号没了")
     const gutterBlock = /\.gutter\s*\{([^}]*)\}/.exec(src);

@@ -447,6 +447,10 @@
     @media (max-width: 620px), (hover: none) and (pointer: coarse) {
       /* 编辑中 (键盘弹起) 收起文件选择卡 (手机窄屏时它本来就已挪进标题行) */
       body.conf-typing .file-pane { display: none; }
+      /* 收掉文件卡后网格只剩编辑区这一个元素: 桌面宽布局仍是两列, 编辑区会
+         掉进第一列 (240px) 变得很窄 (手机浏览器的"桌面版网页" + 键盘弹起).
+         同一时刻把列改成单列, 编辑区占满整行. */
+      body.conf-typing .conf-layout { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
 </head>
@@ -913,7 +917,11 @@
 
       function setTyping(on) {
         if (document.body && document.body.classList) {
+          const was = document.body.classList.contains('conf-typing');
           document.body.classList.toggle('conf-typing', on);
+          // 收起/放回文件卡会改编辑区宽度 (触屏上的桌面宽布局): 折行变了,
+          // 行号与当前行高亮要按新宽度重新量一次
+          if (was !== on) refreshEditor();
         }
       }
 

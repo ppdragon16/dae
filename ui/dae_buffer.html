@@ -223,25 +223,22 @@
     .hit { color: var(--green); }
     .warn { color: var(--orange); }
 
-    .meta {
-      font-size: 12px;
-      color: var(--grey);
-      margin-top: 6px;
-    }
-
     .summary-row { align-items: stretch; }
     .metric-summary { flex: 1 1 0; min-width: 0; padding: 4px 2px; }
     .metric-summary + .metric-summary { border-left: 1px solid var(--divider-color); padding-left: 14px; }
-    .summary-title { font-size: 12px; font-weight: 700; margin-bottom: 4px; }
+    .summary-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 2px 8px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    /* 预算挂在 Retained 标题行上 (原来单独一行 meta, 卡片上部太高) */
+    .summary-budget { font-size: 11px; font-weight: 400; color: var(--grey); white-space: nowrap; }
     .summary-values { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
-    /* 计数 + buffers + 圆点绑成一组: 折行只会发生在字节数之前 */
-    .summary-count { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; }
     .summary-values .value { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
-    /* 拆分行只在分隔符处折行: "中转池 2.7 MiB" / "QUIC 池 72 KiB" 各自完整 */
-    .summary-split { display: flex; flex-wrap: wrap; gap: 2px 4px; }
-    .summary-split span { white-space: nowrap; }
-    .summary-values .label { font-size: 11px; color: var(--grey); }
-    .summary-values .sep { color: var(--muted); }
     .metric-row { display: flex; gap: 12px; }
     .metric { flex: 1; text-align: center; padding: 8px 0; }
     .metric .value { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -430,19 +427,17 @@
       const retained = data.retained || {};
       const budget = data.budget || {};
       const budgetPart = budget.total_bytes > 0
-        ? `<span>·</span><span>${t('buffer.budgetPart', {v: fmtBytesHuman(budget.total_bytes)})}</span>`
+        ? `<span class="summary-budget">${t('buffer.budgetPart', {v: fmtBytesHuman(budget.total_bytes)})}</span>`
         : '';
       // 汇总"在用": 中转池每档 + QUIC 三个池, 都从各自的 gets/puts 求差
-      const inUse = { buffers: 0, bytes: 0, userspace_bytes: 0, quic_bytes: 0 };
+      const inUse = { bytes: 0, userspace_bytes: 0, quic_bytes: 0 };
       (data.pools || []).forEach(p => {
         const n = inUseOf(p.gets, p.puts, p.abandoned);
-        inUse.buffers += n;
         inUse.userspace_bytes += n * classSize(p.class);
       });
       (data.quic || []).forEach(q => {
         const st = q.stats || {};
         const n = inUseOf(st.Gets, st.Puts);
-        inUse.buffers += n;
         inUse.quic_bytes += n * (st.ByteSize || 0);
       });
       inUse.bytes = inUse.userspace_bytes + inUse.quic_bytes;
@@ -456,20 +451,16 @@
         </div>
         <div class="metric-row summary-row">
           <div class="metric-summary">
-            <div class="summary-title">${t('buffer.retained')}</div>
+            <div class="summary-title">${t('buffer.retained')}${budgetPart}</div>
             <div class="summary-values">
-              <span class="summary-count"><span class="value" style="color:var(--primary-color)">${fmt(retained.buffers)}</span><span class="label">buffers</span><span class="sep">·</span></span>
-              <span class="value">${fmtBytesHuman(retained.bytes)}</span>
+              <span class="value" style="color:var(--primary-color)">${fmtBytesHuman(retained.bytes)}</span>
             </div>
-            <div class="meta summary-split"><span>${t('buffer.userspacePart', {v: fmtBytesHuman(retained.userspace_bytes)})}</span><span>·</span><span>${t('buffer.quicPart', {v: fmtBytesHuman(retained.quic_bytes)})}</span>${budgetPart}</div>
           </div>
           <div class="metric-summary">
             <div class="summary-title">${t('buffer.inUse')}</div>
             <div class="summary-values">
-              <span class="summary-count"><span class="value" style="color:var(--orange)">${fmt(inUse.buffers)}</span><span class="label">buffers</span><span class="sep">·</span></span>
-              <span class="value">${fmtBytesHuman(inUse.bytes)}</span>
+              <span class="value" style="color:var(--orange)">${fmtBytesHuman(inUse.bytes)}</span>
             </div>
-            <div class="meta summary-split"><span>${t('buffer.userspacePart', {v: fmtBytesHuman(inUse.userspace_bytes)})}</span><span>·</span><span>${t('buffer.quicPart', {v: fmtBytesHuman(inUse.quic_bytes)})}</span></div>
           </div>
         </div>`;
       const refreshBtn = summaryCard.querySelector('#refreshBtn');
