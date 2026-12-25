@@ -54,12 +54,12 @@ func (c *controlPlaneCore) updateOutboundConnectivity(outbound uint8, alive bool
 }
 
 func (c *controlPlaneCore) updateOutboundConnectivityWithGuard(outbound uint8, alive bool, networkType *common.NetworkType, runtime *runtimeConfigStore, isStale func() bool) error {
-	if (c.closed != nil && c.closed.Err() != nil) || (isStale != nil && isStale()) {
+	if (c.closed != nil && c.closed.Err() != nil) || c.connectivitySuppressed.Load() || (isStale != nil && isStale()) {
 		return nil
 	}
 	c.connectivityMu.Lock()
 	defer c.connectivityMu.Unlock()
-	if (c.closed != nil && c.closed.Err() != nil) || c.isOutboundRedirected(outbound) || (isStale != nil && isStale()) {
+	if (c.closed != nil && c.closed.Err() != nil) || c.connectivitySuppressed.Load() || c.isOutboundRedirected(outbound) || (isStale != nil && isStale()) {
 		return nil
 	}
 
@@ -74,6 +74,30 @@ func (c *controlPlaneCore) updateOutboundConnectivityWithGuard(outbound uint8, a
 	}
 
 	return c.writeOutboundConnectivityEntryLocked(outbound, networkType, value)
+}
+
+func (c *controlPlaneCore) clearUnusedOutboundConnectivity(numOutbounds int) error {
+	if c == nil || c.bpf == nil || c.bpf.OutboundConnectivityMap == nil {
+		return nil
+	}
+	if numOutbounds < 0 {
+		numOutbounds = 0
+	}
+	c.connectivityMu.Lock()
+	defer c.connectivityMu.Unlock()
+	if c.closed != nil && c.closed.Err() != nil {
+		return nil
+	}
+	var firstErr error
+	for id := numOutbounds; id < 256; id++ {
+		for i := range 4 {
+			key := outboundConnectivityKey(uint8(id), common.IndexToNetworkType(i))
+			if err := c.bpf.OutboundConnectivityMap.Update(key, uint32(0), ebpf.UpdateAny); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 func (c *controlPlaneCore) outboundAliveChangeCallback(outbound uint8, outboundName string, runtime *runtimeConfigStore) func(alive bool, networkType *common.NetworkType) {

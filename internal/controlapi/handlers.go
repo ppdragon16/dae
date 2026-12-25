@@ -249,26 +249,26 @@ func (s *Server) persistPriority(plane Plane, outbound, dialerName, subtag, spec
 	if err != nil {
 		return nil, err
 	}
-	name, content, err := s.files.FindGroupFile(outbound)
+	name, _, err := s.files.FindGroupFile(outbound)
 	if err != nil {
 		return nil, err
 	}
-	if n, err := FilterLineCount(string(content), outbound); err == nil && lineIndex >= n {
-		return nil, fmt.Errorf("config now has %d filter lines for %q; refusing to patch line %d (reload and retry)", n, outbound, lineIndex)
-	}
-	// The index is only meaningful if the line still holds what the daemon
-	// parsed: an edit that inserted or rewrote a filter line would otherwise
-	// receive the annotation that belongs to another dialer.
-	if expected, ok := plane.FilterLineText(outbound, lineIndex); ok {
-		actual, err := FilterLineValue(string(content), outbound, lineIndex)
-		if err != nil {
-			return nil, err
-		}
-		if NormalizeFilterLine(actual) != NormalizeFilterLine(expected) {
-			return nil, &ConflictError{Area: "filter line", Current: actual, Expected: expected}
-		}
-	}
+	expected, hasExpected := plane.FilterLineText(outbound, lineIndex)
 	if err := s.files.PatchConfigFile(name, func(text string) (string, error) {
+		if n, err := FilterLineCount(text, outbound); err == nil && lineIndex >= n {
+			return "", fmt.Errorf("config now has %d filter lines for %q; refusing to patch line %d (reload and retry)", n, outbound, lineIndex)
+		}
+		// Validate the filter line inside PatchConfigFile's write lock so
+		// concurrent edits cannot slip between checking and patching.
+		if hasExpected {
+			actual, err := FilterLineValue(text, outbound, lineIndex)
+			if err != nil {
+				return "", err
+			}
+			if NormalizeFilterLine(actual) != NormalizeFilterLine(expected) {
+				return "", &ConflictError{Area: "filter line", Current: actual, Expected: expected}
+			}
+		}
 		return PatchPriority(text, outbound, lineIndex, spec, expect)
 	}); err != nil {
 		return nil, err

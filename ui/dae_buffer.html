@@ -617,7 +617,11 @@
       try {
         render(await apiJSON('/api/buffer'));
       } catch (err) {
-        main.innerHTML = `<div class="error">${t('buffer.loadFailed', {msg: err.message})}</div>`;
+        main.textContent = '';
+        const errDiv = document.createElement('div');
+        errDiv.className = 'error';
+        errDiv.textContent = t('buffer.loadFailed', {msg: err.message});
+        main.appendChild(errDiv);
         const retry = document.createElement('button');
         retry.className = 'refresh retry';
         retry.textContent = t('common.refresh');

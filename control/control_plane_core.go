@@ -73,8 +73,11 @@ type controlPlaneCore struct {
 	// selector health callbacks, SetRedirect/rebuildOutboundRedirects, and
 	// UpdateGlobal refreshes. outboundRedirectsSnap mirrors the owning
 	// ControlPlane's lock-free redirect table.
-	connectivityMu        sync.Mutex
-	outboundRedirectsSnap atomic.Pointer[outboundRedirectTable]
+	// connectivitySuppressed suppresses BPF connectivity writes while a reload
+	// candidate is still validating userspace state before cutover.
+	connectivityMu         sync.Mutex
+	connectivitySuppressed atomic.Bool
+	outboundRedirectsSnap  atomic.Pointer[outboundRedirectTable]
 	// connectivityWriter is a test hook replacing bpf.OutboundConnectivityMap.Update.
 	connectivityWriter func(outbound uint8, networkType *common.NetworkType, value uint32) error
 }
@@ -106,6 +109,9 @@ func newControlPlaneCore(
 		domainStates:  make(map[netip.Addr]*domainState),
 		closed:        closed,
 		close:         toClose,
+	}
+	if isReload {
+		core.connectivitySuppressed.Store(true)
 	}
 
 	// Hot-update dae0 ifindex via dae_ifindex_map when the kernel recreates

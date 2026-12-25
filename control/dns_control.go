@@ -866,7 +866,9 @@ func (c *DnsController) resolveQuery(
 			}()
 			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
 			result := <-resultCh
-			err = common.Join(err, result.err)
+			if result.err != nil && log.IsLevelEnabled(log.DebugLevel) {
+				log.WithError(result.err).Debugf("alternate ipversion_prefer lookup failed for %s", queryInfo.qname)
+			}
 			if err != nil {
 				break
 			}

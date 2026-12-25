@@ -120,12 +120,26 @@ func udpReadSizeAfterShrinkStep(size int) int {
 }
 
 func (ue *UdpEndpoint) run() {
+	var timerMu sync.Mutex
+	var timerStopped bool
 	var deadlineTimer *time.Timer
+	timerMu.Lock()
 	deadlineTimer = time.AfterFunc(udpNatTickInterval, func() {
 		if ue.natTick(udpNatNowNano()) {
-			deadlineTimer.Reset(udpNatTickInterval)
+			timerMu.Lock()
+			if !timerStopped {
+				deadlineTimer.Reset(udpNatTickInterval)
+			}
+			timerMu.Unlock()
 		}
 	})
+	timerMu.Unlock()
+	defer func() {
+		timerMu.Lock()
+		timerStopped = true
+		deadlineTimer.Stop()
+		timerMu.Unlock()
+	}()
 
 	activeConnectionCounter := common.Metrics.ActiveConnections.With5(ue.labels)
 	activeConnectionCounter.Inc()
@@ -265,7 +279,6 @@ func (ue *UdpEndpoint) run() {
 		}
 		ue.receivedReply = true
 	}
-	deadlineTimer.Stop()
 	// Recycle anyfrom back to the exact pool it was obtained from so a reload
 	// swapping defaultAnyfromPool never recycles into the wrong pool.
 	if ue.afPool != nil {

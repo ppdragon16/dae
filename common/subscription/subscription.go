@@ -246,6 +246,9 @@ func ResolveSubscriptionContext(ctx context.Context, client *http.Client, subscr
 		if len(tag) == 0 {
 			return "", nil, fmt.Errorf("tag is required for http-file/https-file subscription")
 		}
+		if strings.ContainsAny(tag, "/\\") || tag == "." || tag == ".." {
+			return "", nil, fmt.Errorf("invalid subscription tag %q", tag)
+		}
 		persistToFile = true
 		subscription = strings.Replace(subscription, "-file", "", 1)
 	}
@@ -323,25 +326,53 @@ resolve:
 	// Only now, with a non-empty node list in hand, is it safe to persist the
 	// fetched payload over the previous cached copy.
 	if persistToFile {
-		path := filepath.Join(subscriptionDir, "persist.d")
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			err := os.MkdirAll(path, 0700)
-			if err != nil {
+		if strings.ContainsAny(tag, "/\\") || tag == "" || tag == "." || tag == ".." {
+			return "", nil, fmt.Errorf("invalid subscription tag %q", tag)
+		}
+		persistDir := filepath.Join(subscriptionDir, "persist.d")
+		if _, err := os.Stat(persistDir); os.IsNotExist(err) {
+			if err := os.MkdirAll(persistDir, 0700); err != nil {
 				return "", nil, err
 			}
 		}
 
-		path = filepath.Join(path, tag+".sub")
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-		if err != nil {
-			return "", nil, err
+		path := filepath.Join(persistDir, tag+".sub")
+		if err := common.EnsureFileInSubDir(path, persistDir); err != nil {
+			return "", nil, fmt.Errorf("subscription persist path escapes persist.d: %w", err)
 		}
-		defer file.Close()
-
-		_, err = file.Write(b)
-		if err != nil {
+		if err := writeFileAtomic(persistDir, path, b, 0600); err != nil {
 			return "", nil, err
 		}
 	}
 	return tag, nodes, nil
+}
+
+func writeFileAtomic(dir, dst string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(dir, ".sub-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

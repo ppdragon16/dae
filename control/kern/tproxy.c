@@ -2274,7 +2274,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
 		bpf_printk("GO OUTBOUND_DIRECT");
 #endif
-		if (l4proto == IPPROTO_UDP)
+		if (!crashed && l4proto == IPPROTO_UDP)
 			save_udp_routing_tuple(pkt, &udp_tuples_key,
 					       routing_result, use_lan_dns_key);
 		if (maintain_direct_tcp_tuple(pkt, routing_result, l4proto, 2))
@@ -2303,7 +2303,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 			// Save UDP with its original user outbound BEFORE setting
 			// OUTBOUND_DIRECT so later established packets re-check
 			// connectivity and recover when the group comes back alive.
-			if (l4proto == IPPROTO_UDP)
+			if (!crashed && l4proto == IPPROTO_UDP)
 				save_udp_routing_tuple(pkt, &udp_tuples_key,
 						       routing_result,
 						       use_lan_dns_key);

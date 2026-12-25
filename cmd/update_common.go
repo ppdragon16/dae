@@ -91,6 +91,7 @@ func runUpdateCommand(cmd *cobra.Command, args []string, send, done, failed byte
 	}
 	_ = os.WriteFile(SignalProgressFilePath, []byte{send}, 0644)
 	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
+		_ = os.Remove(SignalProgressFilePath)
 		fmt.Println(err)
 		os.Exit(1)
 	}

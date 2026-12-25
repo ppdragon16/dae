@@ -376,9 +376,10 @@ type Config struct {
 
 // Server is the control API HTTP server.
 type Server struct {
-	cfg       Config
-	tokenHash [32]byte // precomputed sha256.Sum256([]byte(cfg.Token))
-	planeMu   sync.RWMutex
+	cfg         Config
+	tokenHash   [32]byte // precomputed sha256.Sum256([]byte(cfg.Token))
+	authLimiter *loginBuckets
+	planeMu     sync.RWMutex
 	plane     Plane
 	ops       Ops
 	files     Files
@@ -435,11 +436,12 @@ func New(cfg Config, plane Plane, ops Ops, files Files) *Server {
 		cfg.Listen = "127.0.0.1:0"
 	}
 	s := &Server{
-		cfg:       cfg,
-		tokenHash: sha256.Sum256([]byte(cfg.Token)),
-		plane:     plane,
-		ops:       ops,
-		files:     files,
+		cfg:         cfg,
+		tokenHash:   sha256.Sum256([]byte(cfg.Token)),
+		authLimiter: newLoginBuckets(),
+		plane:       plane,
+		ops:         ops,
+		files:       files,
 	}
 	if cfg.Clients == nil {
 		s.clients = newClientsResolver(cfg.ClientsLeases, cfg.ClientsHosts, cfg.ClientsFile)
@@ -517,6 +519,25 @@ func (s *Server) routes() http.Handler {
 	return mux
 }
 
+func (s *Server) limiter() *loginBuckets {
+	if s.authLimiter != nil {
+		return s.authLimiter
+	}
+	return loginLimiter
+}
+
+// hasTokenCredential reports whether the request presented any token channel
+// (Authorization header, session cookie, or ?token= query parameter).
+func (s *Server) hasTokenCredential(r *http.Request) bool {
+	if r.Header.Get("Authorization") != "" {
+		return true
+	}
+	if _, err := r.Cookie(AuthCookieName); err == nil {
+		return true
+	}
+	return strings.Contains(r.URL.RawQuery, "token=")
+}
+
 // auth wraps the handler with bearer-token verification. The token comes
 // from the Authorization header (bearer scheme); ?token=<value> is accepted
 // as well so a browser address bar can call read-only endpoints without an
@@ -528,9 +549,22 @@ func (s *Server) auth(next http.Handler) http.Handler {
 				"the control API is enabled without a token; set api.token")
 			return
 		}
-		if s.tokenOk(r) {
-			next.ServeHTTP(w, r)
-			return
+		presented := s.hasTokenCredential(r)
+		if presented {
+			ip := clientIP(r)
+			now := time.Now()
+			lim := s.limiter()
+			if !lim.hasToken(ip, now) {
+				time.Sleep(250 * time.Millisecond)
+				writeErr(w, http.StatusTooManyRequests, "too_many_attempts",
+					"too many authentication attempts; retry later")
+				return
+			}
+			if s.tokenOk(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			lim.consume(ip, now)
 		}
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "bad or missing token")
 	})

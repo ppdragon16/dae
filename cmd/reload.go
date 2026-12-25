@@ -106,6 +106,7 @@ var (
 			os.WriteFile(SignalProgressFilePath, []byte{consts.ReloadSend}, 0644)
 			// Send signal.
 			if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+				_ = os.Remove(SignalProgressFilePath)
 				err = cleanupReloadAbortMarker(AbortFile, abortMarkerCreated, err)
 				fmt.Println(err)
 				os.Exit(1)

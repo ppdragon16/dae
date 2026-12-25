@@ -407,7 +407,10 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 		recvChannelPool.Put(recvCh)
 	}()
 
-	for range dnsRetryCount {
+	if m.stream {
+		// TCP is already reliable and ordered: retransmitting the same query
+		// over the same stream causes duplicate upstream replies. Send once and
+		// wait up to the full attempt timeout budget.
 		if err := m.writeFrame(wireBuf); err != nil {
 			writeFailed = true
 			return nil, err
@@ -415,10 +418,8 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 		m.mu.Lock()
 		_ = m.conn.SetReadDeadline(time.Now().Add(defaultDNSAttemptDeadline))
 		m.mu.Unlock()
-		if timer == nil {
-			timer = resolveTimerPool.Get().(*time.Timer)
-		}
-		timer.Reset(dnsRetryInterval)
+		timer = resolveTimerPool.Get().(*time.Timer)
+		timer.Reset(time.Duration(dnsRetryCount) * dnsRetryInterval)
 
 		select {
 		case <-m.ctx.Done():
@@ -428,6 +429,30 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 		case recvMsg := <-recvCh:
 			return recvMsg, nil
 		case <-timer.C:
+		}
+	} else {
+		for range dnsRetryCount {
+			if err := m.writeFrame(wireBuf); err != nil {
+				writeFailed = true
+				return nil, err
+			}
+			m.mu.Lock()
+			_ = m.conn.SetReadDeadline(time.Now().Add(defaultDNSAttemptDeadline))
+			m.mu.Unlock()
+			if timer == nil {
+				timer = resolveTimerPool.Get().(*time.Timer)
+			}
+			timer.Reset(dnsRetryInterval)
+
+			select {
+			case <-m.ctx.Done():
+				return nil, net.ErrClosed
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case recvMsg := <-recvCh:
+				return recvMsg, nil
+			case <-timer.C:
+			}
 		}
 	}
 

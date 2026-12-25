@@ -155,6 +155,8 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 	}, c, ops, files)
 	addr, err := srv.Start()
 	if err != nil {
+		stopMetricsHistory()
+		dnstop.Stop()
 		return err
 	}
 	controlAPIServer = srv
@@ -228,9 +230,11 @@ func signalReload(ctx context.Context) error {
 	}
 	pid, err := daemonPid()
 	if err != nil {
-		return err
+		_ = os.Remove(SignalProgressFilePath)
+		return cleanupReloadAbortMarker(AbortFile, abortCreated, err)
 	}
 	if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+		_ = os.Remove(SignalProgressFilePath)
 		return cleanupReloadAbortMarker(AbortFile, abortCreated, err)
 	}
 	return nil
@@ -247,9 +251,14 @@ func signalUpdate(marker byte) func(context.Context) error {
 		}
 		pid, err := daemonPid()
 		if err != nil {
+			_ = os.Remove(SignalProgressFilePath)
 			return err
 		}
-		return syscall.Kill(pid, syscall.SIGHUP)
+		if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
+			_ = os.Remove(SignalProgressFilePath)
+			return err
+		}
+		return nil
 	}
 }
 

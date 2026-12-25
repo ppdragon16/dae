@@ -283,7 +283,9 @@ func bodyParams(body string) []param {
 				if depth == 0 {
 					goto valueDone
 				}
-				p++
+				for p < len(body) && body[p] != '\n' {
+					p++
+				}
 				continue
 			case '\'', '"':
 				p = skipQuoted(body, p)
@@ -467,6 +469,11 @@ func annotationSpans(val string) [][2]int {
 				switch val[j] {
 				case '\'', '"':
 					j = skipQuoted(val, j)
+					continue
+				case '#':
+					for j < len(val) && val[j] != '\n' {
+						j++
+					}
 					continue
 				case '[':
 					depth++

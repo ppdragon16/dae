@@ -1084,7 +1084,11 @@
         staticLoadedAt = Date.now();
         renderStatic(data || {});
       } catch (err) {
-        root.innerHTML = '<div class="error">' + t('static.loadFailed', {msg: err.message}) + '</div>';
+        root.textContent = '';
+        const errDiv = document.createElement('div');
+        errDiv.className = 'error';
+        errDiv.textContent = t('static.loadFailed', {msg: err.message});
+        root.appendChild(errDiv);
       }
       syncStaticOpen();
     }

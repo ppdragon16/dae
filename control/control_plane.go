@@ -724,24 +724,19 @@ func NewControlPlane(
 		}
 		log.Debugf("RoutingA:\n%vfallback: %v\n", debugBuilder.String(), routingA.Fallback)
 	}
-	// Parse rules and build.
+	// Parse rules and build userspace matcher first: every fallible userspace
+	// validation (routing matcher, traffic logger, redirects, DNS upstreams,
+	// DNS controller) must succeed BEFORE mutating live eBPF maps during a
+	// SIGUSR1 reload.
 	builder, err := NewRoutingMatcherBuilder(rules, outboundName2Id, bpf, routingA.Fallback, core.ifmgr)
 	if err != nil {
 		return nil, common.Errf("NewRoutingMatcherBuilder: %w", err)
 	}
-	if err = builder.BuildKernspace(); err != nil {
-		return nil, common.Errf("RoutingMatcherBuilder.BuildKernspace: %w", err)
-	}
 	routingMatcher, err := builder.BuildUserspace()
 	if err != nil {
-		if cleanup := builder.TakeIfnameCleanup(); cleanup != nil {
-			cleanup()
-		}
 		return nil, common.Errf("RoutingMatcherBuilder.BuildUserspace: %w", err)
 	}
-	routingMatcher.SetCleanup(builder.TakeIfnameCleanup())
 	initCleanup = append(initCleanup, routingMatcher.Release)
-	core.setDomainBitLength(builder.DomainBitLength())
 
 	// Release temporary allocations from rule processing to avoid memory spike.
 	runtime.GC()
@@ -797,8 +792,18 @@ func NewControlPlane(
 	plane.publishRoutingTexts(routingRuleTexts, routingFallbackText)
 	plane.filterLines.Store(&filterLines)
 	plane.lastSubHash = plane.subStateHash(tagToNodeList, groups)
-	if err := plane.rebuildOutboundRedirects(groups); err != nil {
-		return nil, err
+
+	// Validate redirect targets before mutating BPF.
+	for _, g := range groups {
+		if g.Redirect == "" || g.Name == g.Redirect {
+			continue
+		}
+		if _, err := OutboundIndexByName(outbounds, g.Name); err != nil {
+			return nil, fmt.Errorf("redirect source %q: %w", g.Name, err)
+		}
+		if _, err := OutboundIndexByName(outbounds, g.Redirect); err != nil {
+			return nil, fmt.Errorf("redirect target %q: %w", g.Redirect, err)
+		}
 	}
 
 	/// DNS upstream.
@@ -865,7 +870,6 @@ func NewControlPlane(
 		return nil, err
 	}
 	ownedDns = nil
-	plane.dnsController.Store(initialDnsController)
 	initCleanup = append(initCleanup, func() { _ = initialDnsController.Close() })
 	// Use an indirect closure so that when the DNS controller is
 	// hot-swapped (UpdateDns), the deferred Close targets the
@@ -876,12 +880,37 @@ func NewControlPlane(
 		}
 		return nil
 	})
+
+	// Commit live eBPF state only after all fallible userspace setup succeeded.
+	if err = builder.BuildKernspace(); err != nil {
+		if cleanup := builder.TakeIfnameCleanup(); cleanup != nil {
+			cleanup()
+		}
+		return nil, common.Errf("RoutingMatcherBuilder.BuildKernspace: %w", err)
+	}
+	routingMatcher.SetCleanup(builder.TakeIfnameCleanup())
+	core.setDomainBitLength(builder.DomainBitLength())
+
+	core.connectivitySuppressed.Store(false)
+	if err := plane.rebuildOutboundRedirects(groups); err != nil {
+		return nil, err
+	}
+	if err := plane.refreshAllOutboundConnectivity(); err != nil {
+		log.WithError(err).Warn("failed to refresh outbound connectivity during cutover")
+	}
+	if _bpf != nil {
+		if err := core.clearUnusedOutboundConnectivity(len(outbounds)); err != nil {
+			log.WithError(err).Warn("failed to clear stale outbound connectivity entries during reload")
+		}
+	}
+
 	// 规则改变不会使得记录失效, 因为程序仍会访问那个域名, 但我们需要保留记录的条目以便 GC
 	if _bpf != nil {
 		if failed, err := wipeDomainMaps(core.bpf.DomainRoutingMap, core.bpf.DomainBumpMap); failed > 0 {
 			log.WithError(err).Warnf("could not wipe %d domain-routing map entries; stale entries keep matching the previous rule set until the DNS cache rebuilds them", failed)
 		}
 	}
+	plane.dnsController.Store(initialDnsController)
 
 	// Wait for that all of the referenced outbounds have tcp4 dialer alive.
 	outBoundsToWait := make(map[consts.OutboundIndex]bool)
@@ -1515,14 +1544,23 @@ func putUdpRxBuf(b []byte) {
 	udpRxBufPool.Put(arr)
 }
 
+var errUdpTruncated = errors.New("tproxy udp datagram truncated (MSG_TRUNC)")
+
 func obtainUdpRoutineParam(udpConn *net.UDPConn, oobBuf []byte) (param *udpRoutineParam, err error) {
 	param = udpRoutineParamPool.Get().(*udpRoutineParam)
 	param.buf = getUdpRxBuf()
-	n, oobn, _, src, err := udpConn.ReadMsgUDPAddrPort(param.buf, oobBuf)
+	n, oobn, flags, src, err := udpConn.ReadMsgUDPAddrPort(param.buf, oobBuf)
 	if err != nil {
 		putUdpRxBuf(param.buf)
 		recycleUdpRoutineParam(param)
 		return nil, err
+	}
+	if flags&unix.MSG_TRUNC != 0 {
+		bufLen := len(param.buf)
+		putUdpRxBuf(param.buf)
+		recycleUdpRoutineParam(param)
+		log.Warnf("Dropping truncated TPROXY UDP datagram from %v (exceeded %d-byte receive buffer)", src, bufLen)
+		return nil, errUdpTruncated
 	}
 	param.src = src
 	param.buf = param.buf[:n]
@@ -1554,6 +1592,9 @@ func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan ch
 		}
 		param, err := obtainUdpRoutineParam(udpConn, oobBuf[:])
 		if err != nil {
+			if errors.Is(err, errUdpTruncated) {
+				continue
+			}
 			if !strings.Contains(err.Error(), "use of closed network connection") {
 				if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
 					log.Errorf("ReadMsgUDPAddrPort failed: %v", err)
@@ -2598,6 +2639,36 @@ func (c *ControlPlane) syncOutboundConnectivityFromGroup(idx consts.OutboundInde
 		}
 	}
 	return nil
+}
+
+// RefreshOutboundConnectivity re-applies this control plane's outbound
+// redirects, active group connectivity states, and zeroes unused trailing slots
+// in outbound_connectivity_map (used to restore BPF state after a failed reload
+// fallback).
+func (c *ControlPlane) RefreshOutboundConnectivity() error {
+	if c == nil || c.core == nil {
+		return nil
+	}
+	c.core.connectivitySuppressed.Store(false)
+	var errs []error
+	c.muOutboundRedirects.RLock()
+	c.core.connectivityMu.Lock()
+	for fromIdx, toIdx := range c.outboundRedirects {
+		if err := c.syncRedirectToEbpfLocked(fromIdx, toIdx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	c.core.connectivityMu.Unlock()
+	c.muOutboundRedirects.RUnlock()
+	if err := c.refreshAllOutboundConnectivity(); err != nil {
+		errs = append(errs, err)
+	}
+	if t := c.outboundTable(); t != nil {
+		if err := c.core.clearUnusedOutboundConnectivity(len(t.groups)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // refreshAllOutboundConnectivity replays every non-redirected active user

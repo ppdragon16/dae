@@ -339,6 +339,9 @@ loop:
 						// EjectBpf only detached the close-defer, so hand the BPF
 						// state back or the plane would never close it.
 						c.InjectBpf(obj)
+						if rerr := c.RefreshOutboundConnectivity(); rerr != nil {
+							std.Warnf("[Reload] Failed to restore outbound connectivity after rollback failure: %v", rerr)
+						}
 						c.StartAutoUpdateSubscriptions()
 						planeCtx, cancelPlaneCtx = context.WithCancel(context.Background())
 						logger.SetLogger(oldConf.Global.LogLevel, disableTimestamp, nil)

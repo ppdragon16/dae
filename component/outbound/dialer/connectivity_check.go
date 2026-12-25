@@ -429,20 +429,6 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 		if d.closed.Load() || d.retired.Load() {
 			return
 		}
-		// A probe is expected to return: every dialer must honour its context
-		// (netproxy.Dialer's contract). If discovery has not finished after three
-		// check intervals, say so instead of going silent — a hung probe is
-		// otherwise indistinguishable from "no check ever ran".
-		interval := d.checkInterval()
-		var slowWarn *time.Timer
-		if interval > 0 {
-			slowWarn = time.AfterFunc(3*interval, func() {
-				log.WithFields(log.Fields{
-					"node":   d.Name,
-					"waited": (3 * interval).String(),
-				}).Warnln("Connectivity check is still running: a probe may be stuck ignoring its context")
-			})
-		}
 		// Phase 1: discovery. Probe every network type until one of them passes,
 		// retrying the full round until it does — a dialer that is merely
 		// unreachable while the daemon starts (WAN not up yet, or its probe server
@@ -452,29 +438,36 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 		for {
 			select {
 			case <-done:
-				if slowWarn != nil {
-					slowWarn.Stop()
-				}
 				return
 			default:
 			}
+			// Arm slowWarn only around runInitialCheck (not across the inter-round
+			// sleep below) so a legitimately unreachable node retrying over several
+			// check intervals does not emit false "probe may be stuck" warnings.
+			interval := d.checkInterval()
+			var slowWarn *time.Timer
+			if interval > 0 {
+				slowWarn = time.AfterFunc(3*interval, func() {
+					log.WithFields(log.Fields{
+						"node":   d.Name,
+						"waited": (3 * interval).String(),
+					}).Warnln("Connectivity check is still running: a probe may be stuck ignoring its context")
+				})
+			}
 			var checkErr error
 			checkOpt, checkErr = d.runInitialCheck(checkOpts)
+			if slowWarn != nil {
+				slowWarn.Stop()
+			}
 			if checkOpt != nil {
 				break
 			}
 			select {
 			case <-done:
-				if slowWarn != nil {
-					slowWarn.Stop()
-				}
 				return
 			default:
 			}
 			if d.closed.Load() || d.retired.Load() {
-				if slowWarn != nil {
-					slowWarn.Stop()
-				}
 				return
 			}
 			if checkErr == nil {
@@ -498,15 +491,9 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 			// reused Timer needs on older Go.
 			var ok bool
 			if initialCheckTimer, ok = common.SleepOrDone(done, d.checkInterval(), initialCheckTimer); !ok {
-				if slowWarn != nil {
-					slowWarn.Stop()
-				}
 				log.WithFields(log.Fields{"node": d.Name}).Infoln("Connectivity check stopped before it found a network type")
 				return
 			}
-		}
-		if slowWarn != nil {
-			slowWarn.Stop()
 		}
 		log.WithFields(log.Fields{
 			"node":    d.Name,

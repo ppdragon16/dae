@@ -26,9 +26,41 @@ type loginBuckets struct {
 	lastTry map[string]time.Time
 }
 
-var loginLimiter = &loginBuckets{
-	byIP:    make(map[string]float64),
-	lastTry: make(map[string]time.Time),
+func newLoginBuckets() *loginBuckets {
+	return &loginBuckets{
+		byIP:    make(map[string]float64),
+		lastTry: make(map[string]time.Time),
+	}
+}
+
+var loginLimiter = newLoginBuckets()
+
+// tokensLocked returns the current refilled token count for ip without mutating
+// the map. Caller must hold l.mu.
+func (l *loginBuckets) tokensLocked(ip string, now time.Time) (float64, bool) {
+	tokens, exists := l.byIP[ip]
+	if !exists {
+		return loginBurst, false
+	}
+	if elapsed := now.Sub(l.lastTry[ip]); elapsed > 0 {
+		tokens = min(float64(loginBurst), tokens+float64(elapsed)/float64(loginRefillInterval))
+	}
+	return tokens, true
+}
+
+// hasToken reports whether ip currently has at least 1 token available without
+// consuming a token (used to gate credentialed API calls so valid tokens are
+// never throttled while brute-force IPs are blocked even on a lucky guess).
+func (l *loginBuckets) hasToken(ip string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	tokens, _ := l.tokensLocked(ip, now)
+	return tokens >= 1
+}
+
+// consume deducts one token for ip after a failed credential check.
+func (l *loginBuckets) consume(ip string, now time.Time) {
+	l.allow(ip, now)
 }
 
 // allow reports whether this IP may attempt a login now. The map is capped:
@@ -99,7 +131,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 			"the control API is enabled without a token; set api.token")
 		return
 	}
-	if !loginLimiter.allow(clientIP(r), time.Now()) {
+	if !s.limiter().allow(clientIP(r), time.Now()) {
 		// Fixed delay on denial: flattens timing differences between
 		// "rate-limited" and "wrong token" answers.
 		time.Sleep(250 * time.Millisecond)

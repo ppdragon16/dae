@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -274,11 +275,15 @@ func getHttp3RoundTripper(hostname string, dialer *dialer.Dialer, target netip.A
 
 type DoQ struct {
 	dns.Upstream
-	dialArgument dialArgument
-	mu           sync.RWMutex
-	closed       bool
-	conn         quic.Connection
+	dialArgument        dialArgument
+	dialMu              sync.Mutex
+	mu                  sync.RWMutex
+	closed              bool
+	conn                quic.Connection
+	consecutiveTimeouts atomic.Int32
 }
+
+const doqCloseTimeoutThreshold = 3
 
 // doqTLSClientSessionCache keeps TLS session tickets for DoQ reconnects. DoQ
 // connections are normally long-lived, but an idle timeout or a transient
@@ -317,34 +322,63 @@ func (d *DoQ) createConnection(ctx context.Context) (quic.EarlyConnection, error
 	return ownEarlyConnection(qc, conn), nil
 }
 
-func (d *DoQ) getConnection(ctx context.Context) (quic.Connection, error) {
+func (d *DoQ) getConnection(ctx context.Context) (quic.Connection, bool, error) {
 	d.mu.RLock()
 	if d.closed {
 		d.mu.RUnlock()
-		return nil, net.ErrClosed
+		return nil, false, net.ErrClosed
 	}
 	if d.conn != nil && d.conn.Context().Err() == nil {
-		defer d.mu.RUnlock()
-		return d.conn, nil
+		conn := d.conn
+		d.mu.RUnlock()
+		return conn, true, nil
 	}
 	d.mu.RUnlock()
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	// Serialize QUIC dials under dialMu without holding d.mu across network
+	// I/O so Close() never stalls behind a hanging handshake.
+	d.dialMu.Lock()
+	defer d.dialMu.Unlock()
 
+	d.mu.RLock()
 	if d.closed {
-		return nil, net.ErrClosed
+		d.mu.RUnlock()
+		return nil, false, net.ErrClosed
 	}
 	if d.conn != nil && d.conn.Context().Err() == nil {
-		return d.conn, nil
+		conn := d.conn
+		d.mu.RUnlock()
+		return conn, true, nil
 	}
+	d.mu.RUnlock()
 
 	conn, err := d.createConnection(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		conn.CloseWithError(0x101, "")
+		return nil, false, net.ErrClosed
+	}
+	old := d.conn
 	d.conn = conn
-	return d.conn, nil
+	d.consecutiveTimeouts.Store(0)
+	d.mu.Unlock()
+	if old != nil && old != conn {
+		old.CloseWithError(0x101, "")
+	}
+	return conn, false, nil
+}
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (d *DoQ) ForwardDNS(data []byte) (resp []byte, err error) {
@@ -352,36 +386,62 @@ func (d *DoQ) ForwardDNS(data []byte) (resp []byte, err error) {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 
-	var conn quic.Connection
-	var stream quic.Stream
-	conn, err = d.getConnection(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() {
+	for attempt := range 2 {
+		var conn quic.Connection
+		var reused bool
+		conn, reused, err = d.getConnection(ctx)
 		if err != nil {
-			d.closeConnIfMatch(conn)
+			return nil, err
 		}
-	}()
 
-	// OpenStreamSync can park forever on a stalled connection; the shared
-	// deadline bounds it together with the dial and the exchange below.
-	stream, err = conn.OpenStreamSync(ctx)
-	if err != nil {
+		// OpenStreamSync can park forever on a stalled connection; the shared
+		// deadline bounds it together with the dial and the exchange below.
+		stream, openErr := conn.OpenStreamSync(ctx)
+		if openErr != nil {
+			d.closeConnIfMatch(conn)
+			if reused && attempt == 0 && ctx.Err() == nil {
+				continue
+			}
+			return nil, openErr
+		}
+
+		timeout := time.Until(deadline)
+		if timeout <= 0 {
+			stream.CancelRead(0)
+			stream.CancelWrite(0)
+			_ = stream.Close()
+			if d.consecutiveTimeouts.Add(1) >= doqCloseTimeoutThreshold || conn.Context().Err() != nil {
+				d.closeConnIfMatch(conn)
+			}
+			return nil, context.DeadlineExceeded
+		}
+		resp, err = netutils.ResolveStreamWithTimeout(stream, data, true, nil, timeout)
+		if err == nil {
+			d.consecutiveTimeouts.Store(0)
+			_ = stream.Close()
+			return resp, nil
+		}
+
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+		_ = stream.Close()
+
+		if isTimeoutErr(err) {
+			// A single slow/lame query timeout should not immediately kill a
+			// shared QUIC connection carrying healthy concurrent streams.
+			if d.consecutiveTimeouts.Add(1) >= doqCloseTimeoutThreshold || conn.Context().Err() != nil {
+				d.closeConnIfMatch(conn)
+			}
+			return nil, err
+		}
+
+		d.closeConnIfMatch(conn)
+		if reused && attempt == 0 && ctx.Err() == nil {
+			continue
+		}
 		return nil, err
 	}
-	defer stream.Close()
-
-	timeout := time.Until(deadline)
-	if timeout <= 0 {
-		return nil, context.DeadlineExceeded
-	}
-	resp, err = netutils.ResolveStreamWithTimeout(stream, data, true, nil, timeout)
-	if err != nil {
-		return nil, err
-	}
-	return resp, nil
+	return nil, err
 }
 
 // closeConnIfMatch tears down target and clears d.conn only if d.conn still

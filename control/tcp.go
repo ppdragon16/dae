@@ -603,9 +603,12 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 	for {
 		idle := time.Duration(readIdle.Load())
 		if idle < relayDeadlineArmInterval {
-			// Short-timeout path (e.g. unit tests): keep exact time.Now().
+			// Short-timeout path (e.g. unit tests): arm at most every idle/2
+			// (or on every read if idle <= 0) so active flows with idle < 1s
+			// never hit an expired read deadline before 1s elapses.
 			now := time.Now()
-			if lastReadArm.IsZero() || idle < lastReadIdle || now.Sub(lastReadArm) >= relayDeadlineArmInterval {
+			armInterval := idle / 2
+			if lastReadArm.IsZero() || idle < lastReadIdle || armInterval <= 0 || now.Sub(lastReadArm) >= armInterval {
 				src.SetReadDeadline(now.Add(idle))
 				lastReadArm = now
 				lastReadArmNs = 0
