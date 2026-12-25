@@ -165,7 +165,7 @@ func (m *RoutingMatcher) match(
 		}
 		switch consts.MatchType(match.Type) {
 		case consts.MatchType_IpSet, consts.MatchType_SourceIpSet, consts.MatchType_Mac:
-			lpmIndex := uint32(binary.LittleEndian.Uint16(match.Value[:]))
+			lpmIndex := binary.NativeEndian.Uint32(match.Value[:])
 			m := m.lpmMatcher[lpmIndex]
 			if m.HasPrefixAddr(bin128s[match.Type]) {
 				goodSubrule = true
@@ -192,12 +192,12 @@ func (m *RoutingMatcher) match(
 				goodSubrule = true
 			}
 		case consts.MatchType_IpVersion:
-			// LittleEndian
+			// Packed 1-byte enum stored at byte 0.
 			if ipVersion&consts.IpVersionType(match.Value[0]) > 0 {
 				goodSubrule = true
 			}
 		case consts.MatchType_L4Proto:
-			// LittleEndian
+			// Packed 1-byte enum stored at byte 0.
 			if l4proto&consts.L4ProtoType(match.Value[0]) > 0 {
 				goodSubrule = true
 			}
@@ -206,11 +206,11 @@ func (m *RoutingMatcher) match(
 				goodSubrule = true
 			}
 		case consts.MatchType_IfIndex:
-			expected := binary.LittleEndian.Uint32(match.Value[:])
+			expected := binary.NativeEndian.Uint32(match.Value[:])
 			if a := m.ifindexAtoms[uint32(i)]; a != nil {
 				expected = a.Load()
 				if trace != nil {
-					binary.LittleEndian.PutUint32(step.Value[:], expected)
+					binary.NativeEndian.PutUint32(step.Value[:], expected)
 				}
 			}
 			if ifindex != 0 && ifindex == expected {

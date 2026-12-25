@@ -63,14 +63,14 @@ type bpfState struct {
 }
 
 func (r _bpfPortRange) Encode() (b [16]byte) {
-	binary.LittleEndian.PutUint16(b[:2], r.PortStart)
-	binary.LittleEndian.PutUint16(b[2:], r.PortEnd)
+	binary.NativeEndian.PutUint16(b[:2], r.PortStart)
+	binary.NativeEndian.PutUint16(b[2:], r.PortEnd)
 	return b
 }
 
 func ParsePortRange(b []byte) (portStart, portEnd uint16) {
-	portStart = binary.LittleEndian.Uint16(b[:2])
-	portEnd = binary.LittleEndian.Uint16(b[2:])
+	portStart = binary.NativeEndian.Uint16(b[:2])
+	portEnd = binary.NativeEndian.Uint16(b[2:])
 	return portStart, portEnd
 }
 

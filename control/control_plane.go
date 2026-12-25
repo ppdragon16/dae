@@ -2650,6 +2650,9 @@ func (c *ControlPlane) reparseDnsSection() (*config.Dns, error) {
 func (c *ControlPlane) UpdateDns() error {
 	c.muUpdateDns.Lock()
 	defer c.muUpdateDns.Unlock()
+	if c.closed.Load() {
+		return context.Canceled
+	}
 
 	log.Warnln("[update-dns] Starting DNS update...")
 	dnsCfg, err := c.reparseDnsSection()
@@ -2669,6 +2672,9 @@ func (c *ControlPlane) UpdateDns() error {
 func (c *ControlPlane) applyPreparedDnsUpdate(cand *dnsUpdateCandidate) error {
 	c.muUpdateDns.Lock()
 	defer c.muUpdateDns.Unlock()
+	if c.closed.Load() {
+		return context.Canceled
+	}
 
 	log.Warnln("[update-dns] Starting DNS update...")
 	return c.applyDnsCandidate(cand)
@@ -3056,6 +3062,9 @@ func (c *ControlPlane) commitGlobalUpdate(plan *globalUpdatePlan, transport *tra
 func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 	c.muUpdateGlobal.Lock()
 	defer c.muUpdateGlobal.Unlock()
+	if c.closed.Load() {
+		return nil, context.Canceled
+	}
 
 	log.Warnln("[update-global] Starting global update...")
 	newGlobal, err := c.reparseGlobalSection()
@@ -3071,6 +3080,9 @@ func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 	// plan.trimmed cannot race with UpdateSubscriptions reading c.config.Global.
 	c.muUpdateSub.Lock()
 	defer c.muUpdateSub.Unlock()
+	if c.closed.Load() {
+		return nil, context.Canceled
+	}
 	var transport *transportRebuild
 	if plan.transportChanged {
 		transport, err = c.prepareTransportRebuild(plan.trimmed)
@@ -3096,6 +3108,9 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 	defer c.muUpdateGlobal.Unlock()
 	c.muUpdateSub.Lock()
 	defer c.muUpdateSub.Unlock()
+	if c.closed.Load() {
+		return nil, context.Canceled
+	}
 
 	log.Warnln("[update-global] Starting combined global/subscription update...")
 	plan, err := c.prepareGlobalUpdate(newGlobal)
@@ -3158,6 +3173,9 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 func (c *ControlPlane) UpdateRouting() error {
 	c.muUpdateRouting.Lock()
 	defer c.muUpdateRouting.Unlock()
+	if c.closed.Load() {
+		return context.Canceled
+	}
 
 	log.Warnln("[update-routing] Starting routing update...")
 	routingCfg, err := c.reparseRoutingSection()
@@ -3176,6 +3194,9 @@ func (c *ControlPlane) UpdateRouting() error {
 func (c *ControlPlane) applyPreparedRoutingUpdate(cand *routingUpdateCandidate) error {
 	c.muUpdateRouting.Lock()
 	defer c.muUpdateRouting.Unlock()
+	if c.closed.Load() {
+		return context.Canceled
+	}
 
 	log.Warnln("[update-routing] Starting routing update...")
 	return c.applyRoutingCandidate(cand)
@@ -3328,8 +3349,17 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 		c.cancel()
 	}
 	c.StopAutoUpdateSubscriptions()
+	// Drain all hot-update paths in strict lock order
+	// (muUpdateGlobal -> muUpdateSub -> muUpdateRouting -> muUpdateDns) before
+	// tearing down shared caches, matchers, dialers, and BPF maps.
+	c.muUpdateGlobal.Lock()
+	defer c.muUpdateGlobal.Unlock()
 	c.muUpdateSub.Lock()
 	defer c.muUpdateSub.Unlock()
+	c.muUpdateRouting.Lock()
+	defer c.muUpdateRouting.Unlock()
+	c.muUpdateDns.Lock()
+	defer c.muUpdateDns.Unlock()
 
 	if rc := c.dnsRouteCache.Swap(nil); rc != nil {
 		rc.Close()

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/internal/controlapi"
@@ -128,19 +129,22 @@ type ConnRef struct {
 	Conn interface{ Close() error }
 }
 
-const connectionRegistryShards = 32
+const (
+	connectionRegistryShards    = 32
+	connectionRegistryCacheLine = 64
+)
 
 type connectionRegistryShard struct {
 	mu   sync.Mutex
 	byID map[uint64]*connectionEntry
-	_    [48]byte
+	_    [connectionRegistryCacheLine - (unsafe.Sizeof(sync.Mutex{}) + unsafe.Sizeof((map[uint64]*connectionEntry)(nil)))]byte
 }
 
 // connectionRegistry is the process-wide sharded connection table for the
 // control API. It is populated by the control plane's accept/UDP paths.
 var connectionRegistry = struct {
 	nextID atomic.Uint64
-	_      [56]byte
+	_      [connectionRegistryCacheLine - unsafe.Sizeof(atomic.Uint64{})]byte
 	shards [connectionRegistryShards]connectionRegistryShard
 }{}
 
@@ -210,6 +214,8 @@ type connectionDifferRow struct {
 	up, down      int64
 	dialerRetired bool
 	rtt           int64
+	routed        bool
+	domain        *string
 }
 
 type connectionDiffer struct {
@@ -231,13 +237,15 @@ func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
 	entries := connectionsSnapshot()
 	out := make([]controlapi.ConnectionEntry, 0, len(entries))
 	for _, e := range entries {
-		row := apiConnectionEntry(e)
+		row, routed, domainPtr := apiConnectionEntryState(e)
 		out = append(out, row)
 		d.prev[e.ID] = connectionDifferRow{
 			up:            row.Up,
 			down:          row.Down,
 			dialerRetired: row.DialerRetired,
 			rtt:           row.RTTMs,
+			routed:        routed,
+			domain:        domainPtr,
 		}
 	}
 	return out
@@ -246,18 +254,30 @@ func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
 // apiConnectionEntry converts one registry entry to the API's row shape,
 // formatting raw addresses and MACs lazily on demand.
 func apiConnectionEntry(e *connectionEntry) controlapi.ConnectionEntry {
-	routed := e.routed.Load()
+	row, _, _ := apiConnectionEntryState(e)
+	return row
+}
+
+// apiConnectionEntryState converts e to a ConnectionEntry while also returning
+// the exact routed flag and domain pointer snapshot it observed, so
+// connectionDiffer cannot miss a concurrent post-accept metadata update.
+func apiConnectionEntryState(e *connectionEntry) (row controlapi.ConnectionEntry, routed bool, domainPtr *string) {
+	routed = e.routed.Load()
+	domainPtr = e.domain.Load()
 	dialerRetired := false
 	if w := e.dialer.Load(); w != nil && w.Retired() {
 		dialerRetired = true
 	}
-	var mac, outbound, dialerName string
+	var mac, outbound, dialerName, domain string
 	if routed {
 		mac = formatClientMac(e.mac)
 		outbound = e.outbound
 		dialerName = e.dialerName
 	}
-	return controlapi.ConnectionEntry{
+	if domainPtr != nil {
+		domain = *domainPtr
+	}
+	row = controlapi.ConnectionEntry{
 		ID:            e.ID,
 		Network:       e.networkString(),
 		Src:           e.srcString(),
@@ -265,13 +285,14 @@ func apiConnectionEntry(e *connectionEntry) controlapi.ConnectionEntry {
 		Dst:           e.dstString(routed),
 		Outbound:      outbound,
 		Dialer:        dialerName,
-		Domain:        e.domainString(),
+		Domain:        domain,
 		DialerRetired: dialerRetired,
 		RTTMs:         e.rttMS.Load(),
 		Up:            e.Up.Load(),
 		Down:          e.Down.Load(),
 		Start:         e.Start,
 	}
+	return row, routed, domainPtr
 }
 
 // connectionEntries converts registry entries to the API's row shape. The plain
@@ -296,10 +317,20 @@ func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []c
 	for _, e := range entries {
 		d.seen[e.ID] = struct{}{}
 		prev, known := d.prev[e.ID]
-		if !known {
-			// 新连接: 客户端只凭 id 和计数没法把它插进表格, 给完整的一行
-			row := apiConnectionEntry(e)
-			d.prev[e.ID] = connectionDifferRow{up: row.Up, down: row.Down, dialerRetired: row.DialerRetired, rtt: row.RTTMs}
+		routed := e.routed.Load()
+		domainPtr := e.domain.Load()
+		if !known || prev.routed != routed || prev.domain != domainPtr {
+			// 新连接，或后置元数据（routed/outbound/dialer/mac/dst 或 sniffed domain）已就绪：
+			// 下发完整的一行，客户端按 id 插入或原地覆盖更新。
+			row, rowRouted, rowDomain := apiConnectionEntryState(e)
+			d.prev[e.ID] = connectionDifferRow{
+				up:            row.Up,
+				down:          row.Down,
+				dialerRetired: row.DialerRetired,
+				rtt:           row.RTTMs,
+				routed:        rowRouted,
+				domain:        rowDomain,
+			}
 			added = append(added, row)
 			continue
 		}
@@ -316,7 +347,14 @@ func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []c
 		if !countersChanged && !retiredChanged && !rttChanged {
 			continue
 		}
-		d.prev[e.ID] = connectionDifferRow{up: up, down: down, dialerRetired: dialerRetired, rtt: rtt}
+		d.prev[e.ID] = connectionDifferRow{
+			up:            up,
+			down:          down,
+			dialerRetired: dialerRetired,
+			rtt:           rtt,
+			routed:        prev.routed,
+			domain:        prev.domain,
+		}
 		change := controlapi.ConnectionUpdate{ID: e.ID, Up: up, Down: down}
 		if retiredChanged {
 			// Carry the flip explicitly: a wrapper can be retired while its

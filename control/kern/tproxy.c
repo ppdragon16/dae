@@ -374,13 +374,13 @@ enum __attribute__((packed)) MatchType {
 	MatchType_Fallback,
 };
 
-enum L4ProtoType {
+enum __attribute__((packed)) L4ProtoType {
 	L4ProtoType_TCP = 1,
 	L4ProtoType_UDP = 2,
 	L4ProtoType_uTP = 4,
 };
 
-enum IpVersionType {
+enum __attribute__((packed)) IpVersionType {
 	IpVersionType_4 = 1,
 	IpVersionType_6,
 };

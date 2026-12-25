@@ -140,8 +140,16 @@ func guardWired(ok func() bool, code, msg string, h http.HandlerFunc) http.Handl
 }
 
 func (s *Server) guardPlane(h http.HandlerFunc) http.HandlerFunc {
-	return guardWired(func() bool { return s.plane != nil },
+	return guardWired(func() bool { return s.currentPlane() != nil },
 		"plane_unavailable", "control plane is not wired into the API", h)
+}
+
+func (s *Server) requirePlane(w http.ResponseWriter) Plane {
+	p := s.currentPlane()
+	if p == nil {
+		writeErr(w, http.StatusServiceUnavailable, "plane_unavailable", "control plane is not wired into the API")
+	}
+	return p
 }
 
 func (s *Server) guardOps(h http.HandlerFunc) http.HandlerFunc {
@@ -233,11 +241,11 @@ func (s *Server) persistRedirect(outbound, target string, expect *string) (*Pers
 // persistPriority rewrites the [priority: ...] annotation of the filter line
 // that owns the dialer. One line can cover several dialers; the result reports
 // how many, so the panel can say so.
-func (s *Server) persistPriority(outbound, dialerName, subtag, spec string, expect *string) (*PersistResult, error) {
+func (s *Server) persistPriority(plane Plane, outbound, dialerName, subtag, spec string, expect *string) (*PersistResult, error) {
 	if s.files == nil {
 		return nil, fmt.Errorf("config files are not available")
 	}
-	lineIndex, onLine, _, err := s.plane.ResolvePriorityOwner(outbound, dialerName, subtag)
+	lineIndex, onLine, _, err := plane.ResolvePriorityOwner(outbound, dialerName, subtag)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +259,7 @@ func (s *Server) persistPriority(outbound, dialerName, subtag, spec string, expe
 	// The index is only meaningful if the line still holds what the daemon
 	// parsed: an edit that inserted or rewrote a filter line would otherwise
 	// receive the annotation that belongs to another dialer.
-	if expected, ok := s.plane.FilterLineText(outbound, lineIndex); ok {
+	if expected, ok := plane.FilterLineText(outbound, lineIndex); ok {
 		actual, err := FilterLineValue(string(content), outbound, lineIndex)
 		if err != nil {
 			return nil, err
@@ -407,9 +415,13 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 // ---- redirects ----
 
 func (s *Server) handleRedirectsGet(w http.ResponseWriter, r *http.Request) {
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	// Already ordered by the plane (config declaration order); writing it
 	// directly keeps the dashboard's row order stable across refreshes.
-	out := s.plane.Redirects()
+	out := plane.Redirects()
 	if out == nil {
 		out = []RedirectEntry{}
 	}
@@ -447,9 +459,13 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	// Validate against live runtime before touching disk so an invalid
 	// outbound/target never leaves a broken redirect persisted on disk.
-	if v, ok := s.plane.(interface{ ValidateRedirect(from, to string) error }); ok {
+	if v, ok := plane.(interface{ ValidateRedirect(from, to string) error }); ok {
 		if err := v.ValidateRedirect(outbound, body.To); err != nil {
 			writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 			return
@@ -466,7 +482,7 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.plane.SetRedirect(outbound, body.To); err != nil {
+	if err := plane.SetRedirect(outbound, body.To); err != nil {
 		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 		return
 	}
@@ -480,11 +496,19 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 // ---- dialers ----
 
 func (s *Server) handleDialersGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.plane.PrioritiesSnapshot())
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, plane.PrioritiesSnapshot())
 }
 
 func (s *Server) handleRetiredDialersGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.plane.RetiredDialers())
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, plane.RetiredDialers())
 }
 
 func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
@@ -517,9 +541,13 @@ func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	// Validate against live runtime before touching disk so an invalid
 	// outbound or priority syntax never gets persisted to disk.
-	if v, ok := s.plane.(interface {
+	if v, ok := plane.(interface {
 		ValidatePriority(outbound, dialer, subtag, priority string) error
 	}); ok {
 		if err := v.ValidatePriority(body.Outbound, body.Dialer, body.Subtag, body.Priority); err != nil {
@@ -532,13 +560,13 @@ func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
 	var persisted *PersistResult
 	if body.Persist {
 		var err error
-		persisted, err = s.persistPriority(body.Outbound, body.Dialer, body.Subtag, body.Priority, body.From)
+		persisted, err = s.persistPriority(plane, body.Outbound, body.Dialer, body.Subtag, body.Priority, body.From)
 		if err != nil {
 			writePersistErr(w, err)
 			return
 		}
 	}
-	n, err := s.plane.SetPriority(body.Outbound, body.Dialer, body.Subtag, body.Priority)
+	n, err := plane.SetPriority(body.Outbound, body.Dialer, body.Subtag, body.Priority)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "set_failed", err.Error())
 		return
@@ -953,12 +981,16 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 // evaluates the live matcher, and nothing about the datapath, the DNS cache or
 // a dialer's health changes.
 func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	var req ExplainRequest
 	if err := readJSONBody(r, &req, 64<<10); err != nil {
 		badJSON(w, err)
 		return
 	}
-	res, err := s.plane.Explain(req)
+	res, err := plane.Explain(req)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "explain_failed", err.Error())
 		return
@@ -967,8 +999,12 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	ip := r.PathValue("ip")
-	res, err := s.plane.LookupDomainsByIP(ip)
+	res, err := plane.LookupDomainsByIP(ip)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "lookup_failed", err.Error())
 		return
@@ -981,11 +1017,19 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStaticList(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.plane.StaticEntries())
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, plane.StaticEntries())
 }
 
 func (s *Server) handleStaticGet(w http.ResponseWriter, r *http.Request) {
-	entry, ok := s.plane.StaticEntry(r.PathValue("name"))
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
+	entry, ok := plane.StaticEntry(r.PathValue("name"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "no such static entry")
 		return
@@ -1012,8 +1056,12 @@ func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 	}
 	entry := body.StaticEntry
 
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	exists := true
-	current, ok := s.plane.StaticEntry(name)
+	current, ok := plane.StaticEntry(name)
 	if !ok {
 		exists = false
 	} else if entry.TTL == 0 {
@@ -1039,7 +1087,7 @@ func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]any{"status": "ok", "created": !exists}
 	if exists {
-		if err := s.plane.PutStaticEntry(name, entry); err != nil {
+		if err := plane.PutStaticEntry(name, entry); err != nil {
 			writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 			return
 		}
@@ -1059,12 +1107,16 @@ func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	// Clearing records keeps the entry: it is an upstream dns.routing may
 	// reference, so removing it outright would break the config.
 	name := r.PathValue("name")
 	// Keep the TTL: clearing records must not silently reset it to zero.
 	var ttl uint32
-	if cur, ok := s.plane.StaticEntry(name); ok {
+	if cur, ok := plane.StaticEntry(name); ok {
 		ttl = cur.TTL
 	}
 	persist := r.URL.Query().Get("persist") == "true"
@@ -1089,7 +1141,7 @@ func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.plane.PutStaticEntry(name, StaticEntry{}); err != nil {
+	if err := plane.PutStaticEntry(name, StaticEntry{}); err != nil {
 		writeErr(w, http.StatusBadRequest, "set_failed", err.Error())
 		return
 	}
@@ -1158,8 +1210,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.History != nil {
 		s.cfg.History.MaybeSampleNow(time.Second)
 	}
-	if s.plane != nil {
-		sample := s.plane.TrafficSnapshot()
+	if plane := s.currentPlane(); plane != nil {
+		sample := plane.TrafficSnapshot()
 		setGauge(common.Metrics.TrafficUpBytes, sample.UpTotal)
 		setGauge(common.Metrics.TrafficDownBytes, sample.DownTotal)
 	}
@@ -1241,14 +1293,22 @@ func setGauge(g *common.Gauge, v int64) {
 // handleRealtime writes the control plane's per-second overview payload. The
 // payload is written straight to the response (one Write from a pooled buffer).
 func (s *Server) handleRealtime(w http.ResponseWriter, r *http.Request) {
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_ = s.plane.WriteRealtime(w)
+	_ = plane.WriteRealtime(w)
 }
 
 func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("stream") == "" {
-		writeJSON(w, http.StatusOK, s.plane.TrafficSnapshot())
+		plane := s.requirePlane(w)
+		if plane == nil {
+			return
+		}
+		writeJSON(w, http.StatusOK, plane.TrafficSnapshot())
 		return
 	}
 
@@ -1260,7 +1320,11 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	// sample costs no allocation besides whatever net/http does on Write.
 	var line [192]byte
 	writeSample := func() error {
-		sample := s.plane.TrafficSnapshot()
+		plane := s.currentPlane()
+		if plane == nil {
+			return nil
+		}
+		sample := plane.TrafficSnapshot()
 		b := line[:0]
 		b = append(b, `{"upTotal":`...)
 		b = strconv.AppendInt(b, sample.UpTotal, 10)
@@ -1298,7 +1362,11 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("stream") == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"connections": s.plane.Connections()})
+		plane := s.requirePlane(w)
+		if plane == nil {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"connections": plane.Connections()})
 		return
 	}
 	s.streamConnections(w, r)
@@ -1313,9 +1381,13 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 // table every interval (724 bytes per connection, measured); a dashboard only
 // needs the rows that changed, so the steady state here is a few dozen bytes.
 func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	st := newNDJSONStream(w)
 
-	differ := s.plane.NewConnectionDiffer()
+	differ := plane.NewConnectionDiffer()
 	// The snapshot is one allocation of the whole table (same cost as the
 	// non-stream endpoint), encoded by the standard encoder for correctness.
 	if err := st.send(map[string]any{
@@ -1451,17 +1523,25 @@ func (s *Server) handleConnectionsDelete(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	closed, failed := s.plane.CloseConnections(filter)
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
+	closed, failed := plane.CloseConnections(filter)
 	writeJSON(w, http.StatusOK, map[string]int{"closed": closed, "failed": failed})
 }
 
 func (s *Server) handleConnectionClose(w http.ResponseWriter, r *http.Request) {
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
 	var id uint64
 	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &id); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "id must be a number")
 		return
 	}
-	status, err := s.plane.CloseConnection(id)
+	status, err := plane.CloseConnection(id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "close_failed", err.Error())
 		return
@@ -1514,7 +1594,11 @@ func (s *Server) handleBuffer(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"class": class, "gets": gets, "puts": puts})
 		return
 	}
-	raw := s.plane.BufferStats()
+	plane := s.requirePlane(w)
+	if plane == nil {
+		return
+	}
+	raw := plane.BufferStats()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)

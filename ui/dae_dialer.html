@@ -1279,7 +1279,7 @@
         const selItems = NET_ORDER.map(net => {
           const name = sel[net];
           return `<span class="sel-item"><span class="sel-net">${net}</span>` +
-            (name ? `<span class="sel-dialer">${name}</span>`
+            (name ? `<span class="sel-dialer">${escHtml(name)}</span>`
                   : `<span class="sel-none">—</span>`) + '</span>';
         }).join('');
 
@@ -1298,8 +1298,8 @@
         const head = document.createElement('div');
         head.innerHTML = `
           <div class="group-head">
-            <span class="group-name">${group.outbound.toUpperCase()}</span>
-            <span class="group-lat ${sum.latCls}"${sum.title ? ` title="${escAttr(sum.title)}"` : ''}>${sum.latText}</span>
+            <span class="group-name">${escHtml(group.outbound.toUpperCase())}</span>
+            <span class="group-lat ${sum.latCls}"${sum.title ? ` title="${escAttr(sum.title)}"` : ''}>${escHtml(sum.latText)}</span>
             <span class="group-cover">${escHtml(sum.cover)}</span>
             <span class="group-meta">${group.dialers.length} dialers</span>
             <span class="chevron${open ? ' open' : ''}" aria-hidden="true">▾</span>
@@ -1380,7 +1380,7 @@
 
           const pickedBy = selectedBy.get(d.name);
           const star = pickedBy
-            ? `<span class="star" title="${t('dialer.selectedTitle', {nets: pickedBy.join(', ')})}">★</span>`
+            ? `<span class="star" title="${escAttr(t('dialer.selectedTitle', {nets: pickedBy.join(', ')}))}">★</span>`
             : '';
           // current = 最近一次检测, moving = 移动平均(选择依据); 无样本显示 —
           const cur = curLat.get(d.name);
@@ -1405,19 +1405,19 @@
           // 照样标出 "not set", 但没有可写的地方, 不给编辑按钮。
           const editable = !!(unit && unit.owner);
           const priAttr = unit
-            ? `<span class="d-pri"><span class="v${unit.set ? '' : ' unset'}">${priText}</span>` +
+            ? `<span class="d-pri"><span class="v${unit.set ? '' : ' unset'}">${escHtml(priText)}</span>` +
               (editable
-                ? `<button type="button" class="edit-pri" data-outbound="${group.outbound}" data-name="${d.name}"` +
-                  ` title="${t('dialer.priEditTitle')}" aria-label="${t('dialer.priEditTitle')}">✏️</button>`
+                ? `<button type="button" class="edit-pri" data-outbound="${escAttr(group.outbound)}" data-name="${escAttr(d.name)}"` +
+                  ` title="${escAttr(t('dialer.priEditTitle'))}" aria-label="${escAttr(t('dialer.priEditTitle'))}">✏️</button>`
                 : '') +
               `</span>`
             : '';
           tr.innerHTML = `
-            <td class="dialer"><span class="dot ${d.alive ? 'on' : 'off'}"></span><span class="d-name">${d.name}${star}</span>${priAttr}</td>
+            <td class="dialer"><span class="dot ${d.alive ? 'on' : 'off'}"></span><span class="d-name">${escHtml(d.name)}${star}</span>${priAttr}</td>
             <td class="num">${d.current_priority}</td>
             <td class="num">${cell(cur)}</td>
             <td class="num">${cell(mov)}${off}</td>
-            <td class="mask num">${d.networks || '—'}</td>`;
+            <td class="mask num">${escHtml(d.networks || '—')}</td>`;
           tbody.appendChild(tr);
         });
 

@@ -378,7 +378,7 @@ func matchSetExpression(step MatchStep) string {
 	case consts.MatchType_Dscp:
 		return fmt.Sprintf("dscp(%d)", step.Value[:][0])
 	case consts.MatchType_IfIndex:
-		return fmt.Sprintf("ifindex(%d)", binary.LittleEndian.Uint32(step.Value[:]))
+		return fmt.Sprintf("ifindex(%d)", binary.NativeEndian.Uint32(step.Value[:]))
 	case consts.MatchType_ProcessName:
 		return "process_name(" + strings.TrimRight(string(step.Value[:]), "\x00") + ")"
 	case consts.MatchType_Fallback:
@@ -389,7 +389,7 @@ func matchSetExpression(step MatchStep) string {
 }
 
 func setIDText(step MatchStep) string {
-	return fmt.Sprintf("#%d", binary.LittleEndian.Uint16(step.Value[:]))
+	return fmt.Sprintf("#%d", binary.NativeEndian.Uint32(step.Value[:]))
 }
 
 func portRangeText(start, end uint16) string {

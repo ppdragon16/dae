@@ -142,7 +142,7 @@ func (b *RoutingMatcherBuilder) addSourceMac(f *config_parser.Function, macAddrs
 		Mark:     outbound.Mark,
 		Must:     outbound.Must,
 	}
-	binary.LittleEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
+	binary.NativeEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
 	b.rules = append(b.rules, set)
 	return nil
 }
@@ -162,7 +162,7 @@ func (b *RoutingMatcherBuilder) addIp(f *config_parser.Function, values []netip.
 		Mark:     outbound.Mark,
 		Must:     outbound.Must,
 	}
-	binary.LittleEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
+	binary.NativeEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
 	b.rules = append(b.rules, set)
 	return nil
 }
@@ -207,7 +207,7 @@ func (b *RoutingMatcherBuilder) addSourceIp(f *config_parser.Function, values []
 		Mark:     outbound.Mark,
 		Must:     outbound.Must,
 	}
-	binary.LittleEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
+	binary.NativeEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
 	b.rules = append(b.rules, set)
 	return nil
 }
@@ -310,7 +310,7 @@ func (b *RoutingMatcherBuilder) addIfIndex(f *config_parser.Function, values []u
 			Mark:     outbound.Mark,
 			Must:     outbound.Must,
 		}
-		binary.LittleEndian.PutUint32(set.Value[:], uint32(value))
+		binary.NativeEndian.PutUint32(set.Value[:], uint32(value))
 		b.rules = append(b.rules, set)
 	}
 	return nil
@@ -337,7 +337,7 @@ func (b *RoutingMatcherBuilder) addIfName(f *config_parser.Function, values []st
 		var initIfindex uint32
 		if link, lerr := netlink.LinkByName(value); lerr == nil {
 			initIfindex = uint32(link.Attrs().Index)
-			binary.LittleEndian.PutUint32(set.Value[:], initIfindex)
+			binary.NativeEndian.PutUint32(set.Value[:], initIfindex)
 		}
 		index := uint32(len(b.rules))
 		atom := &atomic.Uint32{}
@@ -528,7 +528,7 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 					atom.Store(ifidx)
 				}
 				s := set
-				binary.LittleEndian.PutUint32(s.Value[:], ifidx)
+				binary.NativeEndian.PutUint32(s.Value[:], ifidx)
 				if uerr := bpfState.RoutingMap.Update(index, s, ebpf.UpdateAny); uerr != nil {
 					log.Errorf("Update failed: %v", uerr)
 				}
@@ -551,7 +551,7 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 					atom.Store(0)
 				}
 				s := set
-				binary.LittleEndian.PutUint32(s.Value[:], uint32(0))
+				binary.NativeEndian.PutUint32(s.Value[:], uint32(0))
 				if uerr := bpfState.RoutingMap.Update(index, s, ebpf.UpdateAny); uerr != nil {
 					log.Errorf("Update failed: %v", uerr)
 				}

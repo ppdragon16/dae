@@ -363,7 +363,13 @@ func (o *GlobalOption) CheckOptionsKey() string {
 }
 
 func (d *Dialer) stopCheck() {
-	d.checkCancel()
+	d.mu.Lock()
+	cancel := d.checkCancel
+	d.checkActivated = false
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // AddCloseListener registers fn to run exactly once when the dialer is
@@ -502,13 +508,20 @@ func (d *Dialer) Retired() bool {
 // closes itself when the last one exits. Callers must stop selecting it for
 // new relays (its group now references the clone).
 func (d *Dialer) Retire() {
-	if d.Closed() {
+	d.mu.Lock()
+	if d.closed.Load() {
+		d.mu.Unlock()
 		return
 	}
 	d.retired.Store(true)
+	cancel := d.checkCancel
+	d.checkActivated = false
+	d.mu.Unlock()
 	// No group references this wrapper any more: stop probing it and cancel a
 	// pending abort so the connections we are draining are not cut by checks.
-	d.stopCheck()
+	if cancel != nil {
+		cancel()
+	}
 	common.DeleteDialerCheckMetrics(d.metricID)
 	d.cancelAbortConns()
 	d.closeRetiredIfIdle()

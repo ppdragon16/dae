@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -18,23 +19,39 @@ const (
 	maxShardedWheelSlots = 128
 )
 
+type timeWheelColdLayout struct {
+	mu                 sync.RWMutex
+	data               map[int]int
+	slots              []byte
+	readHitsSinceWrite atomic.Int32
+	count              atomic.Int32
+	cursor             uint32
+}
+
+const (
+	timeWheelCacheLine = 64
+	timeWheelHotPad    = timeWheelCacheLine - unsafe.Sizeof(atomic.Pointer[byte]{})
+	timeWheelColdUsed  = unsafe.Offsetof(timeWheelColdLayout{}.cursor) + unsafe.Sizeof(timeWheelColdLayout{}.cursor)
+	timeWheelColdPad   = (timeWheelCacheLine - timeWheelColdUsed%timeWheelCacheLine) % timeWheelCacheLine
+)
+
 // timeWheelShard separates the read-only hot snapshot pointer onto its own
 // 64-byte cache line so background ticker locks / writes on mu never bounce
-// readSnap across cores, and pads the struct to a multiple of 64 bytes (128B)
-// so adjacent shards never share a cache line.
+// readSnap across cores, and pads the struct to a multiple of 64 bytes on both
+// 32-bit and 64-bit targets so adjacent shards never share a cache line.
 type timeWheelShard[K comparable, V any] struct {
 	// Cache line 0 (64B): lock-free read hot path.
 	readSnap atomic.Pointer[twcReadSnapshot[K, V]]
-	_        [56]byte
+	_        [timeWheelHotPad]byte
 
-	// Cache line 1 (64B): write/ticker state.
+	// Cache line 1+ (multiple of 64B): write/ticker state.
 	mu                 sync.RWMutex
 	data               map[K]*twcEntry[K, V]
 	slots              []*twcEntry[K, V]
 	readHitsSinceWrite atomic.Int32
 	count              atomic.Int32
 	cursor             uint32
-	_                  [4]byte
+	_                  [timeWheelColdPad]byte
 }
 
 // ShardedTimeWheelCache distributes entries across 64 independent time-wheel

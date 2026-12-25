@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -372,18 +373,21 @@ func (ue *UdpEndpoint) Close() error {
 // UdpEndpointKey is the pool key. Dst=0 for Full-Cone NAT, non-zero for QUIC.
 type UdpEndpointKey = AddrPortPair
 
-const udpEndpointPoolShards = 64
+const (
+	udpEndpointPoolShards     = 64
+	udpEndpointShardCacheLine = 64
+)
 
 type udpEndpointShard struct {
 	// snap holds an immutable copy-on-write snapshot for lock-free per-packet
 	// Get lookups, isolated on its own 64-byte cache line so write-path mu
 	// contention never invalidates concurrent readers' cache lines.
 	snap atomic.Pointer[map[UdpEndpointKey]*UdpEndpoint]
-	_    [56]byte
+	_    [udpEndpointShardCacheLine - unsafe.Sizeof(atomic.Pointer[map[UdpEndpointKey]*UdpEndpoint]{})]byte
 	mu   sync.Mutex
 	m    map[UdpEndpointKey]*UdpEndpoint
-	// Pad second cache line (sync.Mutex 8B + map header 8B = 16B) to 64B.
-	_ [48]byte
+	// Pad second cache line to 64B on both 32-bit and 64-bit targets.
+	_ [udpEndpointShardCacheLine - (unsafe.Sizeof(sync.Mutex{}) + unsafe.Sizeof((map[UdpEndpointKey]*UdpEndpoint)(nil)))]byte
 }
 
 // publishLocked clones s.m into an immutable snapshot for lock-free Get readers.

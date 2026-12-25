@@ -378,6 +378,7 @@ type Config struct {
 type Server struct {
 	cfg       Config
 	tokenHash [32]byte // precomputed sha256.Sum256([]byte(cfg.Token))
+	planeMu   sync.RWMutex
 	plane     Plane
 	ops       Ops
 	files     Files
@@ -397,6 +398,22 @@ type Server struct {
 	ln         net.Listener
 	baseCancel context.CancelFunc
 	closed     bool
+}
+
+// SetPlane swaps the active ControlPlane served by this API instance so live
+// HTTP requests (including POST /api/config/reload) stay alive across a reload
+// without observing a closed plane.
+func (s *Server) SetPlane(p Plane) {
+	s.planeMu.Lock()
+	s.plane = p
+	s.planeMu.Unlock()
+}
+
+func (s *Server) currentPlane() Plane {
+	s.planeMu.RLock()
+	p := s.plane
+	s.planeMu.RUnlock()
+	return p
 }
 
 // SetLogLevel updates the reported log level after a hot global update.

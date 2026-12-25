@@ -223,6 +223,7 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 	reloadingErr := error(nil)
 	isSuspend := false
 	abortConnections := false
+	var pendingReloadAPIRestart func()
 loop:
 	for {
 		select {
@@ -249,6 +250,11 @@ loop:
 					_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadDone}, []byte("\nOK")...), 0644)
 				} else {
 					_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+reloadingErr.Error())...), 0644)
+				}
+				if pendingReloadAPIRestart != nil {
+					fn := pendingReloadAPIRestart
+					pendingReloadAPIRestart = nil
+					fn()
 				}
 				std.Warnln("[Reload] Finished")
 			case syscall.SIGUSR2:
@@ -307,6 +313,7 @@ loop:
 				// BPF and swapping the control plane.
 				cancelPlaneCtx()
 				asyncUpdateWg.Wait()
+				pendingReloadAPIRestart = nil
 				c.StopAutoUpdateSubscriptions()
 
 				// Re-snapshot oldConf after asyncUpdateWg drains so rollback
@@ -367,6 +374,12 @@ loop:
 				curIncludes = append([]string(nil), newIncludes...)
 				c.SetConfigState(cfgFile, reloadSubscriptionDir, newConf, curIncludes)
 
+				// Swap the live Control API to the new plane BEFORE closing oldC
+				// so concurrent requests never hit a closed plane, and keep the
+				// HTTP server alive across reloads so POST /api/config/reload can
+				// observe ReloadDone instead of returning HTTP 500 context canceled.
+				apiSwapped := swapControlAPIPlane(c, newConf.Global.LogLevel)
+
 				// Ready to close.
 				if abortConnections {
 					oldC.AbortConnections()
@@ -375,8 +388,41 @@ loop:
 				oldC = nil
 
 				startPprofServer(newConf.Global.PprofPort)
-				if err := startControlAPIServer(cfgFile, reloadSubscriptionDir, c, newConf.Api, newConf.Global.LogLevel, logFile); err != nil {
-					std.Errorf("Failed to start the control API: %v", err)
+				if !apiSwapped {
+					if err := startControlAPIServer(cfgFile, reloadSubscriptionDir, c, newConf.Api, newConf.Global.LogLevel, logFile); err != nil {
+						std.Errorf("Failed to start the control API: %v", err)
+					}
+				} else if oldConf.Api != newConf.Api {
+					restartCtx := planeCtx
+					restartPlane := c
+					oldApi := oldConf.Api
+					newApi := newConf.Api
+					logLevel := newConf.Global.LogLevel
+					subDir := reloadSubscriptionDir
+					pendingReloadAPIRestart = func() {
+						asyncUpdateWg.Add(1)
+						go func() {
+							defer asyncUpdateWg.Done()
+							timer := time.NewTimer(250 * time.Millisecond)
+							defer timer.Stop()
+							select {
+							case <-restartCtx.Done():
+								return
+							case <-timer.C:
+							}
+							if restartCtx.Err() != nil {
+								return
+							}
+							if !restartPlane.UpdatingApi.CompareAndSwap(false, true) {
+								std.Warnln("[Reload] API update already in progress; skipping deferred API restart")
+								return
+							}
+							defer restartPlane.UpdatingApi.Store(false)
+							if err := updateControlAPIServer(cfgFile, subDir, restartPlane, oldApi, newApi, logLevel, logFile); err != nil {
+								std.Errorf("[Reload] Failed to restart the control API: %v", err)
+							}
+						}()
+					}
 				}
 
 				go runtime.GC()

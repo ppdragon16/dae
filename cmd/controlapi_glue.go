@@ -48,6 +48,21 @@ func setControlAPILogLevel(level string) {
 	}
 }
 
+// swapControlAPIPlane switches the live Control API server to a reloaded
+// ControlPlane and updates its reported log level without restarting the HTTP
+// listener. Reports whether a running API server was updated.
+func swapControlAPIPlane(c *control.ControlPlane, logLevel string) bool {
+	controlAPIMu.Lock()
+	srv := controlAPIServer
+	controlAPIMu.Unlock()
+	if srv == nil {
+		return false
+	}
+	srv.SetPlane(c)
+	srv.SetLogLevel(logLevel)
+	return true
+}
+
 // processStartedAt is set once at startup so /api/status can label cumulative
 // numbers ("since ...").
 var processStartedAt = time.Now()

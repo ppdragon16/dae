@@ -366,12 +366,16 @@ func (d *Dialer) createCheckOptions() []*CheckOption {
 }
 
 func (d *Dialer) ActivateCheck() {
-	if len(d.registeredDialerGroups) == 0 {
+	if !d.needAliveState {
 		return
 	}
-
-	if !d.needAliveState || d.checkActivated {
+	d.mu.Lock()
+	if d.closed.Load() || d.retired.Load() || len(d.registeredDialerGroups) == 0 || d.checkActivated {
+		d.mu.Unlock()
 		return
+	}
+	if d.checkCtx == nil {
+		d.checkCtx, d.checkCancel = context.WithCancel(context.Background())
 	}
 	d.checkActivated = true
 	// Hand the context to the goroutines instead of letting them re-read the
@@ -379,6 +383,7 @@ func (d *Dialer) ActivateCheck() {
 	// jitter sleep would otherwise adopt the new context and install a second
 	// timer alongside the new chain's.
 	ctx := d.checkCtx
+	d.mu.Unlock()
 	go d.startCheckTimer(ctx)
 	go d.runCheckLoop(ctx, d.createCheckOptions())
 }
@@ -718,15 +723,27 @@ func (d *Dialer) runInitialCheck(checkOpts []*CheckOption) (opt *CheckOption, ch
 }
 
 func (d *Dialer) ReactivateCheck() {
-	if len(d.registeredDialerGroups) == 0 || !d.needAliveState {
+	if !d.needAliveState {
 		return
 	}
-	if d.checkActivated {
-		d.stopCheck()
-		d.checkActivated = false
+	d.mu.Lock()
+	if d.closed.Load() || d.retired.Load() || len(d.registeredDialerGroups) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	var oldCancel context.CancelFunc
+	if d.checkActivated || d.checkCtx == nil || d.checkCtx.Err() != nil {
+		oldCancel = d.checkCancel
 		d.checkCtx, d.checkCancel = context.WithCancel(context.Background())
 	}
-	d.ActivateCheck()
+	d.checkActivated = true
+	ctx := d.checkCtx
+	d.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	go d.startCheckTimer(ctx)
+	go d.runCheckLoop(ctx, d.createCheckOptions())
 }
 
 func (d *Dialer) startCheckTimer(ctx context.Context) {
