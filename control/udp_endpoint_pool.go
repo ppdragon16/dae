@@ -247,7 +247,7 @@ func (ue *UdpEndpoint) run() {
 		// reported once, same semantics as the TCP relay's rttConn sample.
 		if ue.connEntry != nil && !ue.rttReported.Load() {
 			if w := ue.firstWriteNano.Load(); w > 0 && ue.rttReported.CompareAndSwap(false, true) {
-				ms := (time.Now().UnixNano() - w) / int64(time.Millisecond)
+				ms := (relayMonotonicNano() - w) / int64(time.Millisecond)
 				if ms < 1 {
 					ms = 1
 				}
@@ -332,10 +332,22 @@ func (ue *UdpEndpoint) IsClosed() bool {
 }
 
 func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error) {
+	// Stamp monotonic first-write time BEFORE the underlying write so a fast
+	// reply cannot beat firstWriteNano (and include proxy write latency).
+	var stamped int64
+	if len(b) > 0 && !ue.rttReported.Load() && ue.firstWriteNano.Load() == 0 {
+		ts := relayMonotonicNano()
+		if ue.firstWriteNano.CompareAndSwap(0, ts) {
+			stamped = ts
+		}
+	}
 	if ue.writeAddrPort != nil {
 		n, err = ue.writeAddrPort.WriteToAddrPort(b, addr)
 	} else {
 		n, err = ue.conn.WriteTo(b, net.UDPAddrFromAddrPort(addr))
+	}
+	if n == 0 && stamped != 0 && !ue.rttReported.Load() {
+		ue.firstWriteNano.CompareAndSwap(stamped, 0)
 	}
 	ue.counterTraffic.Add(int64(n))
 	if ue.connEntry != nil {
@@ -347,11 +359,6 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 	if n > 0 {
 		// Client-to-upstream traffic counts toward the NAT window too.
 		ue.markNatTraffic()
-		// Remember the first datagram sent upstream: the next reply closes the
-		// round-trip sample (reported once).
-		if ue.firstWriteNano.Load() == 0 {
-			ue.firstWriteNano.CompareAndSwap(0, time.Now().UnixNano())
-		}
 	}
 	return n, err
 }
@@ -369,13 +376,14 @@ const udpEndpointPoolShards = 64
 
 type udpEndpointShard struct {
 	// snap holds an immutable copy-on-write snapshot for lock-free per-packet
-	// Get lookups (eliminating RWMutex cache-line ping-pong under high PPS).
+	// Get lookups, isolated on its own 64-byte cache line so write-path mu
+	// contention never invalidates concurrent readers' cache lines.
 	snap atomic.Pointer[map[UdpEndpointKey]*UdpEndpoint]
+	_    [56]byte
 	mu   sync.Mutex
 	m    map[UdpEndpointKey]*UdpEndpoint
-	// Pad to 64 bytes (atomic.Pointer 8B + sync.Mutex 8B + map header 8B = 24B)
-	// to prevent false sharing between neighboring shards.
-	_ [40]byte
+	// Pad second cache line (sync.Mutex 8B + map header 8B = 16B) to 64B.
+	_ [48]byte
 }
 
 // publishLocked clones s.m into an immutable snapshot for lock-free Get readers.

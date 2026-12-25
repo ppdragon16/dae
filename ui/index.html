@@ -1011,6 +1011,9 @@
       const tr = rt.traffic || {};
       out.up = Math.max(0, Number(tr.up) || 0);
       out.down = Math.max(0, Number(tr.down) || 0);
+      out.upTotal = tr.up_total != null && Number.isFinite(Number(tr.up_total)) ? Math.max(0, Number(tr.up_total)) : null;
+      out.downTotal = tr.down_total != null && Number.isFinite(Number(tr.down_total)) ? Math.max(0, Number(tr.down_total)) : null;
+      out.time = Number(rt.time) || 0;
       return out;
     }
 
@@ -1058,12 +1061,24 @@
       renderOutbounds(outboundRows, outboundLat);
     }
 
+    let prevTrafficSample = null;
     async function pollLive() {
       if (liveBusy) return;
       liveBusy = true;
       try {
         const rt = await apiJSON('/api/realtime');
         const m = parseRealtime(rt);
+        // Derive per-tab traffic rate from cumulative counters when available
+        // so multiple open dashboard tabs do not steal each other's deltas.
+        if (m.upTotal != null && m.downTotal != null) {
+          const nowMs = m.time > 0 ? m.time : Date.now();
+          if (prevTrafficSample && nowMs > prevTrafficSample.at) {
+            const dt = (nowMs - prevTrafficSample.at) / 1000;
+            m.up = Math.max(0, (m.upTotal - prevTrafficSample.up) / dt);
+            m.down = Math.max(0, (m.downTotal - prevTrafficSample.down) / dt);
+          }
+          prevTrafficSample = { up: m.upTotal, down: m.downTotal, at: nowMs };
+        }
         renderRealtime(m);
         renderConnPie(m.connByGroup);
         // 出口行 (RTT/选中 dialer/覆盖) 每秒都是新的; 选中关系变了才重画时延折线,

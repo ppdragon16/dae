@@ -784,6 +784,13 @@ func PatchStaticEntry(text, name string, entry StaticEntry, expect *StaticEntry)
 
 	staticStart, staticEnd, err := findChildBlock(dnsBody, "static")
 	if err != nil {
+		if expect != nil && !sameStaticEntry(StaticEntry{}, *expect) {
+			return "", &ConflictError{
+				Area:     "static",
+				Current:  staticEntrySignature(StaticEntry{}),
+				Expected: staticEntrySignature(*expect),
+			}
+		}
 		// No static block yet: append one at the end of the dns body.
 		dnsIndent := indentOf(dnsBody, "  ")
 		entryIndent := dnsIndent + "  "

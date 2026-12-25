@@ -1625,9 +1625,6 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 	__builtin_memcpy(ctx->flag, flag, sizeof(ctx->flag));
 	ctx->is_wan = _is_wan;
 	ctx->result = -ENOEXEC;
-	ctx->domain_word_idx = 0;
-	ctx->domain_word_bits = 0;
-	ctx->domain_bump_word_bits = 0;
 	ctx->domain_word_cached = false;
 	ctx->domain_bump_cached = false;
 
@@ -2350,32 +2347,62 @@ static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 {
 	// Fast exit: do_lan_egress only drops locally-originated ICMPv6 NDP
 	// Redirect packets. Skip >99.99% of LAN egress traffic before touching
-	// scratch maps or pulling skb data.
+	// any packet bytes.
 	if (likely(skb->ingress_ifindex != NOWHERE_IFINDEX ||
 		   skb->protocol != bpf_htons(ETH_P_IPV6)))
 		return TC_ACT_PIPE;
 
-	__u32 scratch_key = 0;
-	struct parsed_packet *ctx =
-		bpf_map_lookup_elem(&pkt_scratch_map, &scratch_key);
+	// Lightweight IPv6 + extension-header + ICMPv6 type check without
+	// pkt_scratch_map or full parse_transport (never drops unrelated packets
+	// on parse edge cases).
+	__u32 offset = link_h_len;
+	__u8 nexthdr = 0;
 
-	if (!ctx)
-		return TC_ACT_SHOT;
-
-	int ret = parse_transport(skb, link_h_len, ctx);
-	if (ret) {
-		// Negative: error - drop; Positive: unsupported protocol - pass through
-		if (ret < 0) {
-			bpf_printk("parse_transport error: %d, dropping", ret);
-			return TC_ACT_SHOT;
-		}
+	if (bpf_skb_load_bytes(skb, offset + offsetof(struct ipv6hdr, nexthdr),
+			       &nexthdr, sizeof(nexthdr)) < 0)
 		return TC_ACT_PIPE;
+	offset += sizeof(struct ipv6hdr);
+
+	for (int i = 0; i < IPV6_MAX_EXTENSIONS; i++) {
+		if (nexthdr == IPPROTO_ICMPV6) {
+			__u8 icmp6_type = 0;
+
+			if (bpf_skb_load_bytes(skb, offset, &icmp6_type,
+					       sizeof(icmp6_type)) == 0 &&
+			    icmp6_type == NDP_REDIRECT)
+				return TC_ACT_SHOT;
+			return TC_ACT_PIPE;
+		}
+		if (!is_extension_header(nexthdr))
+			return TC_ACT_PIPE;
+
+		__u8 cur_hdr = nexthdr;
+		__u8 ext_hdr[2] = {};
+
+		if (bpf_skb_load_bytes(skb, offset, ext_hdr, sizeof(ext_hdr)) < 0)
+			return TC_ACT_PIPE;
+		nexthdr = ext_hdr[0];
+		if (cur_hdr == IPPROTO_FRAGMENT) {
+			__be16 frag_off = 0;
+
+			if (bpf_skb_load_bytes(skb, offset + 2, &frag_off,
+					       sizeof(frag_off)) < 0)
+				return TC_ACT_PIPE;
+			if ((bpf_ntohs(frag_off) & 0xFFF8) != 0)
+				return TC_ACT_PIPE;
+			offset += sizeof(struct frag_hdr);
+			continue;
+		}
+		offset += ipv6_exthdr_len(cur_hdr, ext_hdr[1]);
 	}
 
-	if (skb->ingress_ifindex == NOWHERE_IFINDEX &&  // Only drop NDP_REDIRECT packets from localhost
-		ctx->l4proto == IPPROTO_ICMPV6 && ctx->icmp6h.icmp6_type == NDP_REDIRECT) {
-		// REDIRECT (NDP)
-		return TC_ACT_SHOT;
+	if (nexthdr == IPPROTO_ICMPV6) {
+		__u8 icmp6_type = 0;
+
+		if (bpf_skb_load_bytes(skb, offset, &icmp6_type,
+				       sizeof(icmp6_type)) == 0 &&
+		    icmp6_type == NDP_REDIRECT)
+			return TC_ACT_SHOT;
 	}
 
 	return TC_ACT_PIPE;

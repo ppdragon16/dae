@@ -140,7 +140,7 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 		sc.rtts = append(sc.rtts, realtimeRTT{out: labels[0], dialer: labels[2], id: labels[3], ms: v})
 	})
 
-	upRate, downRate := trafficRates()
+	upRate, downRate, totUp, totDown := trafficRates()
 
 	now := time.Now()
 
@@ -303,6 +303,10 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 	sc.buf = strconv.AppendInt(sc.buf, downRate, 10)
 	sc.buf = append(sc.buf, `,"up":`...)
 	sc.buf = strconv.AppendInt(sc.buf, upRate, 10)
+	sc.buf = append(sc.buf, `,"down_total":`...)
+	sc.buf = strconv.AppendInt(sc.buf, totDown, 10)
+	sc.buf = append(sc.buf, `,"up_total":`...)
+	sc.buf = strconv.AppendInt(sc.buf, totUp, 10)
 	sc.buf = append(sc.buf, "}}"...)
 	n, err := w.Write(sc.buf)
 	if err == nil && n < len(sc.buf) {
@@ -363,18 +367,18 @@ func rateOf(delta int64, dt float64) int64 {
 // taken under the lock, so concurrent callers are serialized and cannot reorder
 // the baselines: a caller never observes a negative interval or rolls the
 // baseline back. The first call reports zeros.
-func trafficRates() (up, down int64) {
+func trafficRates() (up, down, totUp, totDown int64) {
 	trafficRateMu.Lock()
 	defer trafficRateMu.Unlock()
 	now := time.Now()
-	totUp, totDown := TrafficTotals()
+	totUp, totDown = TrafficTotals()
 	prev := trafficRatePrev
 	trafficRatePrev.up, trafficRatePrev.down, trafficRatePrev.at = totUp, totDown, now
 	dt := now.Sub(prev.at).Seconds()
 	if prev.at.IsZero() || dt <= 0 {
-		return 0, 0
+		return 0, 0, totUp, totDown
 	}
-	return rateOf(totUp-prev.up, dt), rateOf(totDown-prev.down, dt)
+	return rateOf(totUp-prev.up, dt), rateOf(totDown-prev.down, dt), totUp, totDown
 }
 
 // appendCoverage appends the coverage string of the selected slots in the

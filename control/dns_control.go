@@ -115,6 +115,11 @@ type coreIpDomainCacheValue struct {
 	bitmap *[32]uint32
 }
 
+type singleFlightResult struct {
+	data  []byte
+	saved bool
+}
+
 type DnsController struct {
 	routing     *dns.Dns
 	qtypePrefer uint16
@@ -178,7 +183,7 @@ type DnsController struct {
 	lookupOpWake           chan struct{}
 	lookupOpDone           chan struct{}
 
-	singleFlightGroup common.SingleFlight[HashKey, []byte, singleFlightParam] // Key: Hash by qname + ip + *outbound
+	singleFlightGroup common.SingleFlight[HashKey, singleFlightResult, singleFlightParam] // Key: Hash by qname + ip + *outbound
 }
 
 func parseIpVersionPreference(prefer int) (uint16, error) {
@@ -1588,10 +1593,10 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 		if p.dialArg.Dialer != nil && (!p.dialArg.Dialer.Alive() || p.dialArg.Dialer.Closed()) {
 			return
 		}
-		_, leader, _, err := c.singleFlightForwardDNS(p.qi, p.data, p.upstream, &p.dialArg, true)
-		if err != nil {
+		_, saved, leader, _, err := c.singleFlightForwardDNSWithSaved(p.qi, p.data, p.upstream, &p.dialArg, true)
+		if err != nil || !saved {
 			// Only the singleflight leader postpones: shared callers observed
-			// the same failure and would double-count the attempt.
+			// the same failure/uncacheable reply and would double-count the attempt.
 			if leader {
 				if entry != nil {
 					entry.postponeRefresh(upstream, token, time.Now())
@@ -1599,7 +1604,9 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 					c.dnsCache.PostponeRefresh(hashKey, time.Now())
 				}
 			}
-			log.Warnf("failed to refresh dns cache for %v: %+v", p.qi, err)
+			if err != nil {
+				log.Warnf("failed to refresh dns cache for %v: %+v", p.qi, err)
+			}
 		} else {
 			refreshSucceeded = true
 		}
@@ -2107,6 +2114,12 @@ func (c *DnsController) singleFlightKey(qi queryInfo, upstream *dns.Upstream, di
 
 func (c *DnsController) singleFlightForwardDNS(
 	qi queryInfo, data []byte, upstream *dns.Upstream, dialArgument *dialArgument, isBackground bool) (r []byte, leader bool, shared bool, err error) {
+	r, _, leader, shared, err = c.singleFlightForwardDNSWithSaved(qi, data, upstream, dialArgument, isBackground)
+	return r, leader, shared, err
+}
+
+func (c *DnsController) singleFlightForwardDNSWithSaved(
+	qi queryInfo, data []byte, upstream *dns.Upstream, dialArgument *dialArgument, isBackground bool) (r []byte, saved bool, leader bool, shared bool, err error) {
 	hashKey := c.singleFlightKey(qi, upstream, dialArgument)
 	param := singleFlightParam{
 		dnsForwarderKey: dnsForwarderKey{upstream: *upstream, dialArgument: *dialArgument},
@@ -2115,7 +2128,7 @@ func (c *DnsController) singleFlightForwardDNS(
 		qi:              qi,
 		isBackground:    isBackground,
 	}
-	r, err, leader, shared = c.singleFlightGroup.Do(hashKey, param, func(p singleFlightParam) ([]byte, error) {
+	res, err, leader, shared := c.singleFlightGroup.Do(hashKey, param, func(p singleFlightParam) (singleFlightResult, error) {
 		forwarderKey := p.dnsForwarderKey
 		upstream := forwarderKey.upstream
 		dialArgument := forwarderKey.dialArgument
@@ -2133,7 +2146,7 @@ func (c *DnsController) singleFlightForwardDNS(
 				// The close listener normally evicts this entry; if this
 				// load won the race with eviction, drop it now.
 				c.evictForwarder(forwarderKey)
-				return nil, ErrDnsDialerClosed
+				return singleFlightResult{}, ErrDnsDialerClosed
 			}
 			forwarder = cachedEntry.forwarder
 		} else {
@@ -2147,7 +2160,7 @@ func (c *DnsController) singleFlightForwardDNS(
 				forwarder, err = newDnsForwarder(&upstream, dialArgument)
 			}
 			if err != nil {
-				return nil, err
+				return singleFlightResult{}, err
 			}
 			unregister := func() {}
 			if upstream.Scheme != dns.UpstreamScheme_Static && dialArgument.Dialer != nil {
@@ -2163,7 +2176,7 @@ func (c *DnsController) singleFlightForwardDNS(
 					if closer, ok := forwarder.(io.Closer); ok {
 						_ = closer.Close()
 					}
-					return nil, ErrDnsDialerClosed
+					return singleFlightResult{}, ErrDnsDialerClosed
 				}
 			}
 			if c.dnsForwardersClosed.Load() {
@@ -2171,7 +2184,7 @@ func (c *DnsController) singleFlightForwardDNS(
 				if closer, ok := forwarder.(io.Closer); ok {
 					_ = closer.Close()
 				}
-				return nil, ErrDnsForwardersClosed
+				return singleFlightResult{}, ErrDnsForwardersClosed
 			}
 			// Try to store the new forwarder, but use LoadOrStore to handle concurrent creation
 			entry := &dnsForwarderEntry{forwarder: forwarder, unregister: unregister}
@@ -2194,20 +2207,20 @@ func (c *DnsController) singleFlightForwardDNS(
 			// evict it explicitly and report why.
 			if c.dnsForwardersClosed.Load() {
 				c.evictForwarder(forwarderKey)
-				return nil, ErrDnsForwardersClosed
+				return singleFlightResult{}, ErrDnsForwardersClosed
 			}
 			if dialArgument.Dialer != nil && dialArgument.Dialer.Closed() {
 				c.evictForwarder(forwarderKey)
-				return nil, ErrDnsDialerClosed
+				return singleFlightResult{}, ErrDnsDialerClosed
 			}
 		}
 
 		r, err := forwarder.ForwardDNS(data)
 		if err != nil {
-			return nil, err
+			return singleFlightResult{}, err
 		}
 		if r == nil {
-			return nil, fmt.Errorf("empty DNS response from %v", upstream.String())
+			return singleFlightResult{}, fmt.Errorf("empty DNS response from %v", upstream.String())
 		}
 		rcode := dnsRcode(r)
 		if log.IsLevelEnabled(log.DebugLevel) {
@@ -2218,6 +2231,7 @@ func (c *DnsController) singleFlightForwardDNS(
 				"ans":   FormatDnsRsc(r),
 			}).Debugf("Got DNS response")
 		}
+		cacheSaved := false
 		if !isDnsResponseValid(r) {
 			if log.IsLevelEnabled(log.DebugLevel) {
 				log.WithFields(log.Fields{
@@ -2240,22 +2254,22 @@ func (c *DnsController) singleFlightForwardDNS(
 				}).Debugf("Update DNS record cache")
 			}
 			key := c.GetHashKey(qname, qtype, dialArgument.Outbound, dialArgument.Dialer)
-			c.dnsCache.Save(key, r, dnsCacheSaveOptions{
+			cacheSaved = c.dnsCache.Save(key, r, dnsCacheSaveOptions{
 				FixedTtl:    c.fixedDomainTtl[qname],
 				DirectSave:  isBackground,
 				StaleWindow: c.staleWindowFor(qname),
 				MinSaveTtl:  c.minSaveTtl,
 			})
 		}
-		return r, nil
+		return singleFlightResult{data: r, saved: cacheSaved}, nil
 	})
 	if err != nil {
-		return nil, leader, shared, err
+		return nil, false, leader, shared, err
 	}
-	if !dnsResponse(r) {
-		return nil, leader, shared, common.Errf("DNS message response flag is unset")
+	if !dnsResponse(res.data) {
+		return nil, false, leader, shared, common.Errf("DNS message response flag is unset")
 	}
-	return r, leader, shared, err
+	return res.data, res.saved, leader, shared, err
 }
 
 func shouldSaveToCache(upstream *dns.Upstream, qname string) bool {

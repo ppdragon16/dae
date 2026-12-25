@@ -667,8 +667,8 @@ func (d *DoTcpOrUdp) reset() (err error) {
 		d.timer.Stop()
 		d.timer = nil
 	}
-	d.timerMu.Unlock()
 	atomic.StoreInt32(&d.active, 0)
+	d.timerMu.Unlock()
 	return d.closeDnsManagers()
 }
 

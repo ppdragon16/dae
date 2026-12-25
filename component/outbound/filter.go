@@ -176,6 +176,27 @@ func NewDialerSetFromLinks(option *dialer.GlobalOption, tagToNodeList map[string
 }
 
 func (s *DialerSet) filterHit(nodeInfo *NodeInfo, filters []*config_parser.Function) (hit bool, err error) {
+	return s.filterHitWithCache(nodeInfo, filters, nil)
+}
+
+func compileFilterRegex(pattern string, cache map[string]*regexp2.Regexp) (*regexp2.Regexp, error) {
+	if cache != nil {
+		if re, ok := cache[pattern]; ok {
+			return re, nil
+		}
+	}
+	re, err := regexp2.Compile(pattern, 0)
+	if err != nil {
+		return nil, err
+	}
+	re.MatchTimeout = filterRegexMatchTimeout
+	if cache != nil {
+		cache[pattern] = re
+	}
+	return re, nil
+}
+
+func (s *DialerSet) filterHitWithCache(nodeInfo *NodeInfo, filters []*config_parser.Function, regexCache map[string]*regexp2.Regexp) (hit bool, err error) {
 	if len(filters) == 0 {
 		// No filter.
 		return true, nil
@@ -197,11 +218,10 @@ func (s *DialerSet) filterHit(nodeInfo *NodeInfo, filters []*config_parser.Funct
 			for _, param := range filter.Params {
 				switch param.Key {
 				case FilterKey_Name_Regex:
-					regex, err := regexp2.Compile(param.Val, 0)
+					regex, err := compileFilterRegex(param.Val, regexCache)
 					if err != nil {
 						return false, fmt.Errorf("bad regexp in filter %v: %w", filter.String(false, true, true), err)
 					}
-					regex.MatchTimeout = filterRegexMatchTimeout
 					matched, merr := regex.MatchString(nodeInfo.Property.Name)
 					if merr != nil {
 						// regexp2 puts the matched input in its error, and
@@ -233,11 +253,10 @@ func (s *DialerSet) filterHit(nodeInfo *NodeInfo, filters []*config_parser.Funct
 			for _, param := range filter.Params {
 				switch param.Key {
 				case FilterInput_SubscriptionTag_Regex:
-					regex, err := regexp2.Compile(param.Val, 0)
+					regex, err := compileFilterRegex(param.Val, regexCache)
 					if err != nil {
 						return false, fmt.Errorf("bad regexp in filter %v: %w", filter.String(false, true, true), err)
 					}
-					regex.MatchTimeout = filterRegexMatchTimeout
 					matched, merr := regex.MatchString(nodeInfo.Property.SubscriptionTag)
 					if merr != nil {
 						return false, fmt.Errorf("filter %v: regexp timed out", filter.String(false, true, true))
@@ -291,6 +310,13 @@ func (s *DialerSet) FilterAndAnnotateOwners(filters [][]*config_parser.Function,
 		return nil, nil, nil, fmt.Errorf("failed to find next_hop '%s': %w", nextHop, err)
 	}
 
+	// Precompile regexes once per FilterAndAnnotateOwners call instead of
+	// recompiling on every (node x filter) pair.
+	var regexCache map[string]*regexp2.Regexp
+	if len(filters) > 0 {
+		regexCache = make(map[string]*regexp2.Regexp)
+	}
+
 nextDialerLoop:
 	for _, nodeInfo := range s.nodeInfos {
 		if len(filters) == 0 {
@@ -335,7 +361,7 @@ nextDialerLoop:
 		}
 		// Hit any.
 		for j, filter := range filters {
-			hit, err := s.filterHit(nodeInfo, filter)
+			hit, err := s.filterHitWithCache(nodeInfo, filter, regexCache)
 			if err != nil {
 				return nil, nil, nil, err
 			}

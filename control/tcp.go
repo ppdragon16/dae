@@ -684,17 +684,31 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 // session handshake (TCP + TLS, ~2 RTT) or the connectivity check (dial + DNS
 // round trip). Each connection reports at most once; unsolicited upstream data
 // (server-first protocols) is ignored until the client has sent something.
+// relayMonotonicNano returns positive monotonic nanoseconds since process
+// start (>= 1, keeping 0 as the "not yet written" sentinel) so RTT samples are
+// immune to wall-clock NTP/RTC jumps.
+func relayMonotonicNano() int64 {
+	return time.Since(relayClockBase).Nanoseconds() + 1
+}
+
 type rttConn struct {
 	net.Conn
-	firstWrite atomic.Int64 // unix ns of the first successful upstream write; 0 = none yet
+	firstWrite atomic.Int64 // monotonic ns from relayMonotonicNano(); 0 = none yet
 	done       atomic.Bool
 	report     func(time.Duration)
 }
 
 func (c *rttConn) Write(p []byte) (int, error) {
+	var stamped int64
+	if len(p) > 0 && !c.done.Load() && c.firstWrite.Load() == 0 {
+		ts := relayMonotonicNano()
+		if c.firstWrite.CompareAndSwap(0, ts) {
+			stamped = ts
+		}
+	}
 	n, err := c.Conn.Write(p)
-	if n > 0 && !c.done.Load() && c.firstWrite.Load() == 0 {
-		c.firstWrite.CompareAndSwap(0, time.Now().UnixNano())
+	if n == 0 && stamped != 0 && !c.done.Load() {
+		c.firstWrite.CompareAndSwap(stamped, 0)
 	}
 	return n, err
 }
@@ -716,7 +730,7 @@ func (c *rttConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 && !c.done.Load() {
 		if w := c.firstWrite.Load(); w > 0 && c.done.CompareAndSwap(false, true) {
-			c.report(time.Duration(time.Now().UnixNano() - w))
+			c.report(time.Duration(relayMonotonicNano() - w))
 		}
 	}
 	return n, err
