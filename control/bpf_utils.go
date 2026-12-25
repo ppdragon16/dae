@@ -130,7 +130,7 @@ func RecycleBpfRoutingResult(r *bpfRoutingResult) {
 	bpfRoutingResultPool.Put(r)
 }
 
-func BpfMapBatchUpdate(m *ebpf.Map, keys any, values any, opts *ebpf.BatchOptions) (n int, err error) {
+func ensureBatchUpdateFeatureDetected() {
 	CheckBatchUpdateFeatureOnce.Do(func() {
 		version, e := internal.KernelVersion()
 		if e != nil {
@@ -145,6 +145,10 @@ func BpfMapBatchUpdate(m *ebpf.Map, keys any, values any, opts *ebpf.BatchOption
 			SimulateBatchUpdateLpmTrie = true
 		}
 	})
+}
+
+func BpfMapBatchUpdate(m *ebpf.Map, keys any, values any, opts *ebpf.BatchOptions) (n int, err error) {
+	ensureBatchUpdateFeatureDetected()
 
 	simulate := SimulateBatchUpdate
 	if m.Type() == ebpf.LPMTrie {
@@ -183,6 +187,7 @@ func BpfMapBatchUpdate(m *ebpf.Map, keys any, values any, opts *ebpf.BatchOption
 // BpfMapBatchDelete deletes keys and ignores ErrKeyNotExist.
 // Uses kernel batch delete API when available (5.6+), otherwise falls back to loop.
 func BpfMapBatchDelete(m *ebpf.Map, keys any) (n int, err error) {
+	ensureBatchUpdateFeatureDetected()
 	if !SimulateBatchUpdate {
 		n, err = m.BatchDelete(keys, &ebpf.BatchOptions{})
 		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {

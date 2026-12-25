@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // UdpTaskPool executes tasks keyed by UDP flow, one convoy goroutine per key.
@@ -78,7 +79,7 @@ func convoy[K comparable, P any](q *UdpTaskQueue[K, P], p *UdpTaskPool[K, P]) {
 
 func cleanup[K comparable, P any](q *UdpTaskQueue[K, P], p *UdpTaskPool[K, P]) {
 	h := p.hasher(q.key)
-	shard := p.shards[h%uint32(shardingCount)]
+	shard := &p.shards[h&(uint32(shardingCount)-1)]
 
 	shard.mu.Lock()
 	atomic.StoreInt32(&q.valid, 0)
@@ -102,14 +103,20 @@ done:
 	p.queuePool.Put(q)
 }
 
+const (
+	udpTaskPoolCacheLine = 64
+	udpTaskPoolShardPad  = udpTaskPoolCacheLine - (unsafe.Sizeof(sync.RWMutex{}) + unsafe.Sizeof((map[int]int)(nil)))
+)
+
 type udpTaskPoolShard[K comparable, P any] struct {
 	mu sync.RWMutex
 	m  map[K]*UdpTaskQueue[K, P]
+	_  [udpTaskPoolShardPad]byte
 }
 
 type UdpTaskPool[K comparable, P any] struct {
 	queuePool sync.Pool
-	shards    [shardingCount]*udpTaskPoolShard[K, P]
+	shards    [shardingCount]udpTaskPoolShard[K, P]
 	hasher    Hasher[K]
 }
 
@@ -123,9 +130,7 @@ func NewUdpTaskPool[K comparable, P any](hasher Hasher[K]) *UdpTaskPool[K, P] {
 		hasher: hasher,
 	}
 	for i := range shardingCount {
-		p.shards[i] = &udpTaskPoolShard[K, P]{
-			m: make(map[K]*UdpTaskQueue[K, P]),
-		}
+		p.shards[i].m = make(map[K]*UdpTaskQueue[K, P])
 	}
 	return p
 }
@@ -135,7 +140,7 @@ func NewUdpTaskPool[K comparable, P any](hasher Hasher[K]) *UdpTaskPool[K, P] {
 // ordering guarantee's precondition (call from the serial read loop).
 func (p *UdpTaskPool[K, P]) EmitTask(key K, task *UdpTask[P]) bool {
 	h := p.hasher(key)
-	shard := p.shards[h%uint32(shardingCount)]
+	shard := &p.shards[h&(uint32(shardingCount)-1)]
 	shard.mu.RLock()
 	q, ok := shard.m[key]
 	if ok {

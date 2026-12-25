@@ -80,18 +80,30 @@
 // Param keys:
 static const __u32 zero_key;
 
-// Outbound Connectivity Map:
+// Outbound Connectivity Map (array indexed by (outbound<<2)|(is_udp<<1)|is_ipv6):
+// Values are stored offset by +1 so kernel zero-initialization (0) preserves the
+// historical missing-key fallback (1 = direct):
+//   0 = unset (fallback to direct -> check_connectivity_map returns 1)
+//   1 = go control plane (-> returns 0)
+//   2 = direct (-> returns 1)
+//   3 = block (-> returns 2)
+#define OUTBOUND_CONNECTIVITY_UNSET         0
+#define OUTBOUND_CONNECTIVITY_CONTROL_PLANE 1
+#define OUTBOUND_CONNECTIVITY_DIRECT        2
+#define OUTBOUND_CONNECTIVITY_BLOCK         3
 
-struct outbound_connectivity_query {
-	__u8 outbound;
-	__u8 l4proto;
-	__u8 ipversion;
-};
+static __always_inline __u32
+outbound_connectivity_key(__u8 outbound, __u8 l4proto, bool is_ipv6)
+{
+	return ((__u32)outbound << 2) |
+	       ((l4proto == IPPROTO_UDP ? 1U : 0U) << 1) |
+	       (is_ipv6 ? 1U : 0U);
+}
 
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__type(key, struct outbound_connectivity_query);
-	__type(value, __u32); // true, false
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, __u32);
+	__type(value, __u32);
 	__uint(max_entries, 256 * 2 * 2); // outbound * l4proto * ipversion
 } outbound_connectivity_map SEC(".maps");
 
@@ -165,6 +177,7 @@ struct tuples_key {
 	__u16 sport;
 	__u16 dport;
 	__u8 l4proto;
+	__u8 pad[3];
 };
 
 _Static_assert(__builtin_offsetof(struct tuples_key, sip) ==
@@ -541,7 +554,6 @@ struct parsed_packet {
 	union {
 		struct tcphdr tcph;
 		struct udphdr udph;
-		struct icmp6hdr icmp6h;
 	};
 	__u8 l4proto;
 	__u8 listener_l4proto;
@@ -573,13 +585,12 @@ struct route_ctx {
 	__u8 route_state;
 	__u16 h_dport;
 	__u16 h_sport;
-	bool domain_word_cached;
+	bool domain_routing_cached;
 	bool domain_bump_cached;
 	__s64 result;
 	struct lpm_key lpm_key_saddr, lpm_key_daddr, lpm_key_mac;
-	__u32 domain_word_idx;
-	__u32 domain_word_bits;
-	__u32 domain_bump_word_bits;
+	struct domain_routing domain_routing_cache;
+	struct domain_routing domain_bump_cache;
 };
 
 struct {
@@ -708,8 +719,15 @@ static __always_inline __u16 pkt_load16(const void *p)
 	return *(const volatile __u16 *)p;
 }
 
-static __always_inline __u32 pkt_load32(const void *p)
+static __always_inline __u32 pkt_load32(const void *p, __u32 link_h_len)
 {
+	// With an Ethernet header (link_h_len == ETH_HLEN == 14), NET_IP_ALIGN (2)
+	// + 14 = 16, so IPv4/IPv6/L4 32-bit fields are 4-byte aligned and can use a
+	// single direct 32-bit load. Only L3-only hooks (link_h_len == 0) sit at
+	// 2 mod 4 and need the volatile 16-bit split for ARCH_STRICT_ALIGN kernels.
+	if (link_h_len != 0)
+		return *(const __u32 *)p;
+
 	union {
 		__u16 half[2];
 		__u32 word;
@@ -740,7 +758,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 {
 	struct ethhdr *ethh = &pkt->ethh;
 	struct tuples *tuples = &pkt->tuples;
-	struct icmp6hdr *icmp6h = &pkt->icmp6h;
 	struct tcphdr *tcph = &pkt->tcph;
 	struct udphdr *udph = &pkt->udph;
 
@@ -827,11 +844,11 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		tuples->five.sip.u6_addr32[0] = 0;
 		tuples->five.sip.u6_addr32[1] = 0;
 		tuples->five.sip.u6_addr32[2] = bpf_htonl(0x0000ffff);
-		tuples->five.sip.u6_addr32[3] = pkt_load32(&iph_ptr->saddr);
+		tuples->five.sip.u6_addr32[3] = pkt_load32(&iph_ptr->saddr, link_h_len);
 		tuples->five.dip.u6_addr32[0] = 0;
 		tuples->five.dip.u6_addr32[1] = 0;
 		tuples->five.dip.u6_addr32[2] = bpf_htonl(0x0000ffff);
-		tuples->five.dip.u6_addr32[3] = pkt_load32(&iph_ptr->daddr);
+		tuples->five.dip.u6_addr32[3] = pkt_load32(&iph_ptr->daddr, link_h_len);
 		tuples->five.l4proto = l4proto;
 		tuples->dscp = ipv4_get_dscp(iph_ptr);
 
@@ -848,7 +865,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tuples->five.dport = dport;
 			tcph->source = sport;
 			tcph->dest = dport;
-			tcph->seq = pkt_load32(&tcph_ptr->seq);
+			tcph->seq = pkt_load32(&tcph_ptr->seq, link_h_len);
 			// Single-byte copy of TCP flags (fin/syn/rst/psh/ack/urg/ece/cwr)
 			// instead of four separate bitfield read-modify-writes.
 			((__u8 *)tcph)[13] = ((const __u8 *)tcph_ptr)[13];
@@ -883,20 +900,20 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			return -1;
 
 		/* Preserve version, traffic class, and flow label for DSCP extraction. */
-		__u32 ipv6h_word0 = pkt_load32(ipv6h_ptr);
+		__u32 ipv6h_word0 = pkt_load32(ipv6h_ptr, link_h_len);
 
 		tuples->dscp = ipv6_get_dscp_word0(ipv6h_word0);
 		const __u32 *saddr_src = (const __u32 *)ipv6h_ptr->saddr.in6_u.u6_addr32;
 		const __u32 *daddr_src = (const __u32 *)ipv6h_ptr->daddr.in6_u.u6_addr32;
 
-		tuples->five.sip.u6_addr32[0] = pkt_load32(&saddr_src[0]);
-		tuples->five.sip.u6_addr32[1] = pkt_load32(&saddr_src[1]);
-		tuples->five.sip.u6_addr32[2] = pkt_load32(&saddr_src[2]);
-		tuples->five.sip.u6_addr32[3] = pkt_load32(&saddr_src[3]);
-		tuples->five.dip.u6_addr32[0] = pkt_load32(&daddr_src[0]);
-		tuples->five.dip.u6_addr32[1] = pkt_load32(&daddr_src[1]);
-		tuples->five.dip.u6_addr32[2] = pkt_load32(&daddr_src[2]);
-		tuples->five.dip.u6_addr32[3] = pkt_load32(&daddr_src[3]);
+		tuples->five.sip.u6_addr32[0] = pkt_load32(&saddr_src[0], link_h_len);
+		tuples->five.sip.u6_addr32[1] = pkt_load32(&saddr_src[1], link_h_len);
+		tuples->five.sip.u6_addr32[2] = pkt_load32(&saddr_src[2], link_h_len);
+		tuples->five.sip.u6_addr32[3] = pkt_load32(&saddr_src[3], link_h_len);
+		tuples->five.dip.u6_addr32[0] = pkt_load32(&daddr_src[0], link_h_len);
+		tuples->five.dip.u6_addr32[1] = pkt_load32(&daddr_src[1], link_h_len);
+		tuples->five.dip.u6_addr32[2] = pkt_load32(&daddr_src[2], link_h_len);
+		tuples->five.dip.u6_addr32[3] = pkt_load32(&daddr_src[3], link_h_len);
 
 		__u8 nexthdr = ipv6h_ptr->nexthdr;
 
@@ -956,7 +973,7 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			tuples->five.dport = dport;
 			tcph->source = sport;
 			tcph->dest = dport;
-			tcph->seq = pkt_load32(&tcph_ptr->seq);
+			tcph->seq = pkt_load32(&tcph_ptr->seq, link_h_len);
 			((__u8 *)tcph)[13] = ((const __u8 *)tcph_ptr)[13];
 			pkt->listener_l4proto = tcp_listener_l4proto(tcph_ptr);
 			return 0;
@@ -977,15 +994,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
 			return 0;
 		}
-		case IPPROTO_ICMPV6: {
-			struct icmp6hdr *icmp6h_ptr = data + offset;
-
-			if ((void *)(icmp6h_ptr + 1) > data_end)
-				return -1;
-			icmp6h->icmp6_type = icmp6h_ptr->icmp6_type;
-			icmp6h->icmp6_code = icmp6h_ptr->icmp6_code;
-			return 0;
-		}
 		default:
 			return 1;
 		}
@@ -1003,7 +1011,6 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 	struct tuples *tuples = &pkt->tuples;
 	struct iphdr *iph = &pkt->iph;
 	struct ipv6hdr *ipv6h = &pkt->ipv6h;
-	struct icmp6hdr *icmp6h = &pkt->icmp6h;
 	struct tcphdr *tcph = &pkt->tcph;
 	struct udphdr *udph = &pkt->udph;
 
@@ -1161,12 +1168,6 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 			pkt->listener_l4proto = IPPROTO_UDP;
 			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
 			break;
-		case IPPROTO_ICMPV6:
-			ret = bpf_skb_load_bytes(skb, offset, icmp6h,
-						 sizeof(struct icmp6hdr));
-			if (ret)
-				return -EFAULT;
-			break;
 		default:
 			return 1;
 		}
@@ -1287,56 +1288,54 @@ static __always_inline int route_match_domain_set(struct route_ctx *ctx,
 						  __u32 index)
 {
 	__u32 bitmap_word_idx = index / 32;
-	struct domain_routing *domain_routing;
 
 	if (unlikely(bitmap_word_idx >= MAX_MATCH_SET_LEN / 32)) {
 		ctx->result = -EFAULT;
 		return 1;
 	}
 
-	if (!ctx->domain_word_cached || ctx->domain_word_idx != bitmap_word_idx) {
-		ctx->domain_word_idx = bitmap_word_idx;
-		if (ctx->route_state & ROUTE_STATE_DOMAIN_ROUTING_ABSENT) {
-			ctx->domain_word_bits = 0;
+	if (!ctx->domain_routing_cached) {
+		struct domain_routing *domain_routing = bpf_map_lookup_elem(
+			&domain_routing_map, ctx->lpm_key_daddr.data);
+		if (domain_routing) {
+			__builtin_memcpy(&ctx->domain_routing_cache,
+					 domain_routing,
+					 sizeof(ctx->domain_routing_cache));
 		} else {
-			domain_routing = bpf_map_lookup_elem(&domain_routing_map,
-							     ctx->lpm_key_daddr.data);
-			if (domain_routing) {
-				ctx->domain_word_bits =
-					domain_routing->bitmap[bitmap_word_idx];
-			} else {
-				ctx->domain_word_bits = 0;
-				ctx->route_state |= ROUTE_STATE_DOMAIN_ROUTING_ABSENT;
-			}
+			ctx->route_state |= ROUTE_STATE_DOMAIN_ROUTING_ABSENT;
 		}
-		ctx->domain_word_cached = true;
-		ctx->domain_bump_cached = false;
+		ctx->domain_routing_cached = true;
 	}
 
-	if ((ctx->domain_word_bits >> (index % 32)) & 1) {
+	__u32 routing_word =
+		(ctx->route_state & ROUTE_STATE_DOMAIN_ROUTING_ABSENT)
+			? 0
+			: ctx->domain_routing_cache.bitmap[bitmap_word_idx];
+
+	if ((routing_word >> (index % 32)) & 1) {
 		ctx->route_state |= ROUTE_STATE_GOOD_SUBRULE;
 	} else {
 		// dae_ppdn: also check domain_bump_map for partial domain matches
-		// (cached per 32-rule bitmap word alongside domain_word_bits, with
-		// a negative-lookup bit avoiding repeated hash probes on misses).
+		// (full 128B bitmap cached once per packet in per-CPU route_ctx,
+		// with a negative-lookup bit avoiding repeated hash probes).
 		if (!ctx->domain_bump_cached) {
-			if (ctx->route_state & ROUTE_STATE_DOMAIN_BUMP_ABSENT) {
-				ctx->domain_bump_word_bits = 0;
+			struct domain_routing *domain_bump =
+				bpf_map_lookup_elem(&domain_bump_map,
+						    ctx->lpm_key_daddr.data);
+			if (domain_bump) {
+				__builtin_memcpy(&ctx->domain_bump_cache,
+						 domain_bump,
+						 sizeof(ctx->domain_bump_cache));
 			} else {
-				struct domain_routing *domain_bump =
-					bpf_map_lookup_elem(&domain_bump_map,
-							    ctx->lpm_key_daddr.data);
-				if (domain_bump) {
-					ctx->domain_bump_word_bits =
-						domain_bump->bitmap[bitmap_word_idx];
-				} else {
-					ctx->domain_bump_word_bits = 0;
-					ctx->route_state |= ROUTE_STATE_DOMAIN_BUMP_ABSENT;
-				}
+				ctx->route_state |=
+					ROUTE_STATE_DOMAIN_BUMP_ABSENT;
 			}
 			ctx->domain_bump_cached = true;
 		}
-		if ((ctx->domain_bump_word_bits >> (index % 32)) & 1) {
+		if (!(ctx->route_state & ROUTE_STATE_DOMAIN_BUMP_ABSENT) &&
+		    ((ctx->domain_bump_cache.bitmap[bitmap_word_idx] >>
+		      (index % 32)) &
+		     1)) {
 			ctx->route_state |= ROUTE_STATE_SUBRULE_BUMP;
 		}
 	}
@@ -1625,7 +1624,7 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 	__builtin_memcpy(ctx->flag, flag, sizeof(ctx->flag));
 	ctx->is_wan = _is_wan;
 	ctx->result = -ENOEXEC;
-	ctx->domain_word_cached = false;
+	ctx->domain_routing_cached = false;
 	ctx->domain_bump_cached = false;
 
 	// Variables for further use.
@@ -1960,24 +1959,45 @@ static __always_inline int maintain_direct_tcp_tuple(
 }
 
 // Returns 0 to continue, 1 for direct, 2 for block.
-u32 check_connectivity_map(struct routing_result *routing_result, struct __sk_buff *skb, u8 l4proto) {
+static __always_inline u32 check_connectivity_map(struct routing_result *routing_result, struct __sk_buff *skb, u8 l4proto) {
 	if (routing_result->outbound >= OUTBOUND_MUST_RULES)
 		return 0;
-	struct outbound_connectivity_query q = {
-		.outbound = routing_result->outbound,
-		.ipversion = skb->protocol == bpf_htons(ETH_P_IP) ? 4 : 6,
-		.l4proto = l4proto
-	};
-	
+	__u32 idx = outbound_connectivity_key(routing_result->outbound, l4proto,
+					      skb->protocol != bpf_htons(ETH_P_IP));
+
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
-		bpf_printk("outbound_connectivity_query: outbound: %u, ipversion: %u, l4proto: %u", q.outbound, q.ipversion, q.l4proto);
+	bpf_printk("outbound_connectivity_query: outbound: %u, idx: %u, l4proto: %u", routing_result->outbound, idx, l4proto);
 #endif
 
-	__u32 *alive = bpf_map_lookup_elem(&outbound_connectivity_map, &q);
-	if (!alive) {
+	__u32 *val = bpf_map_lookup_elem(&outbound_connectivity_map, &idx);
+	if (!val || *val == OUTBOUND_CONNECTIVITY_UNSET) {
 		return 1;
 	}
-	return *alive;
+	return *val - 1;
+}
+
+static __always_inline void
+save_udp_routing_tuple(struct parsed_packet *pkt,
+		       struct tuples_key *udp_tuples_key,
+		       struct routing_result *routing_result,
+		       bool use_lan_dns_key)
+{
+	long update_ret;
+	if (unlikely(use_lan_dns_key))
+		update_ret = bpf_map_update_elem(&routing_tuples_map,
+						 udp_tuples_key,
+						 routing_result, BPF_ANY);
+	else
+		update_ret = bpf_map_update_elem(&routing_tuples_map,
+						 &pkt->tuples.five,
+						 routing_result, BPF_ANY);
+
+	if (update_ret) {
+		note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 1,
+			       (__s32)update_ret, IPPROTO_UDP);
+		debug_note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 1,
+				     (__s32)update_ret);
+	}
 }
 
 // crash_mode reports the configured unexpected-exit behavior. It is only
@@ -1991,6 +2011,12 @@ static __always_inline __u8 crash_mode(void)
 // Routing and redirect the packet back.
 static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 link_h_len)
 {
+	// Fast-exit non-IP frames (ARP, LLDP, 802.1Q, EAPOL, etc.) before touching
+	// exited_map, cookie_pid_map, pkt_scratch_map, or bpf_skb_pull_data.
+	if (skb->protocol != bpf_htons(ETH_P_IP) &&
+	    skb->protocol != bpf_htons(ETH_P_IPV6))
+		return TC_ACT_PIPE;
+
 	// The control plane's exit is recorded by a tracepoint (handle_exit). What
 	// the data path does next is a policy decision:
 	//   bypass          - legacy behavior, everything keeps going (fail-open)
@@ -2096,7 +2122,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		return TC_ACT_PIPE;
 	}
 
-	struct tuples_key udp_tuples_key;
+	struct tuples_key udp_tuples_key = {};
 	if (l4proto == IPPROTO_UDP) {
 		// Fast-path: per-flow full-5-tuple lookup. LAN clients share one
 		// entry per client IP for DNS (sport=0), so all queries from the
@@ -2216,28 +2242,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	}
 	routing_result->last_seen_ns = get_now_ns(&now_ns);
 
-	if (l4proto == IPPROTO_UDP) {
-		// Unchecked updates used to fail silently here; the control plane then
-		// looked up a key that was never written. Keep the forwarding path
-		// untouched (the packet still goes to the control plane) and only
-		// report the failure.
-		long update_ret;
-		if (unlikely(isdns && !is_wan))
-			update_ret = bpf_map_update_elem(&routing_tuples_map,
-							 &udp_tuples_key,
-							 routing_result, BPF_ANY);
-		else
-			update_ret = bpf_map_update_elem(&routing_tuples_map,
-							 &pkt->tuples.five,
-							 routing_result, BPF_ANY);
-
-		if (update_ret) {
-			note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 1,
-				       (__s32)update_ret, l4proto);
-			debug_note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 1,
-					     (__s32)update_ret);
-		}
-	}
+	bool use_lan_dns_key = isdns && !is_wan;
 
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
 	if (is_wan) {
@@ -2269,6 +2274,9 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
 		bpf_printk("GO OUTBOUND_DIRECT");
 #endif
+		if (l4proto == IPPROTO_UDP)
+			save_udp_routing_tuple(pkt, &udp_tuples_key,
+					       routing_result, use_lan_dns_key);
 		if (maintain_direct_tcp_tuple(pkt, routing_result, l4proto, 2))
 			return TC_ACT_SHOT;
 		goto direct;
@@ -2276,6 +2284,11 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
 		bpf_printk("SHOT OUTBOUND_BLOCK");
 #endif
+		// Avoid polluting routing_tuples_map with dropped flows once the
+		// control plane (and its map janitor) is gone.
+		if (!crashed && l4proto == IPPROTO_UDP)
+			save_udp_routing_tuple(pkt, &udp_tuples_key,
+					       routing_result, use_lan_dns_key);
 		goto block;
 	}
 
@@ -2287,23 +2300,37 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 
 		switch (check_connectivity_map(routing_result, skb, l4proto)) {
 		case 1:
+			// Save UDP with its original user outbound BEFORE setting
+			// OUTBOUND_DIRECT so later established packets re-check
+			// connectivity and recover when the group comes back alive.
+			if (l4proto == IPPROTO_UDP)
+				save_udp_routing_tuple(pkt, &udp_tuples_key,
+						       routing_result,
+						       use_lan_dns_key);
 			routing_result->outbound = OUTBOUND_DIRECT;
 			if (maintain_direct_tcp_tuple(pkt, routing_result, l4proto, 2))
 				return TC_ACT_SHOT;
 			goto direct;
 		case 2:
+			if (!crashed && l4proto == IPPROTO_UDP)
+				save_udp_routing_tuple(pkt, &udp_tuples_key,
+						       routing_result,
+						       use_lan_dns_key);
 			goto block;
 		}
 	}
 
 	// Only flows the kernel can still prove direct are kept once the control
 	// plane is gone; anything that would need it (proxied, sniffed, rerouted)
-	// is dropped instead of silently falling through to a direct path.
+	// is dropped without inserting into routing_tuples_map.
 	if (crashed)
 		goto block;
 
-	// TCP proxy traffic should be saved.
-	if (l4proto == IPPROTO_TCP) {
+	// Save proxy traffic before handing off to control_plane.
+	if (l4proto == IPPROTO_UDP) {
+		save_udp_routing_tuple(pkt, &udp_tuples_key, routing_result,
+				       use_lan_dns_key);
+	} else if (l4proto == IPPROTO_TCP) {
 		long update_ret = bpf_map_update_elem(&routing_tuples_map,
 						      &pkt->tuples.five, routing_result,
 						      BPF_ANY);

@@ -350,33 +350,16 @@ check_routing_ipv4_tcp(struct __sk_buff *skb,
 static __always_inline void
 set_outbound_connectivity(__u8 outbound)
 {
-	struct outbound_connectivity_query query = {
-		.outbound = outbound,
-		.ipversion = 4,
-		.l4proto = IPPROTO_TCP,
-	};
-	bpf_map_update_elem(&outbound_connectivity_map, &query, &zero_key, BPF_ANY);
+	__u32 val = OUTBOUND_CONNECTIVITY_CONTROL_PLANE;
+	__u32 k1 = outbound_connectivity_key(outbound, IPPROTO_TCP, false);
+	__u32 k2 = outbound_connectivity_key(outbound, IPPROTO_TCP, true);
+	__u32 k3 = outbound_connectivity_key(outbound, IPPROTO_UDP, false);
+	__u32 k4 = outbound_connectivity_key(outbound, IPPROTO_UDP, true);
 
-	struct outbound_connectivity_query query2 = {
-		.outbound = outbound,
-		.ipversion = 6,
-		.l4proto = IPPROTO_TCP,
-	};
-	bpf_map_update_elem(&outbound_connectivity_map, &query2, &zero_key, BPF_ANY);
-
-	struct outbound_connectivity_query query3 = {
-		.outbound = outbound,
-		.ipversion = 4,
-		.l4proto = IPPROTO_UDP,
-	};
-	bpf_map_update_elem(&outbound_connectivity_map, &query3, &zero_key, BPF_ANY);
-	
-	struct outbound_connectivity_query query4 = {
-		.outbound = outbound,
-		.ipversion = 6,
-		.l4proto = IPPROTO_UDP,
-	};
-	bpf_map_update_elem(&outbound_connectivity_map, &query4, &zero_key, BPF_ANY);
+	bpf_map_update_elem(&outbound_connectivity_map, &k1, &val, BPF_ANY);
+	bpf_map_update_elem(&outbound_connectivity_map, &k2, &val, BPF_ANY);
+	bpf_map_update_elem(&outbound_connectivity_map, &k3, &val, BPF_ANY);
+	bpf_map_update_elem(&outbound_connectivity_map, &k4, &val, BPF_ANY);
 }
 
 static __always_inline void

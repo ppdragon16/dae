@@ -310,6 +310,12 @@ type ControlPlane struct {
 	// Smart update support: diff the config file against the applied state and
 	// dispatch to the appropriate hot-update path, falling back to reload.
 	UpdatingSmart atomic.Bool
+
+	// tcpUserTimeoutInherited is true when TCP_USER_TIMEOUT was successfully
+	// configured on every listening TCP socket (Linux inherits icsk_user_timeout
+	// to accepted sockets via inet_csk_clone_lock), avoiding a per-accept
+	// setsockopt syscall in handleConn.
+	tcpUserTimeoutInherited atomic.Bool
 }
 
 // globalRuntime is the hot-updatable portion of global read on the data path.
@@ -1190,9 +1196,10 @@ type Listener struct {
 	packetConn  net.PacketConn
 	// Extra sockets of the tproxy_reuseport listener pool. Empty when the
 	// pool size is 1 (default).
-	extraTcpListeners []net.Listener
-	extraPacketConns  []net.PacketConn
-	port              uint16
+	extraTcpListeners       []net.Listener
+	extraPacketConns        []net.PacketConn
+	port                    uint16
+	tcpUserTimeoutInherited bool
 }
 
 func (l *Listener) Close() error {
@@ -1227,6 +1234,7 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 			readyChan <- false
 		}
 	}()
+	c.tcpUserTimeoutInherited.Store(listener.tcpUserTimeoutInherited)
 	/// Serve.
 	// TCP listener pool: even keys 2*i are TCP slots, odd keys 2*i+1 are UDP
 	// slots (see listen_socket_map). Slot 0 keeps the legacy ZeroKey/OneKey.
@@ -1728,6 +1736,11 @@ func (c *ControlPlane) ListenAndServe(readyChan chan<- bool, port uint16, reusep
 			return nil
 		},
 	}
+	// Go 1.24+ enables MPTCP by default on Linux net.ListenConfig. TPROXY
+	// listeners are inserted into BPF SOCKMAP for bpf_sk_assign and need
+	// genuine IPPROTO_TCP sockets (IPPROTO_MPTCP rejects TCP_USER_TIMEOUT
+	// with ENOPROTOOPT).
+	listenConfig.SetMultipathTCP(false)
 	if reuseport > 1 {
 		// Every socket of a reuseport group must set SO_REUSEPORT before
 		// bind, with identical effective socket options.
@@ -1759,6 +1772,7 @@ func (c *ControlPlane) ListenAndServe(readyChan chan<- bool, port uint16, reusep
 			_ = pc.Close()
 		}
 	}
+	tcpUserTimeoutInherited := true
 	for i := 0; i < int(reuseport); i++ {
 		tcpListener, err := listenConfig.Listen(context.TODO(), "tcp6", listenAddr)
 		if err != nil {
@@ -1768,6 +1782,9 @@ func (c *ControlPlane) ListenAndServe(readyChan chan<- bool, port uint16, reusep
 				cleanup()
 				return nil, common.Errf("listenTCP: %w", err)
 			}
+		}
+		if err := setTcpUserTimeoutListener(tcpListener); err != nil {
+			tcpUserTimeoutInherited = false
 		}
 		tcpListeners = append(tcpListeners, tcpListener)
 		packetConn, err := listenConfig.ListenPacket(context.TODO(), "udp6", listenAddr)
@@ -1782,11 +1799,12 @@ func (c *ControlPlane) ListenAndServe(readyChan chan<- bool, port uint16, reusep
 		packetConns = append(packetConns, packetConn)
 	}
 	listener = &Listener{
-		tcpListener:       tcpListeners[0],
-		packetConn:        packetConns[0],
-		extraTcpListeners: tcpListeners[1:],
-		extraPacketConns:  packetConns[1:],
-		port:              port,
+		tcpListener:             tcpListeners[0],
+		packetConn:              packetConns[0],
+		extraTcpListeners:       tcpListeners[1:],
+		extraPacketConns:        packetConns[1:],
+		port:                    port,
+		tcpUserTimeoutInherited: tcpUserTimeoutInherited,
 	}
 	defer func() {
 		if err != nil {

@@ -404,9 +404,13 @@ func TestLookupAndStatic(t *testing.T) {
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "does not exist") {
 		t.Fatalf("creating without persist: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = do(t, s, "DELETE", "/api/static/old.com", "k", "")
+	rec = do(t, s, "DELETE", "/api/static/test.com", "k", "")
 	if rec.Code != 200 {
-		t.Fatalf("static delete: %d", rec.Code)
+		t.Fatalf("static delete existing: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, s, "DELETE", "/api/static/old.com", "k", "")
+	if rec.Code != 404 {
+		t.Fatalf("static delete missing: %d, want 404", rec.Code)
 	}
 }
 

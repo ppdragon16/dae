@@ -85,15 +85,24 @@ function loadPanel(file, opts) {
   await p.mod.savePriority('mix', unitUnset, { value: '5' }, { checked: true }, { textContent: '', disabled: false });
   eq('未设置时 from=""', p.calls[0].body.from, '');
 
-  // ---- 静态 DNS (已并入 dae_dns): 冲突时输入框退回记录 ----
+  // ---- 静态 DNS (已并入 dae_dns): 冲突时输入框退回记录, 成功后更新 from 并返回 true ----
   const st = loadPanel('dae_dns.html', { conflictStatic: true });
   const fields = { a: { value: '7.7.7.7' }, aaaa: { value: '' }, txt: { value: '' }, ttl: { value: '30' } };
   const loaded = { a: ['1.1.1.1'], aaaa: ['::1'], txt: ['hello'], ttl: 600 };
-  await st.mod.putEntry('op', loaded, loaded, fields, true, { textContent: '', disabled: false });
+  const failOk = await st.mod.putEntry('op', loaded, loaded, fields, true, { textContent: '', disabled: false });
+  eq('static 冲突时返回 false', failOk, false);
   eq('static 冲突时 A 回滚', fields.a.value, '1.1.1.1');
   eq('static 冲突时 AAAA 回滚', fields.aaaa.value, '::1');
   eq('static 冲突时 TXT 回滚', fields.txt.value, 'hello');
   eq('static 冲突时 TTL 回滚', fields.ttl.value, '600');
+
+  const stOk = loadPanel('dae_dns.html', { reply: { status: 'ok', persisted: { file: 'config.dae' } } });
+  const okFields = { a: { value: '2.2.2.2' }, aaaa: { value: '' }, txt: { value: '' }, ttl: { value: '300' } };
+  const okFrom = { a: ['1.1.1.1'], aaaa: [], txt: [], ttl: 600 };
+  const saveOk = await stOk.mod.putEntry('op', okFrom, okFrom, okFields, true, { textContent: '', disabled: false });
+  eq('static 保存成功返回 true', saveOk, true);
+  eq('static 保存成功后更新 from.a', okFrom.a, ['2.2.2.2']);
+  eq('static 保存成功后更新 from.ttl', okFrom.ttl, 300);
 
   // ---- 保存"未设置": 清空已设置的行 -> priority="" (服务端删除注解) ----
   const pclr = loadPanel('dae_dialer.html', { reply: { persisted: { file: 'g.dae', dialers_on_line: 1 } } });

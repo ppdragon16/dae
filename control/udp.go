@@ -306,9 +306,9 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	}
 
 	// If the endpoint was already aborted during registration or while
-	// flushing pending datagrams (e.g. dialer closed, AbortConns, or
-	// connection API close), clean up without publishing a dead endpoint.
-	if ue.IsClosed() || dialOption.Dialer.Closed() {
+	// flushing pending datagrams (e.g. dialer closed, went dead after AbortConns,
+	// or connection API close), clean up without publishing a dead endpoint.
+	if ue.IsClosed() || dialOption.Dialer.Closed() || (dialOption.Dialer.NeedAliveState() && !dialOption.Dialer.Alive()) {
 		_ = ue.Close()
 		if ue.afPool != nil {
 			ue.afPool.Recycle(ue.Dst, ue.af)

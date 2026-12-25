@@ -1103,19 +1103,35 @@
         const f = fields[k];
         return f && typeof f === 'object' ? (f.value || '') : (f || '');
       };
+      const next = {
+        a: splitList(val('a')),
+        aaaa: splitList(val('aaaa')),
+        txt: splitList(val('txt')),
+        ttl: parseInt(val('ttl'), 10) || 0
+      };
       try {
         const res = await apiJSON('/api/static/' + encodeURIComponent(name), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            a: splitList(val('a')),
-            aaaa: splitList(val('aaaa')),
-            txt: splitList(val('txt')),
-            ttl: parseInt(val('ttl'), 10) || 0,
+            a: next.a,
+            aaaa: next.aaaa,
+            txt: next.txt,
+            ttl: next.ttl,
             persist: persist,
             from: persist ? (from || {}) : undefined
           })
         });
+        if (!res.created && from && typeof from === 'object') {
+          // 同步最新已保存的记录，避免连续二次 Save / Clear 仍携带旧 from 触发 409。
+          from.a = next.a;
+          from.aaaa = next.aaaa;
+          from.txt = next.txt;
+          if (next.ttl > 0) from.ttl = next.ttl;
+          if (fields.ttl && typeof fields.ttl === 'object' && next.ttl === 0 && from.ttl) {
+            fields.ttl.value = String(from.ttl);
+          }
+        }
         if (res.created && res.dns_updated) {
           alert(t('static.created', {name: name, file: res.persisted.file}));
           loadStatic();
@@ -1127,10 +1143,12 @@
         } else {
           alert(t('static.saved', {name: name}));
         }
+        return true;
       } catch (err) {
         // 没写成功: 输入框退回保存前的记录 (新建时没有旧值, 保留用户输入)
         if (original) restoreFields(fields, original);
         alert(t('static.saveFailed', {msg: err.message}));
+        return false;
       } finally {
         btn.disabled = false;
         btn.textContent = btnText;
@@ -1277,7 +1295,8 @@
         // 新建条目: 期望"配置里还没有它" = 空记录
         putEntry(name, {}, null, {
           a: aInput, aaaa: aaaaInput, txt: txtInput, ttl: ttlInput
-        }, true, btn).then(() => {
+        }, true, btn).then(ok => {
+          if (!ok) return;
           nameInput.value = ''; aInput.value = ''; aaaaInput.value = '';
           txtInput.value = ''; ttlInput.value = '600';
         });
@@ -1344,7 +1363,11 @@
       const btn = document.createElement('button');
       btn.textContent = t('static.save');
       // e 是 /api/static 里该条目的记录, 写回时作为 CAS 的期望值
-      btn.onclick = () => save(name, e, aInput, aaaaInput, txtInput, ttlInput, persistBox.checked, btn);
+      btn.onclick = () => save(name, e, aInput, aaaaInput, txtInput, ttlInput, persistBox.checked, btn).then(ok => {
+        if (!ok) return;
+        fields.textContent = summaryText(e);
+        fields.title = fields.textContent;
+      });
 
       const clearBtn = document.createElement('button');
       clearBtn.className = 'ghost';

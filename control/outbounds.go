@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
@@ -844,32 +845,22 @@ func (c *ControlPlane) retireOutboundConnectivity(removed []consts.OutboundIndex
 	}
 }
 
-// deleteOutboundConnectivity removes the kernel connectivity shortcuts of the
-// given outbound ids. Called once a retired outbound is reclaimed.
+// deleteOutboundConnectivity resets the kernel connectivity shortcuts of the
+// given outbound ids back to unset (0 -> direct fallback). Called once a
+// retired outbound is reclaimed.
 func (c *ControlPlane) deleteOutboundConnectivity(ids []consts.OutboundIndex) {
 	if len(ids) == 0 || c.core == nil || c.core.bpf == nil || c.core.bpf.OutboundConnectivityMap == nil {
 		return
 	}
-	gone := make(map[uint8]struct{}, len(ids))
-	for _, id := range ids {
-		gone[uint8(id)] = struct{}{}
-	}
+	c.core.connectivityMu.Lock()
+	defer c.core.connectivityMu.Unlock()
 	m := c.core.bpf.OutboundConnectivityMap
-	var key bpfOutboundConnectivityQuery
-	var val uint32
-	var toDelete []bpfOutboundConnectivityQuery
-	iter := m.Iterate()
-	for iter.Next(&key, &val) {
-		if _, ok := gone[key.Outbound]; ok {
-			toDelete = append(toDelete, key)
-		}
-	}
-	if err := iter.Err(); err != nil {
-		log.Warnf("delete reclaimed outbound connectivity: %v", err)
-	}
-	for _, k := range toDelete {
-		if err := m.Delete(k); err != nil {
-			log.Debugf("delete reclaimed outbound connectivity entry: %v", err)
+	for _, id := range ids {
+		base := uint32(id) << 2
+		for slot := range uint32(4) {
+			if err := m.Update(base|slot, uint32(0), ebpf.UpdateAny); err != nil {
+				log.Debugf("reset reclaimed outbound connectivity entry %d: %v", base|slot, err)
+			}
 		}
 	}
 }

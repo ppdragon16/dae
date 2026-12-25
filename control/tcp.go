@@ -158,11 +158,30 @@ func (c *ControlPlane) handleTcpDns(
 // tcp_done() removes the socket from /proc/net tables while the fd stays
 // open until the relay loop winds down. On a 24h production instance this
 // showed up as a steady pool of a few hundred table-invisible ("orphan")
-// sockets. Accepted sockets do NOT inherit the option from the listener,
-// so it is set once per accepted connection here. 30s is far above LAN
-// RTT, and only counts time with unacknowledged retransmitted data;
-// idle connections are unaffected.
+// sockets. Linux inherits TCP_USER_TIMEOUT from the listening socket via
+// inet_csk_clone_lock, so we configure it once on the listening socket(s) and
+// fall back to per-connection setsockopt here only if listener setup failed.
+// 30s is far above LAN RTT, and only counts time with unacknowledged
+// retransmitted data; idle connections are unaffected.
 const tcpUserTimeoutMs = 30000
+
+func setTcpUserTimeoutListener(ln net.Listener) error {
+	tl, ok := ln.(*net.TCPListener)
+	if !ok {
+		return unix.ENOTSOCK
+	}
+	raw, err := tl.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var optErr error
+	if err := raw.Control(func(fd uintptr) {
+		optErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, tcpUserTimeoutMs)
+	}); err != nil {
+		return err
+	}
+	return optErr
+}
 
 // TCPDNSReadTimeout bounds reading a DNS-over-TCP request header and body.
 // Without it, a peer that connects to port 53 and stalls pins this goroutine
@@ -175,11 +194,13 @@ const TCPDNSReadTimeout = 10 * time.Second
 const TCPDNSWriteTimeout = 10 * time.Second
 
 func (c *ControlPlane) handleConn(lConn net.Conn) error {
-	if tc, ok := lConn.(*net.TCPConn); ok {
-		if raw, rerr := tc.SyscallConn(); rerr == nil {
-			_ = raw.Control(func(fd uintptr) {
-				_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, tcpUserTimeoutMs)
-			})
+	if !c.tcpUserTimeoutInherited.Load() {
+		if tc, ok := lConn.(*net.TCPConn); ok {
+			if raw, rerr := tc.SyscallConn(); rerr == nil {
+				_ = raw.Control(func(fd uintptr) {
+					_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, tcpUserTimeoutMs)
+				})
+			}
 		}
 	}
 

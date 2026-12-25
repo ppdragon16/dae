@@ -416,6 +416,7 @@ func (d *DoQ) Close() error {
 type DoTLS struct {
 	dns.Upstream
 	dialArgument dialArgument
+	sessionCache utls.ClientSessionCache
 
 	mu          sync.Mutex
 	closed      bool
@@ -430,6 +431,7 @@ func NewDoTLS(upstream *dns.Upstream, dialArgument dialArgument) *DoTLS {
 	return &DoTLS{
 		Upstream:     *upstream,
 		dialArgument: dialArgument,
+		sessionCache: utls.NewLRUClientSessionCache(8),
 		maxPoolSize:  maxPool,
 		pool:         make([]*utls.Conn, 0, maxPool),
 	}
@@ -446,6 +448,7 @@ func (d *DoTLS) createNewConn(ctx context.Context) (*utls.Conn, error) {
 	tlsConn := utls.Client(conn, &utls.Config{
 		InsecureSkipVerify: false,
 		ServerName:         d.Upstream.Hostname,
+		ClientSessionCache: d.sessionCache,
 	})
 	if err = tlsConn.HandshakeContext(ctx); err != nil {
 		conn.Close()
@@ -455,20 +458,26 @@ func (d *DoTLS) createNewConn(ctx context.Context) (*utls.Conn, error) {
 }
 
 func (d *DoTLS) getConn(ctx context.Context) (*utls.Conn, error) {
+	conn, _, err := d.getConnWithReuse(ctx)
+	return conn, err
+}
+
+func (d *DoTLS) getConnWithReuse(ctx context.Context) (*utls.Conn, bool, error) {
 	d.mu.Lock()
 	if n := len(d.pool); n > 0 {
 		conn := d.pool[n-1]
 		d.pool[n-1] = nil
 		d.pool = d.pool[:n-1]
 		d.mu.Unlock()
-		return conn, nil
+		return conn, true, nil
 	}
 	closed := d.closed
 	d.mu.Unlock()
 	if closed {
-		return nil, net.ErrClosed
+		return nil, false, net.ErrClosed
 	}
-	return d.createNewConn(ctx)
+	conn, err := d.createNewConn(ctx)
+	return conn, false, err
 }
 
 func (d *DoTLS) putConn(conn *utls.Conn) {
@@ -486,7 +495,7 @@ func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
 	deadline := time.Now().Add(dnsForwardTimeout)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	conn, err := d.getConn(ctx)
+	conn, reused, err := d.getConnWithReuse(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -499,6 +508,31 @@ func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
 	resp, err = netutils.ResolveStreamWithTimeout(conn, data, false, nil, timeout)
 	if err != nil {
 		conn.Close()
+		if reused {
+			// Reused pooled TLS connection may have been closed while idle;
+			// retry once on a fresh connection within the remaining deadline.
+			d.mu.Lock()
+			closed := d.closed
+			d.mu.Unlock()
+			if !closed && time.Until(deadline) > 0 {
+				freshConn, dialErr := d.createNewConn(ctx)
+				if dialErr != nil {
+					return nil, err
+				}
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					freshConn.Close()
+					return nil, context.DeadlineExceeded
+				}
+				resp, err = netutils.ResolveStreamWithTimeout(freshConn, data, false, nil, rem)
+				if err != nil {
+					freshConn.Close()
+					return nil, err
+				}
+				d.putConn(freshConn)
+				return resp, nil
+			}
+		}
 		return nil, err
 	}
 	d.putConn(conn)

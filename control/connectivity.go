@@ -9,7 +9,22 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common"
 	log "github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
+
+// outboundConnectivityKey encodes (outbound, l4proto, ipversion) into the
+// 1024-entry BPF_MAP_TYPE_ARRAY index used by outbound_connectivity_map.
+// Must match outbound_connectivity_key() in control/kern/tproxy.c.
+func outboundConnectivityKey(outbound uint8, networkType *common.NetworkType) uint32 {
+	var udpBit, ipv6Bit uint32
+	if networkType.L4Proto.ToL4Proto() == unix.IPPROTO_UDP {
+		udpBit = 1
+	}
+	if networkType.IpVersion.ToIpVersion() == 6 {
+		ipv6Bit = 1
+	}
+	return (uint32(outbound) << 2) | (udpBit << 1) | ipv6Bit
+}
 
 func (c *controlPlaneCore) isOutboundRedirected(outbound uint8) bool {
 	if tbl := c.outboundRedirectsSnap.Load(); tbl != nil {
@@ -25,11 +40,13 @@ func (c *controlPlaneCore) writeOutboundConnectivityEntryLocked(outbound uint8, 
 	if c.bpf == nil || c.bpf.OutboundConnectivityMap == nil {
 		return nil
 	}
-	return c.bpf.OutboundConnectivityMap.Update(bpfOutboundConnectivityQuery{
-		Outbound:  outbound,
-		L4proto:   networkType.L4Proto.ToL4Proto(),
-		Ipversion: networkType.IpVersion.ToIpVersion(),
-	}, value, ebpf.UpdateAny)
+	// Stored array value is offset by +1 so kernel zero-initialization (0)
+	// preserves the unset fallback (1 = direct) in check_connectivity_map.
+	return c.bpf.OutboundConnectivityMap.Update(
+		outboundConnectivityKey(outbound, networkType),
+		value+1,
+		ebpf.UpdateAny,
+	)
 }
 
 func (c *controlPlaneCore) updateOutboundConnectivity(outbound uint8, alive bool, networkType *common.NetworkType, runtime *runtimeConfigStore) error {

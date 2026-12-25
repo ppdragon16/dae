@@ -1114,11 +1114,15 @@ func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
 	// Clearing records keeps the entry: it is an upstream dns.routing may
 	// reference, so removing it outright would break the config.
 	name := r.PathValue("name")
-	// Keep the TTL: clearing records must not silently reset it to zero.
-	var ttl uint32
-	if cur, ok := plane.StaticEntry(name); ok {
-		ttl = cur.TTL
+	// Reject unknown entries before persisting so DELETE /api/static/{missing}?persist=true
+	// cannot create an empty block on disk.
+	cur, ok := plane.StaticEntry(name)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "not_found", fmt.Sprintf("no such static entry %q", name))
+		return
 	}
+	// Keep the TTL: clearing records must not silently reset it to zero.
+	ttl := cur.TTL
 	persist := r.URL.Query().Get("persist") == "true"
 	// ?from= carries the records the caller expects (JSON, same shape as the
 	// payload); DELETE has no body, so the precondition travels in the query.

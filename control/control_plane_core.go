@@ -669,10 +669,12 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 	})
 
 	// tproxy_dae0_ingress@dae0 at host netns
-	c.addQdisc(daens.Dae0().Attrs().Name)
+	dae0 := daens.Dae0()
+	dae0Name := dae0.Attrs().Name
+	c.addQdisc(dae0Name)
 	filterDae0Ingress := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: daens.Dae0().Attrs().Index,
+			LinkIndex: dae0.Attrs().Index,
 			Parent:    netlink.HANDLE_MIN_INGRESS,
 			Handle:    netlink.MakeHandle(0x2022, 0b010+uint16(c.flip)),
 			Protocol:  unix.ETH_P_ALL,
@@ -698,7 +700,7 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 	}
 	c.deferFuncs = append(c.deferFuncs, func() error {
 		if err := netlink.FilterDel(filterDae0Ingress); err != nil && !os.IsNotExist(err) {
-			return common.Errf("FilterDel(%v:%v): %w", daens.Dae0().Attrs().Name, filterDae0Ingress.Name, err)
+			return common.Errf("FilterDel(%v:%v): %w", dae0Name, filterDae0Ingress.Name, err)
 		}
 		return nil
 	})

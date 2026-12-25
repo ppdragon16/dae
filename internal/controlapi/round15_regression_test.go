@@ -101,3 +101,72 @@ func TestServerSetPlaneConcurrentSwap(t *testing.T) {
 		t.Fatalf("nil plane status = %d, want 503", rec.Code)
 	}
 }
+
+type round15StaticPlane struct {
+	Plane
+	entries map[string]StaticEntry
+}
+
+func (p *round15StaticPlane) StaticEntry(name string) (StaticEntry, bool) {
+	e, ok := p.entries[name]
+	return e, ok
+}
+
+func (p *round15StaticPlane) PutStaticEntry(name string, entry StaticEntry) error {
+	p.entries[name] = entry
+	return nil
+}
+
+type round15TrackingFiles struct {
+	Files
+	patched int
+}
+
+func (f *round15TrackingFiles) FindDnsFile() (string, []byte, error) {
+	f.patched++
+	return "config.dae", []byte("dns { static { } }\n"), nil
+}
+
+func (f *round15TrackingFiles) PatchConfigFile(name string, patch func(string) (string, error)) error {
+	f.patched++
+	return nil
+}
+
+func TestHandleStaticDeleteNonExistentReturns404WithoutPersist(t *testing.T) {
+	plane := &round15StaticPlane{entries: map[string]StaticEntry{
+		"existing": {A: []string{"1.2.3.4"}, TTL: 600},
+	}}
+	files := &round15TrackingFiles{}
+	srv := New(Config{Token: "tok"}, plane, nil, files)
+	h := srv.routes()
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/static/missing?persist=true", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE missing static status = %d, want 404 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if files.patched != 0 {
+		t.Fatalf("persist was invoked %d times for missing static entry, want 0", files.patched)
+	}
+}
+
+func TestFindChildBlockSkipsQuotedBraces(t *testing.T) {
+	body := `
+	note: 'target { fake: 1 }'
+	desc: "other \" { target { nested } }"
+	target {
+		a: 1.2.3.4
+	}
+`
+	start, end, err := findChildBlock(body, "target")
+	if err != nil {
+		t.Fatalf("findChildBlock returned error: %v", err)
+	}
+	got := body[start:end]
+	if got != "\n\t\ta: 1.2.3.4\n\t" {
+		t.Fatalf("findChildBlock body = %q, want real target block", got)
+	}
+}
+

@@ -169,14 +169,30 @@ func findChildBlock(body, name string) (start, end int, err error) {
 		if pos >= len(body) {
 			break
 		}
+		if body[pos] == '\'' || body[pos] == '"' {
+			pos = skipQuoted(body, pos)
+			continue
+		}
+		if body[pos] == '{' {
+			blockEnd, err := matchBrace(body, pos)
+			if err != nil {
+				return 0, 0, err
+			}
+			pos = blockEnd + 1
+			continue
+		}
 		wordStart := pos
 		for pos < len(body) && isWordChar(body[pos]) {
 			pos++
 		}
+		if pos == wordStart {
+			pos++
+			continue
+		}
 		word := body[wordStart:pos]
 		p := skipSpaceAndComments(body, pos)
 		if p >= len(body) || body[p] != '{' || word == "" {
-			pos = pos + 1
+			pos = p
 			continue
 		}
 		blockEnd, err := matchBrace(body, p)
