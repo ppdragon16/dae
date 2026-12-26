@@ -150,7 +150,7 @@ type Dialer struct {
 	MovingAverage map[DialerGroup]time.Duration
 
 	mu                     sync.Mutex
-	registeredDialerGroups map[DialerGroup]int
+	registeredDialerGroups map[DialerGroup]struct{}
 
 	checkCh     chan time.Time
 	checkCtx    context.Context
@@ -281,7 +281,7 @@ func NewDialer(dialer netproxy.Dialer, option *GlobalOption, property *Property,
 		needAliveState:         needAliveState,
 		Latencies10:            make(map[DialerGroup]*LatenciesN),
 		MovingAverage:          make(map[DialerGroup]time.Duration),
-		registeredDialerGroups: make(map[DialerGroup]int),
+		registeredDialerGroups: make(map[DialerGroup]struct{}),
 		activeConns:            make(map[net.Conn]net.Conn),
 		udpEndpoints:           make(map[io.Closer]struct{}),
 		checkCh:                make(chan time.Time, 1),

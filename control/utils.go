@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -264,6 +265,14 @@ type TrafficLogConn struct {
 	connEntry *connectionEntry
 	onTraffic func(dir string, n int64)
 	counter   *common.Series
+
+	// Optional post-dial RTT measurement: first client payload written -> first
+	// upstream bytes read back after it. Reported once per connection.
+	rttEnabled    bool
+	rttFirstWrite atomic.Int64 // monotonic ns from relayMonotonicNano(); 0 = none yet
+	rttDone       atomic.Bool
+	rttLabels     [4]string
+	onRTT         func(time.Duration) // optional hook (tests); nil updates ConnRTTMs + connEntry.rttMS
 }
 
 func NewTrafficLogConn(conn net.Conn, counter *common.Series, connEntry *connectionEntry, onTraffic func(dir string, n int64)) *TrafficLogConn {
@@ -275,17 +284,38 @@ func NewTrafficLogConn(conn net.Conn, counter *common.Series, connEntry *connect
 	}
 }
 
+// EnableRTT turns on one-shot post-dial RTT measurement for ConnRTTMs and
+// connEntry.rttMS without an extra wrapper allocation or closure.
+func (tc *TrafficLogConn) EnableRTT(labels [4]string) {
+	tc.rttEnabled = true
+	tc.rttLabels = labels
+}
+
 func (tc *TrafficLogConn) CloseWrite() error {
 	if cw, ok := tc.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
 	// Keep the same logic as in ControlPlane.relayDirection.
-	return tc.Conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	return tc.Conn.SetReadDeadline(time.Now().Add(DefaultHalfCloseIdleTimeout))
 }
 
 func (tc *TrafficLogConn) Read(p []byte) (int, error) {
 	n, err := tc.Conn.Read(p)
 	if n > 0 {
+		if tc.rttEnabled && !tc.rttDone.Load() {
+			if w := tc.rttFirstWrite.Load(); w > 0 && tc.rttDone.CompareAndSwap(false, true) {
+				d := time.Duration(relayMonotonicNano() - w)
+				if tc.onRTT != nil {
+					tc.onRTT(d)
+				} else {
+					ms := max(d.Milliseconds(), 1)
+					common.Metrics.ConnRTTMs.With4(tc.rttLabels).Set(ms)
+					if tc.connEntry != nil {
+						tc.connEntry.rttMS.Store(ms)
+					}
+				}
+			}
+		}
 		n64 := int64(n)
 		if tc.counter != nil {
 			tc.counter.Add(n64)
@@ -304,7 +334,17 @@ func (tc *TrafficLogConn) Read(p []byte) (int, error) {
 }
 
 func (tc *TrafficLogConn) Write(p []byte) (int, error) {
+	var stamped int64
+	if tc.rttEnabled && len(p) > 0 && !tc.rttDone.Load() && tc.rttFirstWrite.Load() == 0 {
+		ts := relayMonotonicNano()
+		if tc.rttFirstWrite.CompareAndSwap(0, ts) {
+			stamped = ts
+		}
+	}
 	n, err := tc.Conn.Write(p)
+	if n == 0 && stamped != 0 && !tc.rttDone.Load() {
+		tc.rttFirstWrite.CompareAndSwap(stamped, 0)
+	}
 	if n > 0 {
 		n64 := int64(n)
 		if tc.counter != nil {

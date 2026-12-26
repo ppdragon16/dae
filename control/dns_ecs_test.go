@@ -130,7 +130,7 @@ func TestStripEcsRemovesWholeOptWhenOnlyEcs(t *testing.T) {
 	data := mustPackQuery(t, []dnsmessage.RR{
 		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0))}),
 	})
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
 	if !changed {
 		t.Fatal("expected change")
 	}
@@ -152,7 +152,7 @@ func TestStripEcsKeepsOptWithOtherOptions(t *testing.T) {
 		ecsOpt(t, []dnsmessage.EDNS0{nsid, makeEcsOption(1, 24, net.IPv4(198, 51, 100, 0))}),
 	})
 	origLen := len(data)
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
 	if !changed {
 		t.Fatal("expected change")
 	}
@@ -176,7 +176,7 @@ func TestStripEcsNoEcsIsNoop(t *testing.T) {
 	data := mustPackQuery(t, []dnsmessage.RR{
 		ecsOpt(t, []dnsmessage.EDNS0{&dnsmessage.EDNS0_LOCAL{Code: 3, Data: []byte("x")}}),
 	})
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
 	if changed || &out[0] != &data[0] {
 		t.Fatal("no-op must return the original slice unchanged")
 	}
@@ -184,7 +184,7 @@ func TestStripEcsNoEcsIsNoop(t *testing.T) {
 
 func TestStripNoOptIsNoop(t *testing.T) {
 	data := mustPackQuery(t, nil)
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
 	if changed || &out[0] != &data[0] {
 		t.Fatal("query without OPT must pass through")
 	}
@@ -194,7 +194,7 @@ func TestPassThroughPolicyIsNoop(t *testing.T) {
 	data := mustPackQuery(t, []dnsmessage.RR{
 		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(1, 2, 3, 0))}),
 	})
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{PassThrough: true, Key: "pass"})
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{PassThrough: true, Key: "pass"})
 	if changed || &out[0] != &data[0] {
 		t.Fatal("pass-through policy must leave the query untouched")
 	}
@@ -216,7 +216,7 @@ func TestResolveEcsPolicyFallsBackToGlobal(t *testing.T) {
 func TestSetEcsInjectsOptWhenMissing(t *testing.T) {
 	data := mustPackQuery(t, nil)
 	prefix := netip.MustParsePrefix("203.0.113.0/24")
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{Prefix: prefix, Key: prefix.String()})
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Prefix: prefix, Key: prefix.String()})
 	if !changed {
 		t.Fatal("expected injection")
 	}
@@ -251,7 +251,7 @@ func TestSetEcsReplacesExisting(t *testing.T) {
 		}),
 	})
 	prefix := netip.MustParsePrefix("2001:db8:aa::/48")
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{Prefix: prefix, Key: prefix.String()})
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Prefix: prefix, Key: prefix.String()})
 	if !changed {
 		t.Fatal("expected replacement")
 	}
@@ -294,7 +294,7 @@ func TestEcsCommonPathNoAlloc(t *testing.T) {
 		if spec == nil || !spec.Strip {
 			t.Fatal("strip default must resolve without annotation")
 		}
-		if rewritten, changed := dnsRewriteEcs(data, spec); changed || &rewritten[0] != &data[0] {
+		if rewritten, changed := rewriteUpstreamQuery(data, spec); changed || &rewritten[0] != &data[0] {
 			t.Fatal("ECS-free query must pass through untouched")
 		}
 		_ = c.GetHashKey("www.example.com", 1, g, d)
@@ -309,8 +309,9 @@ func TestSetEcsIdenticalNoAlloc(t *testing.T) {
 		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0))}),
 	})
 	prefix := netip.MustParsePrefix("203.0.113.0/24")
+	spec := &dialer.EcsSpec{Prefix: prefix, Key: prefix.String()}
 	avg := testing.AllocsPerRun(200, func() {
-		out, changed := dnsSetEcs(data, prefix)
+		out, changed := rewriteUpstreamQuery(data, spec)
 		if changed || &out[0] != &data[0] {
 			t.Fatal("identical ECS must be a no-op")
 		}
@@ -323,7 +324,7 @@ func TestSetEcsIdenticalNoAlloc(t *testing.T) {
 func TestSetEcsIdenticalIsNoop(t *testing.T) {
 	ecs := makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0))
 	data := mustPackQuery(t, []dnsmessage.RR{ecsOpt(t, []dnsmessage.EDNS0{ecs})})
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Key: "203.0.113.0/24"})
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Key: "203.0.113.0/24"})
 	if changed || &out[0] != &data[0] {
 		t.Fatal("identical ECS must be a no-op returning the original slice")
 	}
@@ -342,24 +343,24 @@ func TestEcsRewritePathsPooledNoAlloc(t *testing.T) {
 	// Warm every pool bucket used below and keep cycling the buffers so
 	// the measured loop only ever hits the pool.
 	for i := 0; i < 64; i++ {
-		if out, changed := dnsRewriteEcs(withEcs, strip); !changed {
+		if out, changed := rewriteUpstreamQuery(withEcs, strip); !changed {
 			t.Fatal("strip should remove the ECS option")
 		} else {
 			pool.PutBuffer(out)
 		}
-		if out, changed := dnsRewriteEcs(withoutOpt, cidr); !changed {
+		if out, changed := rewriteUpstreamQuery(withoutOpt, cidr); !changed {
 			t.Fatal("cidr should inject an OPT+ECS option")
 		} else {
 			pool.PutBuffer(out)
 		}
 	}
 	avg := testing.AllocsPerRun(500, func() {
-		if out, changed := dnsRewriteEcs(withEcs, strip); !changed {
+		if out, changed := rewriteUpstreamQuery(withEcs, strip); !changed {
 			t.Fatal("strip should remove the ECS option")
 		} else {
 			pool.PutBuffer(out)
 		}
-		if out, changed := dnsRewriteEcs(withoutOpt, cidr); !changed {
+		if out, changed := rewriteUpstreamQuery(withoutOpt, cidr); !changed {
 			t.Fatal("cidr should inject an OPT+ECS option")
 		} else {
 			pool.PutBuffer(out)
@@ -372,7 +373,7 @@ func TestEcsRewritePathsPooledNoAlloc(t *testing.T) {
 
 func TestSetEcsMasksHostBits(t *testing.T) {
 	data := mustPackQuery(t, nil)
-	out, changed := dnsRewriteEcs(data, &dialer.EcsSpec{
+	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{
 		Prefix: netip.MustParsePrefix("203.0.113.77/24"), Key: "203.0.113.0/24",
 	})
 	if !changed {
@@ -391,11 +392,11 @@ func TestInputNeverMutated(t *testing.T) {
 		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(1, 2, 3, 0))}),
 	})
 	before := snapshot(data)
-	_, _ = dnsRewriteEcs(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
+	_, _ = rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
 	if !bytes.Equal(data, before) {
 		t.Fatal("strip mutated the input buffer")
 	}
-	out, _ := dnsRewriteEcs(data, &dialer.EcsSpec{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Key: "k"})
+	out, _ := rewriteUpstreamQuery(data, &dialer.EcsSpec{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Key: "k"})
 	if !bytes.Equal(data, before) {
 		t.Fatal("set mutated the input buffer")
 	}
@@ -405,8 +406,8 @@ func TestInputNeverMutated(t *testing.T) {
 func TestRoundtripStripAfterSet(t *testing.T) {
 	data := mustPackQuery(t, nil)
 	prefix := netip.MustParsePrefix("198.51.100.0/24")
-	set, _ := dnsRewriteEcs(data, &dialer.EcsSpec{Prefix: prefix, Key: prefix.String()})
-	back, changed := dnsRewriteEcs(set, &dialer.EcsSpec{Strip: true, Key: "strip"})
+	set, _ := rewriteUpstreamQuery(data, &dialer.EcsSpec{Prefix: prefix, Key: prefix.String()})
+	back, changed := rewriteUpstreamQuery(set, &dialer.EcsSpec{Strip: true, Key: "strip"})
 	if !changed {
 		t.Fatal("strip after set should change the message")
 	}
@@ -433,7 +434,7 @@ func TestMalformedInputNeverPanics(t *testing.T) {
 	}
 	for i, g := range garbage {
 		for _, s := range specs {
-			out, changed := dnsRewriteEcs(g, s)
+			out, changed := rewriteUpstreamQuery(g, s)
 			if len(out) == 0 && changed {
 				t.Fatalf("case %d: empty output marked as changed", i)
 			}
@@ -449,7 +450,7 @@ func TestMalformedOptDoesNotCrash(t *testing.T) {
 		{Strip: true, Key: "strip"},
 		{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Key: "k"},
 	} {
-		_, _ = dnsRewriteEcs(data, s)
+		_, _ = rewriteUpstreamQuery(data, s)
 	}
 }
 

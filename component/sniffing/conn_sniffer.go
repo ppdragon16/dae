@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/daeuniverse/outbound/netproxy"
+	"github.com/daeuniverse/outbound/pool"
 )
 
 type ConnSnifferInterface interface {
@@ -107,7 +108,7 @@ func (c *WatchOnlyConnSnifferCloseWriter) CloseWrite() error {
 type WatchOnlyConnSniffer struct {
 	net.Conn
 	mu       sync.Mutex
-	sniffer  *Sniffer
+	buf      *pool.PooledBuffer
 	onDomain func(domain string)
 	decided  atomic.Bool
 }
@@ -146,69 +147,71 @@ func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 		d       string
 		serr    error
 		decided bool
-		sniffer *Sniffer
+		buf     *pool.PooledBuffer
 	)
-	if w.sniffer == nil {
+	if w.buf == nil {
 		// Fast path: classify the first read directly in place without
-		// allocating a Sniffer or borrowing a 4 KiB pooled buffer. Only fall
-		// back to buffering when the ClientHello/HTTP request spans multiple
-		// reads (ErrNeedMore).
+		// borrowing a 4 KiB pooled buffer. Only fall back to buffering when
+		// the ClientHello/HTTP request spans multiple reads (ErrNeedMore).
 		d, serr = sniffTcpBuffer(p[:n])
-		decided = !errors.Is(serr, ErrNeedMore)
+		decided = !errors.Is(serr, ErrNeedMore) || n >= sniffHTTPMaxBufferedSize
 		if decided {
 			w.decided.Store(true)
 		} else {
-			w.sniffer = NewStreamSniffer(w.Conn)
-			w.sniffer.AppendTcpData(p[:n])
+			w.buf = pool.NewPooledBuffer()
+			w.buf.Grow(AssumedTlsClientHelloMaxLength)
+			w.buf.Write(p[:n])
 		}
 	} else {
-		w.sniffer.AppendTcpData(p[:n])
-		d, serr = w.sniffer.SniffTcpData()
-		decided = !errors.Is(serr, ErrNeedMore) || w.sniffer.BufLen() >= sniffHTTPMaxBufferedSize
+		if rem := sniffHTTPMaxBufferedSize - w.buf.Len(); rem > 0 {
+			w.buf.Write(p[:min(n, rem)])
+		}
+		d, serr = sniffTcpBuffer(w.buf.Bytes())
+		decided = !errors.Is(serr, ErrNeedMore) || w.buf.Len() >= sniffHTTPMaxBufferedSize
 		if decided {
-			sniffer = w.sniffer
-			w.sniffer = nil
+			buf = w.buf
+			w.buf = nil
 			w.decided.Store(true)
 		}
 	}
 	w.mu.Unlock()
 	if decided {
 		// The verdict is final: report it once and release any lazily-allocated
-		// sniffer buffer.
+		// pooled buffer.
 		w.onDomain(d) // empty on a terminal verdict
-		if sniffer != nil {
-			_ = sniffer.Close()
+		if buf != nil {
+			buf.Reset()
 		}
 	}
 	return n, err
 }
 
-// Release frees the sniffer's pooled buffer without running the connection
+// Release frees the pooled buffer without running the connection
 // teardown callback. handleConn uses it to cover a relay that ends before the
 // sniff verdict is final; Close alone would also report an empty domain and
 // close the underlying conn.
 func (w *WatchOnlyConnSniffer) Release() {
 	w.mu.Lock()
-	sniffer := w.sniffer
-	w.sniffer = nil
+	buf := w.buf
+	w.buf = nil
 	w.decided.Store(true)
 	w.mu.Unlock()
-	if sniffer != nil {
-		_ = sniffer.Close()
+	if buf != nil {
+		buf.Reset()
 	}
 }
 
 func (w *WatchOnlyConnSniffer) Close() error {
 	w.mu.Lock()
 	decided := w.decided.Swap(true)
-	sniffer := w.sniffer
-	w.sniffer = nil
+	buf := w.buf
+	w.buf = nil
 	w.mu.Unlock()
 	if !decided {
 		w.onDomain("")
 	}
-	if sniffer != nil {
-		_ = sniffer.Close()
+	if buf != nil {
+		buf.Reset()
 	}
 	return w.Conn.Close()
 }

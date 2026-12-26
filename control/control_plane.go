@@ -2308,7 +2308,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	// the table store and closeReplacedDialerSet would see neither the old live
 	// dialers nor the retired wrapper, and could prune their series.
 	c.outboundMetricsMu.Lock()
-	retired, newInuse := c.applyPreparedOutbounds(layout, plans)
+	_, newInuse := c.applyPreparedOutbounds(layout, plans)
 
 	// Phase 4: redirects, retirement of removed outbounds and cleanup.
 	// Always retire removed outbounds and close replaced dialers even if
@@ -2319,7 +2319,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 			"[update-sub] outbounds retired; cached routing results and draining connections keep their verdict until they end")
 	}
 	c.retireOutboundConnectivity(layout.removed)
-	c.closeReplacedDialerSet(retired, oldInuse, created, newInuse, "update-sub")
+	c.closeReplacedDialerSet(oldInuse, created, newInuse, "update-sub")
 	c.outboundMetricsMu.Unlock()
 
 	// Sync c.config with the now-live outbound table and guarantee every live

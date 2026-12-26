@@ -35,7 +35,6 @@ const (
 	MatchType_IfIndex
 	MatchType_Dscp
 	MatchType_Fallback
-	MatchType_MustRules
 
 	MatchType_Upstream
 	MatchType_QType
@@ -97,7 +96,6 @@ const (
 	L4ProtoType_TCP L4ProtoType = 0b001
 	L4ProtoType_UDP L4ProtoType = 0b010
 	L4ProtoType_uTP L4ProtoType = 0b100
-	L4ProtoType_X   L4ProtoType = 0b111
 )
 
 type IpVersionType uint8

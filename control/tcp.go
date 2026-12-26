@@ -443,16 +443,10 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			tl.Log(srcStr, dstStr, dir, n)
 		}
 	}
-	// Post-dial round trip for the dashboard: the first client payload written
-	// to the proxy stream -> the first upstream bytes read back after it.
-	rConnWithRTT := &rttConn{Conn: rConn, report: func(d time.Duration) {
-		ms := max(d.Milliseconds(), 1)
-		common.Metrics.ConnRTTMs.With4([4]string{labels[0], labels[1], labels[2], labels[4]}).Set(ms)
-		if connEntry != nil {
-			connEntry.rttMS.Store(ms)
-		}
-	}}
-	rLogConn := NewTrafficLogConn(rConnWithRTT, common.Metrics.TrafficBytes.With5(labels), connEntry, onTraffic)
+	// Post-dial round trip for the dashboard is measured inline by TrafficLogConn:
+	// the first client payload written -> the first upstream bytes read back.
+	rLogConn := NewTrafficLogConn(rConn, common.Metrics.TrafficBytes.With5(labels), connEntry, onTraffic)
+	rLogConn.EnableRTT([4]string{labels[0], labels[1], labels[2], labels[4]})
 	defer rLogConn.Close()
 
 	// Relay
@@ -650,63 +644,11 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 
 // Error1 is the error from lConn to rConn
 // Error2 is the error from rConn to lConn
-// rttConn measures one proxied TCP connection's post-dial round trip: the time
-// from the first client payload written to the proxy stream to the first
-// upstream bytes read back after it. That is a real data round trip through the
-// proxy (for a TLS flow, ClientHello -> ServerHello, i.e. ~1 RTT), unlike the
-// session handshake (TCP + TLS, ~2 RTT) or the connectivity check (dial + DNS
-// round trip). Each connection reports at most once; unsolicited upstream data
-// (server-first protocols) is ignored until the client has sent something.
 // relayMonotonicNano returns positive monotonic nanoseconds since process
 // start (>= 1, keeping 0 as the "not yet written" sentinel) so RTT samples are
 // immune to wall-clock NTP/RTC jumps.
 func relayMonotonicNano() int64 {
 	return time.Since(relayClockBase).Nanoseconds() + 1
-}
-
-type rttConn struct {
-	net.Conn
-	firstWrite atomic.Int64 // monotonic ns from relayMonotonicNano(); 0 = none yet
-	done       atomic.Bool
-	report     func(time.Duration)
-}
-
-func (c *rttConn) Write(p []byte) (int, error) {
-	var stamped int64
-	if len(p) > 0 && !c.done.Load() && c.firstWrite.Load() == 0 {
-		ts := relayMonotonicNano()
-		if c.firstWrite.CompareAndSwap(0, ts) {
-			stamped = ts
-		}
-	}
-	n, err := c.Conn.Write(p)
-	if n == 0 && stamped != 0 && !c.done.Load() {
-		c.firstWrite.CompareAndSwap(stamped, 0)
-	}
-	return n, err
-}
-
-// CloseWrite forwards the half-close to the underlying conn when it supports it.
-// Without this method the wrapper would hide netproxy.CloseWriter from
-// TrafficLogConn (which type-asserts its inner conn), so every half-close of a
-// connection that can really half-close (a direct TCP socket, CloseWriter-capable
-// proxy streams) would silently degrade to the read-deadline fallback. An inner
-// that cannot half-close keeps the same fallback TrafficLogConn uses.
-func (c *rttConn) CloseWrite() error {
-	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite()
-	}
-	return c.Conn.SetReadDeadline(time.Now().Add(DefaultHalfCloseIdleTimeout))
-}
-
-func (c *rttConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 && !c.done.Load() {
-		if w := c.firstWrite.Load(); w > 0 && c.done.CompareAndSwap(false, true) {
-			c.report(time.Duration(relayMonotonicNano() - w))
-		}
-	}
-	return n, err
 }
 
 // tcpRelayConn is what DELETE /api/connections/<id> closes for a proxied TCP

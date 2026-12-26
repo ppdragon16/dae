@@ -741,7 +741,12 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 	// connectivity state under connectivityMu to overwrite any stale write that
 	// raced ahead of Close.
 	for _, g := range retired {
-		_ = g.Close()
+		if g == nil {
+			continue
+		}
+		if err := g.Close(); err != nil {
+			log.WithError(err).Warnf("failed to close retired outbound group %q", g.Name)
+		}
 	}
 	for _, cr := range createdRefs {
 		if err := c.syncOutboundConnectivityFromGroup(cr.id); err != nil {
@@ -780,23 +785,14 @@ func (c *ControlPlane) retireDialer(d *dialer.Dialer) {
 	d.Retire()
 }
 
-// closeReplacedDialerSet finishes a group/dialer swap: it closes retired
-// groups, retires or closes replaced dialers and discards newly created
-// wrappers that did not make it into the live table. logPrefix names the
-// calling update for diagnostics.
+// closeReplacedDialerSet finishes a group/dialer swap: it retires or closes
+// replaced dialers and discards newly created wrappers that did not make it
+// into the live table (retired groups were already closed in
+// applyPreparedOutbounds). logPrefix names the calling update for diagnostics.
 func (c *ControlPlane) closeReplacedDialerSet(
-	retiredGroups []*outbound.DialerGroup,
 	oldInuse, created, newInuse []*dialer.Dialer,
 	logPrefix string,
 ) {
-	for _, g := range retiredGroups {
-		if g == nil {
-			continue
-		}
-		if err := g.Close(); err != nil {
-			log.WithError(err).Warnf("[%s] failed to close retired outbound group %q", logPrefix, g.Name)
-		}
-	}
 	seen := make(map[*dialer.Dialer]struct{}, len(newInuse)+len(oldInuse)+len(created))
 	for _, d := range newInuse {
 		if d != nil {

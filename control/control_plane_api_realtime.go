@@ -124,7 +124,7 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 
 	// Connections per outbound|subtag, merged from the per-dialer series.
 	sc.conns = sc.conns[:0]
-	common.Metrics.ActiveConnections.Walk(func(labels []string, v int64) {
+	common.Metrics.ActiveConnections.Visit(func(labels [5]string, v int64) {
 		sc.conns = append(sc.conns, realtimeConn{out: labels[0], sub: labels[1], n: v})
 	})
 	slices.SortFunc(sc.conns, func(a, b realtimeConn) int {
@@ -137,7 +137,7 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 
 	// RTT samples (outbound, dialer, dialer_id) -> ms.
 	sc.rtts = sc.rtts[:0]
-	common.Metrics.ConnRTTMs.Walk(func(labels []string, v int64) {
+	common.Metrics.ConnRTTMs.Visit(func(labels [5]string, v int64) {
 		sc.rtts = append(sc.rtts, realtimeRTT{out: labels[0], dialer: labels[2], id: labels[3], ms: v})
 	})
 

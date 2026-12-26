@@ -1250,7 +1250,7 @@ func (c *DnsController) forwardDNSSingle(
 					// Refresh asynchronously. A failed refresh backs the next one
 					// off exponentially: while an upstream is down, every query on
 					// the expired entry would otherwise spawn one doomed dial.
-					c.refreshDNSInBackground(data, queryInfo, upstream, dialArg, key, entry, token)
+					c.refreshDNSInBackground(data, queryInfo, upstream, dialArg, entry, token)
 				}
 			}
 			respData, _ := copyResponseFromCacheAt(entry, now)
@@ -1396,7 +1396,7 @@ func (c *DnsController) forwardDNSRaceGroup(
 					// this gate a downed member is redialed once per query.
 					// Pass the pooled out pointer so usableBuf never escapes.
 					*out = cand.dialArg
-					c.refreshDNSInBackground(data, queryInfo, cand.upstream, out, key, entry, token)
+					c.refreshDNSInBackground(data, queryInfo, cand.upstream, out, entry, token)
 				}
 			}
 			if chosenFresh {
@@ -1538,29 +1538,20 @@ func (c *DnsController) useCachedResponse(
 // query. The rewrite (payload clamp, ECS policy) happens here, as it would on
 // the forwarding path: the refresh must query with the same rewritten message
 // the entry was built from. The pooled dial argument stays with the caller.
-func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo, upstream *dns.Upstream, dialArg *dialArgument, key HashKey, entry *dnsCache, token *dnsRefreshState) {
+func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo, upstream *dns.Upstream, dialArg *dialArgument, entry *dnsCache, token *dnsRefreshState) {
 	rewritten, pooled := rewriteUpstreamQuery(data, c.resolveEcsPolicy(dialArg.Outbound, dialArg.Dialer))
 	p := obtainDnsRefreshParam(rewritten, pooled, queryInfo, upstream, dialArg)
 	// Randomize the upstream transaction ID on the owned refresh buffer.
 	dnsIdSet(p.data, uint16(fastrand.Intn(math.MaxUint16)))
-	go func(c *DnsController, p *dnsRefreshParam, hashKey HashKey) {
+	go func(c *DnsController, p *dnsRefreshParam) {
 		defer recycleDnsRefreshParam(p)
 		refreshSucceeded := false
-		if entry != nil {
-			defer func() { entry.finishRefresh(upstream, token, refreshSucceeded) }()
-		}
-		postpone := func() {
-			if entry != nil {
-				entry.postponeRefresh(upstream, token, time.Now())
-			} else {
-				c.dnsCache.PostponeRefresh(hashKey, time.Now())
-			}
-		}
+		defer func() { entry.finishRefresh(upstream, token, refreshSucceeded) }()
 		// The refresh captured the dialer at request time; update-sub may have
 		// removed it since. Fail fast with backoff instead of dialing a dead/
 		// closed dialer or spawning a goroutine on every expired query.
 		if p.dialArg.Dialer != nil && (!p.dialArg.Dialer.Alive() || p.dialArg.Dialer.Closed()) {
-			postpone()
+			entry.postponeRefresh(upstream, token, time.Now())
 			return
 		}
 		_, saved, leader, _, err := c.singleFlightForwardDNSWithSaved(p.qi, p.data, p.upstream, &p.dialArg, true)
@@ -1568,7 +1559,7 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 			// Only the singleflight leader postpones: shared callers observed
 			// the same failure/uncacheable reply and would double-count the attempt.
 			if leader {
-				postpone()
+				entry.postponeRefresh(upstream, token, time.Now())
 			}
 			if err != nil {
 				log.Warnf("failed to refresh dns cache for %v: %+v", p.qi, err)
@@ -1576,7 +1567,7 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 		} else {
 			refreshSucceeded = true
 		}
-	}(c, p, key)
+	}(c, p)
 }
 
 // dnsDialErrorLabels builds the metric labels of a counted DNS forwarding

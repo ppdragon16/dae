@@ -189,20 +189,6 @@ func (g *Gauge) Delete5(v [5]string) bool {
 	return g.deleteKey(h.Sum64())
 }
 
-// Walk visits every series of the gauge with its label values (the gauge's
-// label keys in order) and current value. It is meant for endpoints that need
-// the raw numbers instead of the Prometheus text (/api/realtime).
-func (g *Gauge) Walk(fn func(labels []string, value int64)) {
-	m := g.series.Load()
-	if m == nil {
-		return
-	}
-	n := len(g.labelKeys)
-	for _, s := range *m {
-		fn(s.labels[:n], s.value.Load())
-	}
-}
-
 // Value returns the current value of the label-less (With0) series, or 0 when
 // it has never been set.
 func (g *Gauge) Value() int64 {

@@ -130,10 +130,7 @@ func TestTimeWheelCacheExactRevolutionTTLDoesNotDouble(t *testing.T) {
 
 	// Manually step 64 ticks and verify "64ticks" evicts at tick 64 (not tick 128).
 	for step := 1; step <= 64; step++ {
-		c.mu.Lock()
-		c.cursor = (c.cursor + 1) & c.slotMask
-		c.evictSlot(c.cursor)
-		c.mu.Unlock()
+		c.tickOnce(&c.meta)
 		if step < 64 {
 			if _, ok := c.Get("64ticks"); !ok {
 				t.Fatalf("64ticks evicted early at step %d", step)

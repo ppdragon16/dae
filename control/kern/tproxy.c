@@ -1847,19 +1847,21 @@ static __always_inline u32 check_connectivity_map(struct routing_result *routing
 
 static __always_inline void
 save_udp_routing_tuple(struct parsed_packet *pkt,
-		       struct tuples_key *udp_tuples_key,
 		       struct routing_result *routing_result,
 		       bool use_lan_dns_key)
 {
 	long update_ret;
-	if (unlikely(use_lan_dns_key))
+	if (unlikely(use_lan_dns_key)) {
+		struct tuples_key lan_dns_key = pkt->tuples.five;
+		lan_dns_key.sport = 0;
 		update_ret = bpf_map_update_elem(&routing_tuples_map,
-						 udp_tuples_key,
+						 &lan_dns_key,
 						 routing_result, BPF_ANY);
-	else
+	} else {
 		update_ret = bpf_map_update_elem(&routing_tuples_map,
 						 &pkt->tuples.five,
 						 routing_result, BPF_ANY);
+	}
 
 	if (update_ret) {
 		note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 1,
@@ -1986,7 +1988,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		return TC_ACT_PIPE;
 	}
 
-	struct tuples_key udp_tuples_key = {};
+	bool use_lan_dns_key = isdns && !is_wan;
 	if (l4proto == IPPROTO_UDP) {
 		// Fast-path: per-flow full-5-tuple lookup. LAN clients share one
 		// entry per client IP for DNS (sport=0), so all queries from the
@@ -1997,10 +1999,10 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		// DNS queries. Only copy the 40-byte key onto the stack when
 		// rewriting sport=0 for LAN DNS; all other UDP packets look up
 		// pkt->tuples.five directly.
-		if (unlikely(isdns && !is_wan)) {
-			udp_tuples_key = pkt->tuples.five;
-			udp_tuples_key.sport = 0;
-			routing_result = bpf_map_lookup_elem(&routing_tuples_map, &udp_tuples_key);
+		if (unlikely(use_lan_dns_key)) {
+			struct tuples_key lan_dns_key = pkt->tuples.five;
+			lan_dns_key.sport = 0;
+			routing_result = bpf_map_lookup_elem(&routing_tuples_map, &lan_dns_key);
 		} else {
 			routing_result = bpf_map_lookup_elem(&routing_tuples_map, &pkt->tuples.five);
 		}
@@ -2098,8 +2100,6 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	}
 	routing_result->last_seen_ns = get_now_ns(&now_ns);
 
-	bool use_lan_dns_key = isdns && !is_wan;
-
 #if defined(__DEBUG_ROUTING) || defined(__PRINT_ROUTING_RESULT)
 	if (is_wan) {
 		if (l4proto == IPPROTO_TCP) {
@@ -2130,8 +2130,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	// so later packets re-check connectivity and recover when the group returns.
 	// Once crashed, skip writes so dropped flows do not pollute routing_tuples_map.
 	if (!crashed && l4proto == IPPROTO_UDP)
-		save_udp_routing_tuple(pkt, &udp_tuples_key, routing_result,
-				       use_lan_dns_key);
+		save_udp_routing_tuple(pkt, routing_result, use_lan_dns_key);
 
 	// Direct / Block.
 	switch (routing_result->outbound) {
@@ -2668,9 +2667,10 @@ static __always_inline int update_map_elem_by_cookie(const __u64 cookie,
 		// Fallback to only write pid to avoid loop due to packets sent by dae.
 		val.last_seen_ns = bpf_ktime_get_ns();
 		val.pid = bpf_get_current_pid_tgid() >> 32;
-		if (bpf_map_update_elem(&cookie_pid_map, &cookie, &val, BPF_ANY)) {
+		long update_ret = bpf_map_update_elem(&cookie_pid_map, &cookie, &val, BPF_ANY);
+		if (update_ret) {
 			note_dae_event(DAE_EVENT_COOKIE_PID_WRITE_FAILED, 2,
-				       -1, 0);
+				       (__s32)update_ret, 0);
 		}
 		return ret;
 	}

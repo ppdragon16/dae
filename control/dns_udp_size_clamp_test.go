@@ -35,7 +35,7 @@ func TestDnsClampUDPSizeLowersOversizedAdvertisement(t *testing.T) {
 	data := queryWithUDPSize(t, 4096, nil)
 	original := append([]byte(nil), data...)
 
-	out, changed := dnsClampUDPSize(data, dnsUDPPayloadCap)
+	out, changed := rewriteUpstreamQuery(data, nil)
 	if !changed {
 		t.Fatal("a 4096-byte advertisement must be clamped")
 	}
@@ -73,7 +73,7 @@ func TestDnsClampUDPSizeLowersOversizedAdvertisement(t *testing.T) {
 func TestDnsClampUDPSizeKeepsAdvertisementsAtOrBelowTheCap(t *testing.T) {
 	for _, size := range []uint16{512, dnsUDPPayloadCap} {
 		data := queryWithUDPSize(t, size, nil)
-		out, changed := dnsClampUDPSize(data, dnsUDPPayloadCap)
+		out, changed := rewriteUpstreamQuery(data, nil)
 		if changed {
 			t.Fatalf("size %d must not be clamped", size)
 		}
@@ -87,7 +87,7 @@ func TestDnsClampUDPSizeKeepsAdvertisementsAtOrBelowTheCap(t *testing.T) {
 // untouched: it already implies the 512-byte limit.
 func TestDnsClampUDPSizeWithoutOPTIsANoOp(t *testing.T) {
 	data := mustPackQuery(t, nil)
-	out, changed := dnsClampUDPSize(data, dnsUDPPayloadCap)
+	out, changed := rewriteUpstreamQuery(data, nil)
 	if changed || !bytes.Equal(out, data) {
 		t.Fatal("a query without OPT must be forwarded unchanged")
 	}

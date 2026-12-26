@@ -139,10 +139,9 @@ func sortedSubscriptionTags(tagToNodeList map[string][]string) []string {
 
 func NewDialerSetFromLinks(option *dialer.GlobalOption, tagToNodeList map[string][]string) *DialerSet {
 	s := &DialerSet{
-		option:       option,
-		nodeInfos:    make([]*NodeInfo, 0),
-		nodeInfosMap: make(map[dialer.Property]*NodeInfo),
-		reusable:     make(map[dialer.Property]*dialer.Dialer),
+		option:    option,
+		nodeInfos: make([]*NodeInfo, 0),
+		reusable:  make(map[dialer.Property]*dialer.Dialer),
 	}
 	// Map iteration order is randomized, which made the dialer order (and
 	// therefore what fixed(0) selects — documented in example.dae as "the first
@@ -166,7 +165,6 @@ func NewDialerSetFromLinks(option *dialer.GlobalOption, tagToNodeList map[string
 				Dialers: d,
 			}
 			s.nodeInfos = append(s.nodeInfos, nodeInfo)
-			s.nodeInfosMap[*nodeInfo.Property] = nodeInfo
 		}
 	}
 	return s
@@ -193,6 +191,20 @@ func compileFilterRegex(pattern string, cache map[string]*regexp2.Regexp) (*rege
 	return re, nil
 }
 
+func matchFilterRegex(filter *config_parser.Function, pattern, target string, cache map[string]*regexp2.Regexp) (bool, error) {
+	regex, err := compileFilterRegex(pattern, cache)
+	if err != nil {
+		return false, fmt.Errorf("bad regexp in filter %v: %w", filter.String(false, true, true), err)
+	}
+	matched, merr := regex.MatchString(target)
+	if merr != nil {
+		// regexp2 puts the matched input in its error, and that input can be a
+		// link carrying credentials: report the filter line, never the value.
+		return false, fmt.Errorf("filter %v: regexp timed out", filter.String(false, true, true))
+	}
+	return matched, nil
+}
+
 func (s *DialerSet) filterHitWithCache(nodeInfo *NodeInfo, filters []*config_parser.Function, regexCache map[string]*regexp2.Regexp) (hit bool, err error) {
 	if len(filters) == 0 {
 		// No filter.
@@ -215,16 +227,9 @@ func (s *DialerSet) filterHitWithCache(nodeInfo *NodeInfo, filters []*config_par
 			for _, param := range filter.Params {
 				switch param.Key {
 				case FilterKey_Name_Regex:
-					regex, err := compileFilterRegex(param.Val, regexCache)
+					matched, err := matchFilterRegex(filter, param.Val, nodeInfo.Property.Name, regexCache)
 					if err != nil {
-						return false, fmt.Errorf("bad regexp in filter %v: %w", filter.String(false, true, true), err)
-					}
-					matched, merr := regex.MatchString(nodeInfo.Property.Name)
-					if merr != nil {
-						// regexp2 puts the matched input in its error, and
-						// that input can be a link carrying credentials:
-						// report the filter line, never the value.
-						return false, fmt.Errorf("filter %v: regexp timed out", filter.String(false, true, true))
+						return false, err
 					}
 					if matched {
 						subFilterHit = true
@@ -250,19 +255,14 @@ func (s *DialerSet) filterHitWithCache(nodeInfo *NodeInfo, filters []*config_par
 			for _, param := range filter.Params {
 				switch param.Key {
 				case FilterInput_SubscriptionTag_Regex:
-					regex, err := compileFilterRegex(param.Val, regexCache)
+					matched, err := matchFilterRegex(filter, param.Val, nodeInfo.Property.SubscriptionTag, regexCache)
 					if err != nil {
-						return false, fmt.Errorf("bad regexp in filter %v: %w", filter.String(false, true, true), err)
-					}
-					matched, merr := regex.MatchString(nodeInfo.Property.SubscriptionTag)
-					if merr != nil {
-						return false, fmt.Errorf("filter %v: regexp timed out", filter.String(false, true, true))
+						return false, err
 					}
 					if matched {
 						subFilterHit = true
 						break loop2
 					}
-					//logrus.Warnln(param.Val, matched, dialer.Name())
 				case "":
 					// Full
 					if nodeInfo.Property.SubscriptionTag == param.Val {
@@ -300,6 +300,9 @@ func (s *DialerSet) createDialerForNode(nodeInfo, nextHopInfo *NodeInfo) (*diale
 	property.Name = fmt.Sprintf("%s->%s", nodeInfo.Property.Name, nextHopInfo.Property.Name)
 	property.Protocol = fmt.Sprintf("%s->%s", nodeInfo.Property.Protocol, nextHopInfo.Property.Protocol)
 	property.Address = fmt.Sprintf("%s->%s", nodeInfo.Property.Address, nextHopInfo.Property.Address)
+	if s.nodeInfosMap == nil {
+		s.nodeInfosMap = make(map[dialer.Property]*NodeInfo)
+	}
 	nextHopNodeInfo, ok := s.nodeInfosMap[property]
 	if !ok {
 		nextHopNodeInfo = &NodeInfo{

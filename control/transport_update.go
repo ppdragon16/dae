@@ -158,9 +158,9 @@ func (c *ControlPlane) applyTransportRebuild(p *transportRebuild) {
 		return
 	}
 	c.outboundMetricsMu.Lock()
-	retiredGroups, newInuse := c.applyPreparedOutbounds(p.layout, p.plans)
+	_, newInuse := c.applyPreparedOutbounds(p.layout, p.plans)
 	p.applied = true
-	c.closeReplacedDialerSet(retiredGroups, p.oldInuse, p.created, newInuse, "update-global")
+	c.closeReplacedDialerSet(p.oldInuse, p.created, newInuse, "update-global")
 	c.outboundMetricsMu.Unlock()
 	oldSet := make(map[*dialer.Dialer]struct{}, len(p.oldInuse))
 	for _, d := range p.oldInuse {

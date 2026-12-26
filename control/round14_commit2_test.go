@@ -38,19 +38,20 @@ func TestRTTConnMonotonicPreWriteStampAndRollback(t *testing.T) {
 	defer c2.Close()
 
 	var got time.Duration
-	rc := &rttConn{
-		Conn: &rttFailFirstConn{Conn: c1, failFirst: true, writeWait: 15 * time.Millisecond},
-		report: func(d time.Duration) {
+	rc := &TrafficLogConn{
+		Conn:       &rttFailFirstConn{Conn: c1, failFirst: true, writeWait: 15 * time.Millisecond},
+		rttEnabled: true,
+		onRTT: func(d time.Duration) {
 			got = d
 		},
 	}
 
-	// Failed zero-byte write must roll back firstWrite so a later write stamps cleanly.
+	// Failed zero-byte write must roll back rttFirstWrite so a later write stamps cleanly.
 	if _, err := rc.Write([]byte("x")); err == nil {
 		t.Fatal("expected first write to fail")
 	}
-	if rc.firstWrite.Load() != 0 {
-		t.Fatalf("firstWrite = %d after 0-byte failed write, want 0", rc.firstWrite.Load())
+	if rc.rttFirstWrite.Load() != 0 {
+		t.Fatalf("rttFirstWrite = %d after 0-byte failed write, want 0", rc.rttFirstWrite.Load())
 	}
 
 	go func() {

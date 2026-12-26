@@ -80,15 +80,6 @@ func appendUint(buf []byte, key string, v uint32) []byte {
 	return buf
 }
 
-// appendUint16 appends:  key=123  for uint16 values
-func appendUint16(buf []byte, key string, v uint16) []byte {
-	buf = append(buf, ' ')
-	buf = append(buf, key...)
-	buf = append(buf, '=')
-	buf = strconv.AppendUint(buf, uint64(v), 10)
-	return buf
-}
-
 // appendBool appends:  key=true  or  key=false
 func appendBool(buf []byte, key string, v bool) []byte {
 	buf = append(buf, ' ')

@@ -60,11 +60,6 @@ var parityWrapperCases = []parityWrapperCase{
 		requireCloseWriter: true,
 	},
 	{
-		name:               "rttConn",
-		build:              func(stub *parityStubConn) net.Conn { return &rttConn{Conn: stub} },
-		requireCloseWriter: true,
-	},
-	{
 		name: "ConnSniffer (CloseWriter-capable inner)",
 		build: func(stub *parityStubConn) net.Conn {
 			return sniffing.NewConnSniffer(stub)

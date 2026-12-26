@@ -191,7 +191,6 @@ func groupBody(s, name string) (start, end int, err error) {
 // param is one `key: value` entry of a block body.
 type param struct {
 	key              string
-	keyStart         int // offset of the key
 	valStart, valEnd int // value range, trimmed of surrounding spaces
 	lineStart        int // offset of the line's indentation
 	lineEnd          int // offset just past the trailing newline (or len(body))
@@ -282,7 +281,7 @@ func bodyParams(body string) []param {
 		if lineEnd < len(body) {
 			lineEnd++
 		}
-		out = append(out, param{key: key, keyStart: keyStart, valStart: valStart, valEnd: valEnd, lineStart: lineStart, lineEnd: lineEnd})
+		out = append(out, param{key: key, valStart: valStart, valEnd: valEnd, lineStart: lineStart, lineEnd: lineEnd})
 		i = p + 1
 	}
 	return out

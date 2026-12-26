@@ -223,20 +223,18 @@ func (s *Sniffer) NeedMore() bool {
 	return s.needMore
 }
 
-func (s *Sniffer) BufLen() int {
-	if s.buf == nil {
-		return 0
-	}
-	return s.buf.Len()
-}
-
 func (s *Sniffer) Read(p []byte) (n int, err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 
 	if s.buf != nil {
 		if s.buf.Len() > 0 {
-			return s.buf.Read(p)
+			n, err = s.buf.Read(p)
+			if s.buf.Len() == 0 {
+				s.buf.Reset()
+				s.buf = nil
+			}
+			return n, err
 		}
 		s.buf.Reset()
 		s.buf = nil
@@ -252,10 +250,10 @@ func (s *Sniffer) Read(p []byte) (n int, err error) {
 }
 
 // IsDrained reports whether the sniffer has consumed all buffered sniff data
-// and is now just a pass-through to the underlying reader.
+// and any saved read error, and is now just a pass-through to the underlying reader.
 func (s *Sniffer) IsDrained() bool {
 	s.readMu.Lock()
-	drained := s.buf == nil
+	drained := s.buf == nil && s.dataError == nil
 	s.readMu.Unlock()
 	return drained
 }
@@ -292,24 +290,6 @@ func (s *Sniffer) Close() (err error) {
 	s.quicLocator = nil
 	s.quicNextRead = 0
 	return nil
-}
-
-// AppendTcpData accumulates relay-served bytes for background classification.
-// Accumulation stops at the cap; the parsers give up past it on their own.
-func (s *Sniffer) AppendTcpData(p []byte) {
-	if s.buf == nil || len(p) == 0 || s.buf.Len() >= sniffHTTPMaxBufferedSize {
-		return
-	}
-	s.buf.Write(p)
-}
-
-// SniffTcpData classifies the accumulated bytes. ErrNeedMore means the shape is
-// still open and more stream should be fed; anything else is terminal.
-func (s *Sniffer) SniffTcpData() (d string, err error) {
-	if s.buf.Len() == 0 {
-		return "", ErrNotApplicable
-	}
-	return sniffTcpBuffer(s.buf.Bytes())
 }
 
 // sniffTcpBuffer mirrors SniffTcp's parser order over an explicit buffer.

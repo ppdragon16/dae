@@ -152,7 +152,7 @@ func (s *LatencyBasedSelector) printLatencies(aliveDialers []*dialer.Dialer, net
 			if dialer == selected {
 				pointer = "* "
 			}
-			fmt.Fprintf(&builder, "%s%4d.%v %v: %v%s\n", pointer, i+1, tagStr, dialer.Name, latencyStr, fmt.Sprintf(" (priority: %d)", s.dialerGroup.GetPriority(dialer, s.getSortingLatency(dialer))))
+			fmt.Fprintf(&builder, "%s%4d.%v %v: %v (priority: %d)\n", pointer, i+1, tagStr, dialer.Name, latencyStr, s.dialerGroup.GetPriority(dialer, s.getSortingLatency(dialer)))
 		}
 	}
 	logfn(strings.TrimSuffix(builder.String(), "\n"))
@@ -222,10 +222,6 @@ func (s *LatencyBasedSelector) logDialerSelection(oldBestDialer *dialer.Dialer, 
 	}
 }
 
-func (s *LatencyBasedSelector) logCheckLatency(aliveDialers []*dialer.Dialer, dialer *dialer.Dialer, networkType *common.NetworkType) {
-	logCheckMetrics(s.dialerGroup, dialer, networkType, s.getSortingLatency(dialer), aliveDialers)
-}
-
 func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -259,39 +255,30 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 			newDialer = aliveDialers[0]
 		}
 		if d != nil {
-			s.logCheckLatency(aliveDialers, d, networkType)
+			logCheckMetrics(s.dialerGroup, d, networkType, s.getSortingLatency(d), aliveDialers)
 		}
 		if oldDialer != newDialer {
-			oldInGroup := s.dialerGroup.HasDialer(oldDialer)
-			switch {
-			case oldDialer == nil,
-				newDialer == nil,
-				!oldInGroup,
-				!s.dialerToAlive[oldDialer],
-				!isDialerAlive(oldDialer, networkType):
+			shouldSwitch := oldDialer == nil ||
+				newDialer == nil ||
+				!s.dialerGroup.HasDialer(oldDialer) ||
+				!s.dialerToAlive[oldDialer] ||
+				!isDialerAlive(oldDialer, networkType)
+			if !shouldSwitch {
+				oldLatency := s.getSortingLatency(oldDialer)
+				newLatency := s.getSortingLatency(newDialer)
+				oldPriority := s.dialerGroup.GetPriority(oldDialer, oldLatency)
+				newPriority := s.dialerGroup.GetPriority(newDialer, newLatency)
+				allowLatencySwitch := hasLatency || (d == nil && s.dialerToLatency[newDialer] > 0)
+				shouldSwitch = newPriority > oldPriority ||
+					(newPriority == oldPriority && allowLatencySwitch && newLatency < oldLatency-s.checkTolerance())
+			}
+			if shouldSwitch {
 				s.networkIndexToDialer[i].Store(newDialer)
 				s.logDialerSelection(oldDialer, newDialer, networkType)
 				if log.IsLevelEnabled(log.WarnLevel) {
 					oncePrintLatencies.Do(func() {
 						s.printLatencies(aliveDialers, networkType, log.Warnln)
 					})
-				}
-			default:
-				oldLatency := s.getSortingLatency(oldDialer)
-				newLatency := s.getSortingLatency(newDialer)
-				oldPriority := s.dialerGroup.GetPriority(oldDialer, oldLatency)
-				newPriority := s.dialerGroup.GetPriority(newDialer, newLatency)
-				allowLatencySwitch := hasLatency || (d == nil && s.dialerToLatency[newDialer] > 0)
-				switch {
-				case newPriority > oldPriority,
-					newPriority == oldPriority && allowLatencySwitch && newLatency < oldLatency-s.checkTolerance():
-					s.networkIndexToDialer[i].Store(newDialer)
-					s.logDialerSelection(oldDialer, newDialer, networkType)
-					if log.IsLevelEnabled(log.WarnLevel) {
-						oncePrintLatencies.Do(func() {
-							s.printLatencies(aliveDialers, networkType, log.Warnln)
-						})
-					}
 				}
 			}
 		}

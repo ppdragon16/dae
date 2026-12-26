@@ -84,7 +84,7 @@ func LogDnsResponse(
 	buf = appendStr(buf, "policy", policy)
 	buf = appendStr(buf, "dialer", dialerName)
 	buf = appendStr(buf, "qname", qname)
-	buf = appendUint16(buf, "qtype", qtype)
+	buf = appendUint(buf, "qtype", uint32(qtype))
 	buf = appendUint(buf, "pid", pid)
 	buf = appendUint(buf, "ifindex", ifindex)
 	buf = appendUint(buf, "dscp", uint32(dscp))
@@ -156,7 +156,7 @@ func LogDnsUpgrade(
 
 	// Fields
 	buf = appendStr(buf, "qname", qname)
-	buf = appendUint16(buf, "qtype", qtype)
+	buf = appendUint(buf, "qtype", uint32(qtype))
 	buf = appendUint(buf, "depth", depth)
 	if int(rcode) < len(rcodeNames) {
 		buf = appendStr(buf, "rcode", rcodeNames[rcode])

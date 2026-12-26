@@ -702,7 +702,7 @@ func (d *Dialer) connectOnce() error {
 func (d *Dialer) RegisterDialerGroup(g DialerGroup) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.registeredDialerGroups[g]++
+	d.registeredDialerGroups[g] = struct{}{}
 	d.Latencies10[g] = NewLatenciesN(10)
 	d.MovingAverage[g] = 0
 }

@@ -59,20 +59,6 @@ func (v Version) Less(other Version) bool {
 	return false
 }
 
-// Kernel implements the kernel's KERNEL_VERSION macro from linux/version.h.
-// It represents the kernel version and patch level as a single value.
-func (v Version) Kernel() uint32 {
-
-	// Kernels 4.4 and 4.9 have their SUBLEVEL clamped to 255 to avoid
-	// overflowing into PATCHLEVEL.
-	// See kernel commit 9b82f13e7ef3 ("kbuild: clamp SUBLEVEL to 255").
-	s := min(v[2], 255)
-
-	// Truncate members to uint8 to prevent them from spilling over into
-	// each other when overflowing 8 bits.
-	return uint32(uint8(v[0]))<<16 | uint32(uint8(v[1]))<<8 | uint32(uint8(s))
-}
-
 // KernelVersion returns the version of the currently running kernel.
 func KernelVersion() (Version, error) {
 	kernelVersion.once.Do(func() {

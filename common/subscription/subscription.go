@@ -326,9 +326,6 @@ resolve:
 	// Only now, with a non-empty node list in hand, is it safe to persist the
 	// fetched payload over the previous cached copy.
 	if persistToFile {
-		if strings.ContainsAny(tag, "/\\") || tag == "" || tag == "." || tag == ".." {
-			return "", nil, fmt.Errorf("invalid subscription tag %q", tag)
-		}
 		persistDir := filepath.Join(subscriptionDir, "persist.d")
 		if _, err := os.Stat(persistDir); os.IsNotExist(err) {
 			if err := os.MkdirAll(persistDir, 0700); err != nil {

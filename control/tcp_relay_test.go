@@ -238,12 +238,12 @@ func (c *noHalfCloseConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-// TestRttConnCloseWriteFallback pins the fallback for an inner conn without
-// CloseWriter: rttConn must arm the same read-deadline bound TrafficLogConn
-// uses instead of reporting a half-close that cannot happen.
-func TestRttConnCloseWriteFallback(t *testing.T) {
+// TestTrafficLogConnCloseWriteFallback pins the fallback for an inner conn without
+// CloseWriter: TrafficLogConn must arm DefaultHalfCloseIdleTimeout instead of
+// reporting a half-close that cannot happen.
+func TestTrafficLogConnCloseWriteFallback(t *testing.T) {
 	inner := &noHalfCloseConn{}
-	if err := (&rttConn{Conn: inner}).CloseWrite(); err != nil {
+	if err := NewTrafficLogConn(inner, nil, nil, nil).CloseWrite(); err != nil {
 		t.Fatalf("CloseWrite() = %v, want nil (fallback deadline)", err)
 	}
 	if inner.deadline.IsZero() {
@@ -265,7 +265,7 @@ func TestConnRTT(t *testing.T) {
 
 	var got time.Duration
 	var calls atomic.Int32
-	rc := &rttConn{Conn: proxySide, report: func(d time.Duration) {
+	rc := &TrafficLogConn{Conn: proxySide, rttEnabled: true, onRTT: func(d time.Duration) {
 		got = d
 		calls.Add(1)
 	}}
@@ -319,7 +319,7 @@ func TestConnRTT(t *testing.T) {
 	defer targetSide2.Close()
 	var got2 time.Duration
 	n2 := 0
-	rc2 := &rttConn{Conn: proxySide2, report: func(d time.Duration) { got2 = d; n2++ }}
+	rc2 := &TrafficLogConn{Conn: proxySide2, rttEnabled: true, onRTT: func(d time.Duration) { got2 = d; n2++ }}
 	go func() {
 		// server greeting
 		_, _ = targetSide2.Write([]byte("welcome"))
