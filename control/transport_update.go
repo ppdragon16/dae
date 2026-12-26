@@ -8,7 +8,6 @@ package control
 import (
 	"fmt"
 
-	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
@@ -30,15 +29,7 @@ type transportRebuild struct {
 func (c *ControlPlane) prepareTransportRebuild(trimmed *config.GlobalTrimmed) (*transportRebuild, error) {
 	oldTable := c.outboundTable()
 	oldInuse := oldTable.liveDialers()
-	var directDialer, blockDialer *dialer.Dialer
-	if len(oldTable.groups) > int(consts.OutboundDirect) && oldTable.groups[consts.OutboundDirect] != nil &&
-		len(oldTable.groups[consts.OutboundDirect].Dialers) > 0 {
-		directDialer = oldTable.groups[consts.OutboundDirect].Dialers[0]
-	}
-	if len(oldTable.groups) > int(consts.OutboundBlock) && oldTable.groups[consts.OutboundBlock] != nil &&
-		len(oldTable.groups[consts.OutboundBlock].Dialers) > 0 {
-		blockDialer = oldTable.groups[consts.OutboundBlock].Dialers[0]
-	}
+	directDialer, blockDialer := oldTable.reservedDialers()
 
 	option := dialer.NewGlobalOption(trimmed)
 	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
@@ -104,31 +95,7 @@ func (c *ControlPlane) prepareTransportRebuild(trimmed *config.GlobalTrimmed) (*
 		newSet.AddReusableDialer(d)
 	}
 
-	forceRebuild := make(map[string]bool)
-	keyFor := func(d *dialer.Dialer) (string, string) {
-		if old, ok := oldKeys[d]; ok {
-			return old, newKeys[d]
-		}
-		if d.Property == nil {
-			return "", ""
-		}
-		return transportOptionKey(d.Property, d.GlobalOption), transportOptionKey(d.Property, option)
-	}
-	for _, g := range oldTable.groups {
-		if g == nil {
-			continue
-		}
-		for _, d := range g.Dialers {
-			if d == directDialer || d == blockDialer || d.Property == nil {
-				continue
-			}
-			old, new := keyFor(d)
-			if old != new {
-				forceRebuild[g.Name] = true
-				break
-			}
-		}
-	}
+	forceRebuild := computeTransportForceRebuild(oldTable, option)
 
 	plans, created, err := c.prepareOutboundGroupsWith(layout, c.config.Group, newSet, option, forceRebuild, existing)
 	if err != nil {

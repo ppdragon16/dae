@@ -9,9 +9,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net/netip"
 	"strings"
 
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/pool"
@@ -265,6 +267,9 @@ func dnsSetEcsAt(data []byte, prefix netip.Prefix, rrStart, rdStart, rdLen int, 
 		// Append: OPT record + ECS option, then bump ARCOUNT.
 		// Record: root name(1) type(2) class=udpsize(2) ttl(4) rdlen(2).
 		recordLen := 11 + len(newOpt)
+		if len(data)+recordLen > consts.DnsMaxMessageSize || binary.BigEndian.Uint16(data[10:12]) == math.MaxUint16 {
+			return data, false
+		}
 		out := pool.GetBuffer(len(data) + recordLen)
 		copy(out, data)
 		pos := len(data)
@@ -290,6 +295,9 @@ func dnsSetEcsAt(data []byte, prefix netip.Prefix, rrStart, rdStart, rdLen int, 
 		kept := rdLen - (old.end - old.start)
 		newRdLen := kept + len(newOpt)
 		outLen := len(data) - (old.end - old.start) + len(newOpt)
+		if outLen > consts.DnsMaxMessageSize || newRdLen > math.MaxUint16 {
+			return data, false
+		}
 		out := pool.GetBuffer(outLen)
 		copy(out, data[:rdStart])
 		// Copy other options, skipping the old ECS option.
@@ -305,6 +313,9 @@ func dnsSetEcsAt(data []byte, prefix netip.Prefix, rrStart, rdStart, rdLen int, 
 	// RDATA.
 	newRdLen := rdLen + len(newOpt)
 	outLen := len(data) + len(newOpt)
+	if outLen > consts.DnsMaxMessageSize || newRdLen > math.MaxUint16 {
+		return data, false
+	}
 	out := pool.GetBuffer(outLen)
 	copy(out, data[:rdStart+rdLen])
 	copy(out[rdStart+rdLen:], newOpt)

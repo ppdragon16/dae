@@ -9,10 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/daeuniverse/dae/common"
@@ -42,7 +40,15 @@ func (m *Merger) Merge() (sections []*config_parser.Section, entries []string, e
 	if err != nil {
 		return nil, nil, err
 	}
-	entries = slices.Collect(maps.Keys(m.entryToSectionMap))
+	// Place m.entry first so callers such as Fingerprint know the root entry
+	// directory against which nested include globs are resolved.
+	entries = make([]string, 0, len(m.entryToSectionMap))
+	entries = append(entries, m.entry)
+	for k := range m.entryToSectionMap {
+		if k != m.entry {
+			entries = append(entries, k)
+		}
+	}
 	return m.convertMapToSections(m.entryToSectionMap[m.entry]), entries, nil
 }
 

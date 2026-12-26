@@ -128,20 +128,26 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 	defer pool.PutBuffer(buf)
 	for {
 		n, rerr := s.r.Read(buf)
-		if n > 0 {
-			if s.buf != nil {
-				s.buf.Write(buf[:n])
-			}
+		s.readMu.Lock()
+		if s.buf == nil {
+			s.readMu.Unlock()
+			return "", ErrNotApplicable
 		}
-
-		if s.buf.Len() > 0 {
+		if n > 0 {
+			s.buf.Write(buf[:n])
+		}
+		bufLen := s.buf.Len()
+		if bufLen > 0 {
 			d, err = sniffTcpBuffer(s.buf.Bytes())
+			s.readMu.Unlock()
 			if err == nil {
 				return d, nil
 			}
 			if !errors.Is(err, ErrNeedMore) {
 				return "", err
 			}
+		} else {
+			s.readMu.Unlock()
 		}
 
 		if rerr != nil {
@@ -157,7 +163,7 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 			return "", rerr
 		}
 
-		if s.buf.Len() == 0 {
+		if bufLen == 0 {
 			return "", ErrNotApplicable
 		}
 

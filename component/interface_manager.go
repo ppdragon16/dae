@@ -133,6 +133,7 @@ func (m *InterfaceManager) monitor(ch <-chan netlink.LinkUpdate, done chan struc
 			case unix.RTM_DELLINK:
 				m.mu.Lock()
 				delete(m.upLinks, ifName)
+				delete(m.operStates, ifName)
 				for _, callback := range m.callbacks {
 					matched, err := path.Match(callback.pattern, ifName)
 					if err != nil || !matched {

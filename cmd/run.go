@@ -830,8 +830,7 @@ func init() {
 	outbound_logger.Logger = log.StandardLogger()
 
 	// Inject logrus adapter so quic-go logs (e.g. frame sorter peak stats)
-	// flow through dae's logging. Level controlled by QUIC_GO_LOG_LEVEL env var;
-	// defaults to silent (matching quic-go's own default).
+	// flow through dae's logging and track log_level dynamically.
 	quic.SetLogger(common.NewQuicLogger())
 
 	rootCmd.AddCommand(runCmd)

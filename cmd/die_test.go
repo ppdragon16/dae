@@ -37,9 +37,14 @@ func TestDieCommandRequestsGracefulShutdown(t *testing.T) {
 	if err := daemon.Start(); err != nil {
 		t.Fatalf("start fake daemon: %v", err)
 	}
+	done := make(chan error, 1)
+	go func() { done <- daemon.Wait() }()
+	waited := false
 	defer func() {
-		_ = daemon.Process.Kill()
-		_ = daemon.Wait()
+		if !waited {
+			_ = daemon.Process.Kill()
+			<-done
+		}
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -57,10 +62,9 @@ func TestDieCommandRequestsGracefulShutdown(t *testing.T) {
 
 	dieCmd.Run(nil, nil)
 
-	done := make(chan error, 1)
-	go func() { done <- daemon.Wait() }()
 	select {
 	case err := <-done:
+		waited = true
 		if err != nil {
 			t.Fatalf("fake daemon did not exit cleanly after HUP: %v", err)
 		}

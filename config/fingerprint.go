@@ -33,7 +33,12 @@ func Fingerprint(entries []string) (fp uint64, ok bool) {
 	var h maphash.Hash
 	h.SetSeed(fingerprintSeed)
 
-	slices.Sort(entries)
+	var entryDir string
+	if len(entries) > 0 {
+		entryDir = filepath.Dir(entries[0])
+	}
+	sorted := slices.Clone(entries)
+	slices.Sort(sorted)
 	var lenBuf [8]byte
 	hashedDirs := make(map[string]struct{}, 4)
 	hashDir := func(dir string, allowMissing bool) bool {
@@ -63,7 +68,7 @@ func Fingerprint(entries []string) (fp uint64, ok bool) {
 	}
 
 	var incDirs []string
-	for _, entry := range entries {
+	for _, entry := range sorted {
 		b, err := os.ReadFile(entry)
 		if err != nil {
 			return 0, false
@@ -78,7 +83,9 @@ func Fingerprint(entries []string) (fp uint64, ok bool) {
 		if !hashDir(dir, false) {
 			return 0, false
 		}
-		incDirs = append(incDirs, extractIncludeDirs(dir, b)...)
+		// Merger.dfsMerge resolves all nested include globs relative to the
+		// root entry directory, not each included file's own directory.
+		incDirs = append(incDirs, extractIncludeDirs(entryDir, b)...)
 	}
 	slices.Sort(incDirs)
 	for _, dir := range incDirs {

@@ -519,6 +519,12 @@ func (b *RoutingMatcherBuilder) BuildUserspace() (matcher *RoutingMatcher, err e
 	// MaxMatchSetLen so a small config does not waste ~100KB per matcher.
 	bitLength := b.DomainBitLength()
 	domainMatcher := domain_matcher.NewAhocorasickSlimtrie(bitLength)
+	committed := false
+	defer func() {
+		if !committed {
+			domainMatcher.Release()
+		}
+	}()
 	for _, domains := range b.simulatedDomainSet {
 		domainMatcher.AddSet(domains.RuleIndex, domains.Domains, domains.Key)
 	}
@@ -534,6 +540,7 @@ func (b *RoutingMatcherBuilder) BuildUserspace() (matcher *RoutingMatcher, err e
 	if err = domainMatcher.Build(); err != nil {
 		return nil, err
 	}
+	committed = true
 
 	return &RoutingMatcher{
 		lpmMatcher:    lpmMatcher,

@@ -217,8 +217,10 @@ func (g *DialerGroup) ReplaceDialers(
 			}
 			reused[d] = struct{}{}
 			// newD is superseded by the recycled old dialer; report it so the
-			// caller can close it.
-			discarded = append(discarded, newD)
+			// caller can close it (skipping when AddReusableDialer handed back d).
+			if newD != d {
+				discarded = append(discarded, newD)
+			}
 		}
 		finalDialers = append(finalDialers, d)
 		annotations[d] = newAnnotations[j]

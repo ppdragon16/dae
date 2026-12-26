@@ -113,6 +113,7 @@ func (b *ResponseMatcherBuilder) idsForName(name string) (ids []consts.DnsRespon
 		return nil, fmt.Errorf("upstream %v not found; please define it in \"dns.upstream\"", strconv.Quote(name))
 	}
 	slices.Sort(ids)
+	ids = slices.Compact(ids)
 	return ids, nil
 }
 

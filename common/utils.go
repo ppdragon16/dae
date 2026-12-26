@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"reflect"
@@ -287,7 +288,7 @@ func GetDefaultIfnames() (defaultIfs []string, err error) {
 	}
 nextLink:
 	for _, link := range linkList {
-		if link.Attrs().Flags&unix.RTF_UP != unix.RTF_UP {
+		if link.Attrs().Flags&net.FlagUp != net.FlagUp {
 			// Interface is down.
 			continue
 		}

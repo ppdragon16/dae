@@ -385,6 +385,24 @@ type preparedOutboundGroup struct {
 	filterLines         []string
 }
 
+// reservedDialers returns the direct and block dialer singletons from t, if present.
+func (t *outboundTable) reservedDialers() (directDialer, blockDialer *dialer.Dialer) {
+	if t == nil {
+		return nil, nil
+	}
+	if len(t.groups) > int(consts.OutboundDirect) && t.groups[consts.OutboundDirect] != nil {
+		if ds := t.groups[consts.OutboundDirect].DialersSnapshot(); len(ds) > 0 {
+			directDialer = ds[0]
+		}
+	}
+	if len(t.groups) > int(consts.OutboundBlock) && t.groups[consts.OutboundBlock] != nil {
+		if ds := t.groups[consts.OutboundBlock].DialersSnapshot(); len(ds) > 0 {
+			blockDialer = ds[0]
+		}
+	}
+	return directDialer, blockDialer
+}
+
 // computeTransportForceRebuild returns the set of existing groups that have at
 // least one dialer whose protocol-relevant transport options differ under
 // option. Used by combined global+subscription updates so unchanged groups do
@@ -393,15 +411,7 @@ func computeTransportForceRebuild(oldTable *outboundTable, option *dialer.Global
 	if oldTable == nil || option == nil {
 		return nil
 	}
-	var directDialer, blockDialer *dialer.Dialer
-	if len(oldTable.groups) > int(consts.OutboundDirect) && oldTable.groups[consts.OutboundDirect] != nil &&
-		len(oldTable.groups[consts.OutboundDirect].Dialers) > 0 {
-		directDialer = oldTable.groups[consts.OutboundDirect].Dialers[0]
-	}
-	if len(oldTable.groups) > int(consts.OutboundBlock) && oldTable.groups[consts.OutboundBlock] != nil &&
-		len(oldTable.groups[consts.OutboundBlock].Dialers) > 0 {
-		blockDialer = oldTable.groups[consts.OutboundBlock].Dialers[0]
-	}
+	directDialer, blockDialer := oldTable.reservedDialers()
 	var forceRebuild map[string]bool
 	for _, g := range oldTable.groups {
 		if g == nil {

@@ -472,7 +472,7 @@ func (c *ControlPlane) explainDNSRequest(req controlapi.ExplainRequest) (control
 	if routing == nil {
 		return res, fmt.Errorf("DNS routing is not available")
 	}
-	in, err := c.parseDNSInput(req, dnsModeRequest)
+	in, err := c.parseDNSInput(req, nil, dnsModeRequest)
 	if err != nil {
 		return res, err
 	}
@@ -513,7 +513,7 @@ func (c *ControlPlane) explainDNSResponse(req controlapi.ExplainRequest) (contro
 	if routing == nil {
 		return res, fmt.Errorf("DNS routing is not available")
 	}
-	in, err := c.parseDNSInput(req, dnsModeResponse)
+	in, err := c.parseDNSInput(req, routing, dnsModeResponse)
 	if err != nil {
 		return res, err
 	}
@@ -551,7 +551,7 @@ const (
 	dnsModeLookup          // + answers/rcode when given + observed_server
 )
 
-func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, mode int) (*dnsExplainInput, error) {
+func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, routing *dns.Dns, mode int) (*dnsExplainInput, error) {
 	if req.DNS == nil {
 		return nil, fmt.Errorf("dns is required for kind %q", req.Kind)
 	}
@@ -645,7 +645,9 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, mode int) (*
 	}
 
 	if mode == dnsModeResponse {
-		routing := c.dnsRouting()
+		if routing == nil {
+			return nil, fmt.Errorf("DNS routing is not available")
+		}
 		if strings.TrimSpace(req.DNS.FromUpstream) == "" {
 			return nil, fmt.Errorf("dns.from_upstream is required: response rules match the upstream that answered")
 		}
@@ -847,7 +849,7 @@ func (c *ControlPlane) explainDNSLookup(req controlapi.ExplainRequest) (controla
 	if routing == nil {
 		return res, fmt.Errorf("DNS routing is not available")
 	}
-	in, err := c.parseDNSInput(req, dnsModeLookup)
+	in, err := c.parseDNSInput(req, nil, dnsModeLookup)
 	if err != nil {
 		return res, err
 	}

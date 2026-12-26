@@ -356,6 +356,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	)
 
 	// Dial
+	var watchSniffer sniffing.WatchOnlyConnSnifferInterface
 	if watchOnly {
 		snap := *routingResult
 		dialOptSnap := *dialOption
@@ -368,9 +369,10 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			connEntry.setDomain(domain)
 		})
 		lConnRelay = w
-		// The relay can end without a sniff verdict (peer closes early,
-		// unknown protocol); the wrapper's Close only runs on the
-		// decided path, so release the sniffer's pooled buffer here.
+		watchSniffer = w
+		// Cover early returns before RelayTCP starts (dial failure); once the
+		// relay begins, watchSniffer.Finish() reports an empty domain if no
+		// sniff verdict arrived before the relay ended.
 		defer w.Release()
 	} else {
 		LogDial(src, dst, sniffedDomain, dialOption, networkType, routingResult)
@@ -450,6 +452,9 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	defer rLogConn.Close()
 
 	// Relay
+	if watchSniffer != nil {
+		defer watchSniffer.Finish()
+	}
 	if err := RelayTCP(lConnRelay, rLogConn); err != nil {
 		return reportRelayOrDialError("RelayTCP", "failed to RelayTCP", err,
 			dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffedDomain, labels)
@@ -586,7 +591,7 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 			}
 			_, werr := dst.Write(buf[:n])
 			if werr != nil {
-				if errors.Is(werr, net.ErrClosed) {
+				if errors.Is(werr, net.ErrClosed) || errors.Is(werr, io.ErrClosedPipe) {
 					err = nil
 				} else {
 					err = werr

@@ -89,6 +89,7 @@ func (s *ConnSniffer) Close() error {
 type WatchOnlyConnSnifferInterface interface {
 	net.Conn
 	Release()
+	Finish()
 }
 
 type WatchOnlyConnSnifferCloseWriter struct {
@@ -201,7 +202,9 @@ func (w *WatchOnlyConnSniffer) Release() {
 	}
 }
 
-func (w *WatchOnlyConnSniffer) Close() error {
+// Finish reports an empty domain once if no sniff verdict was reached and
+// releases the pooled buffer without closing the underlying conn.
+func (w *WatchOnlyConnSniffer) Finish() {
 	w.mu.Lock()
 	decided := w.decided.Swap(true)
 	buf := w.buf
@@ -213,5 +216,9 @@ func (w *WatchOnlyConnSniffer) Close() error {
 	if buf != nil {
 		buf.Reset()
 	}
+}
+
+func (w *WatchOnlyConnSniffer) Close() error {
+	w.Finish()
 	return w.Conn.Close()
 }

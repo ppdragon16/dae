@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -515,6 +516,10 @@ func (it *dnsRRIterator) Next() (uint16, bool) {
 	}
 
 	rdLen := int(binary.BigEndian.Uint16(it.data[rrDataStart+8 : rrDataStart+10]))
+	if rrDataStart+10+rdLen > len(it.data) || rrDataStart > math.MaxUint16 {
+		it.remain = 0
+		return 0, false
+	}
 
 	// 更新 offset 指向下一个 RR，并减少计数
 	it.off = rrDataStart + 10 + rdLen

@@ -340,6 +340,8 @@ func fullLoadBpfObjects(
 	bpf *bpfObjects,
 	opts *loadBpfOptions,
 ) (err error) {
+	const maxMapIncompatibleRetries = 32
+	retries := 0
 retryLoadBpf:
 	hasBpfGetCurrentTask := uint8(0)
 	if err := features.HaveProgramHelper(ebpf.CGroupSockAddr, asm.FnGetCurrentTask); err == nil {
@@ -370,18 +372,21 @@ retryLoadBpf:
 				return fmt.Errorf("loading objects: bad format: %w", err)
 			}
 			mapName, _, _ := strings.Cut(after, ":")
-			_ = os.Remove(filepath.Join(opts.PinPath, mapName))
+			if rmErr := os.Remove(filepath.Join(opts.PinPath, mapName)); rmErr != nil && !os.IsNotExist(rmErr) {
+				return fmt.Errorf("removing incompatible pinned map %q: %w", mapName, rmErr)
+			}
+			retries++
+			if retries > maxMapIncompatibleRetries {
+				return fmt.Errorf("exceeded %d retries removing incompatible pinned maps: %w", maxMapIncompatibleRetries, err)
+			}
 			log.Infof("Incompatible new map format with existing map %v detected; removed the old one.", mapName)
 			goto retryLoadBpf
 		}
-		// Get detailed log from ebpf.internal.(*VerifierError)
+		// Get detailed log from *ebpf.VerifierError
 		if log.IsLevelEnabled(log.FatalLevel) {
-			if v := reflect.Indirect(reflect.ValueOf(errors.Unwrap(errors.Unwrap(err)))); v.Kind() == reflect.Struct {
-				if _log := v.FieldByName("Log"); _log.IsValid() {
-					if strSlice, ok := _log.Interface().([]string); ok {
-						log.Fatalln(strings.Join(strSlice, "\n"))
-					}
-				}
+			var ve *ebpf.VerifierError
+			if errors.As(err, &ve) && len(ve.Log) > 0 {
+				log.Fatalln(strings.Join(ve.Log, "\n"))
 			}
 		}
 		if strings.Contains(err.Error(), "no BTF found for kernel version") {

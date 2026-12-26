@@ -1662,7 +1662,7 @@ func (c *DnsController) ResolveForVerification(fqdn string, src netip.AddrPort, 
 		// and eBPF maps.
 		dnsResp := dnsResponseDataPool.Get().(*dnsResponseData)
 		// Dst is only used in case of ASIS, hard-code localhost:53 here.
-		req := ObtainDnsRequest(src, netip.MustParseAddrPort("127.0.0.1:53"), routingResult, false)
+		req := ObtainDnsRequest(src, loopbackDNSAddrPort, routingResult, false)
 		qi := queryInfo{qname: fqdn, qtype: qtype}
 		pipeErr := c.handleDNSRequest(data, req, qi, dnsResp)
 		RecycleDnsRequest(req)
@@ -1727,9 +1727,13 @@ func (c *DnsController) isDomainBitmapAllZero(qname string) bool {
 	return isBitmapZero(domainBitmap)
 }
 
-// zeroDomainBitmap is a shared, immutable all-zero bitmap used for domains
-// that match no routing rule, avoiding a 256-byte allocation per such domain.
-var zeroDomainBitmap = new([32]uint32)
+var (
+	// zeroDomainBitmap is a shared, immutable all-zero bitmap used for domains
+	// that match no routing rule, avoiding a 256-byte allocation per such domain.
+	zeroDomainBitmap = new([32]uint32)
+	// loopbackDNSAddrPort is used by ResolveForVerification for internal DNS lookups.
+	loopbackDNSAddrPort = netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 53)
+)
 
 func isBitmapZero(bitmap []uint32) bool {
 	for _, v := range bitmap {

@@ -95,20 +95,29 @@ func (c *ControlPlane) ValidateRedirect(from, to string) error {
 // SetRedirect points outbound -> target ("" clears), mirroring the text
 // PUT /redirect semantics including the eBPF sync.
 func (c *ControlPlane) SetRedirect(from, to string) error {
-	fromIdx, err := OutboundIndexByName(c.outboundGroups(), from)
+	// Resolve indices under outboundMetricsMu -> muOutboundRedirects (matching
+	// UpdateSubscriptions' lock order) so concurrent group topology changes
+	// cannot invalidate fromIdx/toIdx before the redirect map is updated.
+	c.outboundMetricsMu.Lock()
+	groups := c.outboundGroups()
+	fromIdx, err := OutboundIndexByName(groups, from)
 	if err != nil {
+		c.outboundMetricsMu.Unlock()
 		return err
 	}
 	if fromIdx == consts.OutboundDirect || fromIdx == consts.OutboundBlock {
+		c.outboundMetricsMu.Unlock()
 		return fmt.Errorf("cannot redirect from reserved outbound %q", from)
 	}
 	var toIdx consts.OutboundIndex
 	if to != "" {
-		toIdx, err = OutboundIndexByName(c.outboundGroups(), to)
+		toIdx, err = OutboundIndexByName(groups, to)
 		if err != nil {
+			c.outboundMetricsMu.Unlock()
 			return err
 		}
 		if fromIdx == toIdx {
+			c.outboundMetricsMu.Unlock()
 			return fmt.Errorf("cannot redirect outbound %q to itself", from)
 		}
 	}
@@ -126,6 +135,7 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 			c.core.connectivityMu.Unlock()
 		}
 		c.muOutboundRedirects.Unlock()
+		c.outboundMetricsMu.Unlock()
 		if err := c.syncOutboundConnectivityFromGroup(fromIdx); err != nil {
 			return err
 		}
@@ -134,6 +144,7 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 	c.muOutboundRedirects.Lock()
 	if c.wouldCreateRedirectCycleLocked(fromIdx, toIdx) {
 		c.muOutboundRedirects.Unlock()
+		c.outboundMetricsMu.Unlock()
 		return fmt.Errorf("cannot redirect outbound %q to %q: redirect cycle", from, to)
 	}
 	if c.core != nil {
@@ -149,6 +160,7 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 		c.core.connectivityMu.Unlock()
 	}
 	c.muOutboundRedirects.Unlock()
+	c.outboundMetricsMu.Unlock()
 	return err
 }
 
