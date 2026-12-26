@@ -148,7 +148,7 @@ ebpf-test: submodule clean-ebpf
 # run that first, as the lint workflow does, or go vet and staticcheck will
 # report "undefined: bpfObjects" instead of lint findings.
 LINT_GO_PKGS := $(shell go list ./... 2>/dev/null | grep -vE 'control/kern/tests|config_dist|pkg/geodata')
-STATICCHECK_VERSION := 2026.2.1
+STATICCHECK_VERSION := 2026.2.2
 
 # Go lint gate: gofmt, go vet and staticcheck (see staticcheck.conf for the
 # deliberate exclusions). Out of scope: generated code (config_dist,
