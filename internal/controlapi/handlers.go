@@ -1262,6 +1262,17 @@ func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request, plane
 			return
 		case <-ticker.C:
 		}
+		if cur := s.currentPlane(); cur != nil && cur != plane {
+			plane = cur
+			differ = plane.NewConnectionDiffer()
+			if err := st.send(map[string]any{
+				"type":        "snapshot",
+				"connections": differ.Snapshot(),
+			}); err != nil {
+				return
+			}
+			continue
+		}
 		clear(changes)
 		clear(added)
 		changes, added, removed = changes[:0], added[:0], removed[:0]

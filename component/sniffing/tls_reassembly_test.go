@@ -162,3 +162,27 @@ func TestPacketSniffTlsKeepsIncompleteHandshakeNotApplicable(t *testing.T) {
 		t.Fatalf("err = %v, want ErrNotApplicable", err)
 	}
 }
+
+func TestSniffTlsRejectsExcessiveEmptyHandshakeRecordsAndWireFlood(t *testing.T) {
+	payload := tlsFirstRecordPayload(t, buildClientHello("odin.game.daum.net", false))
+	segs := [][]byte{tlsTestRecord(payload[:40])}
+	for range tlsMaxEmptyHandshakeRecords + 1 {
+		segs = append(segs, tlsTestRecord(nil))
+	}
+	if _, err := sniffSegmentsTcp(segs...); !errors.Is(err, ErrNotApplicable) {
+		t.Fatalf("excessive empty handshake records: err = %v, want ErrNotApplicable", err)
+	}
+
+	// Build an incomplete split ClientHello whose wire length exceeds
+	// tlsMaxBufferedSize using 1-byte records (6 wire bytes per payload byte).
+	var flood []byte
+	flood = append(flood, tlsTestRecord([]byte{0x01, 0x00, 0xf0, 0x00, 0x03, 0x03})...)
+	for len(flood) < tlsMaxBufferedSize {
+		flood = append(flood, tlsTestRecord([]byte{0x00})...)
+	}
+	sniffer := newSeededStreamSniffer(flood)
+	defer func() { _ = sniffer.Close() }()
+	if _, err := sniffer.SniffTls(); !errors.Is(err, ErrNotApplicable) {
+		t.Fatalf("wire flood over tlsMaxBufferedSize: err = %v, want ErrNotApplicable", err)
+	}
+}

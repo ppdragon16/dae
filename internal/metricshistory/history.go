@@ -81,6 +81,9 @@ const (
 	// instead of starting a file.
 	bufferSamples = 8
 	bufferMaxAge  = 2 * time.Minute
+	// maxPendingSamples caps in-memory pending rows if disk writes fail
+	// persistently, preventing unbounded memory growth on routers.
+	maxPendingSamples = 4096
 
 	// dirPerm/filePerm for the history directory and its files.
 	dirPerm  = 0o750
@@ -125,7 +128,6 @@ type Recorder struct {
 	pending   []sample
 	file      *os.File
 	fileBytes int64
-	fileStart int64
 	// everFlushed reports whether a file was ever written. Only the first file
 	// is buffered: at startup series appear one by one as traffic reaches new
 	// dialers, and remapping a memory buffer beats creating a pile of tiny
@@ -180,14 +182,6 @@ func (r *Recorder) LastError() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.lastErr
-}
-
-// Step returns the sampling interval.
-func (r *Recorder) Step() time.Duration {
-	if r == nil {
-		return 0
-	}
-	return r.step
 }
 
 // MaybeSampleNow records a sample when one is due, and does nothing otherwise.
@@ -324,6 +318,14 @@ func (r *Recorder) sampleLocked(now time.Time) error {
 	}
 	// Buffer the first file so startup schema churn remaps in memory, or queue
 	// behind pending rows left over from a prior failed flush.
+	if len(r.pending) >= maxPendingSamples {
+		// Replace the slice wholesale instead of mutating in place so any
+		// concurrent pendingSnapshot reader keeps seeing an immutable slice.
+		drop := len(r.pending) - maxPendingSamples + 1
+		next := make([]sample, len(r.pending)-drop, maxPendingSamples)
+		copy(next, r.pending[drop:])
+		r.pending = next
+	}
 	r.pending = append(r.pending, s)
 	if !r.everFlushed && len(r.pending) < bufferSamples && now.Sub(time.Unix(r.pending[0].ts, 0)) < bufferMaxAge {
 		return nil
@@ -341,16 +343,20 @@ func (r *Recorder) flushLocked() error {
 	if len(r.pending) == 0 {
 		return nil
 	}
-	if r.file == nil {
-		if err := r.openFileLocked(r.pending[0].ts); err != nil {
-			return err
-		}
-	}
 	flushed := 0
 	for _, s := range r.pending {
-		if err := r.appendLocked(s); err != nil {
+		var err error
+		if r.file == nil {
+			err = r.openFileLocked(s.ts)
+		}
+		if err == nil {
+			err = r.appendLocked(s)
+		}
+		if err != nil {
 			if flushed > 0 {
-				r.pending = r.pending[flushed:]
+				rem := make([]sample, len(r.pending)-flushed)
+				copy(rem, r.pending[flushed:])
+				r.pending = rem
 				r.flushSeq++
 			}
 			return err
@@ -391,7 +397,7 @@ func (r *Recorder) openFileLocked(start int64) error {
 		_ = os.Remove(path)
 		return err
 	}
-	r.file, r.fileStart, r.fileBytes = f, start, int64(len(r.buf))
+	r.file, r.fileBytes = f, int64(len(r.buf))
 	r.everFlushed = true
 	r.invalidateDirCache()
 	return nil

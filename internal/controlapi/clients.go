@@ -92,15 +92,19 @@ func BuildClientNames(src ClientSources) map[string]ClientName {
 	// after and `put` keeps the first value... so fill statics into a separate
 	// pass and let them win explicitly).
 	for _, h := range src.Statics {
-		c := ClientName{Name: h.Name, MAC: normMAC(h.MAC), Source: "static"}
+		mac := normMAC(h.MAC)
+		c := ClientName{Name: h.Name, MAC: mac, Source: "static"}
 		put(nameByIP, normAddr(h.IP), c)
-		put(nameByMAC, normMAC(h.MAC), ClientName{Name: h.Name, MAC: normMAC(h.MAC), Source: "static"})
+		put(nameByMAC, mac, c)
 	}
 	for _, l := range src.Leases {
 		if l.Hostname == "" || l.Hostname == "*" {
 			continue
 		}
-		put(nameByMAC, normMAC(l.MAC), ClientName{Name: l.Hostname, MAC: normMAC(l.MAC), Source: "lease"})
+		mac := normMAC(l.MAC)
+		c := ClientName{Name: l.Hostname, MAC: mac, Source: "lease"}
+		put(nameByMAC, mac, c)
+		put(nameByIP, normAddr(l.IP), c)
 	}
 	customByIP := make(map[string]ClientName)
 	for _, c := range src.Custom {
@@ -116,26 +120,20 @@ func BuildClientNames(src ClientSources) map[string]ClientName {
 		}
 	}
 
-	// A lease names its IPv4 address directly; some devices' hostname is on
-	// the lease but the neighbour entry is old (or IPv6-only), so seed those
-	// addresses too.
-	for _, l := range src.Leases {
-		if l.Hostname == "" || l.Hostname == "*" {
-			continue
-		}
-		put(nameByIP, normAddr(l.IP), ClientName{Name: l.Hostname, MAC: normMAC(l.MAC), Source: "lease"})
-	}
-
 	for _, n := range src.Neighs {
 		ip := normAddr(n.IP)
 		if ip == "" {
 			continue
 		}
-		c := ClientName{MAC: normMAC(n.MAC)}
+		mac := normMAC(n.MAC)
+		c := ClientName{MAC: mac}
 		if named, ok := nameByIP[ip]; ok {
-			c = named
-		} else if n.MAC != "" {
-			if named, ok := nameByMAC[normMAC(n.MAC)]; ok {
+			c.Name, c.Source = named.Name, named.Source
+			if named.MAC != "" {
+				c.MAC = named.MAC
+			}
+		} else if mac != "" {
+			if named, ok := nameByMAC[mac]; ok {
 				c = named
 			}
 		}

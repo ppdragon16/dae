@@ -29,8 +29,15 @@ const (
 // tlsHandshakeMaxSize bounds the handshake bytes reassembled from consecutive
 // TLS records. A single record carries at most 65535 bytes; a stream that
 // needs more than this is treated as not sniffable instead of being buffered
-// without bound.
-const tlsHandshakeMaxSize = 64 << 10
+// without bound. tlsMaxBufferedSize bounds the raw wire bytes (including
+// 5-byte record headers) buffered across fragmented records, and
+// tlsMaxEmptyHandshakeRecords bounds empty handshake records so a malicious
+// peer cannot force unbounded buffering with 5-byte zero-length records.
+const (
+	tlsHandshakeMaxSize         = 64 << 10
+	tlsMaxBufferedSize          = tlsHandshakeMaxSize + 4096
+	tlsMaxEmptyHandshakeRecords = 4
+)
 
 var (
 	Version_Tls1_0 = []byte{0x03, 0x01}
@@ -138,6 +145,7 @@ func isTlsClientHelloVersion(version []byte) bool {
 // parser's verdict for the bytes it already has.
 func reassembleTlsClientHello(data []byte, recordStart int, firstPayload []byte, stream bool) (string, error) {
 	handshake := append([]byte(nil), firstPayload...)
+	emptyRecords := 0
 	for {
 		if len(handshake) >= 4 {
 			total := tlsHandshakeMessageLength(handshake)
@@ -154,6 +162,9 @@ func reassembleTlsClientHello(data []byte, recordStart int, firstPayload []byte,
 
 		if recordStart >= len(data) {
 			if stream {
+				if len(data) >= tlsMaxBufferedSize {
+					return "", ErrNotApplicable
+				}
 				return "", ErrNeedMore
 			}
 			return parseTlsClientHello(handshake)
@@ -162,6 +173,9 @@ func reassembleTlsClientHello(data []byte, recordStart int, firstPayload []byte,
 		record := data[recordStart:]
 		if len(record) < 5 {
 			if stream && isTlsRecordHeaderPrefix(record) {
+				if len(data) >= tlsMaxBufferedSize {
+					return "", ErrNotApplicable
+				}
 				return "", ErrNeedMore
 			}
 			return parseTlsClientHello(handshake)
@@ -171,7 +185,18 @@ func reassembleTlsClientHello(data []byte, recordStart int, firstPayload []byte,
 		}
 		length := int(binary.BigEndian.Uint16(record[3:5]))
 		if len(record)-5 < length {
+			if len(data) >= tlsMaxBufferedSize {
+				return "", ErrNotApplicable
+			}
 			return "", ErrNeedMore
+		}
+		if length == 0 {
+			emptyRecords++
+			if emptyRecords > tlsMaxEmptyHandshakeRecords {
+				return "", ErrNotApplicable
+			}
+			recordStart += 5
+			continue
 		}
 		payload := record[5 : 5+length]
 		take := len(payload)

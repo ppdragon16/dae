@@ -47,11 +47,13 @@ type Dns struct {
 
 	// explain holds the rendered DNS rules and upstream names the explain
 	// endpoint reports, published once the matchers are built (the rule AST is
-	// not retained afterwards). explainGeneration lets a reader notice a
-	// rebuild.
-	explain           atomic.Pointer[explainSnapshot]
-	explainGeneration atomic.Uint32
+	// not retained afterwards).
+	explain atomic.Pointer[explainSnapshot]
 }
+
+// dnsExplainGeneration is process-wide monotonic so each DNS reload (which
+// builds a new *Dns) strictly advances /api/explain's Generation.
+var dnsExplainGeneration atomic.Uint32
 
 // raceGroup is one compiled race group. Tag is the declared name (also the
 // identity of the synthetic upstream, and the base for via-bound shadow group

@@ -1014,13 +1014,14 @@ func (f *FilesImpl) findSingleConfigFile(match func(string) bool, missingMsg, mu
 	if err != nil {
 		return "", nil, err
 	}
+	cfgDir := filepath.Dir(f.cfgPath)
 	var found []string
 	var foundContent []byte
 	for _, cf := range files {
 		if !cf.Included {
 			continue
 		}
-		b, err := f.ReadConfigFile(cf.Name)
+		b, err := os.ReadFile(filepath.Join(cfgDir, filepath.FromSlash(cf.Name)))
 		if err != nil {
 			continue
 		}

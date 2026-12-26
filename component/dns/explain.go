@@ -137,7 +137,7 @@ func (s *Dns) publishExplain(request config.DnsRequestRouting, response config.D
 	for name, id := range upstreamName2Id {
 		snap.names[id] = name
 	}
-	snap.generation = s.explainGeneration.Add(1)
+	snap.generation = dnsExplainGeneration.Add(1)
 	s.explain.Store(snap)
 }
 

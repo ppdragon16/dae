@@ -53,6 +53,10 @@ type NodeInfo struct {
 	// FilterAndAnnotateOwners. ControlPlane keeps only selected links for
 	// transport hot updates, so unused subscription nodes do not stay cached.
 	selected bool
+	// tfo caches whether the first-hop link requested TCP Fast Open (tfo=true
+	// / tcp_fast_open=true) so chained next_hop nodes inherit the first hop's
+	// setting instead of re-parsing a concatenated "hop1->hop2" link string.
+	tfo bool
 }
 
 // nodeRequestsTfo reports whether a node link opted into TCP Fast Open via a
@@ -74,7 +78,7 @@ func nodeRequestsTfo(link string) bool {
 
 func (n *NodeInfo) createDialerIfNeeded(option *dialer.GlobalOption, d netproxy.Dialer) (*dialer.Dialer, error) {
 	if n.CreatedDialer == nil {
-		if d == direct.Direct && nodeRequestsTfo(n.Link) {
+		if d == direct.Direct && n.tfo {
 			// First hop only: a TFO dialer defers the connection to the first
 			// write, so it must not be handed to a next-hop node as its
 			// transport, and the check funcs (which write a real probe) keep
@@ -163,6 +167,7 @@ func NewDialerSetFromLinks(option *dialer.GlobalOption, tagToNodeList map[string
 					SubscriptionTag: subscriptionTag,
 				},
 				Dialers: d,
+				tfo:     nodeRequestsTfo(node),
 			}
 			s.nodeInfos = append(s.nodeInfos, nodeInfo)
 		}
@@ -309,6 +314,7 @@ func (s *DialerSet) createDialerForNode(nodeInfo, nextHopInfo *NodeInfo) (*diale
 			Property: &property,
 			Dialers:  slices.Concat(nodeInfo.Dialers, nextHopInfo.Dialers),
 			Link:     fmt.Sprintf("%s->%s", nodeInfo.Link, nextHopInfo.Link),
+			tfo:      nodeInfo.tfo,
 		}
 		s.nodeInfosMap[property] = nextHopNodeInfo
 	}

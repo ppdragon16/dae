@@ -503,7 +503,6 @@ func (d *Dialer) runInitialCheck(ctx context.Context, checkOpts []*CheckOption) 
 			log.WithFields(log.Fields{
 				"node": d.Name,
 			}).Errorf("Failed to connect: %v", err)
-			d.Update(false, 0, nil, err)
 			return nil, err
 		}
 	}
