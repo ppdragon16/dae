@@ -11,7 +11,10 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strconv"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/daeuniverse/dae/common"
@@ -200,13 +203,102 @@ func (r *udpBatchReceiver) recvBatch(rawConn syscall.RawConn, out *[udpRecvBatch
 // by the runtime environment (e.g., restrictive container seccomp policy), in
 // which case loopUdp falls back transparently to ReadMsgUDPAddrPort.
 func isRecvmmsgUnsupported(err error) bool {
-	return errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EOPNOTSUPP)
+	return errors.Is(err, unix.ENOSYS) ||
+		errors.Is(err, unix.EPERM) ||
+		errors.Is(err, unix.EACCES) ||
+		errors.Is(err, unix.EOPNOTSUPP)
+}
+
+const (
+	ipv6ZoneCacheTTL        = 60 * time.Second
+	ipv6ZoneCacheMissMinGap = time.Second
+	ipv6ZoneCacheShrinkMin  = 64
+)
+
+// udpIPv6ZoneCache mirrors Go stdlib's net.ipv6ZoneCache so link-local IPv6
+// UDP packets (sin6_scope_id != 0) resolve ifindex -> zone name in O(1) with
+// zero syscalls and zero allocations on cache hit instead of issuing a full
+// RTM_GETLINK netlink dump per packet via net.InterfaceByIndex.
+//
+// refreshMu serializes net.Interfaces() outside mu so concurrent readers never
+// block on netlink syscalls, and toName is cleared and reused in place across
+// refreshes (reallocated only if a prior spike grew it well past current size).
+type udpIPv6ZoneCache struct {
+	refreshMu   sync.Mutex
+	mu          sync.RWMutex
+	lastFetched time.Time
+	toName      map[int]string
+}
+
+var ipv6ZoneCache udpIPv6ZoneCache
+
+func (zc *udpIPv6ZoneCache) update(force bool) {
+	zc.refreshMu.Lock()
+	defer zc.refreshMu.Unlock()
+
+	zc.mu.RLock()
+	hasTable := zc.toName != nil
+	elapsed := time.Since(zc.lastFetched)
+	zc.mu.RUnlock()
+
+	if hasTable {
+		if !force && elapsed < ipv6ZoneCacheTTL {
+			return
+		}
+		if force && elapsed < ipv6ZoneCacheMissMinGap {
+			return
+		}
+	}
+
+	ift, err := net.Interfaces()
+	now := time.Now()
+
+	zc.mu.Lock()
+	defer zc.mu.Unlock()
+	if err != nil {
+		if zc.toName != nil {
+			zc.lastFetched = now
+		}
+		return
+	}
+	if zc.toName == nil || (len(zc.toName) > ipv6ZoneCacheShrinkMin && len(zc.toName) > len(ift)*4) {
+		zc.toName = make(map[int]string, len(ift))
+	} else {
+		clear(zc.toName)
+	}
+	for _, ifi := range ift {
+		zc.toName[ifi.Index] = ifi.Name
+	}
+	zc.lastFetched = now
+}
+
+func (zc *udpIPv6ZoneCache) name(index int) string {
+	if index <= 0 {
+		return ""
+	}
+	zc.mu.RLock()
+	toName := zc.toName
+	fresh := toName != nil && time.Since(zc.lastFetched) < ipv6ZoneCacheTTL
+	name, ok := toName[index]
+	zc.mu.RUnlock()
+	if ok && fresh {
+		return name
+	}
+	zc.update(fresh) // force (rate-limited to 1/s) on miss against a fresh table
+	zc.mu.RLock()
+	name, ok = zc.toName[index]
+	zc.mu.RUnlock()
+	if ok {
+		return name
+	}
+	// Match Go net stdlib fallback so link-local addresses never lose their zone.
+	return strconv.Itoa(index)
 }
 
 // parseRawSockaddr decodes a Linux sockaddr_in or sockaddr_in6 written by
 // recvmmsg(2) into a netip.AddrPort without heap allocation in the common case.
 func parseRawSockaddr(raw []byte, n uint32) (netip.AddrPort, bool) {
-	if n < 2 || int(n) > len(raw) {
+	if n < 2 || n > uint32(len(raw)) {
 		return netip.AddrPort{}, false
 	}
 	family := binary.NativeEndian.Uint16(raw[0:2])
@@ -226,8 +318,8 @@ func parseRawSockaddr(raw []byte, n uint32) (netip.AddrPort, bool) {
 		addr := netip.AddrFrom16([16]byte(raw[8:24]))
 		if n >= 28 {
 			if scopeID := binary.NativeEndian.Uint32(raw[24:28]); scopeID != 0 && !addr.Is4In6() {
-				if ifi, err := net.InterfaceByIndex(int(scopeID)); err == nil {
-					addr = addr.WithZone(ifi.Name)
+				if zone := ipv6ZoneCache.name(int(scopeID)); zone != "" {
+					addr = addr.WithZone(zone)
 				}
 			}
 		}

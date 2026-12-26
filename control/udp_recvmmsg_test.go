@@ -422,6 +422,70 @@ func TestParseRawSockaddrAndAlignment(t *testing.T) {
 	if _, ok := parseRawSockaddr(bad[:], 16); ok {
 		t.Fatal("expected AF_UNIX sockaddr to fail")
 	}
+
+	// IPv6 link-local with valid scopeID: cached lookup resolves interface name
+	// with zero allocations on steady-state hits.
+	if ift, err := net.Interfaces(); err == nil && len(ift) > 0 {
+		ifi := ift[0]
+		var saLL [28]byte
+		binary.NativeEndian.PutUint16(saLL[0:2], unix.AF_INET6)
+		binary.BigEndian.PutUint16(saLL[2:4], 5353)
+		llIP := netip.MustParseAddr("fe80::1").As16()
+		copy(saLL[8:24], llIP[:])
+		binary.NativeEndian.PutUint32(saLL[24:28], uint32(ifi.Index))
+
+		ap, ok := parseRawSockaddr(saLL[:], 28)
+		if !ok || ap.Addr().Zone() != ifi.Name || ap.Port() != 5353 {
+			t.Fatalf("parseRawSockaddr(link-local valid) = (%v, %v), want zone %q", ap, ok, ifi.Name)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			got, ok := parseRawSockaddr(saLL[:], 28)
+			if !ok || got.Addr().Zone() != ifi.Name {
+				t.Fatalf("cached parseRawSockaddr = (%v, %v)", got, ok)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("cached link-local parseRawSockaddr allocs/op = %v, want 0", allocs)
+		}
+	}
+
+	// IPv6 link-local with unknown scopeID falls back to numeric zone string
+	// (matching Go stdlib net.ReadMsgUDPAddrPort) instead of dropping the zone.
+	var saUnknown [28]byte
+	binary.NativeEndian.PutUint16(saUnknown[0:2], unix.AF_INET6)
+	binary.BigEndian.PutUint16(saUnknown[2:4], 5353)
+	llIP := netip.MustParseAddr("fe80::2").As16()
+	copy(saUnknown[8:24], llIP[:])
+	binary.NativeEndian.PutUint32(saUnknown[24:28], 999999)
+	ap, ok = parseRawSockaddr(saUnknown[:], 28)
+	if !ok || ap.Addr().Zone() != "999999" {
+		t.Fatalf("parseRawSockaddr(unknown scopeID) = (%v, %v), want numeric zone \"999999\"", ap, ok)
+	}
+
+	// Seccomp / LSM fallback error codes.
+	for _, err := range []error{unix.ENOSYS, unix.EPERM, unix.EACCES, unix.EOPNOTSUPP} {
+		if !isRecvmmsgUnsupported(err) {
+			t.Fatalf("isRecvmmsgUnsupported(%v) = false, want true", err)
+		}
+	}
+	if isRecvmmsgUnsupported(unix.EAGAIN) {
+		t.Fatal("isRecvmmsgUnsupported(EAGAIN) = true, want false")
+	}
+
+	// Verify udpIPv6ZoneCache clears stale entries in place on TTL refresh.
+	var zc udpIPv6ZoneCache
+	zc.update(false)
+	zc.mu.Lock()
+	zc.toName[888888] = "stale0"
+	zc.lastFetched = time.Now().Add(-ipv6ZoneCacheTTL - time.Second)
+	zc.mu.Unlock()
+	zc.update(false)
+	zc.mu.RLock()
+	_, stillPresent := zc.toName[888888]
+	zc.mu.RUnlock()
+	if stillPresent {
+		t.Fatal("udpIPv6ZoneCache.update did not clear stale entry on TTL refresh")
+	}
 }
 
 func TestUdpBatchReceiverZeroAllocs(t *testing.T) {
