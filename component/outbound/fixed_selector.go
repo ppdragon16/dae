@@ -60,6 +60,9 @@ func (s *FixedSelector) updateAliveState(dialer *dialer.Dialer, alive bool) {
 }
 
 func (s *FixedSelector) NotifyStatusChange(d *dialer.Dialer) {
+	if d != nil && !s.dialerGroup.HasDialer(d) {
+		return
+	}
 	dialers := s.dialerGroup.dialersSnapshot()
 	idx := s.dialerGroup.selectionPolicy.FixedIndex
 	if idx < 0 || idx >= len(dialers) {

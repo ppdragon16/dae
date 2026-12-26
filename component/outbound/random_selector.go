@@ -114,6 +114,10 @@ func (s *RandomSelector) NotifyStatusChange(dialer *dialer.Dialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if dialer != nil && !s.dialerGroup.HasDialer(dialer) {
+		return
+	}
+
 	if dialer != nil {
 		s.updateDialerAliveState(dialer, dialer.Alive())
 

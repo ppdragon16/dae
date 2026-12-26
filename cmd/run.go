@@ -137,7 +137,7 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 	startPprofServer(conf.Global.PprofPort)
 
 	// New ControlPlane.
-	c, err := newControlPlane(nil, conf, externGeoDataDirs)
+	c, err := newControlPlane(nil, conf, externGeoDataDirs, false)
 	if err != nil {
 		std.Fatalln(err)
 	}
@@ -279,6 +279,7 @@ loop:
 				confMu.RUnlock()
 				var newConf *config.Config
 				var newIncludes []string
+				suspending := isSuspend
 				if isSuspend {
 					isSuspend = false
 					newConf, err = emptyConfig()
@@ -294,6 +295,7 @@ loop:
 					newConf.Global.WanInterface = nil
 					newConf.Global.LanInterface = nil
 					newConf.Global.LogLevel = "warning"
+					newConf.Global.DisableWaitingNetwork = true
 				} else {
 					newConf, newIncludes, err = readConfig(cfgFile)
 					if err != nil {
@@ -325,12 +327,12 @@ loop:
 				// New control plane.
 				obj := c.EjectBpf()
 				std.Warnln("[Reload] Load new control plane")
-				newC, err := newControlPlane(obj, newConf, externGeoDataDirs)
+				newC, err := newControlPlane(obj, newConf, externGeoDataDirs, suspending)
 				if err != nil {
 					reloadingErr = err
 					std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to reload; try to roll back configuration"))
 					// Load last config back.
-					newC, err = newControlPlane(obj, &oldConf, externGeoDataDirs)
+					newC, err = newControlPlane(obj, &oldConf, externGeoDataDirs, false)
 					if err != nil {
 						// Both the reload and the rollback failed: keep the
 						// running plane untouched (it still owns the datapath)
@@ -602,7 +604,9 @@ func cleanupDaemon(c *control.ControlPlane, keepDatapath bool) {
 
 func startPprofServer(port uint16) {
 	if pprofServer != nil {
-		pprofServer.Shutdown(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = pprofServer.Shutdown(ctx)
+		cancel()
 		pprofServer = nil
 	}
 
@@ -630,7 +634,7 @@ func startPprofServer(port uint16) {
 	runtime.SetMutexProfileFraction(mutexFraction)
 }
 
-func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string) (c *control.ControlPlane, err error) {
+func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string, skipPersistCleanup bool) (c *control.ControlPlane, err error) {
 	// Deep copy to prevent modification.
 	conf = deepcopy.Copy(conf).(*config.Config)
 
@@ -709,17 +713,29 @@ func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string) (
 	}
 	tagToNodeList := subscription.ResolveAllSubscriptions(&client, subscriptionDir, nodeStrs, subStrs)
 
-	// Delete all files in persist.d that are not in tagToNodeList
-	files, err := os.ReadDir(filepath.Join(subscriptionDir, "persist.d"))
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	for _, file := range files {
-		tag := strings.TrimSuffix(file.Name(), ".sub")
-		if _, ok := tagToNodeList[tag]; !ok {
-			err := os.Remove(filepath.Join(subscriptionDir, "persist.d", file.Name()))
-			if err != nil {
-				return nil, err
+	if !skipPersistCleanup {
+		// Delete stale persist.d files whose tags are no longer declared in
+		// conf.Subscription (instead of relying on tagToNodeList, so a single
+		// transient subscription fetch failure does not delete cached .sub files).
+		declaredSubTags := make(map[string]struct{}, len(subStrs))
+		for _, sub := range subStrs {
+			tag, _ := common.GetTagFromLinkLikePlaintext(sub)
+			declaredSubTags[tag] = struct{}{}
+		}
+		files, err := os.ReadDir(filepath.Join(subscriptionDir, "persist.d"))
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		for _, file := range files {
+			if !strings.HasSuffix(file.Name(), ".sub") {
+				continue
+			}
+			tag := strings.TrimSuffix(file.Name(), ".sub")
+			if _, ok := declaredSubTags[tag]; !ok {
+				err := os.Remove(filepath.Join(subscriptionDir, "persist.d", file.Name()))
+				if err != nil && !os.IsNotExist(err) {
+					return nil, err
+				}
 			}
 		}
 	}

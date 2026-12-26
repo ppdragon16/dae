@@ -266,7 +266,12 @@ func (d *Dialer) ActivateCheck() {
 	ctx := d.checkCtx
 	d.mu.Unlock()
 	go d.startCheckTimer(ctx)
-	go d.runCheckLoop(ctx, d.createCheckOptions())
+	go func() {
+		if ctx.Err() != nil {
+			return
+		}
+		d.runCheckLoop(ctx, d.createCheckOptions())
+	}()
 }
 
 // runCheckLoop is the dialer's single check goroutine. It runs two phases and
@@ -621,7 +626,12 @@ func (d *Dialer) ReactivateCheck() {
 		oldCancel()
 	}
 	go d.startCheckTimer(ctx)
-	go d.runCheckLoop(ctx, d.createCheckOptions())
+	go func() {
+		if ctx.Err() != nil {
+			return
+		}
+		d.runCheckLoop(ctx, d.createCheckOptions())
+	}()
 }
 
 func (d *Dialer) startCheckTimer(ctx context.Context) {

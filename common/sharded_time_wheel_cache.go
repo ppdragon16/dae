@@ -110,6 +110,15 @@ func (c *ShardedTimeWheelCache[K, V]) Range(fn func(key K, value V, ttl time.Dur
 	}
 }
 
+// Len returns the current number of entries across all shards.
+func (c *ShardedTimeWheelCache[K, V]) Len() int {
+	var total int
+	for i := range c.shards {
+		total += int(c.shards[i].count.Load())
+	}
+	return total
+}
+
 func (c *ShardedTimeWheelCache[K, V]) Clear() {
 	for i := range c.shards {
 		c.shards[i].clear(&c.meta, 16)

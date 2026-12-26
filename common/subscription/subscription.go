@@ -181,7 +181,9 @@ func ResolveAllSubscriptionsContext(ctx context.Context, client *http.Client, su
 		ctx = context.Background()
 	}
 	tagToNodeList = make(map[string][]string)
-	tagToNodeList[""] = append(tagToNodeList[""], nodes...)
+	if len(nodes) > 0 {
+		tagToNodeList[""] = append(tagToNodeList[""], nodes...)
+	}
 	for _, sub := range subscriptions {
 		if ctx.Err() != nil {
 			break
@@ -281,6 +283,9 @@ func ResolveSubscriptionContext(ctx context.Context, client *http.Client, subscr
 		b, err = readAllCapped(resp.Body, subscription)
 	}()
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
 		if persistToFile {
 			b, err = tryPersistedFallback("invalid HTTP response", err)
 			if err != nil {
@@ -313,6 +318,9 @@ resolve:
 		}
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
 		if persistToFile {
 			b, err = tryPersistedFallback("empty/unparseable response", err)
 			if err != nil {

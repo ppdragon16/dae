@@ -59,13 +59,47 @@ func (b *RulesBuilder) Apply(rules []*config_parser.RoutingRule) (err error) {
 			return err
 		}
 
-		// rule is like: domain(domain:baidu.com) && port(443) -> proxy
-		for iFunc, f := range rule.AndFunctions {
-			// f is like: domain(domain:baidu.com)
-			functionParser, ok := b.parsers[f.Name]
-			if !ok {
+		// Validate all predicates and handle empty expansions (e.g. geosite/
+		// mmdb/geoip yielding 0 entries) BEFORE emitting any match sets so we
+		// never leave a dangling OutboundLogicalAnd or widen a conjunction rule.
+		hasEmpty := false
+		for _, f := range rule.AndFunctions {
+			if _, ok := b.parsers[f.Name]; !ok {
 				return fmt.Errorf("unknown function: %v", f.Name)
 			}
+			if len(f.Params) == 0 {
+				hasEmpty = true
+			}
+		}
+		funcs := rule.AndFunctions
+		if hasEmpty {
+			skipRule := false
+			filtered := make([]*config_parser.Function, 0, len(rule.AndFunctions))
+			for _, f := range rule.AndFunctions {
+				if len(f.Params) == 0 {
+					if !f.Not {
+						log.Warnf("[rule] skipping %q: predicate %q expanded to 0 entries", rule.String(true, false, false), f.String(false, false, false))
+						skipRule = true
+						break
+					}
+					// Negated empty predicate (!empty) is vacuously true; omit it.
+					continue
+				}
+				filtered = append(filtered, f)
+			}
+			if skipRule {
+				continue
+			}
+			if len(filtered) == 0 {
+				return fmt.Errorf("routing rule %q has no effective predicates after expansion", rule.String(true, false, false))
+			}
+			funcs = filtered
+		}
+
+		// rule is like: domain(domain:baidu.com) && port(443) -> proxy
+		for iFunc, f := range funcs {
+			// f is like: domain(domain:baidu.com)
+			functionParser := b.parsers[f.Name]
 			paramValueGroups, keyOrder := groupParamValuesByKey(f.Params)
 			for jMatchSet, key := range keyOrder {
 				paramValueGroup := paramValueGroups[key]
@@ -77,7 +111,7 @@ func (b *RulesBuilder) Apply(rules []*config_parser.RoutingRule) (err error) {
 				}
 				if jMatchSet == len(keyOrder)-1 {
 					overrideOutbound.Name = consts.OutboundLogicalAnd.String()
-					if iFunc == len(rule.AndFunctions)-1 {
+					if iFunc == len(funcs)-1 {
 						overrideOutbound.Name = outbound.Name
 					}
 				}

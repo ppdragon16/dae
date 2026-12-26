@@ -20,11 +20,22 @@ type patch func(params *Config) error
 var patches = []patch{
 	// patchTcpCheckHttpMethod,
 	patchCheckInterval,
+	patchGroupRedirect,
 	patchEmptyDns,
 	patchDnsCache,
 	patchMustOutbound,
 	patchUnexpectedExitBehavior,
 	patchTproxyReuseport,
+}
+
+func patchGroupRedirect(params *Config) error {
+	for i := range params.Group {
+		g := &params.Group[i]
+		if g.Policy == nil && (strings.TrimSpace(g.Redirect) == "" || g.Redirect == g.Name) {
+			return fmt.Errorf("group %q requires param \"policy\" (redirect %q does not redirect to another group)", g.Name, g.Redirect)
+		}
+	}
+	return nil
 }
 
 // TproxyReuseportMax matches TPROXY_REUSEPORT_MAX in control/kern/tproxy.c.

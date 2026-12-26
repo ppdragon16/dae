@@ -226,6 +226,10 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if d != nil && !s.dialerGroup.HasDialer(d) {
+		return
+	}
+
 	var hasLatency bool
 	if d != nil {
 		s.updateDialerAliveState(d, d.Alive())

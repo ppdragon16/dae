@@ -103,17 +103,28 @@ func FunctionOrStringToFunction(fs FunctionOrString) (f *config_parser.Function)
 
 type FunctionListOrString any
 
-func FunctionListOrStringToFunctionList(fs FunctionListOrString) (f []*config_parser.Function) {
+func FunctionListOrStringToFunctionListE(fs FunctionListOrString) ([]*config_parser.Function, error) {
 	switch fs := fs.(type) {
 	case string:
-		return []*config_parser.Function{{Name: fs}}
+		return []*config_parser.Function{{Name: fs}}, nil
 	case *config_parser.Function:
-		return []*config_parser.Function{fs}
+		if fs == nil {
+			return nil, fmt.Errorf("invalid policy: nil function")
+		}
+		return []*config_parser.Function{fs}, nil
 	case []*config_parser.Function:
-		return fs
+		return fs, nil
 	default:
-		panic(fmt.Sprintf("unknown type of 'fallback' in section routing: %T", fs))
+		return nil, fmt.Errorf("unknown type of 'policy' in section group: %T", fs)
 	}
+}
+
+func FunctionListOrStringToFunctionList(fs FunctionListOrString) (f []*config_parser.Function) {
+	f, err := FunctionListOrStringToFunctionListE(fs)
+	if err != nil {
+		panic(err.Error())
+	}
+	return f
 }
 
 type Group struct {

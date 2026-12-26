@@ -428,6 +428,11 @@ func (c *TimeWheelCache[K, V]) Range(fn func(key K, value V, ttl time.Duration) 
 	c.timeWheelShard.rangeEntries(&c.meta, fn)
 }
 
+// Len returns the current number of entries stored in the cache.
+func (c *TimeWheelCache[K, V]) Len() int {
+	return int(c.count.Load())
+}
+
 // Clear removes all entries, releasing them back to the pool. onRecycle is
 // NOT invoked; callers that need per-entry side effects must handle them
 // separately.

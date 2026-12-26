@@ -201,10 +201,10 @@ func ParamParser(to reflect.Value, section *config_parser.Section) error {
 		t := to.Type().Field(field.Index)
 		_, required := t.Tag.Lookup("required")
 		if required {
-			// If Redirect is set, Policy is not required.
+			// If Redirect is set to a non-empty value, Policy is not required.
 			if key == "policy" {
 				redirectField, ok := keyToField["redirect"]
-				if ok && redirectField.Set {
+				if ok && redirectField.Set && redirectField.Val.Kind() == reflect.String && strings.TrimSpace(redirectField.Val.String()) != "" {
 					continue
 				}
 			}

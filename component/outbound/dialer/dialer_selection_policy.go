@@ -28,8 +28,14 @@ const (
 )
 
 func NewDialerSelectionPolicyFromGroupParam(param *config.Group) (policy *DialerSelectionPolicy, err error) {
-	fs := config.FunctionListOrStringToFunctionList(param.Policy)
-	if len(fs) != 1 {
+	if param.Policy == nil {
+		return nil, fmt.Errorf("missing required policy for group %q", param.Name)
+	}
+	fs, err := config.FunctionListOrStringToFunctionListE(param.Policy)
+	if err != nil {
+		return nil, err
+	}
+	if len(fs) != 1 || fs[0] == nil {
 		return nil, fmt.Errorf("policy should be exact 1 function: got %v", len(fs))
 	}
 	f := fs[0]
@@ -40,6 +46,9 @@ func NewDialerSelectionPolicyFromGroupParam(param *config.Group) (policy *Dialer
 	case consts.DialerSelectionPolicy_Random,
 		consts.DialerSelectionPolicy_MinAverage10Latencies,
 		consts.DialerSelectionPolicy_MinLastLatency:
+		if len(f.Params) > 1 {
+			return nil, fmt.Errorf(`invalid "%v" param count: expected at most 1, got %d`, fName, len(f.Params))
+		}
 		penalty := DefaultTimeoutPenalty
 		if len(f.Params) == 1 {
 			penalty, err = time.ParseDuration(f.Params[0].Val)
@@ -56,6 +65,9 @@ func NewDialerSelectionPolicyFromGroupParam(param *config.Group) (policy *Dialer
 			TimeoutPenalty: penalty,
 		}, nil
 	case consts.DialerSelectionPolicy_MinMovingAverageLatencies:
+		if len(f.Params) != 0 && len(f.Params) != 2 {
+			return nil, fmt.Errorf(`invalid "%v" param count: expected 0 or 2, got %d`, fName, len(f.Params))
+		}
 		alpha := DefaultEmaAlpha
 		penalty := DefaultTimeoutPenalty
 		if len(f.Params) == 2 {

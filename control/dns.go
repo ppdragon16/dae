@@ -657,16 +657,7 @@ func (d *DoTcpOrUdp) forwardWithRetry(ctx context.Context, data []byte) (resp []
 	return resp, err
 }
 
-func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]byte, error) {
-	if d.closed.Load() {
-		return nil, net.ErrClosed
-	}
-	if len(d.mu) == 0 || len(d.dnsManager) < len(d.mu) {
-		return nil, errors.New("dns forwarder pool is empty")
-	}
-	if !dnsDialerAlive(d.dialArgument.Dialer) {
-		return nil, outbound.ErrNoAliveDialer
-	}
+func (d *DoTcpOrUdp) ensureIdleTimer() {
 	if atomic.SwapInt32(&d.active, 1) == 0 {
 		d.timerMu.Lock()
 		if !d.closed.Load() && d.timer == nil {
@@ -688,6 +679,19 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 		}
 		d.timerMu.Unlock()
 	}
+}
+
+func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]byte, error) {
+	if d.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	if len(d.mu) == 0 || len(d.dnsManager) < len(d.mu) {
+		return nil, errors.New("dns forwarder pool is empty")
+	}
+	if !dnsDialerAlive(d.dialArgument.Dialer) {
+		return nil, outbound.ErrNoAliveDialer
+	}
+	d.ensureIdleTimer()
 	index := atomic.LoadInt32(&d.next)
 	atomic.CompareAndSwapInt32(&d.next, index, (index+1)%int32(len(d.mu)))
 	d.mu[index].Lock()
@@ -695,6 +699,7 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 		d.mu[index].Unlock()
 		return nil, net.ErrClosed
 	}
+	created := false
 	if d.dnsManager[index] == nil || d.dnsManager[index].IsClosed() {
 		conn, err := d.dialArgument.Dialer.DialContext(ctx, d.network, d.dialArgument.Target.String())
 		if err != nil {
@@ -707,9 +712,16 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 			return nil, net.ErrClosed
 		}
 		d.dnsManager[index] = NewDnsManager(conn, d.network == "tcp", d.dialArgument.Dialer.Name)
+		created = true
 	}
 	mgr := d.dnsManager[index]
 	d.mu[index].Unlock()
+	if created {
+		// Re-ensure the idle timer after releasing d.mu[index] (preserving the
+		// timerMu -> d.mu[i] lock order) so a concurrent reset() that cleared
+		// d.timer before we acquired d.mu[index] cannot orphan this manager.
+		d.ensureIdleTimer()
+	}
 
 	resp, err := mgr.Resolve(ctx, data)
 	isNetError, isClosed, isTimeout, _ := GetNetErrorInfo(err)

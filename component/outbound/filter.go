@@ -85,12 +85,16 @@ func (n *NodeInfo) createDialerIfNeeded(option *dialer.GlobalOption, d netproxy.
 			// working unchanged.
 			d = direct.TfoDirect
 		}
+		base := d
 		for _, dialer := range n.Dialers {
-			var err error
-			d, err = dialer.Dialer(&option.ExtraOption, d)
+			next, err := dialer.Dialer(&option.ExtraOption, d)
 			if err != nil {
+				if d != nil && d != base {
+					_ = d.Disconnect()
+				}
 				return nil, err
 			}
+			d = next
 		}
 		n.CreatedDialer = dialer.NewDialer(d, option, n.Property, true)
 	}

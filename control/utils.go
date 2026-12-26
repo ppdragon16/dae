@@ -7,6 +7,7 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -113,6 +114,9 @@ func (c *ControlPlane) RouteDialOption(
 	networkType *common.NetworkType,
 	routingResult *bpfRoutingResult,
 	dialOptionOut *DialOption) (err error) {
+	if c.closed.Load() {
+		return context.Canceled
+	}
 	outboundIndex := consts.OutboundIndex(routingResult.Outbound)
 	// A new connection may carry a verdict for a removed outbound from a
 	// cached result (or from rules not yet rebuilt when this connection was
@@ -194,7 +198,7 @@ func (c *ControlPlane) RouteDialOption(
 		fallbackGroup := groups[globalCfg.noConnectivityOutbound]
 		dialer, err = fallbackGroup.Select(networkType)
 		if err != nil {
-			panic(fmt.Sprintf("fail to get fallback dialer %v(%v): %v", fallbackGroup, globalCfg.noConnectivityOutbound, err))
+			return common.Errf("fail to get fallback dialer %v(%v): %w", fallbackGroup, globalCfg.noConnectivityOutbound, err)
 		}
 		fallbackDialer = true
 	}

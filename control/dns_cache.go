@@ -520,6 +520,13 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions)
 	return true
 }
 
+func (c *commonDnsCache) Len() int {
+	if c == nil || c.cache == nil {
+		return 0
+	}
+	return c.cache.Len()
+}
+
 func (c *commonDnsCache) Close() error {
 	c.cache.Close()
 	return nil

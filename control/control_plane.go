@@ -2191,26 +2191,28 @@ func (c *ControlPlane) UpdateSubscriptions() error {
 func (c *ControlPlane) updateSubscriptionsContext(ctx context.Context) error {
 	c.muUpdateSub.Lock()
 	defer c.muUpdateSub.Unlock()
-	return c.updateSubscriptionsWithContextLocked(ctx, nil, false)
+	_, err := c.updateSubscriptionsWithContextLocked(ctx, nil, false)
+	return err
 }
 
 // updateSubscriptionsLocked is UpdateSubscriptions with an optional prebuilt
 // global option and an option to force a rebuild when another change (such as
 // a global transport update) requires fresh wrappers even though the resolved
 // subscription state hash is unchanged. The caller must hold muUpdateSub.
-func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, force bool) error {
+// swapped reports whether Phase 3 already published a new outbound table.
+func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, force bool) (bool, error) {
 	return c.updateSubscriptionsWithContextLocked(c.ctx, option, force)
 }
 
-func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context, option *dialer.GlobalOption, force bool) error {
+func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context, option *dialer.GlobalOption, force bool) (swapped bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if c.closed.Load() || ctx.Err() != nil {
-		return context.Canceled
+		return false, context.Canceled
 	}
 	if c.config == nil {
-		return fmt.Errorf("control plane not initialized for subscription updates")
+		return false, fmt.Errorf("control plane not initialized for subscription updates")
 	}
 
 	log.Warnln("[update-sub] Starting subscription update...")
@@ -2220,7 +2222,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	// failed subscription fetch or validation never leaves half-applied state.
 	dyn, err := c.loadDynamicSections()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Phase 1: Re-resolve subscriptions.
@@ -2248,10 +2250,10 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	}
 	newTagToNodeList := subscription.ResolveAllSubscriptionsContext(ctx, &client, c.subscriptionDir, nodeStrs, subStrs)
 	if c.closed.Load() || ctx.Err() != nil {
-		return context.Canceled
+		return false, context.Canceled
 	}
 	if len(newTagToNodeList) == 0 {
-		return fmt.Errorf("no nodes resolved from any subscription")
+		return false, fmt.Errorf("no nodes resolved from any subscription")
 	}
 
 	// Skip the swap when the resolved state (node links per tag plus group
@@ -2263,7 +2265,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	if !force && hash == c.lastSubHash {
 		c.commitDynamicSections(dyn, true)
 		log.Infoln("[update-sub] subscriptions unchanged; skipping dialer swap")
-		return nil
+		return false, nil
 	}
 
 	// Phase 2: plan the new outbound topology against the live table.
@@ -2275,7 +2277,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	oldInuse := oldTable.liveDialers()
 	layout, err := planOutboundLayout(oldTable.groups, oldTable.retired, c.groupDefHashes, dyn.groups)
 	if err != nil {
-		return fmt.Errorf("plan outbound layout: %w", err)
+		return false, fmt.Errorf("plan outbound layout: %w", err)
 	}
 	var routingCand *routingUpdateCandidate
 	var dnsCand *dnsUpdateCandidate
@@ -2287,7 +2289,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		log.Infoln("[update-sub] group set changed; validating routing/DNS references...")
 		routingCand, dnsCand, err = c.validateTopologyReferences(layout)
 		if err != nil {
-			return fmt.Errorf("group topology change rejected: %w", err)
+			return false, fmt.Errorf("group topology change rejected: %w", err)
 		}
 	}
 	if option == nil {
@@ -2301,7 +2303,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	forceRebuild := computeTransportForceRebuild(oldTable, option)
 	plans, created, err := c.prepareOutboundGroupsWith(layout, dyn.groups, newDialerSet, option, forceRebuild, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Publish the new table and finish the old-dialer handoff while the metrics
 	// janitor cannot observe an intermediate state. A janitor sweeping between
@@ -2309,6 +2311,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	// dialers nor the retired wrapper, and could prune their series.
 	c.outboundMetricsMu.Lock()
 	_, newInuse := c.applyPreparedOutbounds(layout, plans)
+	swapped = true
 
 	// Phase 4: redirects, retirement of removed outbounds and cleanup.
 	// Always retire removed outbounds and close replaced dialers even if
@@ -2332,7 +2335,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	}()
 
 	if redirErr != nil {
-		return fmt.Errorf("redirect update failed: %w", redirErr)
+		return swapped, fmt.Errorf("redirect update failed: %w", redirErr)
 	}
 
 	if layout.groupSetChanged {
@@ -2342,10 +2345,10 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		// the one that was validated.
 		log.Infoln("[update-sub] group set changed; rebuilding routing and DNS for the new outbound ids...")
 		if err := c.applyPreparedRoutingUpdate(routingCand); err != nil {
-			return fmt.Errorf("update routing after group topology change: %w", err)
+			return swapped, fmt.Errorf("update routing after group topology change: %w", err)
 		}
 		if err := c.applyPreparedDnsUpdate(dnsCand); err != nil {
-			return fmt.Errorf("update dns after group topology change: %w", err)
+			return swapped, fmt.Errorf("update dns after group topology change: %w", err)
 		}
 	} else if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
 		old.Close()
@@ -2356,7 +2359,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	c.resolvedLinks = newDialerSet.SelectedLinks()
 	c.lastSubHash = hash
 	runtime.GC()
-	return nil
+	return swapped, nil
 }
 
 type dynamicSectionsSnapshot struct {
@@ -2727,6 +2730,9 @@ func (c *ControlPlane) FinalizeReloadCutover() error {
 	}
 	if err := c.RefreshOutboundConnectivity(); err != nil {
 		errs = append(errs, err)
+	}
+	if dc := c.dnsController.Load(); dc != nil {
+		dc.ReconcileMetrics()
 	}
 	return errors.Join(errs...)
 }
@@ -3155,8 +3161,15 @@ func (c *ControlPlane) commitGlobalUpdate(plan *globalUpdatePlan, transport *tra
 		default:
 		}
 	}
-	if dc := c.dnsController.Load(); dc != nil && c.globalConfig.SniffVerifyMode != plan.global.SniffVerifyMode {
-		dc.SetSniffVerifyMode(plan.global.SniffVerifyMode)
+	if c.globalConfig.SniffVerifyMode != plan.global.SniffVerifyMode {
+		// Serialize with UpdateDns (lock order: muUpdateGlobal -> muUpdateSub
+		// -> muUpdateRouting -> muUpdateDns) so a concurrent applyDnsCandidate
+		// cannot publish a new DnsController carrying the previous mode.
+		c.muUpdateDns.Lock()
+		if dc := c.dnsController.Load(); dc != nil {
+			dc.SetSniffVerifyMode(plan.global.SniffVerifyMode)
+		}
+		c.muUpdateDns.Unlock()
 	}
 	if plan.newTraffic != nil {
 		c.trafficLogger.Store(plan.newTraffic)
@@ -3256,9 +3269,9 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 
 	option := dialer.NewGlobalOption(plan.trimmed)
 	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
-	oldTable := c.outboundTable()
-	if err := c.updateSubscriptionsLocked(option, plan.transportChanged); err != nil {
-		if c.outboundTable() == oldTable {
+	swapped, err := c.updateSubscriptionsLocked(option, plan.transportChanged)
+	if err != nil {
+		if !swapped {
 			// Roll back global runtime/BPF state only if the outbound table was not swapped.
 			c.runtimeStore.store(prevRuntime)
 			if plan.crashBehaviorChanged && havePrevCrash && c.core != nil && c.core.bpf != nil {

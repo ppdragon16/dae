@@ -2474,11 +2474,42 @@ func (c *DnsController) TransferDomainState(dst *DnsController) {
 	// Drain all queued BPF ops from this controller before the successor is
 	// published so old adds/removes cannot execute out of order against dst.
 	c.closeLookupWorker()
+	// Migrate the bitmap intern table and hash seed so dst reuses existing
+	// canonical bitmaps without duplicating allocations or inflating CoreBitmapCount.
+	c.bitmapInternMu.Lock()
+	dst.bitmapInternMu.Lock()
+	for k, p := range c.bitmapIntern {
+		if _, exists := dst.bitmapIntern[k]; !exists {
+			dst.bitmapIntern[k] = p
+		}
+	}
+	dst.bitmapInternMu.Unlock()
+	c.bitmapInternMu.Unlock()
+	dst.dnsCacheHashSeed = c.dnsCacheHashSeed
 	// Transfer all surviving coreIpDomainCache entries.
 	c.coreIpDomainCache.Range(func(key HashKey, v coreIpDomainCacheValue, ttl time.Duration) bool {
 		dst.coreIpDomainCache.SaveWithTTL(key, v, ttl)
 		return true
 	})
+}
+
+// ReconcileMetrics aligns global DNS cache and bitmap gauges with this
+// controller's live state (used after full reload cutover once the previous
+// ControlPlane has closed without invoking onRecycle).
+func (c *DnsController) ReconcileMetrics() {
+	if c == nil {
+		return
+	}
+	common.Metrics.DnsCacheSize.With0().Set(int64(c.dnsCache.Len()))
+	var ipDomLen int64
+	if c.coreIpDomainCache != nil {
+		ipDomLen = int64(c.coreIpDomainCache.Len())
+	}
+	common.Metrics.CoreIpDomainBitmap.With0().Set(ipDomLen)
+	c.bitmapInternMu.Lock()
+	bmCount := int64(len(c.bitmapIntern))
+	c.bitmapInternMu.Unlock()
+	common.Metrics.CoreBitmapCount.With0().Set(bmCount)
 }
 
 // TransferResponseCache hands the DNS response cache over to a successor

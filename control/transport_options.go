@@ -149,30 +149,31 @@ func changedTransportOptions(old, new *config.Global) transportOptionMask {
 // replaced; startup keeps its historical tolerant behavior.
 func validateTransportGlobals(g *config.Global) error {
 	if g.TlsFragment {
-		for name, value := range map[string]string{
-			"tls_fragment_length":   g.TlsFragmentLength,
-			"tls_fragment_interval": g.TlsFragmentInterval,
-		} {
-			if err := validateFragmentRange(value); err != nil {
-				return fmt.Errorf("invalid %s %q: %w", name, value, err)
-			}
+		if err := validateFragmentRange(g.TlsFragmentLength); err != nil {
+			return fmt.Errorf("invalid tls_fragment_length %q: %w", g.TlsFragmentLength, err)
+		}
+		if err := validateFragmentRange(g.TlsFragmentInterval); err != nil {
+			return fmt.Errorf("invalid tls_fragment_interval %q: %w", g.TlsFragmentInterval, err)
 		}
 	}
-	for name, value := range map[string]string{
-		"bandwidth_max_tx": g.BandwidthMaxTx,
-		"bandwidth_max_rx": g.BandwidthMaxRx,
-	} {
-		if value == "" {
-			continue
-		}
-		if _, err := bandwidth.Parse(value); err != nil {
-			return fmt.Errorf("invalid %s %q: %w", name, value, err)
+	if g.BandwidthMaxTx != "" {
+		if _, err := bandwidth.Parse(g.BandwidthMaxTx); err != nil {
+			return fmt.Errorf("invalid bandwidth_max_tx %q: %w", g.BandwidthMaxTx, err)
 		}
 	}
-	if g.TlsImplementation == "utls" {
+	if g.BandwidthMaxRx != "" {
+		if _, err := bandwidth.Parse(g.BandwidthMaxRx); err != nil {
+			return fmt.Errorf("invalid bandwidth_max_rx %q: %w", g.BandwidthMaxRx, err)
+		}
+	}
+	switch g.TlsImplementation {
+	case "", "tls":
+	case "utls":
 		if _, err := outboundtls.NameToUtlsClientHelloID(g.UtlsImitate); err != nil {
 			return fmt.Errorf("invalid utls_imitate %q: %w", g.UtlsImitate, err)
 		}
+	default:
+		return fmt.Errorf("invalid tls_implementation %q: want \"tls\" or \"utls\"", g.TlsImplementation)
 	}
 	return nil
 }
@@ -182,10 +183,16 @@ func validateFragmentRange(value string) error {
 	if len(parts) != 2 {
 		return fmt.Errorf("want min-max range")
 	}
-	for _, part := range parts {
-		if _, err := strconv.ParseInt(part, 10, 64); err != nil {
-			return err
-		}
+	minVal, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return err
+	}
+	maxVal, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return err
+	}
+	if minVal < 0 || maxVal < minVal {
+		return fmt.Errorf("want 0 <= min <= max")
 	}
 	return nil
 }
