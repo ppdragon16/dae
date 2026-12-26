@@ -608,7 +608,7 @@
         renderPie(HIST.groupDeltas(lastPieBlocks, 'dae_traffic_bytes', pieKeyFn()));
         outLatBlocks = blocks;
         renderOutLatency();
-        applyHistorySamples(blocks, trendRows);
+        applyHistorySamples(blocks);
       } catch (err) {
         // 历史没配置时后端返回 503: 隐藏趋势卡片, 数字部分照常工作
         setTrendsHidden(true);
@@ -1057,24 +1057,8 @@
       document.getElementById('liveErr').textContent = '';
     }
 
-    // 历史块里最新一份采样: 累计流量 (s-total) + 检查时延兜底。数据是 30s 步长,
-    // 所以这里拿到的可能比当前时刻晚 ~30s —— 每秒的实时数据走 /api/realtime,
-    // 累计值与兜底时延是慢变量, 跟历史图共用一次请求, 不再单独打 /api/metrics。
-    function applyHistorySamples(blocks, rows) {
-      const lastOf = (name, key) => {
-        if (rows) {
-          for (let i = rows.length - 1; i >= 0; i--) {
-            if (rows[i][key] != null) return rows[i][key];
-          }
-          return 0;
-        }
-        const pts = HIST.series(blocks, name, { sum: true });
-        return pts.length ? pts[pts.length - 1].v : 0;
-      };
-      lastTraffic.upTotal = lastOf('dae_traffic_up_bytes', 'up');
-      lastTraffic.downTotal = lastOf('dae_traffic_down_bytes', 'down');
-      document.getElementById('s-total').textContent =
-        '↑' + CHART.fmtBytes(lastTraffic.upTotal) + ' ↓' + CHART.fmtBytes(lastTraffic.downTotal);
+    // 历史块里最新一份检查时延兜底 (与历史图共用一次请求; 累计流量由 /api/realtime 每秒更新)。
+    function applyHistorySamples(blocks) {
       outboundLat = mergeLatency(outboundLat, historyCheckLatency(blocks));
       renderOutbounds(outboundRows, outboundLat);
     }
