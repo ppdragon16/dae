@@ -308,8 +308,7 @@ func TestDnsControllerIpVersionPreferAlternateErrorPreservesPrimary(t *testing.T
 	config.ApplyEmptyDnsDefaults(&dnsCfg)
 
 	dnsUpstream, err := dns.New(&dnsCfg, &dns.NewOption{
-		UpstreamResolverNetwork: "udp",
-		UpstreamReadyCallback:   func(*dns.Upstream) {},
+		UpstreamReadyCallback: func(*dns.Upstream) {},
 	}, map[string]uint8{"direct": 0})
 	if err != nil {
 		t.Fatalf("dns.New: %v", err)

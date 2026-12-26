@@ -354,6 +354,87 @@ func monotonicNowNano() int64 {
 	return ts.Nano()
 }
 
+// filterStaleKeys re-reads every scan candidate and keeps only keys whose
+// current entry is still stale, preventing a stale BatchLookup snapshot from
+// deleting a flow that became active concurrently.
+func filterStaleKeys[K, V any](
+	candidates []K,
+	lookup func(*K, *V) error,
+	isStale func(K, V) bool,
+) []K {
+	kept := candidates[:0]
+	for _, key := range candidates {
+		var cur V
+		if err := lookup(&key, &cur); err != nil {
+			continue
+		}
+		if isStale(key, cur) {
+			kept = append(kept, key)
+		}
+	}
+	return kept
+}
+
+// sweepBpfMap scans m in batches using scratch, collects stale keys according
+// to isStale, optionally re-verifies each candidate via Lookup, and deletes
+// them in a batch. Returns (deleted, totalScanned).
+func sweepBpfMap[K, V any](
+	name string,
+	m *ebpf.Map,
+	scratch *janitorScratch[K, V],
+	verifyBeforeDelete bool,
+	isStale func(K, V, int64) bool,
+) (deleted int, total int) {
+	nowNano := monotonicNowNano()
+	if nowNano < 0 {
+		log.Errorf("%s: failed to get monotonic time", name)
+		return 0, 0
+	}
+	defer recycleScratchDelete(&scratch.delete)
+
+	var cursor ebpf.MapBatchCursor
+	for {
+		count, err := m.BatchLookup(&cursor, scratch.keys[:], scratch.values[:], nil)
+		if count > 0 {
+			total += count
+			for i := range count {
+				if isStale(scratch.keys[i], scratch.values[i], nowNano) {
+					scratch.delete = append(scratch.delete, scratch.keys[i])
+				}
+			}
+		}
+		if err != nil {
+			if !isIgnorableBatchLookupErr(err) {
+				log.WithError(err).Errorf("%s: BatchLookup error", name)
+			}
+			break
+		}
+	}
+	if len(scratch.delete) == 0 {
+		return 0, total
+	}
+	toDelete := scratch.delete
+	if verifyBeforeDelete {
+		verifyNow := monotonicNowNano()
+		if verifyNow < 0 {
+			verifyNow = nowNano
+		}
+		toDelete = filterStaleKeys(scratch.delete, func(k *K, v *V) error {
+			return m.Lookup(k, v)
+		}, func(k K, v V) bool {
+			return isStale(k, v, verifyNow)
+		})
+		if len(toDelete) == 0 {
+			return 0, total
+		}
+	}
+	if _, err := BpfMapBatchDelete(m, toDelete); err != nil &&
+		log.IsLevelEnabled(log.DebugLevel) {
+		log.WithError(err).Debugf("%s: batch delete error", name)
+	}
+	return len(toDelete), total
+}
+
 // ---- cookie_pid cleanup ----
 
 func (j *bpfMapJanitor) cleanupCookiePidMap() int {
@@ -361,42 +442,12 @@ func (j *bpfMapJanitor) cleanupCookiePidMap() int {
 	if bpf == nil {
 		return 0
 	}
-	m := bpf.CookiePidMap
-	nowNano := monotonicNowNano()
-	if nowNano < 0 {
-		log.Error("cleanupCookiePidMap: failed to get monotonic time")
-		return 0
-	}
 	timeoutNano := cookiePidMapTimeout.Nanoseconds()
-
-	scratch := &j.cookiePidScratch
-	defer recycleScratchDelete(&scratch.delete)
-
-	var cursor ebpf.MapBatchCursor
-	for {
-		count, err := m.BatchLookup(&cursor, scratch.keys[:], scratch.values[:], nil)
-		if count > 0 {
-			for i := range count {
-				if nowNano-int64(scratch.values[i].LastSeenNs) > timeoutNano {
-					scratch.delete = append(scratch.delete, scratch.keys[i])
-				}
-			}
-		}
-		if err != nil {
-			if !isIgnorableBatchLookupErr(err) {
-				log.WithError(err).Error("cleanupCookiePidMap: BatchLookup error")
-			}
-			break
-		}
-	}
-
-	if len(scratch.delete) > 0 {
-		if _, err := BpfMapBatchDelete(m, scratch.delete); err != nil &&
-			log.IsLevelEnabled(log.DebugLevel) {
-			log.WithError(err).Debug("cleanupCookiePidMap: batch delete error")
-		}
-	}
-	return len(scratch.delete)
+	deleted, _ := sweepBpfMap("cleanupCookiePidMap", bpf.CookiePidMap, &j.cookiePidScratch, false,
+		func(_ uint64, val bpfPidPname, nowNano int64) bool {
+			return nowNano-int64(val.LastSeenNs) > timeoutNano
+		})
+	return deleted
 }
 
 // ---- redirect_track cleanup ----
@@ -407,25 +458,14 @@ func redirectTrackStale(val bpfRedirectEntry, nowNano int64) bool {
 	return nowNano-int64(val.LastSeenNs) > redirectTrackTimeout.Nanoseconds()
 }
 
-// redirectTrackFilterStale re-reads every scan candidate and keeps only keys
-// whose current entry is still stale at nowNano, preventing a stale BatchLookup
-// snapshot from deleting a flow that became active concurrently.
 func redirectTrackFilterStale(
 	candidates []bpfRedirectTuple,
 	lookup func(*bpfRedirectTuple, *bpfRedirectEntry) error,
 	nowNano int64,
 ) []bpfRedirectTuple {
-	kept := candidates[:0]
-	for _, key := range candidates {
-		var cur bpfRedirectEntry
-		if err := lookup(&key, &cur); err != nil {
-			continue
-		}
-		if redirectTrackStale(cur, nowNano) {
-			kept = append(kept, key)
-		}
-	}
-	return kept
+	return filterStaleKeys(candidates, lookup, func(_ bpfRedirectTuple, cur bpfRedirectEntry) bool {
+		return redirectTrackStale(cur, nowNano)
+	})
 }
 
 func (j *bpfMapJanitor) cleanupRedirectTrackMap() int {
@@ -433,52 +473,11 @@ func (j *bpfMapJanitor) cleanupRedirectTrackMap() int {
 	if bpf == nil {
 		return 0
 	}
-	m := bpf.RedirectTrack
-	nowNano := monotonicNowNano()
-	if nowNano < 0 {
-		log.Error("cleanupRedirectTrackMap: failed to get monotonic time")
-		return 0
-	}
-
-	scratch := &j.redirectScratch
-	defer recycleScratchDelete(&scratch.delete)
-
-	var cursor ebpf.MapBatchCursor
-	for {
-		count, err := m.BatchLookup(&cursor, scratch.keys[:], scratch.values[:], nil)
-		if count > 0 {
-			for i := range count {
-				if redirectTrackStale(scratch.values[i], nowNano) {
-					scratch.delete = append(scratch.delete, scratch.keys[i])
-				}
-			}
-		}
-		if err != nil {
-			if !isIgnorableBatchLookupErr(err) {
-				log.WithError(err).Error("cleanupRedirectTrackMap: BatchLookup error")
-			}
-			break
-		}
-	}
-
-	if len(scratch.delete) == 0 {
-		return 0
-	}
-	verifyNow := monotonicNowNano()
-	if verifyNow < 0 {
-		verifyNow = nowNano
-	}
-	stale := redirectTrackFilterStale(scratch.delete, func(k *bpfRedirectTuple, v *bpfRedirectEntry) error {
-		return m.Lookup(k, v)
-	}, verifyNow)
-	if len(stale) == 0 {
-		return 0
-	}
-	if _, err := BpfMapBatchDelete(m, stale); err != nil &&
-		log.IsLevelEnabled(log.DebugLevel) {
-		log.WithError(err).Debug("cleanupRedirectTrackMap: batch delete error")
-	}
-	return len(stale)
+	deleted, _ := sweepBpfMap("cleanupRedirectTrackMap", bpf.RedirectTrack, &j.redirectScratch, true,
+		func(_ bpfRedirectTuple, val bpfRedirectEntry, nowNano int64) bool {
+			return redirectTrackStale(val, nowNano)
+		})
+	return deleted
 }
 
 // ---- routing_tuples cleanup ----
@@ -502,29 +501,14 @@ func routingTuplesStale(key bpfTuplesKey, val bpfRoutingResult, nowNano int64) b
 	return nowNano-int64(val.LastSeenNs) > routingTuplesTimeoutFor(key, val).Nanoseconds()
 }
 
-// routingTuplesFilterStale re-reads every scan candidate and keeps only the
-// keys whose current map value is still stale at nowNano. The batch scan is a
-// snapshot: a packet can refresh or re-create the entry for the same key
-// before the delete runs, and deleting it from the stale snapshot would remove
-// a live flow's routing result (the control plane looks the result up right
-// after the datapath redirects a new flow to it).
 func routingTuplesFilterStale(
 	candidates []bpfTuplesKey,
 	lookup func(*bpfTuplesKey, *bpfRoutingResult) error,
 	nowNano int64,
 ) []bpfTuplesKey {
-	kept := candidates[:0]
-	for _, key := range candidates {
-		var cur bpfRoutingResult
-		if err := lookup(&key, &cur); err != nil {
-			// Already gone (or unreadable): nothing to delete.
-			continue
-		}
-		if routingTuplesStale(key, cur, nowNano) {
-			kept = append(kept, key)
-		}
-	}
-	return kept
+	return filterStaleKeys(candidates, lookup, func(key bpfTuplesKey, cur bpfRoutingResult) bool {
+		return routingTuplesStale(key, cur, nowNano)
+	})
 }
 
 func (j *bpfMapJanitor) cleanupRoutingTuplesMap() int {
@@ -532,60 +516,13 @@ func (j *bpfMapJanitor) cleanupRoutingTuplesMap() int {
 	if bpf == nil {
 		return 0
 	}
-	m := bpf.RoutingTuplesMap
-	nowNano := monotonicNowNano()
-	if nowNano < 0 {
-		log.Error("cleanupRoutingTuplesMap: failed to get monotonic time")
-		return 0
-	}
-
-	scratch := &j.routingTuplesScratch
-	defer recycleScratchDelete(&scratch.delete)
-
-	var cursor ebpf.MapBatchCursor
-	total := 0
-	for {
-		count, err := m.BatchLookup(&cursor, scratch.keys[:], scratch.values[:], nil)
-		if count > 0 {
-			total += count
-			for i := range count {
-				key := scratch.keys[i]
-				if routingTuplesStale(key, scratch.values[i], nowNano) {
-					scratch.delete = append(scratch.delete, key)
-				}
-			}
-		}
-		if err != nil {
-			if !isIgnorableBatchLookupErr(err) {
-				log.WithError(err).Error("cleanupRoutingTuplesMap: BatchLookup error")
-			}
-			break
-		}
-	}
+	deleted, total := sweepBpfMap("cleanupRoutingTuplesMap", bpf.RoutingTuplesMap, &j.routingTuplesScratch, true, routingTuplesStale)
 	// The scan we just did is the cheapest occupancy sample available, so
 	// publish it: it is what tells a high-water trigger how full the map is.
 	if common.Metrics.RoutingTuplesEntries != nil {
 		common.Metrics.RoutingTuplesEntries.With0().Set(int64(total))
 	}
-
-	if len(scratch.delete) == 0 {
-		return 0
-	}
-	verifyNow := monotonicNowNano()
-	if verifyNow < 0 {
-		verifyNow = nowNano
-	}
-	stale := routingTuplesFilterStale(scratch.delete, func(k *bpfTuplesKey, v *bpfRoutingResult) error {
-		return m.Lookup(k, v)
-	}, verifyNow)
-	if len(stale) == 0 {
-		return 0
-	}
-	if _, err := BpfMapBatchDelete(m, stale); err != nil &&
-		log.IsLevelEnabled(log.DebugLevel) {
-		log.WithError(err).Debug("cleanupRoutingTuplesMap: batch delete error")
-	}
-	return len(stale)
+	return deleted
 }
 
 func isIgnorableBatchLookupErr(err error) bool {

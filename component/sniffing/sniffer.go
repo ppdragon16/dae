@@ -78,26 +78,6 @@ func NewPacketSniffer(data []byte) *Sniffer {
 	return s
 }
 
-type sniff func() (d string, err error)
-
-func sniffGroup(sniffs ...sniff) (d string, err error) {
-	for _, sniffer := range sniffs {
-		d, err = sniffer()
-		if err == nil {
-			// A malformed authority is not a domain: reporting "" as a
-			// successful sniff would hand routing an empty rule key.
-			if d = NormalizeDomain(d); d == "" {
-				return "", ErrNotFound
-			}
-			return d, nil
-		}
-		if err != ErrNotApplicable {
-			return "", err
-		}
-	}
-	return "", ErrNotApplicable
-}
-
 // sniffHeadBytes bounds the leading-bytes snapshot SniffProgress returns.
 const sniffHeadBytes = 16
 
@@ -156,7 +136,7 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 		}
 
 		if s.buf.Len() > 0 {
-			d, err = sniffGroup(s.SniffTls, s.SniffHttp)
+			d, err = sniffTcpBuffer(s.buf.Bytes())
 			if err == nil {
 				return d, nil
 			}
@@ -203,9 +183,14 @@ func (s *Sniffer) SniffUdp() (d string, err error) {
 		return "", ErrNotApplicable
 	}
 
-	return sniffGroup(
-		s.SniffQuic,
-	)
+	d, err = s.SniffQuic()
+	if err != nil {
+		return "", err
+	}
+	if d = NormalizeDomain(d); d == "" {
+		return "", ErrNotFound
+	}
+	return d, nil
 }
 
 func (s *Sniffer) AppendData(data []byte) {

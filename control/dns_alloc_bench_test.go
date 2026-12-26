@@ -193,8 +193,7 @@ dns {
 		b.Fatalf("config.New: %v", err)
 	}
 	dnsRouter, err := dns.New(&conf.Dns, &dns.NewOption{
-		UpstreamReadyCallback:   func(*dns.Upstream) {},
-		UpstreamResolverNetwork: "udp",
+		UpstreamReadyCallback: func(*dns.Upstream) {},
 	}, map[string]uint8{"direct": 0, "block": 1})
 	if err != nil {
 		b.Fatalf("dns.New: %v", err)

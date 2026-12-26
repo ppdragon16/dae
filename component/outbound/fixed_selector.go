@@ -8,7 +8,6 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
-	log "github.com/sirupsen/logrus"
 )
 
 type FixedSelector struct {
@@ -56,18 +55,7 @@ func (s *FixedSelector) updateAliveState(dialer *dialer.Dialer, alive bool) {
 	if s.alive == alive {
 		return
 	}
-	if alive {
-		log.WithFields(log.Fields{
-			"dialer": dialer.Name,
-			"group":  s.dialerGroup.Name,
-		}).Warnf("[NOT ALIVE --> ALIVE]")
-	} else {
-		log.WithFields(log.Fields{
-			"dialer": dialer.Name,
-			"group":  s.dialerGroup.Name,
-		}).Infof("[ALIVE --> NOT ALIVE]")
-
-	}
+	s.logDialerAliveTransition(dialer, alive)
 	s.alive = alive
 }
 
@@ -119,11 +107,7 @@ func (s *FixedSelector) NotifyStatusChange(d *dialer.Dialer) {
 
 func (s *FixedSelector) PrintLatencies(networkType *common.NetworkType, logfn func(args ...any)) {
 	var builder strings.Builder
-	if networkType != nil {
-		builder.WriteString(fmt.Sprintf("Group '%v' [%v]:\n", s.dialerGroup.Name, networkType.String()))
-	} else {
-		builder.WriteString(fmt.Sprintf("Group '%v':\n", s.dialerGroup.Name))
-	}
+	s.writeGroupHeader(&builder, networkType)
 
 	dialers := s.dialerGroup.dialersSnapshot()
 	idx := s.dialerGroup.selectionPolicy.FixedIndex

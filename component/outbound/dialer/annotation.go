@@ -81,10 +81,14 @@ func (p *Priority) String() string {
 	return fmt.Sprintf("(%d,%v,%v)", p.Pri, p.Low, p.High)
 }
 
+var (
+	rePriorityDefault     = regexp.MustCompile(`^\s*(\d+)\s*`)
+	rePriorityConditional = regexp.MustCompile(`(\d+)\(([^,]*),([^,]*)\)`)
+)
+
 func ParsePriority(priorityStr string) (pri int, condPris []*Priority, err error) {
 	// <default priority>; <priority>(<latency_low>,<latency_high>); <more...>
-	reDefault := regexp.MustCompile(`^\s*(\d+)\s*`)
-	defaultMatch := reDefault.FindStringSubmatch(priorityStr)
+	defaultMatch := rePriorityDefault.FindStringSubmatch(priorityStr)
 	if len(defaultMatch) == 0 {
 		return 0, nil, fmt.Errorf("bad priority format")
 	}
@@ -93,8 +97,7 @@ func ParsePriority(priorityStr string) (pri int, condPris []*Priority, err error
 		return 0, nil, fmt.Errorf("incorrect priority number: %w", err)
 	}
 	pri = priority
-	reConditional := regexp.MustCompile(`(\d+)\(([^,]*),([^,]*)\)`)
-	conditionalMatches := reConditional.FindAllStringSubmatch(priorityStr, -1)
+	conditionalMatches := rePriorityConditional.FindAllStringSubmatch(priorityStr, -1)
 	for _, conditionalMatch := range conditionalMatches {
 		pri, err := strconv.Atoi(conditionalMatch[1])
 		if err != nil {

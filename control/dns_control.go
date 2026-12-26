@@ -1191,16 +1191,6 @@ Dial:
 	return err
 }
 
-// probeCachedAnswer looks the pair up in the DNS cache.
-func (c *DnsController) probeCachedAnswer(queryInfo queryInfo, dialArg *dialArgument) (key HashKey, entry *dnsCache, respData []byte, expired bool, isNew bool) {
-	if !c.enableCache {
-		return
-	}
-	key = c.GetHashKey(queryInfo.qname, queryInfo.qtype, dialArg.Outbound, dialArg.Dialer)
-	entry, respData, expired, isNew = c.dnsCache.GetWithEntry(key)
-	return
-}
-
 // rejectAAAA answers an AAAA query with an empty response when the dialer that
 // would carry it cannot proxy IPv6. It uses a fresh buffer because the query
 // bytes may be shared across racing dialers.
@@ -1261,25 +1251,23 @@ func (c *DnsController) forwardDNSSingle(
 		c.rejectAAAA(queryInfo, data, dnsResp)
 		return nil, nil
 	}
-	key, entry, respData, expired, isNew := c.probeCachedAnswer(queryInfo, dialArg)
-	if respData != nil {
-		if !expired || c.allowOptimisticCache(queryInfo.qname) {
+	if c.enableCache {
+		now := time.Now()
+		key := c.GetHashKey(queryInfo.qname, queryInfo.qtype, dialArg.Outbound, dialArg.Dialer)
+		if entry, expired, ok := c.dnsCache.PeekEntry(key, now); ok && (!expired || c.allowOptimisticCache(queryInfo.qname)) {
 			countCacheLookup(expired)
 			if expired {
-				if token, ok := entry.tryStartRefresh(upstream, time.Now()); ok {
+				if token, ok := entry.tryStartRefresh(upstream, now); ok {
 					// Refresh asynchronously. A failed refresh backs the next one
 					// off exponentially: while an upstream is down, every query on
 					// the expired entry would otherwise spawn one doomed dial.
 					c.refreshDNSInBackground(data, queryInfo, upstream, dialArg, key, entry, token)
 				}
 			}
-			c.useCachedResponse(queryInfo, data, dnsResp, upstream, entry, respData, isNew)
+			respData, _ := copyResponseFromCacheAt(entry, now)
+			c.useCachedResponse(queryInfo, data, dnsResp, upstream, entry, respData, entry.takeIsNew())
 			return upstream, nil
 		}
-		// Strict: the entry is past its TTL and this name must not be served
-		// stale. Release the probe copy and forward instead; the singleflight
-		// dedups concurrent refreshes.
-		putDnsRespBuf(respData)
 	}
 	countCacheMiss()
 	if err := c.forwardOne(data, upstream, dialArg, queryInfo, dnsResp); err != nil {
@@ -2001,21 +1989,39 @@ func recycleDnsRefreshParam(p *dnsRefreshParam) {
 // bytes are never mutated. When pooled is true, the caller owns out and must
 // return it via pool.PutBuffer(out) once the query is no longer needed.
 func rewriteUpstreamQuery(data []byte, ecsSpec *dialer.EcsSpec) (out []byte, pooled bool) {
-	out = data
-	if clamped, changed := dnsClampUDPSize(out, dnsUDPPayloadCap); changed {
-		out = clamped
-		pooled = true
+	if len(data) < 12 {
+		return data, false
 	}
-	if ecsSpec != nil {
-		if rewritten, changed := dnsRewriteEcs(out, ecsSpec); changed {
-			if pooled {
-				pool.PutBuffer(out)
+	rrStart, rdStart, rdLen, hasOpt := dnsFindOpt(data)
+	needClamp := hasOpt && rrStart+5 <= len(data) &&
+		int(binary.BigEndian.Uint16(data[rrStart+3:rrStart+5])) > dnsUDPPayloadCap
+
+	if ecsSpec != nil && !ecsSpec.PassThrough {
+		if ecsSpec.Strip {
+			if hasOpt {
+				if stripped, optRemoved, changed := dnsStripEcsAt(data, rrStart, rdStart, rdLen); changed {
+					if needClamp && !optRemoved {
+						binary.BigEndian.PutUint16(stripped[rrStart+3:rrStart+5], uint16(dnsUDPPayloadCap))
+					}
+					return stripped, true
+				}
 			}
-			out = rewritten
-			pooled = true
+		} else if ecsSpec.Prefix.IsValid() {
+			if rewritten, changed := dnsSetEcsAt(data, ecsSpec.Prefix, rrStart, rdStart, rdLen, hasOpt); changed {
+				if needClamp {
+					binary.BigEndian.PutUint16(rewritten[rrStart+3:rrStart+5], uint16(dnsUDPPayloadCap))
+				}
+				return rewritten, true
+			}
 		}
 	}
-	return out, pooled
+	if needClamp {
+		clamped := pool.GetBuffer(len(data))
+		copy(clamped, data)
+		binary.BigEndian.PutUint16(clamped[rrStart+3:rrStart+5], uint16(dnsUDPPayloadCap))
+		return clamped, true
+	}
+	return data, false
 }
 
 // forwarderOverwritesDnsID reports whether the forwarder for scheme already

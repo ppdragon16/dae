@@ -247,32 +247,42 @@ func dnsStripEcs(data []byte) ([]byte, bool) {
 	if !ok {
 		return data, false
 	}
+	out, _, changed := dnsStripEcsAt(data, rrStart, rdStart, rdLen)
+	return out, changed
+}
+
+func dnsStripEcsAt(data []byte, rrStart, rdStart, rdLen int) (out []byte, optRemoved bool, changed bool) {
 	opt, hasEcs := findEcsOption(data, rdStart, rdLen)
 	if !hasEcs {
-		return data, false
+		return data, false, false
 	}
 	if opt.end-opt.start == rdLen {
 		// OPT carried only the ECS option: drop the whole record.
 		recordLen := (rdStart + rdLen) - rrStart
-		out := pool.GetBuffer(len(data) - recordLen)
+		out = pool.GetBuffer(len(data) - recordLen)
 		copy(out, data[:rrStart])
 		copy(out[rrStart:], data[rrStart+recordLen:])
 		decrementArcount(out)
-		return out, true
+		return out, true, true
 	}
 	// Drop just the option; shrink RDLENGTH accordingly.
 	removed := opt.end - opt.start
-	out := pool.GetBuffer(len(data) - removed)
+	out = pool.GetBuffer(len(data) - removed)
 	copy(out, data[:opt.start])
 	copy(out[opt.start:], data[opt.end:])
 	binary.BigEndian.PutUint16(out[rrStart+9:rrStart+11], uint16(rdLen-removed))
-	return out, true
+	return out, false, true
 }
 
 // dnsSetEcs injects or replaces the ECS option so that the forwarded
 // query carries exactly prefix (host bits already masked). Returns the
 // message unchanged when it already carries an identical ECS option.
 func dnsSetEcs(data []byte, prefix netip.Prefix) ([]byte, bool) {
+	rrStart, rdStart, rdLen, hasOpt := dnsFindOpt(data)
+	return dnsSetEcsAt(data, prefix, rrStart, rdStart, rdLen, hasOpt)
+}
+
+func dnsSetEcsAt(data []byte, prefix netip.Prefix, rrStart, rdStart, rdLen int, hasOpt bool) ([]byte, bool) {
 	a := prefix.Addr()
 	srcBits := prefix.Bits()
 	if a.Is4In6() {
@@ -317,7 +327,6 @@ func dnsSetEcs(data []byte, prefix netip.Prefix) ([]byte, bool) {
 	newOpt[7] = 0 // SCOPE PREFIX-LENGTH must be 0 in queries.
 	copy(newOpt[8:], addr[:addrLen])
 
-	rrStart, rdStart, rdLen, hasOpt := dnsFindOpt(data)
 	if !hasOpt {
 		// Append: OPT record + ECS option, then bump ARCOUNT.
 		// Record: root name(1) type(2) class=udpsize(2) ttl(4) rdlen(2).

@@ -112,7 +112,7 @@ type RaceGroup struct {
 	Members []*Upstream
 }
 
-func NewUpstream(ctx context.Context, upstream *url.URL, resolverNetwork string) (up *Upstream, err error) {
+func NewUpstream(ctx context.Context, upstream *url.URL) (up *Upstream, err error) {
 	scheme, hostname, port, path, err := ParseRawUpstream(upstream)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrFormat, err)
@@ -187,7 +187,6 @@ func (u *Upstream) String() string {
 
 type UpstreamResolver struct {
 	Raw     *url.URL
-	Network string
 	// FinishInitCallback may be invoked again if err is not nil
 	FinishInitCallback func(raw *url.URL, upstream *Upstream)
 	mu                 sync.Mutex
@@ -220,7 +219,7 @@ func (u *UpstreamResolver) GetUpstream() (_ *Upstream, err error) {
 
 	ctx, cancel := context.WithTimeout(context.TODO(), 10*time.Second)
 	defer cancel()
-	upstream, err := NewUpstream(ctx, u.Raw, u.Network)
+	upstream, err := NewUpstream(ctx, u.Raw)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init dns upstream: %w", err)
 	}

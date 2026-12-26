@@ -78,25 +78,28 @@ func findEntryInList(listBytes []byte, code string) ([]byte, bool, error) {
 	return nil, false, nil
 }
 
-func UnmarshalGeoIp(filepath, code string) (*GeoIP, error) {
-	geoipBytes, err := Decode(filepath, code)
+func decodeGeoEntry[T any, PT interface {
+	*T
+	proto.Message
+}](filepath, code, kind, notFoundPrefix string) (*T, error) {
+	raw, err := Decode(filepath, code)
 	switch err {
 	case nil:
-		var geoip GeoIP
-		if err := proto.Unmarshal(geoipBytes, &geoip); err != nil {
+		var msg T
+		if err := proto.Unmarshal(raw, PT(&msg)); err != nil {
 			return nil, err
 		}
-		return &geoip, nil
+		return &msg, nil
 
 	case errCodeNotFound:
-		return nil, fmt.Errorf("country code %v not found in %v", code, filepath)
+		return nil, fmt.Errorf("%s %v not found in %v", notFoundPrefix, code, filepath)
 
 	case errFailedToReadBytes, errFailedToReadExpectedLenBytes,
 		errInvalidGeodataFile, errInvalidGeodataVarintLength:
 		if fi, statErr := os.Stat(filepath); statErr == nil && fi.Size() > maxGeoEntryLength {
-			return nil, fmt.Errorf("geoip file %v is too large (%d bytes)", filepath, fi.Size())
+			return nil, fmt.Errorf("%s file %v is too large (%d bytes)", kind, filepath, fi.Size())
 		}
-		log.Warnln("failed to decode geoip file: ", filepath, ", fallback to the original ReadFile method")
+		log.Warnf("failed to decode %s file: %s, fallback to the original ReadFile method", kind, filepath)
 		listBytes, err := os.ReadFile(filepath)
 		if err != nil {
 			return nil, err
@@ -106,11 +109,11 @@ func UnmarshalGeoIp(filepath, code string) (*GeoIP, error) {
 			return nil, err
 		}
 		if found {
-			var geoip GeoIP
-			if err := proto.Unmarshal(entry, &geoip); err != nil {
+			var msg T
+			if err := proto.Unmarshal(entry, PT(&msg)); err != nil {
 				return nil, err
 			}
-			return &geoip, nil
+			return &msg, nil
 		}
 
 	default:
@@ -120,44 +123,10 @@ func UnmarshalGeoIp(filepath, code string) (*GeoIP, error) {
 	return nil, fmt.Errorf("code %v not found in %v", code, filepath)
 }
 
+func UnmarshalGeoIp(filepath, code string) (*GeoIP, error) {
+	return decodeGeoEntry[GeoIP](filepath, code, "geoip", "country code")
+}
+
 func UnmarshalGeoSite(filepath, code string) (*GeoSite, error) {
-	geositeBytes, err := Decode(filepath, code)
-	switch err {
-	case nil:
-		var geosite GeoSite
-		if err := proto.Unmarshal(geositeBytes, &geosite); err != nil {
-			return nil, err
-		}
-		return &geosite, nil
-
-	case errCodeNotFound:
-		return nil, fmt.Errorf("code %v not found in %v", code, filepath)
-
-	case errFailedToReadBytes, errFailedToReadExpectedLenBytes,
-		errInvalidGeodataFile, errInvalidGeodataVarintLength:
-		if fi, statErr := os.Stat(filepath); statErr == nil && fi.Size() > maxGeoEntryLength {
-			return nil, fmt.Errorf("geosite file %v is too large (%d bytes)", filepath, fi.Size())
-		}
-		log.Warnln("failed to decode geoip file: ", filepath, ", fallback to the original ReadFile method")
-		listBytes, err := os.ReadFile(filepath)
-		if err != nil {
-			return nil, err
-		}
-		entry, found, err := findEntryInList(listBytes, code)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			var geosite GeoSite
-			if err := proto.Unmarshal(entry, &geosite); err != nil {
-				return nil, err
-			}
-			return &geosite, nil
-		}
-
-	default:
-		return nil, err
-	}
-
-	return nil, fmt.Errorf("code %v not found in %v", code, filepath)
+	return decodeGeoEntry[GeoSite](filepath, code, "geosite", "code")
 }

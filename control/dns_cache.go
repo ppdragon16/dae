@@ -365,17 +365,12 @@ func (c *commonDnsCache) PeekEntry(key HashKey, now time.Time) (entry *dnsCache,
 }
 
 func (c *commonDnsCache) Get(key HashKey) (resp []byte, expired bool, isNew bool) {
-	_, resp, expired, isNew = c.GetWithEntry(key)
-	return resp, expired, isNew
-}
-
-func (c *commonDnsCache) GetWithEntry(key HashKey) (entry *dnsCache, resp []byte, expired bool, isNew bool) {
 	cache, ok := c.cache.Get(key)
 	if !ok {
-		return nil, nil, false, false
+		return nil, false, false
 	}
 	resp, expired = copyResponseFromCache(cache)
-	return cache, resp, expired, cache.takeIsNew()
+	return resp, expired, cache.takeIsNew()
 }
 
 // RefreshDelayed reports whether background refresh attempts for key are

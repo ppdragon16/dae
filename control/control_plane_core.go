@@ -21,7 +21,6 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component"
 	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
-	"github.com/mohae/deepcopy"
 	log "github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -204,29 +203,19 @@ func (c *controlPlaneCore) Close() (err error) {
 	return err
 }
 
-func (c *controlPlaneCore) linkHdrLen(ifname string) (uint32, error) {
-	link, err := netlink.LinkByName(ifname)
-	if err != nil {
-		return 0, err
-	}
-	var linkHdrLen uint32
+func linkHdrLenFromLink(link netlink.Link) uint32 {
 	switch link.Attrs().EncapType {
 	case "none", "ipip", "ppp", "tun":
-		linkHdrLen = consts.LinkHdrLen_None
+		return consts.LinkHdrLen_None
 	case "ether":
-		linkHdrLen = consts.LinkHdrLen_Ethernet
+		return consts.LinkHdrLen_Ethernet
 	default:
 		log.Warnf("Maybe unsupported link type %v, using default link header length", link.Attrs().EncapType)
-		linkHdrLen = consts.LinkHdrLen_Ethernet
+		return consts.LinkHdrLen_Ethernet
 	}
-	return linkHdrLen, nil
 }
 
-func (c *controlPlaneCore) addQdisc(ifname string) error {
-	link, err := netlink.LinkByName(ifname)
-	if err != nil {
-		return err
-	}
+func addQdiscLink(link netlink.Link) error {
 	qdisc := &netlink.GenericQdisc{
 		QdiscAttrs: netlink.QdiscAttrs{
 			LinkIndex: link.Attrs().Index,
@@ -237,6 +226,58 @@ func (c *controlPlaneCore) addQdisc(ifname string) error {
 	}
 	if err := netlink.QdiscReplace(qdisc); err != nil {
 		return common.Errf("cannot replace clsact qdisc: %w", err)
+	}
+	return nil
+}
+
+// attachBpfFilter replaces a TC BPF filter with make-before-break reload
+// semantics (cleaning up the sibling flip slot) and registers its teardown.
+// withNetns may be nil when operating in the host network namespace.
+func (c *controlPlaneCore) attachBpfFilter(
+	ifname string,
+	filter *netlink.BpfFilter,
+	withNetns func(func() error) error,
+	registerByKey bool,
+	ignoreNotExistOnDel bool,
+) error {
+	run := func(fn func() error) error {
+		if withNetns != nil {
+			return withNetns(fn)
+		}
+		return fn()
+	}
+	flipped := *filter
+	flipped.FilterAttrs.Handle ^= 1
+
+	_ = run(func() error { return netlink.FilterDel(filter) })
+	if !c.isReload {
+		// Clean up thoroughly.
+		_ = run(func() error { return netlink.FilterDel(&flipped) })
+	}
+	if err := run(func() error { return netlink.FilterAdd(filter) }); err != nil {
+		return common.Errf("cannot attach ebpf object to filter %v: %w", filter.Name, err)
+	}
+	if c.isReload {
+		// make-before-break: the new generation's filter is attached above;
+		// reload reuses the same BPF program, so both flip handles point at
+		// the same program and deleting the previous generation's flipped
+		// filter now leaves no datapath gap. (Port of upstream #1047.)
+		if err := run(func() error { return netlink.FilterDel(&flipped) }); err != nil &&
+			!errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+			log.WithError(err).Warn("failed to delete the previous generation's flipped filter")
+		}
+	}
+	cleanup := func() error {
+		err := run(func() error { return netlink.FilterDel(filter) })
+		if err != nil && (!ignoreNotExistOnDel || !os.IsNotExist(err)) {
+			return common.Errf("FilterDel(%v:%v): %w", ifname, filter.Name, err)
+		}
+		return nil
+	}
+	if registerByKey {
+		c.registerFilterDeferLocked(filter.FilterAttrs, cleanup)
+	} else {
+		c.deferFuncs = append(c.deferFuncs, cleanup)
 	}
 	return nil
 }
@@ -262,7 +303,7 @@ func (c *controlPlaneCore) bindLan(ifname string, autoConfigKernelParameter bool
 			return
 		}
 		log.Warnf("New link creation of '%v' is detected. Bind LAN program to it.", link.Attrs().Name)
-		if err := c.addQdisc(link.Attrs().Name); err != nil {
+		if err := addQdiscLink(link); err != nil {
 			log.Errorf("addQdisc: %v", err)
 			return
 		}
@@ -297,11 +338,8 @@ func (c *controlPlaneCore) _bindLan(ifname string) error {
 	if err = CheckSendRedirects(ifname); err != nil {
 		return err
 	}
-	_ = c.addQdisc(ifname)
-	linkHdrLen, err := c.linkHdrLen(ifname)
-	if err != nil {
-		return err
-	}
+	_ = addQdiscLink(link)
+	linkHdrLen := linkHdrLenFromLink(link)
 
 	// Insert filters.
 	filterIngress := &netlink.BpfFilter{
@@ -318,35 +356,14 @@ func (c *controlPlaneCore) _bindLan(ifname string) error {
 	}
 	if linkHdrLen > 0 {
 		filterIngress.Fd = c.bpf.bpfPrograms.LanIngressL2.FD()
-		filterIngress.Name = filterIngress.Name + "_l2"
+		filterIngress.Name += "_l2"
 	} else {
 		filterIngress.Fd = c.bpf.bpfPrograms.LanIngressL3.FD()
-		filterIngress.Name = filterIngress.Name + "_l3"
+		filterIngress.Name += "_l3"
 	}
-	// Remove and add.
-	_ = netlink.FilterDel(filterIngress)
-	if !c.isReload {
-		// Clean up thoroughly.
-		filterIngressFlipped := deepcopy.Copy(filterIngress).(*netlink.BpfFilter)
-		filterIngressFlipped.FilterAttrs.Handle ^= 1
-		_ = netlink.FilterDel(filterIngressFlipped)
+	if err := c.attachBpfFilter(ifname, filterIngress, nil, true, false); err != nil {
+		return err
 	}
-	if err := netlink.FilterAdd(filterIngress); err != nil {
-		return common.Errf("cannot attach ebpf object to filter ingress: %w", err)
-	}
-	if c.isReload {
-		// make-before-break: the new generation's filter is attached above;
-		// reload reuses the same BPF program, so both flip handles point at
-		// the same program and deleting the previous generation's flipped
-		// filter now leaves no datapath gap. (Port of upstream #1047.)
-		c.tryDeleteFlippedFilter(filterIngress)
-	}
-	c.registerFilterDeferLocked(filterIngress.FilterAttrs, func() error {
-		if err := netlink.FilterDel(filterIngress); err != nil {
-			return common.Errf("FilterDel(%v:%v): %w", ifname, filterIngress.Name, err)
-		}
-		return nil
-	})
 
 	filterEgress := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
@@ -362,33 +379,12 @@ func (c *controlPlaneCore) _bindLan(ifname string) error {
 	}
 	if linkHdrLen > 0 {
 		filterEgress.Fd = c.bpf.bpfPrograms.LanEgressL2.FD()
-		filterEgress.Name = filterEgress.Name + "_l2"
+		filterEgress.Name += "_l2"
 	} else {
 		filterEgress.Fd = c.bpf.bpfPrograms.LanEgressL3.FD()
-		filterEgress.Name = filterEgress.Name + "_l3"
+		filterEgress.Name += "_l3"
 	}
-	// Remove and add.
-	_ = netlink.FilterDel(filterEgress)
-	if !c.isReload {
-		// Clean up thoroughly.
-		filterEgressFlipped := deepcopy.Copy(filterEgress).(*netlink.BpfFilter)
-		filterEgressFlipped.FilterAttrs.Handle ^= 1
-		_ = netlink.FilterDel(filterEgressFlipped)
-	}
-	if err := netlink.FilterAdd(filterEgress); err != nil {
-		return common.Errf("cannot attach ebpf object to filter egress: %w", err)
-	}
-	if c.isReload {
-		c.tryDeleteFlippedFilter(filterEgress)
-	}
-	c.registerFilterDeferLocked(filterEgress.FilterAttrs, func() error {
-		if err := netlink.FilterDel(filterEgress); err != nil {
-			return common.Errf("FilterDel(%v:%v): %w", ifname, filterEgress.Name, err)
-		}
-		return nil
-	})
-
-	return nil
+	return c.attachBpfFilter(ifname, filterEgress, nil, true, false)
 }
 
 func (c *controlPlaneCore) setupSkPidMonitor() error {
@@ -461,7 +457,7 @@ func (c *controlPlaneCore) bindWan(ifname string, autoConfigKernelParameter bool
 			return
 		}
 		log.Warnf("New link creation of '%v' is detected. Bind WAN program to it.", link.Attrs().Name)
-		if err := c.addQdisc(link.Attrs().Name); err != nil {
+		if err := addQdiscLink(link); err != nil {
 			log.Errorf("addQdisc: %v", err)
 			return
 		}
@@ -492,11 +488,8 @@ func (c *controlPlaneCore) _bindWan(ifname string) error {
 	if link.Attrs().Index == consts.LoopbackIfIndex {
 		return common.Errf("cannot bind to loopback interface")
 	}
-	_ = c.addQdisc(ifname)
-	linkHdrLen, err := c.linkHdrLen(ifname)
-	if err != nil {
-		return err
-	}
+	_ = addQdiscLink(link)
+	linkHdrLen := linkHdrLenFromLink(link)
 
 	/// Set-up WAN ingress/egress TC programs.
 	// Insert TC filters
@@ -513,31 +506,14 @@ func (c *controlPlaneCore) _bindWan(ifname string) error {
 	}
 	if linkHdrLen > 0 {
 		filterEgress.Fd = c.bpf.bpfPrograms.TproxyWanEgressL2.FD()
-		filterEgress.Name = filterEgress.Name + "_l2"
+		filterEgress.Name += "_l2"
 	} else {
 		filterEgress.Fd = c.bpf.bpfPrograms.TproxyWanEgressL3.FD()
-		filterEgress.Name = filterEgress.Name + "_l3"
+		filterEgress.Name += "_l3"
 	}
-	_ = netlink.FilterDel(filterEgress)
-	// Remove and add.
-	if !c.isReload {
-		// Clean up thoroughly.
-		filterEgressFlipped := deepcopy.Copy(filterEgress).(*netlink.BpfFilter)
-		filterEgressFlipped.FilterAttrs.Handle ^= 1
-		_ = netlink.FilterDel(filterEgressFlipped)
+	if err := c.attachBpfFilter(ifname, filterEgress, nil, true, true); err != nil {
+		return err
 	}
-	if err := netlink.FilterAdd(filterEgress); err != nil {
-		return common.Errf("cannot attach ebpf object to filter egress: %w", err)
-	}
-	if c.isReload {
-		c.tryDeleteFlippedFilter(filterEgress)
-	}
-	c.registerFilterDeferLocked(filterEgress.FilterAttrs, func() error {
-		if err := netlink.FilterDel(filterEgress); err != nil && !os.IsNotExist(err) {
-			return common.Errf("FilterDel(%v:%v): %w", ifname, filterEgress.Name, err)
-		}
-		return nil
-	})
 
 	// Clean up any legacy wan_ingress filters (both flip slots) left behind by
 	// older versions. The wan_ingress hook was a no-op that paid a full
@@ -571,7 +547,7 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 	daens.With(func() error {
 		err := netlink.LinkSetTxQLen(peer, 1000)
 		if err == nil {
-			err = c.addQdisc(peer.Attrs().Name)
+			err = addQdiscLink(peer)
 		}
 		return err
 	})
@@ -587,48 +563,13 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 		Name:         consts.AppName + "_dae0peer_ingress",
 		DirectAction: true,
 	}
-	daens.With(func() error {
-		return netlink.FilterDel(filterDae0peerIngress)
-	})
-	// Remove and add.
-	if !c.isReload {
-		// Clean up thoroughly.
-		filterDae0peerIngressFlipped := deepcopy.Copy(filterDae0peerIngress).(*netlink.BpfFilter)
-		filterDae0peerIngressFlipped.FilterAttrs.Handle ^= 1
-		daens.With(func() error {
-			return netlink.FilterDel(filterDae0peerIngressFlipped)
-		})
+	if err = c.attachBpfFilter(peer.Attrs().Name, filterDae0peerIngress, daens.With, false, true); err != nil {
+		return err
 	}
-	if err = daens.With(func() error {
-		return netlink.FilterAdd(filterDae0peerIngress)
-	}); err != nil {
-		return common.Errf("cannot attach ebpf object to filter ingress: %w", err)
-	}
-	if c.isReload {
-		// make-before-break: the new generation's filter is attached above
-		// (inside daens); reload reuses the same BPF program, so deleting the
-		// previous generation's flipped filter now leaves no datapath gap.
-		filterDae0peerIngressFlipped := deepcopy.Copy(filterDae0peerIngress).(*netlink.BpfFilter)
-		filterDae0peerIngressFlipped.FilterAttrs.Handle ^= 1
-		daens.With(func() error {
-			err := netlink.FilterDel(filterDae0peerIngressFlipped)
-			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
-				return nil
-			}
-			return err
-		})
-	}
-	c.deferFuncs = append(c.deferFuncs, func() error {
-		daens.With(func() error {
-			return netlink.FilterDel(filterDae0peerIngress)
-		})
-		return nil
-	})
 
 	// tproxy_dae0_ingress@dae0 at host netns
 	dae0 := daens.Dae0()
-	dae0Name := dae0.Attrs().Name
-	c.addQdisc(dae0Name)
+	_ = addQdiscLink(dae0)
 	filterDae0Ingress := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
 			LinkIndex: dae0.Attrs().Index,
@@ -641,40 +582,7 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 		Name:         consts.AppName + "_dae0_ingress",
 		DirectAction: true,
 	}
-	_ = netlink.FilterDel(filterDae0Ingress)
-	// Remove and add.
-	if !c.isReload {
-		// Clean up thoroughly.
-		filterEgressFlipped := deepcopy.Copy(filterDae0Ingress).(*netlink.BpfFilter)
-		filterEgressFlipped.FilterAttrs.Handle ^= 1
-		_ = netlink.FilterDel(filterEgressFlipped)
-	}
-	if err := netlink.FilterAdd(filterDae0Ingress); err != nil {
-		return common.Errf("cannot attach ebpf object to filter egress: %w", err)
-	}
-	if c.isReload {
-		c.tryDeleteFlippedFilter(filterDae0Ingress)
-	}
-	c.deferFuncs = append(c.deferFuncs, func() error {
-		if err := netlink.FilterDel(filterDae0Ingress); err != nil && !os.IsNotExist(err) {
-			return common.Errf("FilterDel(%v:%v): %w", dae0Name, filterDae0Ingress.Name, err)
-		}
-		return nil
-	})
-	return
-}
-
-// tryDeleteFlippedFilter deletes the sibling TC filter whose handle differs
-// from filter's only in the lowest bit. During a reload both handles point at
-// the same BPF program (reload reuses the object), so deleting the flipped one
-// cannot create a datapath gap; leaving it attached lets a stale TC handle
-// black-hole the datapath. (Port of upstream #1047.)
-func (c *controlPlaneCore) tryDeleteFlippedFilter(filter *netlink.BpfFilter) {
-	flipped := deepcopy.Copy(filter).(*netlink.BpfFilter)
-	flipped.FilterAttrs.Handle ^= 1
-	if err := netlink.FilterDel(flipped); err != nil && !errors.Is(err, unix.ENOENT) {
-		log.WithError(err).Warn("failed to delete the previous generation's flipped filter")
-	}
+	return c.attachBpfFilter(dae0.Attrs().Name, filterDae0Ingress, nil, false, true)
 }
 
 func getBit(bitmap []uint32, index int) uint32 {
@@ -916,6 +824,67 @@ func (c *controlPlaneCore) deleteDomainRoutingMap(key [4]uint32) error {
 	return nil
 }
 
+func flushDomainSlot64(
+	val bpfDomainRouting,
+	inBpf *bool,
+	last *uint64,
+	update func(bpfDomainRouting) error,
+	del func() error,
+) error {
+	bits64 := packBpfRouting64(&val)
+	if bits64 == 0 {
+		if *inBpf {
+			if err := del(); err != nil {
+				return err
+			}
+			*inBpf = false
+			*last = 0
+		}
+		return nil
+	}
+	if !*inBpf || bits64 != *last {
+		if err := update(val); err != nil {
+			return err
+		}
+		*inBpf = true
+		*last = bits64
+	}
+	return nil
+}
+
+func flushDomainSlotWide(
+	val bpfDomainRouting,
+	inBpf *bool,
+	lastExt **domainStateLastExt,
+	selectField func(*domainStateLastExt) *bpfDomainRouting,
+	update func(bpfDomainRouting) error,
+	del func() error,
+) error {
+	if isBpfDomainRoutingZero(&val) {
+		if *inBpf {
+			if err := del(); err != nil {
+				return err
+			}
+			*inBpf = false
+			if *lastExt != nil {
+				*selectField(*lastExt) = bpfDomainRouting{}
+			}
+		}
+		return nil
+	}
+	if !*inBpf || *lastExt == nil || val != *selectField(*lastExt) {
+		if err := update(val); err != nil {
+			return err
+		}
+		if *lastExt == nil {
+			*lastExt = &domainStateLastExt{}
+		}
+		*selectField(*lastExt) = val
+		*inBpf = true
+	}
+	return nil
+}
+
 // flushDomainState pushes the bitmaps derived from s to the eBPF maps for ip.
 // Because an absent entry in domain_bump_map / domain_routing_map is
 // semantically identical to an all-zero bitmap in tproxy.c (and faster, via
@@ -929,85 +898,21 @@ func (c *controlPlaneCore) flushDomainState(ip netip.Addr, s *domainState) error
 	ip6 := ip.As16()
 	key := common.Ipv6ByteSliceToUint32Array(ip6[:])
 
+	updateBump := func(v bpfDomainRouting) error { return c.updateDomainBumpMap(key, v) }
+	delBump := func() error { return c.deleteDomainBumpMap(key) }
+	updateRouting := func(v bpfDomainRouting) error { return c.updateDomainRoutingMap(key, v) }
+	delRouting := func() error { return c.deleteDomainRoutingMap(key) }
+
 	if !wide {
-		bump64 := packBpfRouting64(&bump)
-		if bump64 == 0 {
-			if s.bumpInBpf {
-				if err := c.deleteDomainBumpMap(key); err != nil {
-					return err
-				}
-				s.bumpInBpf = false
-				s.lastBump64 = 0
-			}
-		} else if !s.bumpInBpf || bump64 != s.lastBump64 {
-			if err := c.updateDomainBumpMap(key, bump); err != nil {
-				return err
-			}
-			s.bumpInBpf = true
-			s.lastBump64 = bump64
-		}
-
-		routing64 := packBpfRouting64(&routing)
-		if routing64 == 0 {
-			if s.routingInBpf {
-				if err := c.deleteDomainRoutingMap(key); err != nil {
-					return err
-				}
-				s.routingInBpf = false
-				s.lastRouting64 = 0
-			}
-		} else if !s.routingInBpf || routing64 != s.lastRouting64 {
-			if err := c.updateDomainRoutingMap(key, routing); err != nil {
-				return err
-			}
-			s.routingInBpf = true
-			s.lastRouting64 = routing64
-		}
-		return nil
-	}
-
-	if isBpfDomainRoutingZero(&bump) {
-		if s.bumpInBpf {
-			if err := c.deleteDomainBumpMap(key); err != nil {
-				return err
-			}
-			s.bumpInBpf = false
-			if s.lastExt != nil {
-				s.lastExt.lastBump = bpfDomainRouting{}
-			}
-		}
-	} else if !s.bumpInBpf || s.lastExt == nil || bump != s.lastExt.lastBump {
-		if err := c.updateDomainBumpMap(key, bump); err != nil {
+		if err := flushDomainSlot64(bump, &s.bumpInBpf, &s.lastBump64, updateBump, delBump); err != nil {
 			return err
 		}
-		if s.lastExt == nil {
-			s.lastExt = &domainStateLastExt{}
-		}
-		s.lastExt.lastBump = bump
-		s.bumpInBpf = true
+		return flushDomainSlot64(routing, &s.routingInBpf, &s.lastRouting64, updateRouting, delRouting)
 	}
-
-	if isBpfDomainRoutingZero(&routing) {
-		if s.routingInBpf {
-			if err := c.deleteDomainRoutingMap(key); err != nil {
-				return err
-			}
-			s.routingInBpf = false
-			if s.lastExt != nil {
-				s.lastExt.lastRouting = bpfDomainRouting{}
-			}
-		}
-	} else if !s.routingInBpf || s.lastExt == nil || routing != s.lastExt.lastRouting {
-		if err := c.updateDomainRoutingMap(key, routing); err != nil {
-			return err
-		}
-		if s.lastExt == nil {
-			s.lastExt = &domainStateLastExt{}
-		}
-		s.lastExt.lastRouting = routing
-		s.routingInBpf = true
+	if err := flushDomainSlotWide(bump, &s.bumpInBpf, &s.lastExt, func(e *domainStateLastExt) *bpfDomainRouting { return &e.lastBump }, updateBump, delBump); err != nil {
+		return err
 	}
-	return nil
+	return flushDomainSlotWide(routing, &s.routingInBpf, &s.lastExt, func(e *domainStateLastExt) *bpfDomainRouting { return &e.lastRouting }, updateRouting, delRouting)
 }
 
 // deleteDomainState removes ip from whichever eBPF maps currently hold it.

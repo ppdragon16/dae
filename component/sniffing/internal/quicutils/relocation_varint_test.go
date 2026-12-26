@@ -29,7 +29,7 @@ func TestExtractCryptoFrameOffsetRejectsHugeVarints(t *testing.T) {
 	// Length 2^31 with a one-byte payload buffer: must be ErrOutOfRange on
 	// every arch, not a panic.
 	f := append([]byte{Quic_FrameType_Crypto, 0}, quicVarint8Bytes(1<<31)...)
-	_, _, err := ExtractCryptoFrameOffset(f, 0)
+	_, _, err := ExtractCryptoFrameOffset(f)
 	if !errors.Is(err, ErrOutOfRange) {
 		t.Fatalf("length 2^31: err = %v, want ErrOutOfRange", err)
 	}
@@ -38,14 +38,14 @@ func TestExtractCryptoFrameOffsetRejectsHugeVarints(t *testing.T) {
 	// before any int conversion.
 	f = append([]byte{Quic_FrameType_Crypto, 0}, quicVarint8Bytes(quicMaxInitialCryptoOffset)...)
 	f = append(f, 0) // length 0
-	_, _, err = ExtractCryptoFrameOffset(f, 0)
+	_, _, err = ExtractCryptoFrameOffset(f)
 	if !errors.Is(err, ErrOutOfRange) {
 		t.Fatalf("offset at bound: err = %v, want ErrOutOfRange", err)
 	}
 
 	// Control: an in-bounds frame still parses and reports its offset.
 	f = []byte{Quic_FrameType_Crypto, 0x10, 3, 'a', 'b', 'c'} // offset 16, length 3
-	o, frameSize, err := ExtractCryptoFrameOffset(f, 0)
+	o, frameSize, err := ExtractCryptoFrameOffset(f)
 	if err != nil {
 		t.Fatalf("in-bounds frame: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestBigEndianUvarintTruncatedDoesNotPanic(t *testing.T) {
 		{Quic_FrameType_Crypto, 0x80},
 		{Quic_FrameType_Crypto, 0x00, 0xc0},
 	} {
-		if _, _, err := ExtractCryptoFrameOffset(frame, 0); err == nil {
+		if _, _, err := ExtractCryptoFrameOffset(frame); err == nil {
 			t.Fatalf("ExtractCryptoFrameOffset(%x) succeeded, want error", frame)
 		}
 	}

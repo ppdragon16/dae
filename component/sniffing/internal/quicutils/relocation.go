@@ -8,12 +8,10 @@ package quicutils
 import (
 	"fmt"
 	"io/fs"
-	"sort"
 )
 
 var (
-	ErrUnknownFrameType = fmt.Errorf("unknown frame type")
-	ErrOutOfRange       = fmt.Errorf("index out of range")
+	ErrOutOfRange = fmt.Errorf("index out of range")
 )
 
 const (
@@ -41,10 +39,9 @@ func ReassembleCryptos(offsets []*CryptoFrameOffset, newPayload []byte) (newOffs
 	oldLen := len(offsets)
 	var frameSize int
 	var offset *CryptoFrameOffset
-	var boundary int
 	// Extract crypto frames.
 	for iNextFrame := 0; iNextFrame < len(newPayload); iNextFrame += frameSize {
-		offset, frameSize, err = ExtractCryptoFrameOffset(newPayload[iNextFrame:], iNextFrame)
+		offset, frameSize, err = ExtractCryptoFrameOffset(newPayload[iNextFrame:])
 		if err != nil {
 			return nil, err
 		}
@@ -52,46 +49,26 @@ func ReassembleCryptos(offsets []*CryptoFrameOffset, newPayload []byte) (newOffs
 			continue
 		}
 		offsets = append(offsets, offset)
-		if offset.UpperAppOffset+len(offset.Data) > boundary {
-			boundary = offset.UpperAppOffset + len(offset.Data)
-		}
 	}
 	if len(offsets) <= 1 {
-		// With zero or one frame there is nothing to sort or merge; return as-is
-		// to skip the merged-slice allocation and the reflect-based sort.Slice
-		// swapper. This is the common case for a QUIC Initial whose ClientHello
-		// fits in a single CRYPTO frame.
+		// With zero or one frame there is nothing to sort; return as-is.
 		return offsets, nil
 	}
 
-	// Sort the new part.
-	newPart := offsets[oldLen:]
-	sort.Slice(newPart, func(i, j int) bool {
-		return newPart[i].UpperAppOffset < newPart[j].UpperAppOffset
-	})
-
-	// Insertion sort.
+	// Insertion sort merges the newly extracted frames into the sorted prefix
+	// without reflect-based sort.Slice overhead.
 	for i := oldLen; i < len(offsets); i++ {
 		item := offsets[i]
 		j := i - 1
-		for ; j >= 0; j-- {
-			if item.UpperAppOffset < offsets[j].UpperAppOffset {
-				offsets[j+1] = offsets[j]
-			} else {
-				if offsets[j+1] != item {
-					offsets[j+1] = item
-				}
-				break
-			}
+		for ; j >= 0 && item.UpperAppOffset < offsets[j].UpperAppOffset; j-- {
+			offsets[j+1] = offsets[j]
 		}
-		if j < 0 {
-			offsets[0] = item
-		}
+		offsets[j+1] = item
 	}
 	return offsets, nil
 }
 
-func ExtractCryptoFrameOffset(remainder []byte, transportOffset int) (offset *CryptoFrameOffset, frameSize int, err error) {
+func ExtractCryptoFrameOffset(remainder []byte) (offset *CryptoFrameOffset, frameSize int, err error) {
 	if len(remainder) == 0 {
 		return nil, 0, fmt.Errorf("frame has no length: %w", ErrOutOfRange)
 	}

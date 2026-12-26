@@ -132,11 +132,7 @@ func (s *LatencyBasedSelector) printLatencies(aliveDialers []*dialer.Dialer, net
 	}
 
 	var builder strings.Builder
-	if networkType != nil {
-		fmt.Fprintf(&builder, "Group '%v' [%v]:\n", s.dialerGroup.Name, networkType.String())
-	} else {
-		fmt.Fprintf(&builder, "Group '%v':\n", s.dialerGroup.Name)
-	}
+	s.writeGroupHeader(&builder, networkType)
 
 	if len(aliveDialers) == 0 {
 		builder.WriteString("\t<Empty>\n")
@@ -177,17 +173,7 @@ func (s *LatencyBasedSelector) updateDialerAliveState(dialer *dialer.Dialer, ali
 	if s.dialerToAlive[dialer] == alive {
 		return
 	}
-	if alive {
-		log.WithFields(log.Fields{
-			"dialer": dialer.Name,
-			"group":  s.dialerGroup.Name,
-		}).Warnf("[NOT ALIVE --> ALIVE]")
-	} else {
-		log.WithFields(log.Fields{
-			"dialer": dialer.Name,
-			"group":  s.dialerGroup.Name,
-		}).Infof("[ALIVE --> NOT ALIVE]")
-	}
+	s.logDialerAliveTransition(dialer, alive)
 	s.dialerToAlive[dialer] = alive
 }
 

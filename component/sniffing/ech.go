@@ -73,13 +73,13 @@ func IsECHPublicName(name string) bool {
 	if name == "" {
 		return false
 	}
-	now := time.Now()
 	echPublicNames.mu.RLock()
 	expiry, ok := echPublicNames.names[name]
 	echPublicNames.mu.RUnlock()
 	if !ok {
 		return false
 	}
+	now := time.Now()
 	if now.After(expiry) {
 		echPublicNames.mu.Lock()
 		if exp, exists := echPublicNames.names[name]; exists && now.After(exp) {

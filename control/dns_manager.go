@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
@@ -37,104 +36,6 @@ const (
 	// while still reaping genuinely blackholed TCP connections.
 	streamCloseTimeoutThreshold = 2
 )
-
-type leveledError struct {
-	err   error
-	level log.Level
-}
-
-func (e *leveledError) Error() string {
-	return e.err.Error()
-}
-
-func (e *leveledError) Unwrap() error {
-	return e.err
-}
-
-func (e *leveledError) Level() log.Level {
-	return e.level
-}
-
-// ErrDisabled is returned by AsXxx when the log level is disabled.
-// It is used to trigger error handling without allocating a real error.
-var ErrDisabled = errors.New("disabled")
-
-var leveledErrorPool = sync.Pool{
-	New: func() any {
-		return &leveledError{}
-	},
-}
-
-func getLeveledError(err error, level log.Level) error {
-	if err == nil {
-		return nil
-	}
-	le := leveledErrorPool.Get().(*leveledError)
-	le.err = err
-	le.level = level
-	return le
-}
-
-func AsInfo(err error, format string, args ...any) error {
-	if !log.IsLevelEnabled(log.InfoLevel) {
-		return ErrDisabled
-	}
-	var wrappedErr error
-	if err == nil {
-		wrappedErr = common.Errf(format, args...)
-	} else {
-		wrappedErr = common.Wrap(err, format, args...)
-	}
-	return getLeveledError(wrappedErr, log.InfoLevel)
-}
-func AsWarn(err error, format string, args ...any) error {
-	if !log.IsLevelEnabled(log.WarnLevel) {
-		return ErrDisabled
-	}
-	var wrappedErr error
-	if err == nil {
-		wrappedErr = common.Errf(format, args...)
-	} else {
-		wrappedErr = common.Wrap(err, format, args...)
-	}
-	return getLeveledError(wrappedErr, log.WarnLevel)
-}
-func AsError(err error, format string, args ...any) error {
-	if !log.IsLevelEnabled(log.ErrorLevel) {
-		return ErrDisabled
-	}
-	var wrappedErr error
-	if err == nil {
-		wrappedErr = common.Errf(format, args...)
-	} else {
-		wrappedErr = common.Wrap(err, format, args...)
-	}
-	return getLeveledError(wrappedErr, log.ErrorLevel)
-}
-func AsDebug(err error, format string, args ...any) error {
-	if !log.IsLevelEnabled(log.DebugLevel) {
-		return ErrDisabled
-	}
-	var wrappedErr error
-	if err == nil {
-		wrappedErr = common.Errf(format, args...)
-	} else {
-		wrappedErr = common.Wrap(err, format, args...)
-	}
-	return getLeveledError(wrappedErr, log.DebugLevel)
-}
-func AsTrace(err error, format string, args ...any) error {
-	if !log.IsLevelEnabled(log.TraceLevel) {
-		return ErrDisabled
-	}
-	var wrappedErr error
-	if err == nil {
-		wrappedErr = common.Errf(format, args...)
-	} else {
-		wrappedErr = common.Wrap(err, format, args...)
-	}
-	return getLeveledError(wrappedErr, log.TraceLevel)
-}
 
 type DnsManager struct {
 	conn    net.Conn
@@ -174,15 +75,10 @@ func NewDnsManager(conn net.Conn, stream bool, dialer string) *DnsManager {
 
 func (m *DnsManager) run() {
 	for {
-		var data []byte
-		var err error
-		if data, err = m.read(); err != nil {
-			if le, ok := err.(*leveledError); ok {
-				if log.IsLevelEnabled(le.Level()) {
-					log.WithError(err).Logf(le.Level(), "DnsManager closed, dialer: %v", m.dialer)
-				}
-				le.err = nil
-				leveledErrorPool.Put(le)
+		data, err := m.read()
+		if err != nil {
+			if log.IsLevelEnabled(log.DebugLevel) {
+				log.WithError(err).Debugf("DnsManager closed, dialer: %v", m.dialer)
 			}
 			m.Close()
 			return
@@ -196,17 +92,12 @@ func (m *DnsManager) read() (data []byte, err error) {
 		var lenBuf [2]byte
 		// Read two byte length.
 		if _, err = io.ReadFull(m.conn, lenBuf[:]); err != nil {
-			return nil, AsDebug(err, "failed to read tcp DNS resp payload length")
+			return nil, err
 		}
 		msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		// Defensive bound: the two-byte length field cannot encode more than
-		// consts.DnsMaxMessageSize, so this only trips if the framing changes.
-		if msgLen > consts.DnsMaxMessageSize {
-			return nil, AsWarn(err, "tcp dns msg len too large: %d > %d", msgLen, consts.DnsMaxMessageSize)
-		}
 		data = make([]byte, msgLen)
 		if _, err = io.ReadFull(m.conn, data); err != nil {
-			return nil, AsDebug(err, "failed to read tcp DNS resp payload")
+			return nil, err
 		}
 	} else {
 		// MTU-sized on purpose: the upstream-facing query is clamped to
@@ -218,7 +109,7 @@ func (m *DnsManager) read() (data []byte, err error) {
 		buf := m.udpReadBuf[:]
 		var n int
 		if n, err = m.conn.Read(buf); err != nil {
-			return nil, AsDebug(err, "failed to read udp DNS resp payload")
+			return nil, err
 		}
 		data = make([]byte, n)
 		copy(data, buf[:n])

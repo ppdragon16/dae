@@ -104,49 +104,43 @@ type DnsForwarder interface {
 }
 
 func newDnsForwarder(upstream *dns.Upstream, dialArgument dialArgument) (DnsForwarder, error) {
-	forwarder, err := func() (DnsForwarder, error) {
-		if upstream.Scheme == dns.UpstreamScheme_TCP_UDP {
-			// Despite of the network of dialArgument, always use both tcp and udp.
-			// The DnsManager will try both and could fallback to tcp if udp is failed for N times.
-			doTcp := NewTcpForwarder(dialArgument)
-			doUdp := NewUdpForwarder(dialArgument)
-			return &DoTcpAndUdp{doTcp: doTcp, doUdp: doUdp}, nil
-		}
-		switch dialArgument.networkType.L4Proto {
-		case consts.L4ProtoStr_TCP:
-			switch upstream.Scheme {
-			case dns.UpstreamScheme_TCP, dns.UpstreamScheme_TCP_UDP:
-				return NewTcpForwarder(dialArgument), nil
-			case dns.UpstreamScheme_TLS:
-				return NewDoTLS(upstream, dialArgument), nil
-			case dns.UpstreamScheme_HTTPS:
-				return NewDoH(upstream, dialArgument, false), nil
-			default:
-				return nil, fmt.Errorf("unexpected scheme: %v", upstream.Scheme)
-			}
-		case consts.L4ProtoStr_UDP:
-			switch upstream.Scheme {
-			case dns.UpstreamScheme_UDP, dns.UpstreamScheme_TCP_UDP:
-				return NewUdpForwarder(dialArgument), nil
-			case dns.UpstreamScheme_QUIC:
-				return NewDoQ(upstream, dialArgument), nil
-			case dns.UpstreamScheme_H3:
-				return NewDoH(upstream, dialArgument, true), nil
-			default:
-				return nil, fmt.Errorf("unexpected scheme: %v", upstream.Scheme)
-			}
-		default:
-			return nil, fmt.Errorf("unexpected l4proto: %v", dialArgument.networkType.L4Proto)
-		}
-	}()
-	if err != nil {
-		return nil, err
+	if upstream.Scheme == dns.UpstreamScheme_TCP_UDP {
+		// Despite of the network of dialArgument, always use both tcp and udp.
+		// The DnsManager will try both and could fallback to tcp if udp is failed for N times.
+		return &DoTcpAndUdp{
+			doTcp: NewTcpForwarder(dialArgument),
+			doUdp: NewUdpForwarder(dialArgument),
+		}, nil
 	}
-	return forwarder, nil
+	switch dialArgument.networkType.L4Proto {
+	case consts.L4ProtoStr_TCP:
+		switch upstream.Scheme {
+		case dns.UpstreamScheme_TCP:
+			return NewTcpForwarder(dialArgument), nil
+		case dns.UpstreamScheme_TLS:
+			return NewDoTLS(upstream, dialArgument), nil
+		case dns.UpstreamScheme_HTTPS:
+			return NewDoH(upstream, dialArgument, false), nil
+		default:
+			return nil, fmt.Errorf("unexpected scheme: %v", upstream.Scheme)
+		}
+	case consts.L4ProtoStr_UDP:
+		switch upstream.Scheme {
+		case dns.UpstreamScheme_UDP:
+			return NewUdpForwarder(dialArgument), nil
+		case dns.UpstreamScheme_QUIC:
+			return NewDoQ(upstream, dialArgument), nil
+		case dns.UpstreamScheme_H3:
+			return NewDoH(upstream, dialArgument, true), nil
+		default:
+			return nil, fmt.Errorf("unexpected scheme: %v", upstream.Scheme)
+		}
+	default:
+		return nil, fmt.Errorf("unexpected l4proto: %v", dialArgument.networkType.L4Proto)
+	}
 }
 
 type DoH struct {
-	http3     bool
 	client    *http.Client
 	serverURL *url.URL
 }
@@ -172,7 +166,6 @@ func NewDoH(upstream *dns.Upstream, dialArgument dialArgument, http3 bool) *DoH 
 		}
 	}
 	return &DoH{
-		http3: http3,
 		client: &http.Client{
 			Transport:     roundTripper,
 			Timeout:       dnsForwardTimeout,
@@ -191,14 +184,11 @@ func (d *DoH) ForwardDNS(data []byte) ([]byte, error) {
 }
 
 func (d *DoH) Close() error {
-	if d.http3 {
-		if tr, ok := d.client.Transport.(*http3.Transport); ok {
-			return tr.Close()
-		}
-	} else {
-		if tr, ok := d.client.Transport.(*http.Transport); ok {
-			tr.CloseIdleConnections()
-		}
+	switch tr := d.client.Transport.(type) {
+	case *http3.Transport:
+		return tr.Close()
+	case *http.Transport:
+		tr.CloseIdleConnections()
 	}
 	return nil
 }
@@ -555,48 +545,47 @@ func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
 	deadline := time.Now().Add(dnsForwardTimeout)
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	conn, reused, err := d.getConnWithReuse(ctx)
-	if err != nil {
-		return nil, err
-	}
 
-	timeout := time.Until(deadline)
-	if timeout <= 0 {
-		conn.Close()
-		return nil, context.DeadlineExceeded
-	}
-	resp, err = netutils.ResolveStreamWithTimeout(conn, data, false, nil, timeout)
-	if err != nil {
-		conn.Close()
-		if reused {
-			// Reused pooled TLS connection may have been closed while idle;
-			// retry once on a fresh connection within the remaining deadline.
+	var firstErr error
+	for attempt := range 2 {
+		var conn *utls.Conn
+		var reused bool
+		if attempt == 0 {
+			conn, reused, err = d.getConnWithReuse(ctx)
+		} else {
 			d.mu.Lock()
 			closed := d.closed
 			d.mu.Unlock()
-			if !closed && time.Until(deadline) > 0 {
-				freshConn, dialErr := d.createNewConn(ctx)
-				if dialErr != nil {
-					return nil, err
-				}
-				rem := time.Until(deadline)
-				if rem <= 0 {
-					freshConn.Close()
-					return nil, context.DeadlineExceeded
-				}
-				resp, err = netutils.ResolveStreamWithTimeout(freshConn, data, false, nil, rem)
-				if err != nil {
-					freshConn.Close()
-					return nil, err
-				}
-				d.putConn(freshConn)
-				return resp, nil
+			if closed || time.Until(deadline) <= 0 {
+				return nil, firstErr
 			}
+			conn, err = d.createNewConn(ctx)
 		}
-		return nil, err
+		if err != nil {
+			if attempt > 0 {
+				return nil, firstErr
+			}
+			return nil, err
+		}
+		timeout := time.Until(deadline)
+		if timeout <= 0 {
+			_ = conn.Close()
+			return nil, context.DeadlineExceeded
+		}
+		resp, err = netutils.ResolveStreamWithTimeout(conn, data, false, nil, timeout)
+		if err == nil {
+			d.putConn(conn)
+			return resp, nil
+		}
+		_ = conn.Close()
+		if !reused || attempt > 0 {
+			return nil, err
+		}
+		// Reused pooled TLS connection may have been closed while idle;
+		// retry once on a fresh connection within the remaining deadline.
+		firstErr = err
 	}
-	d.putConn(conn)
-	return resp, nil
+	return nil, firstErr
 }
 
 func (d *DoTLS) Close() error {
@@ -707,9 +696,7 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 		return nil, net.ErrClosed
 	}
 	if d.dnsManager[index] == nil || d.dnsManager[index].IsClosed() {
-		ctxTimeout, cancel := context.WithTimeout(ctx, consts.DefaultDialTimeout)
-		conn, err := d.dialArgument.Dialer.DialContext(ctxTimeout, d.network, d.dialArgument.Target.String())
-		cancel()
+		conn, err := d.dialArgument.Dialer.DialContext(ctx, d.network, d.dialArgument.Target.String())
 		if err != nil {
 			d.mu[index].Unlock()
 			return nil, err

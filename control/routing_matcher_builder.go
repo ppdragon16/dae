@@ -120,65 +120,58 @@ func (b *RoutingMatcherBuilder) addDomain(f *config_parser.Function, key string,
 	return nil
 }
 
-func (b *RoutingMatcherBuilder) addSourceMac(f *config_parser.Function, macAddrs [][6]byte, outbound *routing.Outbound) (err error) {
+func (b *RoutingMatcherBuilder) addLpmSet(matchType consts.MatchType, f *config_parser.Function, values []netip.Prefix, outbound *routing.Outbound) error {
+	lpmTrieIndex := len(b.simulatedLpmTries)
+	b.simulatedLpmTries = append(b.simulatedLpmTries, values)
+	outboundId, err := b.outboundToId(outbound.Name)
+	if err != nil {
+		return err
+	}
+	set := bpfMatchSet{
+		Type:     uint8(matchType),
+		Not:      f.Not,
+		Outbound: outboundId,
+		Mark:     outbound.Mark,
+		Must:     outbound.Must,
+	}
+	binary.NativeEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
+	b.rules = append(b.rules, set)
+	return nil
+}
+
+func (b *RoutingMatcherBuilder) addSourceMac(f *config_parser.Function, macAddrs [][6]byte, outbound *routing.Outbound) error {
 	var addr16 [16]byte
 	values := make([]netip.Prefix, 0, len(macAddrs))
 	for _, mac := range macAddrs {
 		copy(addr16[10:], mac[:])
-		prefix := netip.PrefixFrom(netip.AddrFrom16(addr16), 128)
-		values = append(values, prefix)
+		values = append(values, netip.PrefixFrom(netip.AddrFrom16(addr16), 128))
 	}
-	lpmTrieIndex := len(b.simulatedLpmTries)
-	b.simulatedLpmTries = append(b.simulatedLpmTries, values)
-	outboundId, err := b.outboundToId(outbound.Name)
+	return b.addLpmSet(consts.MatchType_Mac, f, values, outbound)
+}
+
+func (b *RoutingMatcherBuilder) addIp(f *config_parser.Function, values []netip.Prefix, outbound *routing.Outbound) error {
+	return b.addLpmSet(consts.MatchType_IpSet, f, values, outbound)
+}
+
+func (b *RoutingMatcherBuilder) addSourceIp(f *config_parser.Function, values []netip.Prefix, outbound *routing.Outbound) error {
+	return b.addLpmSet(consts.MatchType_SourceIpSet, f, values, outbound)
+}
+
+func (b *RoutingMatcherBuilder) addPortRanges(matchType consts.MatchType, f *config_parser.Function, values [][2]uint16, outbound *routing.Outbound) error {
+	if len(values) == 0 {
+		return nil
+	}
+	finalId, err := b.outboundToId(outbound.Name)
 	if err != nil {
 		return err
 	}
-	set := bpfMatchSet{
-		Value:    [16]byte{},
-		Type:     uint8(consts.MatchType_Mac),
-		Not:      f.Not,
-		Outbound: outboundId,
-		Mark:     outbound.Mark,
-		Must:     outbound.Must,
-	}
-	binary.NativeEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
-	b.rules = append(b.rules, set)
-	return nil
-}
-
-func (b *RoutingMatcherBuilder) addIp(f *config_parser.Function, values []netip.Prefix, outbound *routing.Outbound) (err error) {
-	lpmTrieIndex := len(b.simulatedLpmTries)
-	b.simulatedLpmTries = append(b.simulatedLpmTries, values)
-	outboundId, err := b.outboundToId(outbound.Name)
-	if err != nil {
-		return err
-	}
-	set := bpfMatchSet{
-		Value:    [16]byte{},
-		Type:     uint8(consts.MatchType_IpSet),
-		Not:      f.Not,
-		Outbound: outboundId,
-		Mark:     outbound.Mark,
-		Must:     outbound.Must,
-	}
-	binary.NativeEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
-	b.rules = append(b.rules, set)
-	return nil
-}
-
-func (b *RoutingMatcherBuilder) addPort(f *config_parser.Function, values [][2]uint16, outbound *routing.Outbound) (err error) {
 	for i, value := range values {
-		outboundName := consts.OutboundLogicalOr.String()
+		outboundId := uint8(consts.OutboundLogicalOr)
 		if i == len(values)-1 {
-			outboundName = outbound.Name
-		}
-		outboundId, err := b.outboundToId(outboundName)
-		if err != nil {
-			return err
+			outboundId = finalId
 		}
 		b.rules = append(b.rules, bpfMatchSet{
-			Type: uint8(consts.MatchType_Port),
+			Type: uint8(matchType),
 			Value: _bpfPortRange{
 				PortStart: value[0],
 				PortEnd:   value[1],
@@ -192,59 +185,22 @@ func (b *RoutingMatcherBuilder) addPort(f *config_parser.Function, values [][2]u
 	return nil
 }
 
-func (b *RoutingMatcherBuilder) addSourceIp(f *config_parser.Function, values []netip.Prefix, outbound *routing.Outbound) (err error) {
-	lpmTrieIndex := len(b.simulatedLpmTries)
-	b.simulatedLpmTries = append(b.simulatedLpmTries, values)
-	outboundId, err := b.outboundToId(outbound.Name)
-	if err != nil {
-		return err
-	}
-	set := bpfMatchSet{
-		Value:    [16]byte{},
-		Type:     uint8(consts.MatchType_SourceIpSet),
-		Not:      f.Not,
-		Outbound: outboundId,
-		Mark:     outbound.Mark,
-		Must:     outbound.Must,
-	}
-	binary.NativeEndian.PutUint32(set.Value[:], uint32(lpmTrieIndex))
-	b.rules = append(b.rules, set)
-	return nil
+func (b *RoutingMatcherBuilder) addPort(f *config_parser.Function, values [][2]uint16, outbound *routing.Outbound) error {
+	return b.addPortRanges(consts.MatchType_Port, f, values, outbound)
 }
 
-func (b *RoutingMatcherBuilder) addSourcePort(f *config_parser.Function, values [][2]uint16, outbound *routing.Outbound) (err error) {
-	for i, value := range values {
-		outboundName := consts.OutboundLogicalOr.String()
-		if i == len(values)-1 {
-			outboundName = outbound.Name
-		}
-		outboundId, err := b.outboundToId(outboundName)
-		if err != nil {
-			return err
-		}
-		b.rules = append(b.rules, bpfMatchSet{
-			Type: uint8(consts.MatchType_SourcePort),
-			Value: _bpfPortRange{
-				PortStart: value[0],
-				PortEnd:   value[1],
-			}.Encode(),
-			Not:      f.Not,
-			Outbound: outboundId,
-			Mark:     outbound.Mark,
-			Must:     outbound.Must,
-		})
-	}
-	return nil
+func (b *RoutingMatcherBuilder) addSourcePort(f *config_parser.Function, values [][2]uint16, outbound *routing.Outbound) error {
+	return b.addPortRanges(consts.MatchType_SourcePort, f, values, outbound)
 }
 
-func (b *RoutingMatcherBuilder) addL4Proto(f *config_parser.Function, values consts.L4ProtoType, outbound *routing.Outbound) (err error) {
+func (b *RoutingMatcherBuilder) addByteMask(matchType consts.MatchType, f *config_parser.Function, mask byte, outbound *routing.Outbound) error {
 	outboundId, err := b.outboundToId(outbound.Name)
 	if err != nil {
 		return err
 	}
 	b.rules = append(b.rules, bpfMatchSet{
-		Value:    [16]byte{byte(values)},
-		Type:     uint8(consts.MatchType_L4Proto),
+		Value:    [16]byte{mask},
+		Type:     uint8(matchType),
 		Not:      f.Not,
 		Outbound: outboundId,
 		Mark:     outbound.Mark,
@@ -253,31 +209,26 @@ func (b *RoutingMatcherBuilder) addL4Proto(f *config_parser.Function, values con
 	return nil
 }
 
-func (b *RoutingMatcherBuilder) addIpVersion(f *config_parser.Function, values consts.IpVersionType, outbound *routing.Outbound) (err error) {
-	outboundId, err := b.outboundToId(outbound.Name)
+func (b *RoutingMatcherBuilder) addL4Proto(f *config_parser.Function, values consts.L4ProtoType, outbound *routing.Outbound) error {
+	return b.addByteMask(consts.MatchType_L4Proto, f, byte(values), outbound)
+}
+
+func (b *RoutingMatcherBuilder) addIpVersion(f *config_parser.Function, values consts.IpVersionType, outbound *routing.Outbound) error {
+	return b.addByteMask(consts.MatchType_IpVersion, f, byte(values), outbound)
+}
+
+func (b *RoutingMatcherBuilder) addProcessName(f *config_parser.Function, values [][consts.TaskCommLen]byte, outbound *routing.Outbound) error {
+	if len(values) == 0 {
+		return nil
+	}
+	finalId, err := b.outboundToId(outbound.Name)
 	if err != nil {
 		return err
 	}
-	b.rules = append(b.rules, bpfMatchSet{
-		Value:    [16]byte{byte(values)},
-		Type:     uint8(consts.MatchType_IpVersion),
-		Not:      f.Not,
-		Outbound: outboundId,
-		Mark:     outbound.Mark,
-		Must:     outbound.Must,
-	})
-	return nil
-}
-
-func (b *RoutingMatcherBuilder) addProcessName(f *config_parser.Function, values [][consts.TaskCommLen]byte, outbound *routing.Outbound) (err error) {
 	for i, value := range values {
-		outboundName := consts.OutboundLogicalOr.String()
+		outboundId := uint8(consts.OutboundLogicalOr)
 		if i == len(values)-1 {
-			outboundName = outbound.Name
-		}
-		outboundId, err := b.outboundToId(outboundName)
-		if err != nil {
-			return err
+			outboundId = finalId
 		}
 		matchSet := bpfMatchSet{
 			Type:     uint8(consts.MatchType_ProcessName),
@@ -292,42 +243,46 @@ func (b *RoutingMatcherBuilder) addProcessName(f *config_parser.Function, values
 	return nil
 }
 
-func (b *RoutingMatcherBuilder) addIfIndex(f *config_parser.Function, values []uint32, outbound *routing.Outbound) (err error) {
+func (b *RoutingMatcherBuilder) addIfIndex(f *config_parser.Function, values []uint32, outbound *routing.Outbound) error {
+	if len(values) == 0 {
+		return nil
+	}
+	finalId, err := b.outboundToId(outbound.Name)
+	if err != nil {
+		return err
+	}
 	for i, value := range values {
-		outboundName := consts.OutboundLogicalOr.String()
+		outboundId := uint8(consts.OutboundLogicalOr)
 		if i == len(values)-1 {
-			outboundName = outbound.Name
-		}
-		outboundId, err := b.outboundToId(outboundName)
-		if err != nil {
-			return err
+			outboundId = finalId
 		}
 		set := bpfMatchSet{
-			Value:    [16]byte{},
 			Type:     uint8(consts.MatchType_IfIndex),
 			Not:      f.Not,
 			Outbound: outboundId,
 			Mark:     outbound.Mark,
 			Must:     outbound.Must,
 		}
-		binary.NativeEndian.PutUint32(set.Value[:], uint32(value))
+		binary.NativeEndian.PutUint32(set.Value[:], value)
 		b.rules = append(b.rules, set)
 	}
 	return nil
 }
 
-func (b *RoutingMatcherBuilder) addIfName(f *config_parser.Function, values []string, outbound *routing.Outbound) (err error) {
+func (b *RoutingMatcherBuilder) addIfName(f *config_parser.Function, values []string, outbound *routing.Outbound) error {
+	if len(values) == 0 {
+		return nil
+	}
+	finalId, err := b.outboundToId(outbound.Name)
+	if err != nil {
+		return err
+	}
 	for i, value := range values {
-		outboundName := consts.OutboundLogicalOr.String()
+		outboundId := uint8(consts.OutboundLogicalOr)
 		if i == len(values)-1 {
-			outboundName = outbound.Name
-		}
-		outboundId, err := b.outboundToId(outboundName)
-		if err != nil {
-			return err
+			outboundId = finalId
 		}
 		set := bpfMatchSet{
-			Value:    [16]byte{},
 			Type:     uint8(consts.MatchType_IfIndex),
 			Not:      f.Not,
 			Outbound: outboundId,
@@ -359,15 +314,18 @@ func (b *RoutingMatcherBuilder) addIfName(f *config_parser.Function, values []st
 	return nil
 }
 
-func (b *RoutingMatcherBuilder) addDscp(f *config_parser.Function, values []uint8, outbound *routing.Outbound) (err error) {
+func (b *RoutingMatcherBuilder) addDscp(f *config_parser.Function, values []uint8, outbound *routing.Outbound) error {
+	if len(values) == 0 {
+		return nil
+	}
+	finalId, err := b.outboundToId(outbound.Name)
+	if err != nil {
+		return err
+	}
 	for i, value := range values {
-		outboundName := consts.OutboundLogicalOr.String()
+		outboundId := uint8(consts.OutboundLogicalOr)
 		if i == len(values)-1 {
-			outboundName = outbound.Name
-		}
-		outboundId, err := b.outboundToId(outboundName)
-		if err != nil {
-			return err
+			outboundId = finalId
 		}
 		matchSet := bpfMatchSet{
 			Type:     uint8(consts.MatchType_Dscp),

@@ -649,7 +649,8 @@ func streamSamplesUnion(w *bufio.Writer, schema []string, rows []sample, fromUni
 	if last < 0 {
 		return nil
 	}
-	var buf []byte
+	buf := scratch.rowBuf[:0]
+	defer func() { scratch.rowBuf = buf[:0] }()
 	for _, s := range rows {
 		if s.ts < fromUnix {
 			continue

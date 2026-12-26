@@ -1,6 +1,9 @@
 package outbound
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	log "github.com/sirupsen/logrus"
@@ -61,4 +64,24 @@ func (s *BaseSelector) forEachAliveStateLocked(fn func(alive bool, networkType *
 		}
 	}
 	return nil
+}
+
+func (s *BaseSelector) logDialerAliveTransition(d *dialer.Dialer, alive bool) {
+	fields := log.Fields{
+		"dialer": d.Name,
+		"group":  s.dialerGroup.Name,
+	}
+	if alive {
+		log.WithFields(fields).Warnf("[NOT ALIVE --> ALIVE]")
+	} else {
+		log.WithFields(fields).Infof("[ALIVE --> NOT ALIVE]")
+	}
+}
+
+func (s *BaseSelector) writeGroupHeader(b *strings.Builder, networkType *common.NetworkType) {
+	if networkType != nil {
+		fmt.Fprintf(b, "Group '%v' [%v]:\n", s.dialerGroup.Name, networkType.String())
+	} else {
+		fmt.Fprintf(b, "Group '%v':\n", s.dialerGroup.Name)
+	}
 }

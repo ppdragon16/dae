@@ -15,15 +15,15 @@ type TrafficKey struct {
 }
 
 type TrafficLogger struct {
-	mu        sync.Mutex
-	file      *os.File
-	writer    *csv.Writer
-	interval  time.Duration
-	records   map[TrafficKey]int64
-	ticker    *time.Ticker
-	stopCh    chan struct{}
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	mu           sync.Mutex
+	file         *os.File
+	writer       *csv.Writer
+	records      map[TrafficKey]int64
+	flushRecords map[TrafficKey]int64
+	ticker       *time.Ticker
+	stopCh       chan struct{}
+	wg           sync.WaitGroup
+	closeOnce    sync.Once
 }
 
 func NewTrafficLogger(path string, interval time.Duration) (*TrafficLogger, error) {
@@ -44,12 +44,12 @@ func NewTrafficLogger(path string, interval time.Duration) (*TrafficLogger, erro
 	}
 
 	tl := &TrafficLogger{
-		file:     f,
-		writer:   writer,
-		interval: interval,
-		records:  make(map[TrafficKey]int64),
-		ticker:   time.NewTicker(interval),
-		stopCh:   make(chan struct{}),
+		file:         f,
+		writer:       writer,
+		records:      make(map[TrafficKey]int64),
+		flushRecords: make(map[TrafficKey]int64),
+		ticker:       time.NewTicker(interval),
+		stopCh:       make(chan struct{}),
 	}
 
 	tl.wg.Add(1)
@@ -80,15 +80,20 @@ func (t *TrafficLogger) run() {
 }
 
 func (t *TrafficLogger) flush() {
+	// Swap double-buffered maps under lock so Log() on the datapath is never
+	// blocked behind CSV formatting and disk writes. flush() runs solely on the
+	// single run() goroutine.
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	if len(t.records) == 0 {
+		t.mu.Unlock()
 		return
 	}
+	batch := t.records
+	t.records = t.flushRecords
+	t.mu.Unlock()
 
 	ts := time.Now().Format("2006-01-02 15:04:05")
-	for key, bytes := range t.records {
+	for key, bytes := range batch {
 		t.writer.Write([]string{
 			ts,
 			key.Src,
@@ -98,8 +103,8 @@ func (t *TrafficLogger) flush() {
 		})
 	}
 	t.writer.Flush()
-
-	t.records = make(map[TrafficKey]int64) // reset
+	clear(batch)
+	t.flushRecords = batch
 }
 
 func (t *TrafficLogger) Close() {

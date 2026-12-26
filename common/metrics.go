@@ -171,22 +171,7 @@ func (g *Gauge) With5(v [5]string) *Series {
 	return g.createSlow(key, v)
 }
 
-// Delete4 removes the series with the given labels and reports whether it
-// existed. Deleting (instead of writing 0) keeps a gauge from reporting a stale
-// value after the thing it measured is gone — e.g. a network type that lost
-// support would otherwise sit at the last written sample forever.
-func (g *Gauge) Delete4(v [4]string) bool {
-	var h maphash.Hash
-	h.SetSeed(metricSeed)
-	h.WriteString(v[0])
-	_ = h.WriteByte(0)
-	h.WriteString(v[1])
-	_ = h.WriteByte(0)
-	h.WriteString(v[2])
-	_ = h.WriteByte(0)
-	h.WriteString(v[3])
-	key := h.Sum64()
-
+func (g *Gauge) deleteKey(key uint64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cur := g.series.Load()
@@ -206,6 +191,23 @@ func (g *Gauge) Delete4(v [4]string) bool {
 	return true
 }
 
+// Delete4 removes the series with the given labels and reports whether it
+// existed. Deleting (instead of writing 0) keeps a gauge from reporting a stale
+// value after the thing it measured is gone — e.g. a network type that lost
+// support would otherwise sit at the last written sample forever.
+func (g *Gauge) Delete4(v [4]string) bool {
+	var h maphash.Hash
+	h.SetSeed(metricSeed)
+	h.WriteString(v[0])
+	_ = h.WriteByte(0)
+	h.WriteString(v[1])
+	_ = h.WriteByte(0)
+	h.WriteString(v[2])
+	_ = h.WriteByte(0)
+	h.WriteString(v[3])
+	return g.deleteKey(h.Sum64())
+}
+
 // Delete5 removes the series with the given labels and reports whether it
 // existed.
 func (g *Gauge) Delete5(v [5]string) bool {
@@ -217,25 +219,7 @@ func (g *Gauge) Delete5(v [5]string) bool {
 		}
 		h.WriteString(s)
 	}
-	key := h.Sum64()
-
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	cur := g.series.Load()
-	if cur == nil {
-		return false
-	}
-	if _, existed := (*cur)[key]; !existed {
-		return false
-	}
-	next := make(map[uint64]*Series, len(*cur)-1)
-	for k, s := range *cur {
-		if k != key {
-			next[k] = s
-		}
-	}
-	g.series.Store(&next)
-	return true
+	return g.deleteKey(h.Sum64())
 }
 
 // Walk visits every series of the gauge with its label values (the gauge's

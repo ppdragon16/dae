@@ -34,7 +34,7 @@ func StringListParser(to reflect.Value, section *config_parser.Section) error {
 	return nil
 }
 
-func ParamParser(to reflect.Value, section *config_parser.Section, ignoreType []reflect.Type) error {
+func ParamParser(to reflect.Value, section *config_parser.Section) error {
 	if to.Kind() != reflect.Pointer {
 		return fmt.Errorf("ParamParser can only unmarshal section to *struct")
 	}
@@ -86,12 +86,6 @@ func ParamParser(to reflect.Value, section *config_parser.Section, ignoreType []
 				return fmt.Errorf(`failed to decode default value of "%v"`, structField.Name)
 			}
 		}
-	}
-
-	// Convert ignoreType from list to set.
-	ignoreTypeSet := make(map[reflect.Type]struct{})
-	for _, typ := range ignoreType {
-		ignoreTypeSet[typ] = struct{}{}
 	}
 
 	// Cache "Rules" field lookup outside the item loop.
@@ -195,9 +189,7 @@ func ParamParser(to reflect.Value, section *config_parser.Section, ignoreType []
 			}
 			*rulesField = append(*rulesField, itemVal)
 		default:
-			if _, ignore := ignoreTypeSet[reflect.TypeOf(itemVal)]; !ignore {
-				return fmt.Errorf("unexpected type %v: %v", item.Type.String(), item.String(false, false))
-			}
+			return fmt.Errorf("unexpected type %v: %v", item.Type.String(), item.String(false, false))
 		}
 	}
 
@@ -275,7 +267,7 @@ func SectionParser(to reflect.Value, section *config_parser.Section) error {
 		}
 	case reflect.Struct:
 		// Section.
-		return ParamParser(to.Addr(), section, nil)
+		return ParamParser(to.Addr(), section)
 	case reflect.Map:
 		// Map section (e.g., map[string]DnsStaticEntry).
 		elemType := to.Type().Elem()

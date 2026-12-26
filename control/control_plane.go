@@ -800,9 +800,8 @@ func NewControlPlane(
 
 	/// DNS upstream.
 	dnsUpstream, err := dns.New(dnsConfig, &dns.NewOption{
-		LocationFinder:          locationFinder,
-		UpstreamReadyCallback:   plane.cacheDnsUpstream,
-		UpstreamResolverNetwork: "udp",
+		LocationFinder:        locationFinder,
+		UpstreamReadyCallback: plane.cacheDnsUpstream,
 	}, outboundName2Id)
 	if err != nil {
 		return nil, err
@@ -1259,22 +1258,8 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	/// Serve.
 	// TCP listener pool: even keys 2*i are TCP slots, odd keys 2*i+1 are UDP
 	// slots (see listen_socket_map). Slot 0 keeps the legacy ZeroKey/OneKey.
-	tcpLn := listener.tcpListener.(*net.TCPListener)
-	_ = tcpLn.SetDeadline(time.Time{})
-	tcpFile, err := tcpLn.File()
-	if err != nil {
-		return common.Errf("failed to retrieve copy of the underlying TCP connection file")
-	}
-	if !c.addDeferFunc(func() error {
-		_ = tcpLn.SetDeadline(time.Unix(0, 1)) // unblock Accept on reload/close
-		return tcpFile.Close()
-	}) {
-		return nil
-	}
-	if err := c.core.bpf.ListenSocketMap.Update(consts.ZeroKey, uint64(tcpFile.Fd()), ebpf.UpdateAny); err != nil {
-		return err
-	}
-	for i, l := range listener.extraTcpListeners {
+	tcpListeners := append([]net.Listener{listener.tcpListener}, listener.extraTcpListeners...)
+	for i, l := range tcpListeners {
 		tl := l.(*net.TCPListener)
 		_ = tl.SetDeadline(time.Time{})
 		f, err := tl.File()
@@ -1287,28 +1272,13 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		}) {
 			return nil
 		}
-		key := consts.ParamKey(2 * (i + 1))
-		if err := c.core.bpf.ListenSocketMap.Update(key, uint64(f.Fd()), ebpf.UpdateAny); err != nil {
+		if err := c.core.bpf.ListenSocketMap.Update(consts.ParamKey(2*i), uint64(f.Fd()), ebpf.UpdateAny); err != nil {
 			return err
 		}
 	}
-	// UDP socket.
-	udpConn := listener.packetConn.(*net.UDPConn)
-	udpConn.SetDeadline(time.Time{})
-	udpFile, err := udpConn.File()
-	if err != nil {
-		return common.Errf("failed to retrieve copy of the underlying UDP connection file")
-	}
-	if !c.addDeferFunc(func() error {
-		udpConn.SetDeadline(time.Unix(0, 1)) // unblock ReadMsgUDPAddrPort
-		return udpFile.Close()
-	}) {
-		return nil
-	}
-	if err := c.core.bpf.ListenSocketMap.Update(consts.OneKey, uint64(udpFile.Fd()), ebpf.UpdateAny); err != nil {
-		return err
-	}
-	for i, pc := range listener.extraPacketConns {
+	// UDP sockets.
+	udpConns := make([]*net.UDPConn, 0, len(listener.extraPacketConns)+1)
+	for i, pc := range append([]net.PacketConn{listener.packetConn}, listener.extraPacketConns...) {
 		uc := pc.(*net.UDPConn)
 		uc.SetDeadline(time.Time{})
 		f, err := uc.File()
@@ -1321,10 +1291,10 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		}) {
 			return nil
 		}
-		key := consts.ParamKey(2*(i+1) + 1)
-		if err := c.core.bpf.ListenSocketMap.Update(key, uint64(f.Fd()), ebpf.UpdateAny); err != nil {
+		if err := c.core.bpf.ListenSocketMap.Update(consts.ParamKey(2*i+1), uint64(f.Fd()), ebpf.UpdateAny); err != nil {
 			return err
 		}
+		udpConns = append(udpConns, uc)
 	}
 
 	// Reports process gauges every 10 seconds: runtime heap/stack, RSS, the Go
@@ -1376,19 +1346,7 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	dnsWorkerCount := min(128, max(32, procs*16))
 	udpTaskChan := c.startUdpWorkers(udpWorkerCount, udpTaskQueueLength)
 	dnsTaskChan := c.startUdpWorkers(dnsWorkerCount, dnsTaskQueueLength)
-	udpConns := make([]*net.UDPConn, 0, len(listener.extraPacketConns)+1)
-	udpConns = append(udpConns, udpConn)
-	for _, pc := range listener.extraPacketConns {
-		uc := pc.(*net.UDPConn)
-		uc.SetDeadline(time.Time{})
-		udpConns = append(udpConns, uc)
-	}
-	c.startAcceptLoops(
-		append([]net.Listener{listener.tcpListener}, listener.extraTcpListeners...),
-		udpConns,
-		udpTaskChan,
-		dnsTaskChan,
-	)
+	c.startAcceptLoops(tcpListeners, udpConns, udpTaskChan, dnsTaskChan)
 
 	c.bpfMapJanitor.Start(c.ctx)
 	c.startMetricsJanitor()
@@ -2341,8 +2299,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		if err := c.applyPreparedDnsUpdate(dnsCand); err != nil {
 			return fmt.Errorf("update dns after group topology change: %w", err)
 		}
-	}
-	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
+	} else if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
 		old.Close()
 	}
 
@@ -2886,9 +2843,8 @@ func (c *ControlPlane) buildDnsCandidate(dnsCfg *config.Dns, outboundName2Id map
 	}
 	ready := &upstreamReadyCollector{}
 	dnsUpstream, err := dns.New(dnsCfg, &dns.NewOption{
-		LocationFinder:          assets.NewLocationFinder([]string{filepath.Dir(c.cfgFile)}),
-		UpstreamReadyCallback:   ready.collect,
-		UpstreamResolverNetwork: "udp",
+		LocationFinder:        assets.NewLocationFinder([]string{filepath.Dir(c.cfgFile)}),
+		UpstreamReadyCallback: ready.collect,
 	}, outboundName2Id)
 	if err != nil {
 		return nil, fmt.Errorf("building DNS upstream routing failed: %w", err)

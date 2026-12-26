@@ -243,11 +243,11 @@ func TestRaceGroupUpstreamCarriesMembers(t *testing.T) {
 // request path then expands.
 func TestResponseSelectRaceTargetYieldsGroupUpstream(t *testing.T) {
 	ctx := context.Background()
-	memberCf, err := NewUpstream(ctx, mustURL(t, "udp://1.1.1.1:53"), "")
+	memberCf, err := NewUpstream(ctx, mustURL(t, "udp://1.1.1.1:53"))
 	if err != nil {
 		t.Fatalf("member cf: %v", err)
 	}
-	memberG, err := NewUpstream(ctx, mustURL(t, "udp://8.8.8.8:53"), "")
+	memberG, err := NewUpstream(ctx, mustURL(t, "udp://8.8.8.8:53"))
 	if err != nil {
 		t.Fatalf("member g: %v", err)
 	}

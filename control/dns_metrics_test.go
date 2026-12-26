@@ -44,7 +44,7 @@ func TestDnsQtypeLabels(t *testing.T) {
 // nothing, and it must stay bounded for as-is upstreams (one per client-chosen
 // resolver otherwise).
 func TestDnsUpstreamLabels(t *testing.T) {
-	up, err := dns.NewUpstream(context.Background(), mustURL(t, "udp://1.1.1.1:53"), "udp")
+	up, err := dns.NewUpstream(context.Background(), mustURL(t, "udp://1.1.1.1:53"))
 	if err != nil {
 		t.Fatalf("NewUpstream: %v", err)
 	}

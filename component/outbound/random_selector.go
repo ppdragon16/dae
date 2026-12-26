@@ -11,7 +11,6 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
-	log "github.com/sirupsen/logrus"
 )
 
 type RandomSelector struct {
@@ -84,18 +83,7 @@ func (s *RandomSelector) updateDialerAliveState(dialer *dialer.Dialer, alive boo
 	if s.dialerToAlive[dialer] == alive {
 		return
 	}
-	if alive {
-		log.WithFields(log.Fields{
-			"dialer": dialer.Name,
-			"group":  s.dialerGroup.Name,
-		}).Warnf("[NOT ALIVE --> ALIVE]")
-	} else {
-		log.WithFields(log.Fields{
-			"dialer": dialer.Name,
-			"group":  s.dialerGroup.Name,
-		}).Infof("[ALIVE --> NOT ALIVE]")
-
-	}
+	s.logDialerAliveTransition(dialer, alive)
 	s.dialerToAlive[dialer] = alive
 }
 
@@ -110,7 +98,7 @@ func (s *RandomSelector) getSortedHighestPriorityAliveDialers(networkType *commo
 		if !isDialerAlive(d, networkType) {
 			continue
 		}
-		lat, _ := s.getLatencyData(d)
+		lat := s.dialerToLatency[d]
 		pri := s.dialerGroup.GetPriority(d, lat+s.dialerGroup.GetAddLatency(d))
 		if pri > highestPriority {
 			highestPriority = pri
@@ -153,11 +141,7 @@ func (s *RandomSelector) PrintLatencies(networkType *common.NetworkType, logfn f
 	defer s.mu.RUnlock()
 
 	var builder strings.Builder
-	if networkType != nil {
-		builder.WriteString(fmt.Sprintf("Group '%v' [%v]:\n", s.dialerGroup.Name, networkType.String()))
-	} else {
-		builder.WriteString(fmt.Sprintf("Group '%v':\n", s.dialerGroup.Name))
-	}
+	s.writeGroupHeader(&builder, networkType)
 
 	aliveDialers := s.getSortedHighestPriorityAliveDialers(networkType)
 

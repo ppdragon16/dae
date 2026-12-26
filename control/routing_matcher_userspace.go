@@ -88,9 +88,8 @@ func (m *RoutingMatcher) Match(
 	tos uint8,
 	mac [16]byte,
 ) (outboundIndex consts.OutboundIndex, mark uint32, must bool, err error) {
-	outboundIndex, mark, must, _, err = m.match(sourceAddr, destAddr, sourcePort, destPort,
+	return m.match(sourceAddr, destAddr, sourcePort, destPort,
 		ipVersion, l4proto, domain, processName, ifindex, tos, mac, nil)
-	return outboundIndex, mark, must, err
 }
 
 // MatchExplain is Match plus a per-match-set trace, used by the explain
@@ -108,9 +107,7 @@ func (m *RoutingMatcher) MatchExplain(
 	tos uint8,
 	mac [16]byte,
 ) (outboundIndex consts.OutboundIndex, mark uint32, must bool, steps []MatchStep, err error) {
-	// Assign rather than return the call directly: the trace is filled through
-	// &steps, and a direct return would overwrite it with match's empty slot.
-	outboundIndex, mark, must, _, err = m.match(sourceAddr, destAddr, sourcePort, destPort,
+	outboundIndex, mark, must, err = m.match(sourceAddr, destAddr, sourcePort, destPort,
 		ipVersion, l4proto, domain, processName, ifindex, tos, mac, &steps)
 	return outboundIndex, mark, must, steps, err
 }
@@ -128,7 +125,7 @@ func (m *RoutingMatcher) match(
 	tos uint8,
 	mac [16]byte,
 	trace *[]MatchStep,
-) (outboundIndex consts.OutboundIndex, mark uint32, must bool, _ []MatchStep, err error) {
+) (outboundIndex consts.OutboundIndex, mark uint32, must bool, err error) {
 	var bin128s [consts.MatchType_Mac + 1][16]byte
 	bin128s[consts.MatchType_IpSet] = destAddr
 	bin128s[consts.MatchType_SourceIpSet] = sourceAddr
@@ -171,13 +168,15 @@ func (m *RoutingMatcher) match(
 				goodSubrule = true
 			}
 		case consts.MatchType_DomainSet:
-			if !bitmapFetched {
-				domainMatchBitmap = common.ObtainDomainBitmap()
-				m.domainMatcher.MatchDomainBitmapInplace(domain, domainMatchBitmap)
-				bitmapFetched = true
-			}
-			if (domainMatchBitmap[i>>5] & (1 << (uint(i) & 31))) != 0 {
-				goodSubrule = true
+			if domain != "" {
+				if !bitmapFetched {
+					domainMatchBitmap = common.ObtainDomainBitmap()
+					m.domainMatcher.MatchDomainBitmapInplace(domain, domainMatchBitmap)
+					bitmapFetched = true
+				}
+				if (domainMatchBitmap[i>>5] & (1 << (uint(i) & 31))) != 0 {
+					goodSubrule = true
+				}
 			}
 		case consts.MatchType_Port:
 			portStart, portEnd := ParsePortRange(match.Value[:])
@@ -223,7 +222,7 @@ func (m *RoutingMatcher) match(
 		case consts.MatchType_Fallback:
 			goodSubrule = true
 		default:
-			return 0, 0, false, nil, fmt.Errorf("unknown match type: %v", match.Type)
+			return 0, 0, false, fmt.Errorf("unknown match type: %v", match.Type)
 		}
 	beforeNextLoop:
 		if trace != nil {
@@ -274,7 +273,7 @@ func (m *RoutingMatcher) match(
 				if trace != nil {
 					*trace = append(*trace, step)
 				}
-				return outbound, match.Mark, match.Must, nil, nil
+				return outbound, match.Mark, match.Must, nil
 			}
 			badRule = false
 		}
@@ -282,5 +281,5 @@ func (m *RoutingMatcher) match(
 			*trace = append(*trace, step)
 		}
 	}
-	return 0, 0, false, nil, fmt.Errorf("no match set hit")
+	return 0, 0, false, fmt.Errorf("no match set hit")
 }

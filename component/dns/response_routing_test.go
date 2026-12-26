@@ -350,11 +350,11 @@ func TestResponseMatcherRCode(t *testing.T) {
 // re-resolved) when an rcode rule says so, while a NOERROR response from the
 // same upstream still falls to the fallback.
 func TestResponseSelectRCodeNxdomainAccept(t *testing.T) {
-	member, err := NewUpstream(context.Background(), mustURL(t, "udp://1.1.1.1:53"), "")
+	member, err := NewUpstream(context.Background(), mustURL(t, "udp://1.1.1.1:53"))
 	if err != nil {
 		t.Fatalf("member: %v", err)
 	}
-	member2, err := NewUpstream(context.Background(), mustURL(t, "udp://8.8.8.8:53"), "")
+	member2, err := NewUpstream(context.Background(), mustURL(t, "udp://8.8.8.8:53"))
 	if err != nil {
 		t.Fatalf("member2: %v", err)
 	}
@@ -412,15 +412,15 @@ func TestResponseSelectRCodeNxdomainAccept(t *testing.T) {
 // rule compiles but can never fire - and its negation would always fire.
 func TestResponseMatcherExpandsRaceGroupTag(t *testing.T) {
 	ctx := context.Background()
-	memberCf, err := NewUpstream(ctx, mustURL(t, "udp://1.1.1.1:53"), "")
+	memberCf, err := NewUpstream(ctx, mustURL(t, "udp://1.1.1.1:53"))
 	if err != nil {
 		t.Fatalf("member cf: %v", err)
 	}
-	memberG, err := NewUpstream(ctx, mustURL(t, "udp://8.8.8.8:53"), "")
+	memberG, err := NewUpstream(ctx, mustURL(t, "udp://8.8.8.8:53"))
 	if err != nil {
 		t.Fatalf("member g: %v", err)
 	}
-	other, err := NewUpstream(ctx, mustURL(t, "udp://223.5.5.5:53"), "")
+	other, err := NewUpstream(ctx, mustURL(t, "udp://223.5.5.5:53"))
 	if err != nil {
 		t.Fatalf("other: %v", err)
 	}

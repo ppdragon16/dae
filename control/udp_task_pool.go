@@ -7,7 +7,6 @@ package control
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -42,21 +41,14 @@ type UdpTask[ParamType any] struct {
 }
 
 type UdpTaskQueue[K comparable, P any] struct {
-	key   K
-	valid int32
-
-	ch        chan *UdpTask[P]
-	agingTime time.Duration
+	key K
+	ch  chan *UdpTask[P]
 }
 
 func convoy[K comparable, P any](q *UdpTaskQueue[K, P], p *UdpTaskPool[K, P]) {
 	// Use a coarse ticker instead of per-packet Timer.Stop()+Reset() so high-PPS
 	// UDP flows don't hammer Go's runtime timer heap on every datagram.
-	tickInterval := q.agingTime
-	if tickInterval <= 0 {
-		tickInterval = udpTaskConvoyIdleTimeout
-	}
-	ticker := time.NewTicker(tickInterval)
+	ticker := time.NewTicker(udpTaskConvoyIdleTimeout)
 	defer ticker.Stop()
 
 	sawTraffic := false
@@ -82,8 +74,6 @@ func cleanup[K comparable, P any](q *UdpTaskQueue[K, P], p *UdpTaskPool[K, P]) {
 	shard := &p.shards[h&(uint32(shardingCount)-1)]
 
 	shard.mu.Lock()
-	atomic.StoreInt32(&q.valid, 0)
-
 	if shard.m[q.key] == q {
 		delete(shard.m, q.key)
 	}
@@ -142,20 +132,17 @@ func (p *UdpTaskPool[K, P]) EmitTask(key K, task *UdpTask[P]) bool {
 	h := p.hasher(key)
 	shard := &p.shards[h&(uint32(shardingCount)-1)]
 	shard.mu.RLock()
-	q, ok := shard.m[key]
-	if ok {
-		// Fast path: try to enqueue under RLock. If the queue is valid and full,
-		// drop immediately instead of upgrading to an exclusive shard write lock
-		// (which would stall all other flows in this shard only to fail again).
-		if atomic.LoadInt32(&q.valid) == 1 {
-			select {
-			case q.ch <- task:
-				shard.mu.RUnlock()
-				return true
-			default:
-				shard.mu.RUnlock()
-				return false
-			}
+	if q, ok := shard.m[key]; ok {
+		// Fast path: try to enqueue under RLock. Every queue present in shard.m
+		// is live (cleanup deletes under exclusive Lock before draining/pooling).
+		// If full, drop immediately instead of upgrading to an exclusive write lock.
+		select {
+		case q.ch <- task:
+			shard.mu.RUnlock()
+			return true
+		default:
+			shard.mu.RUnlock()
+			return false
 		}
 	}
 	shard.mu.RUnlock()
@@ -165,23 +152,17 @@ func (p *UdpTaskPool[K, P]) EmitTask(key K, task *UdpTask[P]) bool {
 	defer shard.mu.Unlock()
 
 	// Double check
-	q, ok = shard.m[key]
-	if ok {
-		// Someone created it just now
-		if atomic.LoadInt32(&q.valid) == 1 {
-			select {
-			case q.ch <- task:
-				return true
-			default:
-			}
+	if q, ok := shard.m[key]; ok {
+		select {
+		case q.ch <- task:
+			return true
+		default:
+			return false
 		}
-		return false
 	}
 	// Create new
-	q = p.queuePool.Get().(*UdpTaskQueue[K, P])
+	q := p.queuePool.Get().(*UdpTaskQueue[K, P])
 	q.key = key
-	atomic.StoreInt32(&q.valid, 1)
-	q.agingTime = udpTaskConvoyIdleTimeout
 
 	shard.m[key] = q
 	go convoy(q, p)

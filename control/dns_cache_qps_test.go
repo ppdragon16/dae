@@ -36,8 +36,7 @@ func buildTestDnsRouter(t *testing.T, rawCfg string) *dns.Dns {
 		t.Fatalf("config.New: %v", err)
 	}
 	r, err := dns.New(&conf.Dns, &dns.NewOption{
-		UpstreamReadyCallback:   func(*dns.Upstream) {},
-		UpstreamResolverNetwork: "udp",
+		UpstreamReadyCallback: func(*dns.Upstream) {},
 	}, map[string]uint8{"direct": 0, "block": 1})
 	if err != nil {
 		t.Fatalf("dns.New: %v", err)

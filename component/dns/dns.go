@@ -90,9 +90,8 @@ func (s *Dns) OptimisticCacheAllowed(qname string) bool {
 }
 
 type NewOption struct {
-	LocationFinder          *assets.LocationFinder
-	UpstreamReadyCallback   func(dnsUpstream *Upstream)
-	UpstreamResolverNetwork string
+	LocationFinder        *assets.LocationFinder
+	UpstreamReadyCallback func(dnsUpstream *Upstream)
 }
 
 func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *Dns, err error) {
@@ -398,25 +397,10 @@ func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, ups
 		} else {
 			raw = predefined[spec]
 		}
-		idx := uint8(len(s.upstream))
-		if int(idx) >= int(consts.OutboundUserDefinedMax) {
-			return fmt.Errorf("too many upstreams")
+		idx, err := s.addUpstreamResolver(raw, 0xFF, opt)
+		if err != nil {
+			return err
 		}
-		s.upstream = append(s.upstream, &UpstreamResolver{
-			Raw:     raw,
-			Network: opt.UpstreamResolverNetwork,
-			FinishInitCallback: func(i int, outbound uint8) func(raw *url.URL, upstream *Upstream) {
-				return func(raw *url.URL, upstream *Upstream) {
-					upstream.Outbound = consts.OutboundIndex(outbound)
-					opt.UpstreamReadyCallback(upstream)
-					s.upstream2IndexMu.Lock()
-					s.upstream2Index[upstream] = i
-					s.upstream2IndexMu.Unlock()
-				}
-			}(len(s.upstream), 0xFF),
-			mu:       sync.Mutex{},
-			upstream: nil,
-		})
 		upstreamName2Id[spec] = idx
 		memberIndices = append(memberIndices, idx)
 	}
@@ -470,25 +454,10 @@ func (s *Dns) shadowRaceGroup(baseIdx uint8, shadowName, outboundName string, vi
 					return 0, fmt.Errorf("undefined upstream %q in race group %q", spec, base.Tag)
 				}
 			}
-			idx := uint8(len(s.upstream))
-			if int(idx) >= int(consts.OutboundUserDefinedMax) {
-				return 0, fmt.Errorf("too many upstreams")
+			idx, err := s.addUpstreamResolver(raw, viaOutbound, opt)
+			if err != nil {
+				return 0, err
 			}
-			s.upstream = append(s.upstream, &UpstreamResolver{
-				Raw:     raw,
-				Network: opt.UpstreamResolverNetwork,
-				FinishInitCallback: func(i int, outbound uint8) func(raw *url.URL, upstream *Upstream) {
-					return func(raw *url.URL, upstream *Upstream) {
-						upstream.Outbound = consts.OutboundIndex(outbound)
-						opt.UpstreamReadyCallback(upstream)
-						s.upstream2IndexMu.Lock()
-						s.upstream2Index[upstream] = i
-						s.upstream2IndexMu.Unlock()
-					}
-				}(len(s.upstream), viaOutbound),
-				mu:       sync.Mutex{},
-				upstream: nil,
-			})
 			upstreamName2Id[eff] = idx
 			subIdx = idx
 		}
@@ -509,9 +478,7 @@ func (s *Dns) registerRaceGroup(tag string, specs []string, memberIndices []uint
 		dummy = &url.URL{Scheme: "race", Host: tag}
 	}
 	s.upstream = append(s.upstream, &UpstreamResolver{
-		Raw:     dummy,
-		Network: opt.UpstreamResolverNetwork,
-		mu:      sync.Mutex{},
+		Raw: dummy,
 	})
 	if s.raceGroups == nil {
 		s.raceGroups = map[uint8]*raceGroup{}
@@ -785,8 +752,7 @@ func (s *Dns) addUpstreamResolver(rawURL *url.URL, outbound uint8, opt *NewOptio
 	}
 	index := uint8(len(s.upstream))
 	r := &UpstreamResolver{
-		Raw:     rawURL,
-		Network: opt.UpstreamResolverNetwork,
+		Raw: rawURL,
 		FinishInitCallback: func(i int, outbound uint8) func(raw *url.URL, upstream *Upstream) {
 			return func(raw *url.URL, upstream *Upstream) {
 				upstream.Outbound = consts.OutboundIndex(outbound)
