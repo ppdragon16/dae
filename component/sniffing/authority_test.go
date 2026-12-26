@@ -27,7 +27,7 @@ func TestSniffHTTPAuthority(t *testing.T) {
 		{"[api.example]", ""},
 		{"api.example/path", ""},
 	} {
-		s := NewStreamSniffer(strings.NewReader("GET / HTTP/1.1\r\nHost: "+tc.authority+"\r\n\r\n"))
+		s := NewStreamSniffer(strings.NewReader("GET / HTTP/1.1\r\nHost: " + tc.authority + "\r\n\r\n"))
 		host, err := s.SniffTcp()
 		s.Close()
 		if host != tc.domain || tc.domain != "" && err != nil || tc.domain == "" && !errors.Is(err, ErrNotFound) {
