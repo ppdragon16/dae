@@ -179,7 +179,7 @@ func TestDialer_InitialCheckReportsProbeError(t *testing.T) {
 		CheckFunc:   func() (bool, error) { return false, want },
 	}
 
-	gotOpt, err := d.runInitialCheck([]*CheckOption{opt})
+	gotOpt, err := d.runInitialCheck(context.Background(), []*CheckOption{opt})
 	if gotOpt != nil {
 		t.Fatalf("opt = %v, want nil", gotOpt)
 	}
@@ -313,7 +313,7 @@ func TestDialer_InitialCheckFailureKeepsSupportMatrix(t *testing.T) {
 			return false, nil
 		},
 	}
-	if _, err := d.runInitialCheck([]*CheckOption{opt}); err == nil {
+	if _, err := d.runInitialCheck(context.Background(), []*CheckOption{opt}); err == nil {
 		t.Fatal("expected the discovery round to fail on connect")
 	}
 	if !d.Supported(tcpIdx) {

@@ -9,8 +9,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -73,24 +74,26 @@ var (
 // The caller must sort strs first so the hash is order-independent.
 func hashStrings(strs []string) [32]byte {
 	h := sha256.New()
+	var nul = [1]byte{0}
 	for _, s := range strs {
-		h.Write([]byte(s))
-		h.Write([]byte{0}) // separator: domain strings never contain NUL
+		_, _ = io.WriteString(h, s)
+		_, _ = h.Write(nul[:]) // separator: domain strings never contain NUL
 	}
 	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	h.Sum(out[:0])
 	return out
 }
 
 // hashBytes is the [][]byte analogue of hashStrings.
 func hashBytes(strs [][]byte) [32]byte {
 	h := sha256.New()
+	var nul = [1]byte{0}
 	for _, s := range strs {
-		h.Write(s)
-		h.Write([]byte{0})
+		_, _ = h.Write(s)
+		_, _ = h.Write(nul[:])
 	}
 	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	h.Sum(out[:0])
 	return out
 }
 
@@ -100,7 +103,7 @@ func hashBytes(strs [][]byte) [32]byte {
 // which is a no-op on already-sorted input. created reports whether this was
 // the first build of that content.
 func internTrie(patterns []string) (t *trie.Trie, key [32]byte, created bool, err error) {
-	sort.Strings(patterns)
+	slices.Sort(patterns)
 	key = hashStrings(patterns)
 	internMu.Lock()
 	defer internMu.Unlock()
@@ -120,9 +123,8 @@ func internTrie(patterns []string) (t *trie.Trie, key [32]byte, created bool, er
 // Unlike trie.NewTrie, ahocorasick.NewMatcher does not canonicalize input
 // order, so we sort a copy to obtain both a stable key and a stable build.
 func internAc(patterns [][]byte) (m *ahocorasick.Matcher, key [32]byte, created bool, err error) {
-	sorted := make([][]byte, len(patterns))
-	copy(sorted, patterns)
-	sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i], sorted[j]) < 0 })
+	sorted := slices.Clone(patterns)
+	slices.SortFunc(sorted, bytes.Compare)
 	key = hashBytes(sorted)
 	internMu.Lock()
 	defer internMu.Unlock()
@@ -238,13 +240,13 @@ func (n *AhocorasickSlimtrie) AddSet(bitIndex int, patterns []string, typ consts
 	// pattern loop below. Suffix domains expand to at most two trie patterns.
 	switch typ {
 	case consts.RoutingDomainKey_Full:
-		n.toBuildTrie[bitIndex] = growSlice(n.toBuildTrie[bitIndex], len(patterns))
+		n.toBuildTrie[bitIndex] = slices.Grow(n.toBuildTrie[bitIndex], len(patterns))
 	case consts.RoutingDomainKey_Suffix:
-		n.toBuildTrie[bitIndex] = growSlice(n.toBuildTrie[bitIndex], 2*len(patterns))
+		n.toBuildTrie[bitIndex] = slices.Grow(n.toBuildTrie[bitIndex], 2*len(patterns))
 	case consts.RoutingDomainKey_Keyword:
-		n.toBuildAc[bitIndex] = growSlice(n.toBuildAc[bitIndex], len(patterns))
+		n.toBuildAc[bitIndex] = slices.Grow(n.toBuildAc[bitIndex], len(patterns))
 	case consts.RoutingDomainKey_Regex:
-		n.regexp[bitIndex] = growSlice(n.regexp[bitIndex], len(patterns))
+		n.regexp[bitIndex] = slices.Grow(n.regexp[bitIndex], len(patterns))
 	}
 nextPattern:
 	for _, d := range patterns {
@@ -355,12 +357,8 @@ func (n *AhocorasickSlimtrie) MatchDomainBitmapInplace(domain string, bitmap []u
 		// Suffix matching via backward iteration (avoids string reversal allocation).
 		checkDomain := acDomainBytes[:dLen+1] // ^domain
 		for _, i := range n.validTrieIndexes {
-			idx, bit := i>>5, uint(i)&31
-			if bitmap[idx]&(1<<bit) != 0 {
-				continue
-			}
 			if n.trie[i].HasSuffix(checkDomain) {
-				bitmap[idx] |= 1 << bit
+				bitmap[i>>5] |= 1 << (uint(i) & 31)
 			}
 		}
 		// Keyword matching.
@@ -501,22 +499,9 @@ func (n *AhocorasickSlimtrie) Release() {
 	n.regexpSources = nil
 }
 
-// growSlice ensures s has room for at least extra more elements, reallocating
-// and copying at most once when necessary, and returns the grown slice.
-func growSlice[T any](s []T, extra int) []T {
-	if cap(s)-len(s) >= extra {
-		return s
-	}
-	grown := make([]T, len(s), len(s)+extra)
-	copy(grown, s)
-	return grown
-}
-
 // isInvalidDomainPatternByte reports whether r may not appear in a full or
 // suffix pattern. "^" is a valid trie character only because the builder adds
 // it as the anchor itself: a pattern carrying its own can never match.
 func isInvalidDomainPatternByte(r byte) bool {
 	return r == '^' || !ValidDomainChars.IsValidChar(r)
 }
-
-// noteSkippedDomain records one routing pattern rejected as invalid.

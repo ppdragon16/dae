@@ -5,10 +5,7 @@
 
 package common
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
 // Err creates a simple error with context information.
 // This is a lightweight replacement for oops to avoid massive memory allocation
@@ -51,22 +48,6 @@ func (e *Err) Error() string {
 // Unwrap returns the wrapped error.
 func (e *Err) Unwrap() error {
 	return e.wrapped
-}
-
-// Is returns true if the target error matches.
-func (e *Err) Is(target error) bool {
-	if e.wrapped == nil {
-		return false
-	}
-	return errors.Is(e.wrapped, target)
-}
-
-// As returns true if the target can be found in the error chain.
-func (e *Err) As(target any) bool {
-	if e.wrapped == nil {
-		return false
-	}
-	return errors.As(e.wrapped, target)
 }
 
 // In adds context about where the error occurred.

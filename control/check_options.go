@@ -7,6 +7,7 @@ package control
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -59,15 +60,6 @@ func (p *groupCheckOptionsProvider) CheckOptionsKey() string {
 	return p.key
 }
 
-func copyStrings(in []string) []string {
-	if in == nil {
-		return nil
-	}
-	out := make([]string, len(in))
-	copy(out, in)
-	return out
-}
-
 // groupOverridesDialerCheck reports whether the group sets a check field that
 // the dialer check loop consumes. check_tolerance is selector-only.
 func groupOverridesDialerCheck(group config.Group) bool {
@@ -95,7 +87,7 @@ func newGroupCheckOptionsProvider(group config.Group, base dialer.CheckOptionsPr
 	}
 	return &groupCheckOptionsProvider{
 		base:           base,
-		udpCheckDns:    copyStrings(group.UdpCheckDns),
+		udpCheckDns:    slices.Clone(group.UdpCheckDns),
 		checkInterval:  group.CheckInterval,
 		checkTolerance: group.CheckTolerance,
 		key:            groupCheckOptionsKey(base, group),

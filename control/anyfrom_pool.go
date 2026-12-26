@@ -414,11 +414,7 @@ func (af *Anyfrom) BatchWriteToAddrPort(b []byte, dst netip.AddrPort) (int, erro
 		// concurrent producers can keep filling reqs without blocking on the
 		// syscall while sBufPending stays true until sendBatch completes.
 		var batch [sendBufSlots]sendReq
-		n := af.sBuf.count
-		copy(batch[:n], af.sBuf.reqs[:n])
-		clear(af.sBuf.reqs[:n])
-		af.sBuf.lastDst = netip.AddrPort{}
-		af.sBuf.count = 0
+		n := af.takeSendBufLocked(&batch)
 		af.sBuf.flushing = true
 		af.sBuf.mu.Unlock()
 		af.drainSendBuf(batch[:n])
@@ -497,6 +493,17 @@ func (af *Anyfrom) waitSendBufLocked() {
 	af.sBuf.mu.Lock()
 }
 
+// takeSendBufLocked copies queued requests into dst and resets the queue.
+// Caller must hold af.sBuf.mu.
+func (af *Anyfrom) takeSendBufLocked(dst *[sendBufSlots]sendReq) int {
+	n := af.sBuf.count
+	copy(dst[:n], af.sBuf.reqs[:n])
+	clear(af.sBuf.reqs[:n])
+	af.sBuf.lastDst = netip.AddrPort{}
+	af.sBuf.count = 0
+	return n
+}
+
 // drainSendBuf sends first and any subsequent full (or requested partial)
 // batches in strict FIFO order without holding af.sBuf.mu across sendmmsg(2).
 // Caller must have set af.sBuf.flushing = true and af.sBufPending = true.
@@ -514,11 +521,7 @@ func (af *Anyfrom) drainSendBuf(first []sendReq) {
 			return
 		}
 		if af.sBuf.count >= sendBufSlots || (af.sBuf.flushWanted && af.sBuf.count > 0) {
-			n := af.sBuf.count
-			copy(batch[:n], af.sBuf.reqs[:n])
-			clear(af.sBuf.reqs[:n])
-			af.sBuf.lastDst = netip.AddrPort{}
-			af.sBuf.count = 0
+			n := af.takeSendBufLocked(&batch)
 			af.sBuf.flushWanted = false
 			// Free queue space for any producer waiting on a full buffer.
 			af.wakeSendBufWaitersLocked()
@@ -552,17 +555,13 @@ func (af *Anyfrom) flushSendBuf() {
 			af.waitSendBufLocked()
 			continue
 		}
-		n := af.sBuf.count
-		if n == 0 {
+		if af.sBuf.count == 0 {
 			af.sBufPending.Store(false)
 			af.sBuf.mu.Unlock()
 			return
 		}
 		var batch [sendBufSlots]sendReq
-		copy(batch[:n], af.sBuf.reqs[:n])
-		clear(af.sBuf.reqs[:n])
-		af.sBuf.lastDst = netip.AddrPort{}
-		af.sBuf.count = 0
+		n := af.takeSendBufLocked(&batch)
 		af.sBuf.flushing = true
 		af.sBuf.mu.Unlock()
 		af.drainSendBuf(batch[:n])
@@ -587,17 +586,13 @@ func (af *Anyfrom) onSendBufTimer() {
 		af.sBuf.mu.Unlock()
 		return
 	}
-	n := af.sBuf.count
-	if n == 0 {
+	if af.sBuf.count == 0 {
 		af.sBufPending.Store(false)
 		af.sBuf.mu.Unlock()
 		return
 	}
 	var batch [sendBufSlots]sendReq
-	copy(batch[:n], af.sBuf.reqs[:n])
-	clear(af.sBuf.reqs[:n])
-	af.sBuf.lastDst = netip.AddrPort{}
-	af.sBuf.count = 0
+	n := af.takeSendBufLocked(&batch)
 	af.sBuf.flushing = true
 	af.sBuf.mu.Unlock()
 	af.drainSendBuf(batch[:n])

@@ -751,19 +751,16 @@ func (s *Dns) addUpstreamResolver(rawURL *url.URL, outbound uint8, opt *NewOptio
 		return 0, fmt.Errorf("too many upstreams")
 	}
 	index := uint8(len(s.upstream))
+	idx := int(index)
 	r := &UpstreamResolver{
 		Raw: rawURL,
-		FinishInitCallback: func(i int, outbound uint8) func(raw *url.URL, upstream *Upstream) {
-			return func(raw *url.URL, upstream *Upstream) {
-				upstream.Outbound = consts.OutboundIndex(outbound)
-				opt.UpstreamReadyCallback(upstream)
-				s.upstream2IndexMu.Lock()
-				s.upstream2Index[upstream] = i
-				s.upstream2IndexMu.Unlock()
-			}
-		}(int(index), outbound),
-		mu:       sync.Mutex{},
-		upstream: nil,
+		FinishInitCallback: func(raw *url.URL, upstream *Upstream) {
+			upstream.Outbound = consts.OutboundIndex(outbound)
+			opt.UpstreamReadyCallback(upstream)
+			s.upstream2IndexMu.Lock()
+			s.upstream2Index[upstream] = idx
+			s.upstream2IndexMu.Unlock()
+		},
 	}
 	s.upstream = append(s.upstream, r)
 	return index, nil

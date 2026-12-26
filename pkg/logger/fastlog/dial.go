@@ -74,9 +74,7 @@ func LogDial(
 	if sniffed != "" {
 		buf = appendStr(buf, "sniffed", sniffed)
 	}
-	buf = append(buf, ` ip="`...)
-	buf = appendAddrPort(buf, dst)
-	buf = append(buf, '"')
+	buf = appendAddrPortField(buf, "ip", dst)
 	buf = appendUint(buf, "pid", pid)
 	buf = appendUint(buf, "ifindex", ifindex)
 	buf = appendUint(buf, "dscp", uint32(dscp))

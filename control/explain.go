@@ -356,7 +356,7 @@ func explainRuleText(index int, fallback bool, ruleTexts []string, fallbackText 
 func matchSetExpression(step MatchStep) string {
 	switch consts.MatchType(step.Type) {
 	case consts.MatchType_DomainSet:
-		return "domain_set(" + setIDText(step) + ")"
+		return fmt.Sprintf("domain_set(#%d)", step.Index)
 	case consts.MatchType_IpSet:
 		return "ip_set(" + setIDText(step) + ")"
 	case consts.MatchType_SourceIpSet:
@@ -404,6 +404,9 @@ func l4ProtoText(v uint8) string {
 	}
 	if consts.L4ProtoType(v)&consts.L4ProtoType_UDP > 0 {
 		parts = append(parts, "udp")
+	}
+	if consts.L4ProtoType(v)&consts.L4ProtoType_uTP > 0 {
+		parts = append(parts, "utp")
 	}
 	if len(parts) == 0 {
 		return fmt.Sprint(v)
@@ -1017,6 +1020,7 @@ func (c *ControlPlane) dnsTransport(
 		return nil, nil
 	}
 	transport := &controlapi.ExplainDNSTransport{Upstream: upstreamName, Members: make([]controlapi.ExplainDNSTransportTarget, 0, len(servers))}
+	matcher, ruleTexts, fallbackText, _ := c.routingSnapshot()
 	for _, server := range servers {
 		target := controlapi.ExplainDNSTransportTarget{
 			Server:   serverDisplay(server),
@@ -1047,7 +1051,6 @@ func (c *ControlPlane) dnsTransport(
 			transport.Members = append(transport.Members, target)
 			continue
 		}
-		matcher, ruleTexts, fallbackText, _ := c.routingSnapshot()
 		if matcher == nil {
 			target.Verdict = "unknown"
 			target.Note = explainNote("TRAFFIC_ROUTING_UNAVAILABLE")

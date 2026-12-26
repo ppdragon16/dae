@@ -123,7 +123,6 @@ func (s *Dns) publishExplain(request config.DnsRequestRouting, response config.D
 		responseRules:    renderRules(response.Rules),
 		requestFallback:  renderFallback(request.Fallback),
 		responseFallback: renderFallback(response.Fallback),
-		names:            make([]string, 0, len(upstreamName2Id)),
 		nameToIndex:      upstreamName2Id,
 	}
 	// Upstream indices are dense from zero, so a slice indexed by id is the

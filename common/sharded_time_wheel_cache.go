@@ -365,7 +365,7 @@ func (c *ShardedTimeWheelCache[K, V]) Clear() {
 			c.releaseEntry(e)
 		}
 		s.data = make(map[K]*twcEntry[K, V], 16)
-		s.slots = make([]*twcEntry[K, V], c.slotSize)
+		clear(s.slots)
 		s.count.Store(0)
 		s.invalidateReadSnapLocked()
 		s.mu.Unlock()

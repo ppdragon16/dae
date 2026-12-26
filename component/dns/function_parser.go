@@ -15,26 +15,34 @@ import (
 	dnsmessage "github.com/miekg/dns"
 )
 
+func uint16LookupParserFactory[V ~int | ~uint16](
+	table map[string]V,
+	kind string,
+	callback func(f *config_parser.Function, values []uint16, overrideOutbound *routing.Outbound) (err error),
+) routing.FunctionParser {
+	return routing.EmptyKeyPlainParserFactory(func(f *config_parser.Function, paramValueGroup []string, overrideOutbound *routing.Outbound) (err error) {
+		values := make([]uint16, 0, len(paramValueGroup))
+		for _, v := range paramValueGroup {
+			if n, ok := table[strings.ToUpper(v)]; ok {
+				values = append(values, uint16(n))
+				continue
+			}
+			if val, err := strconv.ParseUint(v, 0, 16); err == nil {
+				values = append(values, uint16(val))
+				continue
+			}
+			return fmt.Errorf("unknown %s: %v", kind, v)
+		}
+		return callback(f, values, overrideOutbound)
+	})
+}
+
 // RCodeParserFactory parses the rcode operands: DNS response codes by name
 // (`rcode(NXDOMAIN)`, case-insensitive) or by number (`rcode(3)`). Like qtype,
 // operands are bare values; a named parameter would be read as one more
 // operand and build a different rule from a typo.
 func RCodeParserFactory(callback func(f *config_parser.Function, rcodes []uint16, overrideOutbound *routing.Outbound) (err error)) routing.FunctionParser {
-	return routing.EmptyKeyPlainParserFactory(func(f *config_parser.Function, paramValueGroup []string, overrideOutbound *routing.Outbound) (err error) {
-		var rcodes []uint16
-		for _, v := range paramValueGroup {
-			if r, ok := dnsmessage.StringToRcode[strings.ToUpper(v)]; ok {
-				rcodes = append(rcodes, uint16(r))
-				continue
-			}
-			if val, err := strconv.ParseUint(v, 0, 16); err == nil {
-				rcodes = append(rcodes, uint16(val))
-				continue
-			}
-			return fmt.Errorf("unknown DNS response code: %v", v)
-		}
-		return callback(f, rcodes, overrideOutbound)
-	})
+	return uint16LookupParserFactory(dnsmessage.StringToRcode, "DNS response code", callback)
 }
 
 // TypeParserFactory parses the qtype operands. The DNS request types are bare
@@ -42,19 +50,5 @@ func RCodeParserFactory(callback func(f *config_parser.Function, rcodes []uint16
 // empty-key contract: a named parameter would otherwise be read as one more
 // operand and build a different rule from a typo.
 func TypeParserFactory(callback func(f *config_parser.Function, types []uint16, overrideOutbound *routing.Outbound) (err error)) routing.FunctionParser {
-	return routing.EmptyKeyPlainParserFactory(func(f *config_parser.Function, paramValueGroup []string, overrideOutbound *routing.Outbound) (err error) {
-		var types []uint16
-		for _, v := range paramValueGroup {
-			if t, ok := dnsmessage.StringToType[strings.ToUpper(v)]; ok {
-				types = append(types, t)
-				continue
-			}
-			if val, err := strconv.ParseUint(v, 0, 16); err == nil {
-				types = append(types, uint16(val))
-				continue
-			}
-			return fmt.Errorf("unknown DNS request type: %v", v)
-		}
-		return callback(f, types, overrideOutbound)
-	})
+	return uint16LookupParserFactory(dnsmessage.StringToType, "DNS request type", callback)
 }

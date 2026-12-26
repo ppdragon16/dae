@@ -236,7 +236,7 @@ func (b *RequestMatcherBuilder) Build() (matcher *RequestMatcher, err error) {
 }
 
 type RequestMatcher struct {
-	domainMatcher routing.DomainMatcher // All domain matchSets use one DomainMatcher.
+	domainMatcher *domain_matcher.AhocorasickSlimtrie // All domain matchSets use one DomainMatcher.
 	macSet        []*trie.Trie
 	sourceIpSet   []*trie.Trie
 
@@ -324,7 +324,6 @@ func (m *RequestMatcher) match(
 			common.RecycleDomainBitmap(domainMatchBitmap)
 		}
 	}()
-	bitmapFetched := false
 
 	goodSubrule := false
 	badRule := false
@@ -349,10 +348,9 @@ func (m *RequestMatcher) match(
 		}
 		switch match.Type {
 		case consts.MatchType_DomainSet:
-			if !bitmapFetched {
+			if domainMatchBitmap == nil {
 				domainMatchBitmap = common.ObtainDomainBitmapFor(len(m.matches))
 				m.domainMatcher.MatchDomainBitmapInplace(qName, domainMatchBitmap)
-				bitmapFetched = true
 			}
 			if (domainMatchBitmap[i>>5] & (1 << (uint(i) & 31))) != 0 {
 				goodSubrule = true

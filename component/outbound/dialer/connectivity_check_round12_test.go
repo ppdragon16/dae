@@ -40,7 +40,7 @@ func TestRunInitialCheckSkipsClosedOrRetiredDialer(t *testing.T) {
 		Property: prop1,
 	}
 	d.closed.Store(true)
-	opt, err := d.runInitialCheck(nil)
+	opt, err := d.runInitialCheck(context.Background(), nil)
 	if opt != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("runInitialCheck(closed) = (%v, %v), want (nil, context.Canceled)", opt, err)
 	}
@@ -55,7 +55,7 @@ func TestRunInitialCheckSkipsClosedOrRetiredDialer(t *testing.T) {
 		Property: prop2,
 	}
 	d2.retired.Store(true)
-	opt, err = d2.runInitialCheck(nil)
+	opt, err = d2.runInitialCheck(context.Background(), nil)
 	if opt != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("runInitialCheck(retired) = (%v, %v), want (nil, context.Canceled)", opt, err)
 	}

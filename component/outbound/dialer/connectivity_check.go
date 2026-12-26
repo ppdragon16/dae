@@ -29,11 +29,6 @@ import (
 const (
 	RetryCount    = 3
 	RetryInterval = 5 * time.Second
-
-	// initialCheckRounds bounds how many full four-network-type rounds the
-	// first activation runs before it gives up on discovering a usable
-	// network type.
-	initialCheckRounds = 3
 )
 
 func (d *Dialer) Alive() bool {
@@ -341,7 +336,7 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 				})
 			}
 			var checkErr error
-			checkOpt, checkErr = d.runInitialCheck(checkOpts)
+			checkOpt, checkErr = d.runInitialCheck(ctx, checkOpts)
 			if slowWarn != nil {
 				slowWarn.Stop()
 			}
@@ -355,9 +350,6 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 			}
 			if d.closed.Load() || d.retired.Load() {
 				return
-			}
-			if checkErr == nil {
-				checkErr = common.Errf("no usable network type after %d initial check rounds", initialCheckRounds)
 			}
 			// runInitialCheck only calls Update for a network type that passed, so
 			// correct the liveness state explicitly; a later successful round lands
@@ -488,8 +480,8 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 	}
 }
 
-func (d *Dialer) runInitialCheck(checkOpts []*CheckOption) (opt *CheckOption, checkErr error) {
-	if d.closed.Load() || d.retired.Load() {
+func (d *Dialer) runInitialCheck(ctx context.Context, checkOpts []*CheckOption) (opt *CheckOption, checkErr error) {
+	if ctx.Err() != nil || d.closed.Load() || d.retired.Load() {
 		return nil, context.Canceled
 	}
 
@@ -505,6 +497,9 @@ func (d *Dialer) runInitialCheck(checkOpts []*CheckOption) (opt *CheckOption, ch
 	var errs [4]error
 	if !d.Alive() {
 		if err := d.connectOnce(); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			log.WithFields(log.Fields{
 				"node": d.Name,
 			}).Errorf("Failed to connect: %v", err)
@@ -512,10 +507,16 @@ func (d *Dialer) runInitialCheck(checkOpts []*CheckOption) (opt *CheckOption, ch
 			return nil, err
 		}
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	for _, opt := range checkOpts {
 		i := common.NetworkTypeToIndex(opt.networkType)
 		wg.Go(func() {
 			ok, lat, e := d.Check(opt)
+			if ctx.Err() != nil {
+				return
+			}
 			d.setSupportedBit(i, ok)
 			latency[i] = lat
 			errs[i] = e
@@ -536,6 +537,9 @@ func (d *Dialer) runInitialCheck(checkOpts []*CheckOption) (opt *CheckOption, ch
 		})
 	}
 	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	// A dialer that fails both IPv6 checks cannot proxy IPv6 traffic at all.
 	// Mark it so DNS AAAA requests through it are rejected, keeping clients
 	// on IPv4 instead of routing IPv6 to a different (IPv6-capable) node.
@@ -571,6 +575,9 @@ func (d *Dialer) runInitialCheck(checkOpts []*CheckOption) (opt *CheckOption, ch
 					"network": opt.networkType.String(),
 					"node":    d.Name,
 				}).Warnf("Inital Connectivity Check warm re-check failed: %v; falling back to cold latency", err2)
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			if log.IsLevelEnabled(log.DebugLevel) {
 				log.WithFields(log.Fields{
@@ -716,7 +723,11 @@ func (d *Dialer) UnregisterDialerGroup(g DialerGroup) {
 // timer, alive state, and underlying connection are untouched.
 func (d *Dialer) ResetLatency() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.resetLatencyLocked()
+	d.mu.Unlock()
+}
+
+func (d *Dialer) resetLatencyLocked() {
 	for g := range d.registeredDialerGroups {
 		d.Latencies10[g] = NewLatenciesN(10)
 		d.MovingAverage[g] = 0
@@ -789,32 +800,6 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 	if d.closed.Load() || d.retired.Load() {
 		return
 	}
-	if ok {
-		maxTimeoutPenalty := time.Duration(0)
-		d.mu.Lock()
-		for g := range d.registeredDialerGroups {
-			if p := g.GetTimeoutPenalty(); p > maxTimeoutPenalty {
-				maxTimeoutPenalty = p
-			}
-		}
-		d.mu.Unlock()
-		if latency > maxTimeoutPenalty && maxTimeoutPenalty > 0 {
-			ok = false
-		}
-	}
-	if d.closed.Load() || d.retired.Load() {
-		return
-	}
-	oldAlive := d.alive.Load()
-	d.alive.Store(ok)
-	// A recovery edge gets a clean slate: the failure that flipped the dialer
-	// not-alive already filed timeout-penalty samples into every group's
-	// history, and an EMA over them decays far slower than the node recovers,
-	// so min_moving_avg keeps routing away from a node that is back. This is
-	// the same reset the update-sub recycle path performs via ResetLatency.
-	if !oldAlive && ok {
-		d.ResetLatency()
-	}
 	d.mu.Lock()
 	if d.closed.Load() || d.retired.Load() {
 		if d.closed.Load() {
@@ -822,6 +807,26 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 		}
 		d.mu.Unlock()
 		return
+	}
+	if ok {
+		maxTimeoutPenalty := time.Duration(0)
+		for g := range d.registeredDialerGroups {
+			if p := g.GetTimeoutPenalty(); p > maxTimeoutPenalty {
+				maxTimeoutPenalty = p
+			}
+		}
+		if latency > maxTimeoutPenalty && maxTimeoutPenalty > 0 {
+			ok = false
+		}
+	}
+	oldAlive := d.alive.Swap(ok)
+	// A recovery edge gets a clean slate: the failure that flipped the dialer
+	// not-alive already filed timeout-penalty samples into every group's
+	// history, and an EMA over them decays far slower than the node recovers,
+	// so min_moving_avg keeps routing away from a node that is back. This is
+	// the same reset the update-sub recycle path performs via ResetLatency.
+	if !oldAlive && ok {
+		d.resetLatencyLocked()
 	}
 	for g := range d.registeredDialerGroups {
 		groupLatency := latency
@@ -919,16 +924,18 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 // immediate-abort behavior.
 func (d *Dialer) scheduleAbortConns() {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.closed.Load() || d.retired.Load() || d.abortConnsTimer != nil {
-		return // closed, retired, or already armed
+	if d.closed.Load() || d.retired.Load() || d.alive.Load() || d.abortConnsTimer != nil {
+		d.mu.Unlock()
+		return // closed, retired, already recovered, or already armed
 	}
 	interval := d.checkInterval()
 	if interval <= 0 {
+		d.mu.Unlock()
 		d.AbortConns()
 		return
 	}
 	d.abortConnsTimer = time.AfterFunc(interval, d.abortConnsTimerFired)
+	d.mu.Unlock()
 }
 
 // abortConnsTimerFired runs one CheckInterval after the first failed check.

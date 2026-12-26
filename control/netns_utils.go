@@ -524,10 +524,10 @@ func (ns *DaeNetns) setupIPv4Datapath() (err error) {
 	// (ip net e daens) ip a a 169.254.0.11 dev dae0peer
 	// Although transparent UDP socket doesn't use this IP, it's still needed to make proper L3 header
 	ip, ipNet, err := net.ParseCIDR("169.254.0.11/32")
-	ipNet.IP = ip
 	if err != nil {
 		return fmt.Errorf("failed to parse ip 169.254.0.11: %v", err)
 	}
+	ipNet.IP = ip
 	if err = netlink.AddrAdd(ns.dae0peer, &netlink.Addr{IPNet: ipNet}); err != nil {
 		return fmt.Errorf("failed to add v4 addr to dae0peer: %v", err)
 	}

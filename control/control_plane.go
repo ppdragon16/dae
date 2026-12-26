@@ -822,40 +822,7 @@ func NewControlPlane(
 		return nil, err
 	}
 	setDnsPoolConfig(dnsConfig.UdpPoolSize, dnsConfig.UdpPoolTtl, dnsConfig.TcpPoolSize, dnsConfig.TcpPoolTtl)
-	initialDnsController, err := NewDnsController(dnsUpstream, &DnsControllerOption{
-		MatchBitmap: func(fqdn string, bitmap []uint32) {
-			if rm := plane.routingMatcher.Load(); rm != nil {
-				rm.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
-			}
-		},
-		NewLookupCache: func(ip netip.Addr, domainBitmap *[32]uint32) error {
-			// Write mappings into eBPF map:
-			// IP record (from dns lookup) -> domain routing
-			if err := core.BatchNewDomain(ip, domainBitmap); err != nil {
-				return common.Wrap(err, "BatchNewDomain")
-			}
-			return nil
-		},
-		LookupCacheTimeout: func(ip netip.Addr, domainBitmap *[32]uint32) error {
-			if err := core.BatchRemoveDomain(ip, domainBitmap); err != nil {
-				return common.Wrap(err, "BatchRemoveDomain")
-			}
-			return nil
-		},
-		ClearLookupCache: func() error {
-			return core.ClearDomainStates()
-		},
-		BestDialerChooser: plane.chooseBestDnsDialer,
-		IpVersionPrefer:   dnsConfig.IpVersionPrefer,
-		FixedDomainTtl:    fixedDomainTtl,
-		MinSniffingTtl:    dnsConfig.MinSniffingTtl,
-		EnableCache:       dnsConfig.EnableCache,
-		OptimisticCache:   dnsConfig.OptimisticCache,
-		CacheStaleWindow:  dnsConfig.CacheStaleWindow,
-		MinSaveTtl:        dnsConfig.MinSaveTtl,
-		EcsDefault:        dnsConfig.Ecs,
-		SniffVerifyMode:   runtimeSnapshot.sniffVerifyMode,
-	})
+	initialDnsController, err := NewDnsController(dnsUpstream, plane.buildDnsControllerOption(dnsConfig, fixedDomainTtl, runtimeSnapshot.sniffVerifyMode))
 	if err != nil {
 		return nil, err
 	}
@@ -1081,7 +1048,7 @@ func newGlobalRuntime(global *config.Global) (*globalRuntime, error) {
 		noConnectivityTrySniff:         global.NoConnectivityTrySniff,
 		subscriptionAutoUpdateInterval: global.SubscriptionAutoUpdateInterval,
 		checkOptions: dialer.CheckOptions{
-			UdpCheckDns:    copyStrings(global.UdpCheckDns),
+			UdpCheckDns:    slices.Clone(global.UdpCheckDns),
 			CheckInterval:  global.CheckInterval,
 			CheckTolerance: global.CheckTolerance,
 		},
@@ -1167,47 +1134,129 @@ func (c *ControlPlane) cacheDnsUpstream(dnsUpstream *dns.Upstream) {
 	}
 }
 
-// verified 返回 domain 是不是 dst 的域名
-// shouldReroute 返回 Kernel 是否有可能没有正确 Route
-// SniffVerifyMode_Loose 在这个域名存在时, 通过认证
-// SniffVerifyMode_Strict 在这个域名尝试过对应的 DNS 解析时, 通过认证
-func (c *ControlPlane) VerifySniff(outbound consts.OutboundIndex, dst netip.AddrPort, domain string, src netip.AddrPort, routingResult *bpfRoutingResult) (verified bool, shouldRerouteFunc func() bool) {
-	if domain == "" {
-		return
-	}
-	dc := c.dnsController.Load()
-	if dc == nil {
-		return
-	}
-	fqdn := common.CanonicalName(domain)
-	qHash := dc.QnameHash(fqdn)
-	ipHash := QnameIpHash(qHash, dst.Addr())
-	_, wentThroughKernelDomainRules := dc.coreIpDomainCache.Get(ipHash)
-	if wentThroughKernelDomainRules {
-		shouldRerouteFunc = func() bool { return false }
-	} else {
-		shouldRerouteFunc = func() bool {
-			return !dc.isDomainBitmapAllZero(fqdn)
-		}
-	}
+// sniffVerifyState lazily evaluates whether a sniffed domain matches dst and
+// whether the kernel may have missed a domain rule, without allocating closures
+// or triggering blocking verification lookups unless the caller needs verified.
+// SniffVerifyMode_Loose: passes when the domain exists in DNS.
+// SniffVerifyMode_Strict: passes when the domain resolved to dst's IP.
+type sniffVerifyState struct {
+	dc                *DnsController
+	mode              consts.SniffVerifyMode
+	domain            string
+	src, dst          netip.AddrPort
+	routingResult     *bpfRoutingResult
+	fqdn              string
+	qHash, ipHash     HashKey
+	wentThroughKernel bool
+	lookupDone        bool
+	verifiedDone      bool
+	verified          bool
+}
 
-	switch c.runtimeConfig().sniffVerifyMode {
-	case consts.SniffVerifyMode_None:
-		verified = true
+func (c *ControlPlane) newSniffVerifyState(
+	mode consts.SniffVerifyMode,
+	src, dst netip.AddrPort,
+	domain string,
+	routingResult *bpfRoutingResult,
+) sniffVerifyState {
+	var dc *DnsController
+	if domain != "" {
+		dc = c.dnsController.Load()
+	}
+	return sniffVerifyState{
+		dc:            dc,
+		mode:          mode,
+		domain:        domain,
+		src:           src,
+		dst:           dst,
+		routingResult: routingResult,
+	}
+}
+
+func (s *sniffVerifyState) lookup() {
+	if s.lookupDone {
+		return
+	}
+	s.lookupDone = true
+	s.fqdn = common.CanonicalName(s.domain)
+	s.qHash = s.dc.QnameHash(s.fqdn)
+	s.ipHash = QnameIpHash(s.qHash, s.dst.Addr())
+	_, s.wentThroughKernel = s.dc.coreIpDomainCache.Get(s.ipHash)
+}
+
+func (s *sniffVerifyState) shouldReroute() bool {
+	if s.dc == nil {
+		return false
+	}
+	s.lookup()
+	return !s.wentThroughKernel && !s.dc.isDomainBitmapAllZero(s.fqdn)
+}
+
+func (s *sniffVerifyState) isVerified() bool {
+	if s.dc == nil {
+		return false
+	}
+	if s.verifiedDone {
+		return s.verified
+	}
+	s.verifiedDone = true
+	if s.mode == consts.SniffVerifyMode_None {
+		s.verified = true
+		return true
+	}
+	s.lookup()
+	switch s.mode {
 	case consts.SniffVerifyMode_Strict:
-		verified = wentThroughKernelDomainRules
-		if !verified {
-			_, verified = dc.sniffDomainCache.Get(ipHash)
+		s.verified = s.wentThroughKernel
+		if !s.verified {
+			_, s.verified = s.dc.sniffDomainCache.Get(s.ipHash)
 		}
 	case consts.SniffVerifyMode_Loose:
-		verified = wentThroughKernelDomainRules
-		if !verified {
-			_, hasIpForDomain := dc.sniffDomainCache.Get(qHash)
+		s.verified = s.wentThroughKernel
+		if !s.verified {
+			_, hasIpForDomain := s.dc.sniffDomainCache.Get(s.qHash)
 			// Slow path: trigger real DNS query through DAE pipeline.
-			verified = hasIpForDomain || dc.ResolveForVerification(fqdn, src, routingResult)
+			s.verified = hasIpForDomain || s.dc.ResolveForVerification(s.fqdn, s.src, s.routingResult)
 		}
 	}
-	return
+	return s.verified
+}
+
+func (c *ControlPlane) buildDnsControllerOption(dnsCfg *config.Dns, fixedDomainTtl map[string]int, sniffVerifyMode consts.SniffVerifyMode) *DnsControllerOption {
+	return &DnsControllerOption{
+		MatchBitmap: func(fqdn string, bitmap []uint32) {
+			if rm := c.routingMatcher.Load(); rm != nil {
+				rm.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
+			}
+		},
+		NewLookupCache: func(ip netip.Addr, domainBitmap *[32]uint32) error {
+			// Write mappings into eBPF map:
+			// IP record (from dns lookup) -> domain routing
+			if err := c.core.BatchNewDomain(ip, domainBitmap); err != nil {
+				return common.Wrap(err, "BatchNewDomain")
+			}
+			return nil
+		},
+		LookupCacheTimeout: func(ip netip.Addr, domainBitmap *[32]uint32) error {
+			if err := c.core.BatchRemoveDomain(ip, domainBitmap); err != nil {
+				return common.Wrap(err, "BatchRemoveDomain")
+			}
+			return nil
+		},
+		ClearLookupCache: func() error {
+			return c.core.ClearDomainStates()
+		},
+		BestDialerChooser: c.chooseBestDnsDialer,
+		IpVersionPrefer:   dnsCfg.IpVersionPrefer,
+		FixedDomainTtl:    fixedDomainTtl,
+		MinSniffingTtl:    dnsCfg.MinSniffingTtl,
+		EnableCache:       dnsCfg.EnableCache,
+		OptimisticCache:   dnsCfg.OptimisticCache,
+		CacheStaleWindow:  dnsCfg.CacheStaleWindow,
+		MinSaveTtl:        dnsCfg.MinSaveTtl,
+		EcsDefault:        dnsCfg.Ecs,
+		SniffVerifyMode:   sniffVerifyMode,
+	}
 }
 
 type Listener struct {
@@ -2867,38 +2916,7 @@ func (c *ControlPlane) applyDnsCandidate(cand *dnsUpdateCandidate) error {
 
 	// Build new DnsController with callbacks wired to the ControlPlane's
 	// routing matcher and core — these do not change during a DNS-only update.
-	newController, err := NewDnsController(cand.upstream, &DnsControllerOption{
-		MatchBitmap: func(fqdn string, bitmap []uint32) {
-			if rm := c.routingMatcher.Load(); rm != nil {
-				rm.domainMatcher.MatchDomainBitmapInplace(fqdn, bitmap)
-			}
-		},
-		NewLookupCache: func(ip netip.Addr, domainBitmap *[32]uint32) error {
-			if err := c.core.BatchNewDomain(ip, domainBitmap); err != nil {
-				return common.Wrap(err, "BatchNewDomain")
-			}
-			return nil
-		},
-		LookupCacheTimeout: func(ip netip.Addr, domainBitmap *[32]uint32) error {
-			if err := c.core.BatchRemoveDomain(ip, domainBitmap); err != nil {
-				return common.Wrap(err, "BatchRemoveDomain")
-			}
-			return nil
-		},
-		ClearLookupCache: func() error {
-			return c.core.ClearDomainStates()
-		},
-		BestDialerChooser: c.chooseBestDnsDialer,
-		IpVersionPrefer:   dnsCfg.IpVersionPrefer,
-		FixedDomainTtl:    cand.fixedDomainTtl,
-		MinSniffingTtl:    dnsCfg.MinSniffingTtl,
-		EnableCache:       dnsCfg.EnableCache,
-		OptimisticCache:   dnsCfg.OptimisticCache,
-		CacheStaleWindow:  dnsCfg.CacheStaleWindow,
-		MinSaveTtl:        dnsCfg.MinSaveTtl,
-		EcsDefault:        dnsCfg.Ecs,
-		SniffVerifyMode:   c.runtimeConfig().sniffVerifyMode,
-	})
+	newController, err := NewDnsController(cand.upstream, c.buildDnsControllerOption(dnsCfg, cand.fixedDomainTtl, c.runtimeConfig().sniffVerifyMode))
 	if err != nil {
 		cand.release()
 		return fmt.Errorf("building new DnsController: %w", err)

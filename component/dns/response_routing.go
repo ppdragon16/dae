@@ -8,7 +8,7 @@ package dns
 import (
 	"fmt"
 	"net/netip"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -112,7 +112,7 @@ func (b *ResponseMatcherBuilder) idsForName(name string) (ids []consts.DnsRespon
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("upstream %v not found; please define it in \"dns.upstream\"", strconv.Quote(name))
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
 	return ids, nil
 }
 
@@ -378,7 +378,7 @@ func (b *ResponseMatcherBuilder) Build() (matcher *ResponseMatcher, err error) {
 }
 
 type ResponseMatcher struct {
-	domainMatcher routing.DomainMatcher // All domain matchSets use one DomainMatcher.
+	domainMatcher *domain_matcher.AhocorasickSlimtrie // All domain matchSets use one DomainMatcher.
 	ipSet         []*trie.Trie
 	macSet        []*trie.Trie
 	sourceIpSet   []*trie.Trie
@@ -460,7 +460,6 @@ func (m *ResponseMatcher) match(
 			common.RecycleDomainBitmap(domainMatchBitmap)
 		}
 	}()
-	bitmapFetched := false
 	goodSubrule := false
 	badRule := false
 	ruleIndex := -1
@@ -483,10 +482,9 @@ func (m *ResponseMatcher) match(
 		}
 		switch match.Type {
 		case consts.MatchType_DomainSet:
-			if !bitmapFetched {
+			if domainMatchBitmap == nil {
 				domainMatchBitmap = common.ObtainDomainBitmapFor(len(m.matches))
 				m.domainMatcher.MatchDomainBitmapInplace(qName, domainMatchBitmap)
-				bitmapFetched = true
 			}
 			if (domainMatchBitmap[i>>5] & (1 << (uint(i) & 31))) != 0 {
 				goodSubrule = true

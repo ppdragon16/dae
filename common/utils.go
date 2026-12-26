@@ -344,12 +344,9 @@ func IsValidHttpMethodBytes(method []byte) bool {
 	return false
 }
 
-func isFqdn(domain []byte) bool {
+func hasTrailingUnescapedDot(domain []byte) bool {
 	dLen := len(domain)
-	if dLen == 0 {
-		return false
-	}
-	if domain[dLen-1] != '.' {
+	if dLen == 0 || domain[dLen-1] != '.' {
 		return false
 	}
 	i := dLen - 2
@@ -358,11 +355,14 @@ func isFqdn(domain []byte) bool {
 		escape = !escape
 		i--
 	}
-	if escape {
+	return !escape
+}
+
+func isFqdn(domain []byte) bool {
+	if !hasTrailingUnescapedDot(domain) {
 		return false
 	}
-	for i := range dLen {
-		c := domain[i]
+	for _, c := range domain {
 		if c >= 'A' && c <= 'Z' {
 			return false
 		}
@@ -387,7 +387,7 @@ func CanonicalName(domain string) string {
 		}
 		result[i] = c
 	}
-	if !isFqdn(result) {
+	if !hasTrailingUnescapedDot(result) {
 		result = append(result, '.')
 	}
 	return unsafe.String(unsafe.SliceData(result), len(result))

@@ -288,6 +288,9 @@ func (s *Sniffer) Close() (err error) {
 		pool.PutBuffer(b)
 	}
 	s.plaintextBufs = nil
+	s.quicCryptos = nil
+	s.quicLocator = nil
+	s.quicNextRead = 0
 	return nil
 }
 

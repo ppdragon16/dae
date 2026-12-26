@@ -387,31 +387,8 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		// TODO: Control Plane Routing?
 		// TODO: 哪些错误说明节点不工作或GFW在工作?
 		// TCP: Connection Reset / Connection Refused
-		isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(err)
-		if isClosed {
-			return nil
-		}
-		if !isNetError || (!isTimeout && dialOption.Dialer.NeedAliveState()) {
-			err = common.
-				In("DialContext").
-				With("Is NetError", isNetError).
-				With("Is Temporary", isTemporary).
-				With("Is Timeout", isTimeout).
-				With("Outbound", dialOption.Outbound.Name).
-				With("Dialer", dialOption.Dialer.Name).
-				With("src", src.String()).
-				With("dst", dst.String()).
-				With("domain", sniffedDomain).
-				Wrapf(err, "failed to DialContext")
-			common.Metrics.ErrorCount.With5(labels).Inc()
-			if !isNetError {
-				return err
-			}
-			// Must be !isTimeout && dialOption.Dialer.NeedAliveState()
-			dialOption.Dialer.ReportUnavailable()
-			return err
-		}
-		return nil
+		return reportRelayOrDialError("DialContext", "failed to DialContext", err,
+			dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffedDomain, labels)
 	}
 
 	// Register the (lConnRelay, rConn) pair so that AbortConns can close
@@ -480,30 +457,8 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 
 	// Relay
 	if err := RelayTCP(lConnRelay, rLogConn); err != nil {
-		isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(err)
-		if isClosed {
-			return nil
-		}
-		if !isNetError || (!isTimeout && dialOption.Dialer.NeedAliveState()) {
-			err = common.
-				In("RelayTCP").
-				With("Is NetError", isNetError).
-				With("Is Temporary", isTemporary).
-				With("Is Timeout", isTimeout).
-				With("Outbound", dialOption.Outbound.Name).
-				With("Dialer", dialOption.Dialer.Name).
-				With("src", src.String()).
-				With("dst", dst.String()).
-				With("domain", sniffedDomain).
-				Wrapf(err, "failed to RelayTCP")
-			common.Metrics.ErrorCount.With5(labels).Inc()
-			if !isNetError {
-				return err
-			}
-			// Must be !isTimeout && dialOption.Dialer.NeedAliveState()
-			dialOption.Dialer.ReportUnavailable()
-			return err
-		}
+		return reportRelayOrDialError("RelayTCP", "failed to RelayTCP", err,
+			dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffedDomain, labels)
 	}
 	// case strings.HasSuffix(err.Error(), "write: broken pipe"),
 	// 	strings.HasSuffix(err.Error(), "i/o timeout"),

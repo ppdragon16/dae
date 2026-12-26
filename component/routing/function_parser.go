@@ -6,12 +6,12 @@
 package routing
 
 import (
-	"encoding/binary"
 	stderrors "errors"
 	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -26,9 +26,7 @@ type FunctionParser func(f *config_parser.Function, key string, paramValueGroup 
 
 // PlainParserFactory is for style unity.
 func PlainParserFactory(callback func(f *config_parser.Function, key string, paramValueGroup []string, overrideOutbound *Outbound) (err error)) FunctionParser {
-	return func(f *config_parser.Function, key string, paramValueGroup []string, overrideOutbound *Outbound) (err error) {
-		return callback(f, key, paramValueGroup, overrideOutbound)
-	}
+	return callback
 }
 
 // EmptyKeyPlainParserFactory only accepts function with empty key.
@@ -145,8 +143,8 @@ func ProcessNameParserFactory(callback func(f *config_parser.Function, procNames
 	return emptyKeyOnly(func(f *config_parser.Function, key string, paramValueGroup []string, overrideOutbound *Outbound) (err error) {
 		var procNames [][consts.TaskCommLen]byte
 		for _, v := range paramValueGroup {
-			if len([]byte(v)) > consts.TaskCommLen {
-				log.Infof(`pname routing: trim "%v" to "%v" because it is too long.`, v, string([]byte(v)[:consts.TaskCommLen]))
+			if len(v) > consts.TaskCommLen {
+				log.Infof(`pname routing: trim "%v" to "%v" because it is too long.`, v, v[:consts.TaskCommLen])
 			}
 			procNames = append(procNames, toProcessName(v))
 		}
@@ -174,17 +172,16 @@ func parsePrefixes(values []string) (cidrs []netip.Prefix, err error) {
 }
 
 func toProcessName(processName string) (procName [consts.TaskCommLen]byte) {
-	n := []byte(processName)
-	copy(procName[:], n)
+	copy(procName[:], processName)
 	return procName
 }
 
 func UintParserFactory[T constraints.Unsigned](callback func(f *config_parser.Function, values []T, overrideOutbound *Outbound) (err error)) FunctionParser {
-	size := binary.Size(new(T))
+	bitSize := int(unsafe.Sizeof(T(0))) * 8
 	return emptyKeyOnly(func(f *config_parser.Function, key string, paramValueGroup []string, overrideOutbound *Outbound) (err error) {
 		var values []T
 		for _, v := range paramValueGroup {
-			val, err := strconv.ParseUint(v, 0, 8*size)
+			val, err := strconv.ParseUint(v, 0, bitSize)
 			if err != nil {
 				return fmt.Errorf("cannot parse %v: %w", v, err)
 			}

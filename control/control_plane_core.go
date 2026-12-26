@@ -824,17 +824,23 @@ func (c *controlPlaneCore) deleteDomainRoutingMap(key [4]uint32) error {
 	return nil
 }
 
-func flushDomainSlot64(
+func (c *controlPlaneCore) flushDomainSlot64(
+	key [4]uint32,
+	isBump bool,
 	val bpfDomainRouting,
 	inBpf *bool,
 	last *uint64,
-	update func(bpfDomainRouting) error,
-	del func() error,
 ) error {
 	bits64 := packBpfRouting64(&val)
 	if bits64 == 0 {
 		if *inBpf {
-			if err := del(); err != nil {
+			var err error
+			if isBump {
+				err = c.deleteDomainBumpMap(key)
+			} else {
+				err = c.deleteDomainRoutingMap(key)
+			}
+			if err != nil {
 				return err
 			}
 			*inBpf = false
@@ -843,7 +849,13 @@ func flushDomainSlot64(
 		return nil
 	}
 	if !*inBpf || bits64 != *last {
-		if err := update(val); err != nil {
+		var err error
+		if isBump {
+			err = c.updateDomainBumpMap(key, val)
+		} else {
+			err = c.updateDomainRoutingMap(key, val)
+		}
+		if err != nil {
 			return err
 		}
 		*inBpf = true
@@ -852,34 +864,57 @@ func flushDomainSlot64(
 	return nil
 }
 
-func flushDomainSlotWide(
+func (c *controlPlaneCore) flushDomainSlotWide(
+	key [4]uint32,
+	isBump bool,
 	val bpfDomainRouting,
 	inBpf *bool,
 	lastExt **domainStateLastExt,
-	selectField func(*domainStateLastExt) *bpfDomainRouting,
-	update func(bpfDomainRouting) error,
-	del func() error,
 ) error {
+	var lastField *bpfDomainRouting
+	if *lastExt != nil {
+		if isBump {
+			lastField = &(*lastExt).lastBump
+		} else {
+			lastField = &(*lastExt).lastRouting
+		}
+	}
 	if isBpfDomainRoutingZero(&val) {
 		if *inBpf {
-			if err := del(); err != nil {
+			var err error
+			if isBump {
+				err = c.deleteDomainBumpMap(key)
+			} else {
+				err = c.deleteDomainRoutingMap(key)
+			}
+			if err != nil {
 				return err
 			}
 			*inBpf = false
-			if *lastExt != nil {
-				*selectField(*lastExt) = bpfDomainRouting{}
+			if lastField != nil {
+				*lastField = bpfDomainRouting{}
 			}
 		}
 		return nil
 	}
-	if !*inBpf || *lastExt == nil || val != *selectField(*lastExt) {
-		if err := update(val); err != nil {
+	if !*inBpf || lastField == nil || val != *lastField {
+		var err error
+		if isBump {
+			err = c.updateDomainBumpMap(key, val)
+		} else {
+			err = c.updateDomainRoutingMap(key, val)
+		}
+		if err != nil {
 			return err
 		}
 		if *lastExt == nil {
 			*lastExt = &domainStateLastExt{}
 		}
-		*selectField(*lastExt) = val
+		if isBump {
+			(*lastExt).lastBump = val
+		} else {
+			(*lastExt).lastRouting = val
+		}
 		*inBpf = true
 	}
 	return nil
@@ -891,28 +926,31 @@ func flushDomainSlotWide(
 // negative lookup flags), all-zero entries are never inserted and entries that
 // become all-zero are deleted from BPF while total remains tracked in Go.
 func (c *controlPlaneCore) flushDomainState(ip netip.Addr, s *domainState) error {
-	ip = ip.Unmap()
 	bump, routing := computeDomainBitmaps(s)
 	wide := s.effectiveBitLength() > 64
+	if !wide {
+		bump64, routing64 := packBpfRouting64(&bump), packBpfRouting64(&routing)
+		bumpNoop := (bump64 == 0 && !s.bumpInBpf) || (s.bumpInBpf && bump64 == s.lastBump64)
+		routingNoop := (routing64 == 0 && !s.routingInBpf) || (s.routingInBpf && routing64 == s.lastRouting64)
+		if bumpNoop && routingNoop {
+			return nil
+		}
+	}
 
+	ip = ip.Unmap()
 	ip6 := ip.As16()
 	key := common.Ipv6ByteSliceToUint32Array(ip6[:])
 
-	updateBump := func(v bpfDomainRouting) error { return c.updateDomainBumpMap(key, v) }
-	delBump := func() error { return c.deleteDomainBumpMap(key) }
-	updateRouting := func(v bpfDomainRouting) error { return c.updateDomainRoutingMap(key, v) }
-	delRouting := func() error { return c.deleteDomainRoutingMap(key) }
-
 	if !wide {
-		if err := flushDomainSlot64(bump, &s.bumpInBpf, &s.lastBump64, updateBump, delBump); err != nil {
+		if err := c.flushDomainSlot64(key, true, bump, &s.bumpInBpf, &s.lastBump64); err != nil {
 			return err
 		}
-		return flushDomainSlot64(routing, &s.routingInBpf, &s.lastRouting64, updateRouting, delRouting)
+		return c.flushDomainSlot64(key, false, routing, &s.routingInBpf, &s.lastRouting64)
 	}
-	if err := flushDomainSlotWide(bump, &s.bumpInBpf, &s.lastExt, func(e *domainStateLastExt) *bpfDomainRouting { return &e.lastBump }, updateBump, delBump); err != nil {
+	if err := c.flushDomainSlotWide(key, true, bump, &s.bumpInBpf, &s.lastExt); err != nil {
 		return err
 	}
-	return flushDomainSlotWide(routing, &s.routingInBpf, &s.lastExt, func(e *domainStateLastExt) *bpfDomainRouting { return &e.lastRouting }, updateRouting, delRouting)
+	return c.flushDomainSlotWide(key, false, routing, &s.routingInBpf, &s.lastExt)
 }
 
 // deleteDomainState removes ip from whichever eBPF maps currently hold it.

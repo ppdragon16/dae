@@ -298,8 +298,7 @@ func TestMatchSetExpression(t *testing.T) {
 		t.Fatalf("l4proto expression = %q", got)
 	}
 
-	set := MatchStep{Type: uint8(consts.MatchType_DomainSet)}
-	set.Value[0] = 3
+	set := MatchStep{Index: 3, Type: uint8(consts.MatchType_DomainSet)}
 	if got := matchSetExpression(set); got != "domain_set(#3)" {
 		t.Fatalf("domain set expression = %q", got)
 	}

@@ -337,8 +337,10 @@ func (s *DialerSet) FilterAndAnnotateOwners(filters [][]*config_parser.Function,
 	// Precompile regexes once per FilterAndAnnotateOwners call instead of
 	// recompiling on every (node x filter) pair.
 	var regexCache map[string]*regexp2.Regexp
+	var parsedAnnos []*dialer.Annotation
 	if len(filters) > 0 {
 		regexCache = make(map[string]*regexp2.Regexp)
+		parsedAnnos = make([]*dialer.Annotation, len(annotations))
 	}
 
 nextDialerLoop:
@@ -367,9 +369,13 @@ nextDialerLoop:
 					continue nextDialerLoop
 				}
 
-				anno, err := dialer.NewAnnotation(annotations[j])
-				if err != nil {
-					return nil, nil, nil, fmt.Errorf("apply filter annotation: %w", err)
+				anno := parsedAnnos[j]
+				if anno == nil {
+					anno, err = dialer.NewAnnotation(annotations[j])
+					if err != nil {
+						return nil, nil, nil, fmt.Errorf("apply filter annotation: %w", err)
+					}
+					parsedAnnos[j] = anno
 				}
 				dialers = append(dialers, d)
 				filterAnnotations = append(filterAnnotations, anno)

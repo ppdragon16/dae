@@ -6,9 +6,10 @@
 package routing
 
 import (
+	"cmp"
 	"fmt"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -17,7 +18,6 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/pkg/geodata"
-	"github.com/mohae/deepcopy"
 	"github.com/oschwald/maxminddb-golang/v2"
 	log "github.com/sirupsen/logrus"
 )
@@ -26,8 +26,61 @@ type RulesOptimizer interface {
 	Optimize(rules []*config_parser.RoutingRule) ([]*config_parser.RoutingRule, error)
 }
 
+func cloneParam(p *config_parser.Param) *config_parser.Param {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.AndFunctions != nil {
+		cp.AndFunctions = make([]*config_parser.Function, len(p.AndFunctions))
+		for i, f := range p.AndFunctions {
+			cp.AndFunctions[i] = cloneFunction(f)
+		}
+	}
+	if p.Annotation != nil {
+		cp.Annotation = make([]*config_parser.Param, len(p.Annotation))
+		for i, a := range p.Annotation {
+			cp.Annotation[i] = cloneParam(a)
+		}
+	}
+	return &cp
+}
+
+func cloneFunction(f *config_parser.Function) *config_parser.Function {
+	if f == nil {
+		return nil
+	}
+	cp := *f
+	if f.Params != nil {
+		cp.Params = make([]*config_parser.Param, len(f.Params))
+		for i, p := range f.Params {
+			cp.Params[i] = cloneParam(p)
+		}
+	}
+	return &cp
+}
+
 func DeepCloneRules(rules []*config_parser.RoutingRule) (newRules []*config_parser.RoutingRule) {
-	return deepcopy.Copy(rules).([]*config_parser.RoutingRule)
+	if rules == nil {
+		return nil
+	}
+	newRules = make([]*config_parser.RoutingRule, len(rules))
+	for i, r := range rules {
+		if r == nil {
+			continue
+		}
+		cp := &config_parser.RoutingRule{
+			Outbound: *cloneFunction(&r.Outbound),
+		}
+		if r.AndFunctions != nil {
+			cp.AndFunctions = make([]*config_parser.Function, len(r.AndFunctions))
+			for j, f := range r.AndFunctions {
+				cp.AndFunctions[j] = cloneFunction(f)
+			}
+		}
+		newRules[i] = cp
+	}
+	return newRules
 }
 
 func ApplyRulesOptimizers(rules []*config_parser.RoutingRule, optimizers ...RulesOptimizer) ([]*config_parser.RoutingRule, error) {
@@ -80,8 +133,8 @@ func (o *MergeAndSortRulesOptimizer) Optimize(rules []*config_parser.RoutingRule
 	}
 	// Sort AndFunctions by FunctionName.
 	for _, rule := range rules {
-		sort.SliceStable(rule.AndFunctions, func(i, j int) bool {
-			return rule.AndFunctions[i].Name < rule.AndFunctions[j].Name
+		slices.SortStableFunc(rule.AndFunctions, func(a, b *config_parser.Function) int {
+			return cmp.Compare(a.Name, b.Name)
 		})
 	}
 	// Merge non-negated singleton rules with the same outbound:
@@ -89,17 +142,19 @@ func (o *MergeAndSortRulesOptimizer) Optimize(rules []*config_parser.RoutingRule
 	// Negated rules must NOT be merged because (!A || !B) == !(A && B) != !(A || B).
 	var newRules []*config_parser.RoutingRule
 	mergingRule := rules[0]
+	mergingOutbound := mergingRule.Outbound.MarshalString(true, false, true)
 	for i := 1; i < len(rules); i++ {
 		if len(mergingRule.AndFunctions) == 1 &&
 			len(rules[i].AndFunctions) == 1 &&
 			!mergingRule.AndFunctions[0].Not &&
 			!rules[i].AndFunctions[0].Not &&
 			mergingRule.AndFunctions[0].Name == rules[i].AndFunctions[0].Name &&
-			rules[i].Outbound.MarshalString(true, false, true) == mergingRule.Outbound.MarshalString(true, false, true) {
+			rules[i].Outbound.MarshalString(true, false, true) == mergingOutbound {
 			mergingRule.AndFunctions[0].Params = append(mergingRule.AndFunctions[0].Params, rules[i].AndFunctions[0].Params...)
 		} else {
 			newRules = append(newRules, mergingRule)
 			mergingRule = rules[i]
+			mergingOutbound = mergingRule.Outbound.MarshalString(true, false, true)
 		}
 	}
 	newRules = append(newRules, mergingRule)
@@ -108,26 +163,26 @@ func (o *MergeAndSortRulesOptimizer) Optimize(rules []*config_parser.RoutingRule
 		for _, function := range newRules[i].AndFunctions {
 			if function.Name == consts.Function_Ip || function.Name == consts.Function_SourceIp {
 				// Sort by IPv4, IPv6, vals.
-				sort.SliceStable(function.Params, func(i, j int) bool {
+				slices.SortStableFunc(function.Params, func(a, b *config_parser.Param) int {
 					vi, vj := 4, 4
-					if strings.Contains(function.Params[i].Val, ":") {
+					if strings.Contains(a.Val, ":") {
 						vi = 6
 					}
-					if strings.Contains(function.Params[j].Val, ":") {
+					if strings.Contains(b.Val, ":") {
 						vj = 6
 					}
 					if vi == vj {
-						return function.Params[i].Val < function.Params[j].Val
+						return cmp.Compare(a.Val, b.Val)
 					}
-					return vi < vj
+					return cmp.Compare(vi, vj)
 				})
 			} else {
 				// Sort by keys, vals.
-				sort.SliceStable(function.Params, func(i, j int) bool {
-					if function.Params[i].Key == function.Params[j].Key {
-						return function.Params[i].Val < function.Params[j].Val
+				slices.SortStableFunc(function.Params, func(a, b *config_parser.Param) int {
+					if a.Key == b.Key {
+						return cmp.Compare(a.Val, b.Val)
 					}
-					return function.Params[i].Key < function.Params[j].Key
+					return cmp.Compare(a.Key, b.Key)
 				})
 			}
 		}
@@ -139,14 +194,30 @@ type DeduplicateParamsOptimizer struct {
 }
 
 func deduplicateParams(list []*config_parser.Param) []*config_parser.Param {
+	if len(list) <= 1 {
+		return list
+	}
+	type simpleParamKey struct{ key, val string }
 	res := make([]*config_parser.Param, 0, len(list))
-	m := make(map[string]struct{}, len(list))
+	simple := make(map[simpleParamKey]struct{}, len(list))
+	var complexSet map[string]struct{}
 	for _, v := range list {
-		s := v.String(true, false)
-		if _, ok := m[s]; ok {
-			continue
+		if v.AndFunctions == nil && len(v.Annotation) == 0 {
+			k := simpleParamKey{key: v.Key, val: v.Val}
+			if _, ok := simple[k]; ok {
+				continue
+			}
+			simple[k] = struct{}{}
+		} else {
+			if complexSet == nil {
+				complexSet = make(map[string]struct{})
+			}
+			s := v.String(true, false)
+			if _, ok := complexSet[s]; ok {
+				continue
+			}
+			complexSet[s] = struct{}{}
 		}
-		m[s] = struct{}{}
 		res = append(res, v)
 	}
 	return res
@@ -207,6 +278,9 @@ func (o *DatReaderOptimizer) loadGeoSite(filename string, code string) (params [
 	geoSite, err := geodata.UnmarshalGeoSite(filePath, code)
 	if err != nil {
 		return nil, err
+	}
+	if attr == "" {
+		params = make([]*config_parser.Param, 0, len(geoSite.Domain))
 	}
 	for _, item := range geoSite.Domain {
 		if attr != "" {
@@ -291,6 +365,7 @@ func (o *DatReaderOptimizer) loadGeoIp(filename string, code string) (params []*
 	if geoIp.InverseMatch {
 		return nil, fmt.Errorf("not support inverse match yet")
 	}
+	params = make([]*config_parser.Param, 0, len(geoIp.Cidr))
 	for _, item := range geoIp.Cidr {
 		ip, ok := netip.AddrFromSlice(item.Ip)
 		if !ok {
@@ -397,8 +472,7 @@ func (o *DatReaderOptimizer) Optimize(rules []*config_parser.RoutingRule) ([]*co
 	for _, rule := range rules {
 		for _, f := range rule.AndFunctions {
 			var newParams []*config_parser.Param
-			for _, param := range f.Params {
-				// Parse this param and replace it with more.
+			for i, param := range f.Params {
 				var params []*config_parser.Param
 				switch param.Key {
 				case "geosite":
@@ -419,19 +493,27 @@ func (o *DatReaderOptimizer) Optimize(rules []*config_parser.RoutingRule) ([]*co
 					switch f.Name {
 					case consts.Function_Domain, consts.Function_QName:
 						params, err = o.loadGeoSite(file, tag)
-					case consts.Function_Ip:
+					case consts.Function_Ip, consts.Function_SourceIp:
 						params, err = o.loadGeoIp(file, tag)
 					default:
 						return nil, fmt.Errorf("unsupported extension file extraction in function %v", f.Name)
 					}
 				default:
-					// Keep this param.
-					params = []*config_parser.Param{param}
+					if newParams != nil {
+						newParams = append(newParams, param)
+					}
+					continue
 				}
 				if err != nil {
 					return nil, err
 				}
+				if newParams == nil {
+					newParams = make([]*config_parser.Param, 0, i+len(params))
+					newParams = append(newParams, f.Params[:i]...)
+				}
 				newParams = append(newParams, params...)
+			}
+			if newParams != nil {
 				f.Params = newParams
 			}
 		}

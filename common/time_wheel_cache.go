@@ -342,14 +342,7 @@ func (c *TimeWheelCache[K, V]) Range(fn func(key K, value V, ttl time.Duration) 
 
 func (c *TimeWheelCache[K, V]) removeEntry(entry *twcEntry[K, V]) {
 	delete(c.data, entry.key)
-	if entry.prev != nil {
-		entry.prev.next = entry.next
-	} else {
-		c.slots[entry.slotIndex] = entry.next
-	}
-	if entry.next != nil {
-		entry.next.prev = entry.prev
-	}
+	c.unlinkSlotLocked(entry)
 }
 
 func (c *TimeWheelCache[K, V]) releaseEntry(entry *twcEntry[K, V]) {
@@ -374,7 +367,7 @@ func (c *TimeWheelCache[K, V]) Clear() {
 		c.releaseEntry(e)
 	}
 	c.data = make(map[K]*twcEntry[K, V], c.slotSize*2)
-	c.slots = make([]*twcEntry[K, V], c.slotSize)
+	clear(c.slots)
 	c.invalidateReadSnapLocked()
 }
 

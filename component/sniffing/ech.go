@@ -22,7 +22,10 @@ import (
 // Those public names are learned from the HTTPS/SVCB answers the DNS pipeline
 // forwards (control calls RegisterECHConfigList), which always arrive before
 // the client can use them.
-const echPublicNameTTL = time.Hour
+const (
+	echPublicNameTTL  = time.Hour
+	echMaxPublicNames = 1024
+)
 
 type echRegistry struct {
 	mu    sync.RWMutex
@@ -55,10 +58,21 @@ func registerECHPublicName(name string) {
 	echPublicNames.mu.RUnlock()
 
 	echPublicNames.mu.Lock()
-	if len(echPublicNames.names) > 1024 {
+	if len(echPublicNames.names) >= echMaxPublicNames {
 		for n, expiry := range echPublicNames.names {
 			if now.After(expiry) {
 				delete(echPublicNames.names, n)
+			}
+		}
+		if len(echPublicNames.names) >= echMaxPublicNames {
+			// Bound resident memory and keep amortized insertion O(1) even
+			// under a flood of unique names within one TTL window.
+			target := echMaxPublicNames * 3 / 4
+			for n := range echPublicNames.names {
+				delete(echPublicNames.names, n)
+				if len(echPublicNames.names) <= target {
+					break
+				}
 			}
 		}
 	}
@@ -142,46 +156,25 @@ const echConfigVersion uint16 = 0xfe0d
 //	config_id(1) kem_id(2) public_key(2+n) cipher_suites(2+m)
 //	maximum_name_length(1) public_name(1+n) extensions(2+m)
 func echConfigContentsPublicName(c []byte) (string, bool) {
-	off := 0
-	skip := func(n int) bool {
-		if n < 0 || off+n > len(c) {
-			return false
-		}
-		off += n
-		return true
-	}
-	skip(1) // config_id
-	skip(2) // kem_id
+	// Skip config_id(1) + kem_id(2), then read public_key(2+n).
+	off := 3
 	if off+2 > len(c) {
 		return "", false
 	}
 	publicKeyLen := int(binary.BigEndian.Uint16(c[off:]))
-	off += 2
-	if !skip(publicKeyLen) {
-		return "", false
-	}
+	off += 2 + publicKeyLen
 	if off+2 > len(c) {
 		return "", false
 	}
 	cipherSuitesLen := int(binary.BigEndian.Uint16(c[off:]))
-	off += 2
-	if !skip(cipherSuitesLen) {
-		return "", false
-	}
-	if !skip(1) { // maximum_name_length
-		return "", false
-	}
+	off += 2 + cipherSuitesLen + 1 // + maximum_name_length(1)
 	if off+1 > len(c) {
 		return "", false
 	}
 	nameLen := int(c[off])
 	off++
-	if off+nameLen > len(c) {
+	if nameLen == 0 || off+nameLen > len(c) {
 		return "", false
 	}
-	name := string(c[off : off+nameLen])
-	if name == "" {
-		return "", false
-	}
-	return name, true
+	return string(c[off : off+nameLen]), true
 }

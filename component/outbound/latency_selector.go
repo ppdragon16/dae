@@ -79,7 +79,8 @@ func (s *LatencyBasedSelector) getSortingLatency(d *dialer.Dialer) time.Duration
 
 var dialerSlicePool = sync.Pool{
 	New: func() any {
-		return make([]*dialer.Dialer, 0, 10)
+		s := make([]*dialer.Dialer, 0, 10)
+		return &s
 	},
 }
 
@@ -117,11 +118,12 @@ func (s *LatencyBasedSelector) PrintLatencies(networkType *common.NetworkType, l
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	dialersBuf := dialerSlicePool.Get().([]*dialer.Dialer)
-	aliveDialers := s.getSortedAliveDialers(networkType, dialersBuf)
+	bufPtr := dialerSlicePool.Get().(*[]*dialer.Dialer)
+	aliveDialers := s.getSortedAliveDialers(networkType, *bufPtr)
 	s.printLatencies(aliveDialers, networkType, logfn)
 	clear(aliveDialers)
-	dialerSlicePool.Put(aliveDialers[:0])
+	*bufPtr = aliveDialers[:0]
+	dialerSlicePool.Put(bufPtr)
 }
 
 func (s *LatencyBasedSelector) printLatencies(aliveDialers []*dialer.Dialer, networkType *common.NetworkType, logfn func(args ...any)) {
@@ -239,10 +241,12 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 		}
 	}
 	var oncePrintLatencies sync.Once
-	dialersBuf := dialerSlicePool.Get().([]*dialer.Dialer)
+	bufPtr := dialerSlicePool.Get().(*[]*dialer.Dialer)
+	dialersBuf := *bufPtr
 	defer func() {
 		clear(dialersBuf)
-		dialerSlicePool.Put(dialersBuf[:0])
+		*bufPtr = dialersBuf[:0]
+		dialerSlicePool.Put(bufPtr)
 	}()
 
 	for i := range 4 {

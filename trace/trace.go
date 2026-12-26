@@ -15,7 +15,6 @@ import (
 	"os"
 	"slices"
 	"syscall"
-	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
@@ -27,22 +26,6 @@ import (
 )
 
 //go:generate go run -mod=mod github.com/cilium/ebpf/cmd/bpf2go -cc "$BPF_CLANG" "$BPF_STRIP_FLAG" -cflags "$BPF_CFLAGS" -target "$BPF_TRACE_TARGET" -type event bpf kern/trace.c -- -I./headers
-
-var nativeEndian binary.ByteOrder
-
-func init() {
-	buf := [2]byte{}
-	*(*uint16)(unsafe.Pointer(&buf[0])) = uint16(0xABCD)
-
-	switch buf {
-	case [2]byte{0xCD, 0xAB}:
-		nativeEndian = binary.LittleEndian
-	case [2]byte{0xAB, 0xCD}:
-		nativeEndian = binary.BigEndian
-	default:
-		panic("Could not determine native endianness.")
-	}
-}
 
 func StartTrace(ctx context.Context, ipVersion int, l4ProtoNo uint16, port int, dropOnly bool, outputFile string) (err error) {
 	kernelVersion, err := internal.KernelVersion()
@@ -145,18 +128,17 @@ func searchAvailableTargets() (targets map[string]int, kfreeSkbReasons map[uint6
 		fnName := string(fn.Name)
 
 		fnProto := fn.Type.(*btf.FuncProto)
-		i := 1
-		for _, p := range fnProto.Params {
+		for idx, p := range fnProto.Params {
+			pos := idx + 1
+			if pos > 5 {
+				break
+			}
 			if ptr, ok := p.Type.(*btf.Pointer); ok {
-				if strct, ok := ptr.Target.(*btf.Struct); ok {
-					if strct.Name == "sk_buff" && i <= 5 {
-						name := fnName
-						targets[name] = i
-						continue
-					}
+				if strct, ok := ptr.Target.(*btf.Struct); ok && strct.Name == "sk_buff" {
+					targets[fnName] = pos
+					break
 				}
 			}
-			i += 1
 		}
 	}
 
@@ -251,23 +233,23 @@ func decodeTraceEvent(raw []byte, event *traceEvent) bool {
 	if len(raw) < traceEventSize {
 		return false
 	}
-	event.Pc = nativeEndian.Uint64(raw[0:8])
-	event.Skb = nativeEndian.Uint64(raw[8:16])
-	event.SecondParam = nativeEndian.Uint64(raw[16:24])
-	event.Mark = nativeEndian.Uint32(raw[24:28])
-	event.Netns = nativeEndian.Uint32(raw[28:32])
-	event.Ifindex = nativeEndian.Uint32(raw[32:36])
-	event.Pid = nativeEndian.Uint32(raw[36:40])
+	event.Pc = binary.NativeEndian.Uint64(raw[0:8])
+	event.Skb = binary.NativeEndian.Uint64(raw[8:16])
+	event.SecondParam = binary.NativeEndian.Uint64(raw[16:24])
+	event.Mark = binary.NativeEndian.Uint32(raw[24:28])
+	event.Netns = binary.NativeEndian.Uint32(raw[28:32])
+	event.Ifindex = binary.NativeEndian.Uint32(raw[32:36])
+	event.Pid = binary.NativeEndian.Uint32(raw[36:40])
 	copy(event.Ifname[:], raw[40:56])
 	copy(event.Pname[:], raw[56:88])
 	copy(event.Saddr[:], raw[88:104])
 	copy(event.Daddr[:], raw[104:120])
-	event.Sport = nativeEndian.Uint16(raw[120:122])
-	event.Dport = nativeEndian.Uint16(raw[122:124])
-	event.L3Proto = nativeEndian.Uint16(raw[124:126])
+	event.Sport = binary.NativeEndian.Uint16(raw[120:122])
+	event.Dport = binary.NativeEndian.Uint16(raw[122:124])
+	event.L3Proto = binary.NativeEndian.Uint16(raw[124:126])
 	event.L4Proto = raw[126]
 	event.TcpFlags = raw[127]
-	event.PayloadLen = nativeEndian.Uint16(raw[128:130])
+	event.PayloadLen = binary.NativeEndian.Uint16(raw[128:130])
 	return true
 }
 
@@ -297,12 +279,20 @@ func handleEvents(ctx context.Context, objs *bpfObjects, outputFile string, kfre
 		maxEventsPerSkb = 256
 	)
 
-	skb2events := make(map[uint64][]traceEvent)
-	// a map to save slices of traceEvent of the Skb
-	skb2symNames := make(map[uint64][]string)
-	// a map to save slices of function name called with the Skb
-	var skbOrder []uint64
+	type skbTrack struct {
+		gen    uint64
+		events []traceEvent
+		syms   []string
+	}
+	type skbOrderEntry struct {
+		skb uint64
+		gen uint64
+	}
+
+	skbs := make(map[uint64]*skbTrack)
+	var skbOrder []skbOrderEntry
 	skbOrderHead := 0
+	var nextGen uint64
 
 	for {
 		rec, err := eventsReader.Read()
@@ -320,46 +310,59 @@ func handleEvents(ctx context.Context, objs *bpfObjects, outputFile string, kfre
 			continue
 		}
 
-		if _, exists := skb2events[event.Skb]; !exists {
-			// Bound in-flight SKB maps in case termination events were dropped.
-			for len(skb2events) >= maxTrackedSkbs && skbOrderHead < len(skbOrder) {
+		track, exists := skbs[event.Skb]
+		if !exists {
+			// Bound in-flight SKB map in case termination events were dropped,
+			// matching generation so a reused sk_buff slab address is never
+			// evicted by a stale queue entry.
+			for len(skbs) >= maxTrackedSkbs && skbOrderHead < len(skbOrder) {
 				oldest := skbOrder[skbOrderHead]
 				skbOrderHead++
-				delete(skb2events, oldest)
-				delete(skb2symNames, oldest)
+				if cur, ok := skbs[oldest.skb]; ok && cur.gen == oldest.gen {
+					delete(skbs, oldest.skb)
+				}
+			}
+			for skbOrderHead < len(skbOrder) {
+				head := skbOrder[skbOrderHead]
+				if cur, ok := skbs[head.skb]; ok && cur.gen == head.gen {
+					break
+				}
+				skbOrderHead++
 			}
 			if skbOrderHead > 1024 && skbOrderHead*2 >= len(skbOrder) {
 				n := copy(skbOrder, skbOrder[skbOrderHead:])
 				skbOrder = skbOrder[:n]
 				skbOrderHead = 0
 			}
-			skbOrder = append(skbOrder, event.Skb)
+			nextGen++
+			track = &skbTrack{gen: nextGen}
+			skbs[event.Skb] = track
+			skbOrder = append(skbOrder, skbOrderEntry{skb: event.Skb, gen: nextGen})
 		}
 
 		sym := NearestSymbol(event.Pc)
-		if len(skb2events[event.Skb]) < maxEventsPerSkb {
-			skb2events[event.Skb] = append(skb2events[event.Skb], event)
-			skb2symNames[event.Skb] = append(skb2symNames[event.Skb], sym.Name)
+		if len(track.events) < maxEventsPerSkb {
+			track.events = append(track.events, event)
+			track.syms = append(track.syms, sym.Name)
 		}
 
 		switch sym.Name {
 		case "__kfree_skb", "kfree_skbmem":
 			// most skb end in the call of kfree_skbmem
-			symNames := skb2symNames[event.Skb]
-			if !dropOnly || slices.Contains(symNames, "kfree_skb_reason") {
+			if !dropOnly || slices.Contains(track.syms, "kfree_skb_reason") {
 				// trace dropOnly with drop reason or all skb
-				for i, skb_ev := range skb2events[event.Skb] {
+				for i, skb_ev := range track.events {
 					fmt.Fprintf(writer, "%x mark=%x netns=%010d if=%d(%s) proc=%d(%s) ", skb_ev.Skb, skb_ev.Mark, skb_ev.Netns, skb_ev.Ifindex, TrimNull(string(skb_ev.Ifname[:])), skb_ev.Pid, TrimNull(string(skb_ev.Pname[:])))
-					if event.L3Proto == syscall.ETH_P_IP {
+					if skb_ev.L3Proto == syscall.ETH_P_IP {
 						fmt.Fprintf(writer, "%s:%d > %s:%d ", net.IP(skb_ev.Saddr[:4]).String(), Ntohs(skb_ev.Sport), net.IP(skb_ev.Daddr[:4]).String(), Ntohs(skb_ev.Dport))
 					} else {
 						fmt.Fprintf(writer, "[%s]:%d > [%s]:%d ", net.IP(skb_ev.Saddr[:]).String(), Ntohs(skb_ev.Sport), net.IP(skb_ev.Daddr[:]).String(), Ntohs(skb_ev.Dport))
 					}
-					if event.L4Proto == syscall.IPPROTO_TCP {
+					if skb_ev.L4Proto == syscall.IPPROTO_TCP {
 						fmt.Fprintf(writer, "tcp_flags=%s ", TcpFlags(skb_ev.TcpFlags))
 					}
-					fmt.Fprintf(writer, "payload_len=%d ", event.PayloadLen)
-					symName := symNames[i]
+					fmt.Fprintf(writer, "payload_len=%d ", skb_ev.PayloadLen)
+					symName := track.syms[i]
 					fmt.Fprintf(writer, "%s", symName)
 					if symName == "kfree_skb_reason" {
 						fmt.Fprintf(writer, "(%s)", kfreeSkbReasons[skb_ev.SecondParam])
@@ -370,8 +373,7 @@ func handleEvents(ctx context.Context, objs *bpfObjects, outputFile string, kfre
 					_ = writer.Flush()
 				}
 			}
-			delete(skb2events, event.Skb)
-			delete(skb2symNames, event.Skb)
+			delete(skbs, event.Skb)
 		}
 	}
 }

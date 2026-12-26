@@ -12,14 +12,14 @@ import (
 
 func Htons(x uint16) uint16 {
 	var data [2]byte
-	nativeEndian.PutUint16(data[:], x)
+	binary.NativeEndian.PutUint16(data[:], x)
 	return binary.BigEndian.Uint16(data[:])
 }
 
 func Ntohs(x uint16) uint16 {
 	var data [2]byte
 	binary.BigEndian.PutUint16(data[:], x)
-	return nativeEndian.Uint16(data[:])
+	return binary.NativeEndian.Uint16(data[:])
 }
 
 func TrimNull(s string) string {

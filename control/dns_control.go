@@ -391,6 +391,7 @@ func ObtainDnsRequest(src, dst netip.AddrPort, routingResult *bpfRoutingResult, 
 }
 
 func RecycleDnsRequest(q *dnsRequest) {
+	*q = dnsRequest{}
 	dnsRequestPool.Put(q)
 }
 
@@ -449,12 +450,6 @@ var dnsResponseDataPool = sync.Pool{
 	},
 }
 
-// mixDnsAnnotationKey folds the per-dialer annotation identity into the
-// DNS cache key. Returns (mixed, isolated): isolated reports whether a
-// dns_cache_tag domain was applied (callers stop mixing further keys).
-// Dialers applying different ECS policies must not share cached answers
-// either, so the canonical ECS key is mixed into both branches. With no
-// annotations the key stays bit-identical to the legacy scheme.
 // mixDnsAnnotationKey folds the per-dialer annotation identity and the
 // effective ECS policy into the DNS cache key. Returns (mixed,
 // isolated): isolated reports whether a dns_cache_tag domain was
@@ -480,30 +475,24 @@ func mixDnsAnnotationKey(h1 uint64, seed maphash.Seed, anno *dialer.Annotation, 
 	return h1, anno.DnsCacheTag != ""
 }
 
-func (c *DnsController) GetHashKey(qname string, qtype uint16, outbound *outbound.DialerGroup, dialer *dialer.Dialer) HashKey {
+func (c *DnsController) GetHashKey(qname string, qtype uint16, outboundArg *outbound.DialerGroup, dialerArg *dialer.Dialer) HashKey {
 	// 1. 获取字符串的基础哈希（汇编加速）
 	h1 := maphash.String(c.dnsCacheHashSeed, qname)
 
 	// 2. 混入 qtype 和 outbound/dialer/cache-tag
 	h1 ^= uint64(qtype) << 32
-	if outbound != nil {
+	if outboundArg != nil {
 		// If the dialer has a dns_cache_tag annotation, use it as the cache domain.
 		// Dialers with the same tag share DNS cache; different tags are isolated.
-		// NOTE: the parameter names `outbound`/`dialer` shadow the packages here,
-		// so the annotation type is only ever inferred, never spelled out.
-		if dialer != nil {
-			if anno := outbound.GetAnnotation(dialer); anno != nil {
-				var isolated bool
-				if h1, isolated = mixDnsAnnotationKey(h1, c.dnsCacheHashSeed, anno, c.ecsDefaultSpec); isolated {
-					return HashKey(h1)
-				}
-			} else {
-				h1, _ = mixDnsAnnotationKey(h1, c.dnsCacheHashSeed, nil, c.ecsDefaultSpec)
-			}
-		} else {
-			h1, _ = mixDnsAnnotationKey(h1, c.dnsCacheHashSeed, nil, c.ecsDefaultSpec)
+		var anno *dialer.Annotation
+		if dialerArg != nil {
+			anno = outboundArg.GetAnnotation(dialerArg)
 		}
-		h1 ^= uint64(uintptr(unsafe.Pointer(outbound)))
+		var isolated bool
+		if h1, isolated = mixDnsAnnotationKey(h1, c.dnsCacheHashSeed, anno, c.ecsDefaultSpec); isolated {
+			return HashKey(h1)
+		}
+		h1 ^= uint64(uintptr(unsafe.Pointer(outboundArg)))
 	}
 	return HashKey(h1)
 }
@@ -975,8 +964,11 @@ func (c *DnsController) handleDNSRequestByUpstream(
 	// Mirrors the candidate that answered the current round, so logging and
 	// metrics keep their routing labels after the candidate's own dial argument
 	// has gone back to the pool.
-	dialArgument := dialArgumentPool.Get().(*dialArgument)
-	defer dialArgumentPool.Put(dialArgument)
+	dialArg := dialArgumentPool.Get().(*dialArgument)
+	defer func() {
+		*dialArg = dialArgument{}
+		dialArgumentPool.Put(dialArg)
+	}()
 
 	var err error
 	// The answer parsed for the current round, reused by the upgrade log and
@@ -999,7 +991,7 @@ func (c *DnsController) handleDNSRequestByUpstream(
 Dial:
 	for invokingDepth := 1; invokingDepth <= MaxDnsLookupDepth; invokingDepth++ {
 		// ---- request phase ----
-		winner, err := c.forwardDNSRequest(data, req, queryInfo, upstream, dnsResp, dialArgument)
+		winner, err := c.forwardDNSRequest(data, req, queryInfo, upstream, dnsResp, dialArg)
 		if err != nil {
 			return err
 		}
@@ -1038,7 +1030,7 @@ Dial:
 		// ---- response phase ----
 		if !c.routing.HasResponseRules() {
 			if dnsResp.isNew {
-				c.logDnsResponse(req, dialArgument, queryInfo, true)
+				c.logDnsResponse(req, dialArg, queryInfo, true)
 				// Parse here under the same guard the lookup-cache update
 				// applies after the loop, so the post-loop code never has to
 				// re-parse.
@@ -1108,7 +1100,7 @@ Dial:
 		}
 		if ResponseIndex.IsReserved() {
 			if dnsResp.isNew {
-				c.logDnsResponse(req, dialArgument, queryInfo, ResponseIndex == consts.DnsResponseOutboundIndex_Accept)
+				c.logDnsResponse(req, dialArg, queryInfo, ResponseIndex == consts.DnsResponseOutboundIndex_Accept)
 			}
 			switch ResponseIndex {
 			case consts.DnsResponseOutboundIndex_Reject:
@@ -1925,16 +1917,10 @@ func (c *DnsController) reject(data []byte) []byte {
 	data[10], data[11] = 0, 0 // ARCOUNT = 0
 	// Truncate trailing answer/authority/additional sections after Question so
 	// rejected packets stay wire-valid and cannot trip UDP TC=1 truncation.
-	qdCount := int(binary.BigEndian.Uint16(data[4:6]))
-	off := 12
-	for range qdCount {
-		nextOff, err := dnsSkipDomain(data, off)
-		if err != nil || nextOff+4 > len(data) {
-			return data
-		}
-		off = nextOff + 4
+	if off, ok := dnsQuestionSectionEnd(data); ok {
+		return data[:off]
 	}
-	return data[:off]
+	return data
 }
 
 type dnsRefreshParam struct {

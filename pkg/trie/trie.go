@@ -13,7 +13,6 @@ import (
 	"math/bits"
 	"net/netip"
 	"slices"
-	"sort"
 
 	"github.com/daeuniverse/dae/common/bitlist"
 )
@@ -173,15 +172,8 @@ func NewTrie(keys []string, chars *ValidChars) (*Trie, error) {
 	// Sort and deduplicate in place. Since the keys are sorted right after,
 	// deduplication is a single adjacent-element pass instead of building a
 	// map (which used to allocate O(n) buckets).
-	sort.Strings(keys)
-	n := 0
-	for _, k := range keys {
-		if n == 0 || keys[n-1] != k {
-			keys[n] = k
-			n++
-		}
-	}
-	keys = keys[:n]
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
 
 	// Check chars.
 	for _, key := range keys {

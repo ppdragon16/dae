@@ -67,8 +67,7 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 		}
 	}
 	if sniffer == nil {
-		local := sniffing.NewPacketSniffer(nil)
-		local.AppendData(data)
+		local := sniffing.NewPacketSniffer(data)
 		domain, err = local.SniffUdp()
 		if err != nil && !sniffing.IsSniffingError(err) {
 			local.Close()
@@ -103,13 +102,12 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 	}
 	if !sniffer.NeedMore() {
 		var pending [][]byte
-		// Copy pending packets (skipping the first empty slot and the last
-		// slot, which is the current datagram written by handlePkt) into
-		// caller-owned pooled buffers before reclaiming the sniffer, so
-		// sniffer.Close() cannot return the backing buffer while pending still
-		// aliases it.
-		if all := sniffer.Data(); len(all) > 2 {
-			middle := all[1 : len(all)-1]
+		// Copy pending packets (skipping the last slot, which is the current
+		// datagram written by handlePkt) into caller-owned pooled buffers
+		// before reclaiming the sniffer, so sniffer.Close() cannot return the
+		// backing buffer while pending still aliases it.
+		if all := sniffer.Data(); len(all) > 1 {
+			middle := all[:len(all)-1]
 			pending = make([][]byte, len(middle))
 			for i, pkt := range middle {
 				cp := pool.GetBuffer(len(pkt))
@@ -220,31 +218,8 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	defer cancel()
 	udpConn, err := dialOption.Dialer.ListenPacket(ctx, dialOption.DialTarget)
 	if err != nil {
-		isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(err)
-		if isClosed {
-			return nil, nil
-		}
-		if !isNetError || (!isTimeout && dialOption.Dialer.NeedAliveState()) {
-			err = common.
-				In("ListenPacket").
-				With("Is NetError", isNetError).
-				With("Is Temporary", isTemporary).
-				With("Is Timeout", isTimeout).
-				With("Outbound", dialOption.Outbound.Name).
-				With("Dialer", dialOption.Dialer.Name).
-				With("src", src.String()).
-				With("dst", dst.String()).
-				With("domain", sniffingResult.domain).
-				Wrapf(err, "failed to ListenPacket")
-			common.Metrics.ErrorCount.With5(labels).Inc()
-			if !isNetError {
-				return nil, err
-			}
-			// Must be !isTimeout && dialOption.Dialer.NeedAliveState()
-			dialOption.Dialer.ReportUnavailable()
-			return nil, err
-		}
-		return nil, nil
+		return nil, reportRelayOrDialError("ListenPacket", "failed to ListenPacket", err,
+			dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffingResult.domain, labels)
 	}
 	// Create & init ue. The first datagram and the sniffed domain classify the
 	// flow for its NAT window; see udpNatTimeoutFor.
@@ -391,26 +366,8 @@ func (c *ControlPlane) handlePkt(data []byte, src, dst netip.AddrPort) (err erro
 			return nil
 		}
 		DefaultUdpEndpointPool.RemoveIfMatch(ueKey, ue)
-		isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(err)
-		if isClosed {
-			return nil
-		}
-		if !isNetError || (!isTimeout && ue.dialer.NeedAliveState()) {
-			err = common.
-				In("UdpEndpoint l -> r relay").
-				With("Is NetError", isNetError).
-				With("Is Temporary", isTemporary).
-				With("Is Timeout", isTimeout).
-				With("Dialer", ue.dialer.Name).
-				Wrapf(err, "failed to write UDP packet")
-			common.Metrics.ErrorCount.With5(ue.labels).Inc()
-			if !isNetError {
-				return err
-			}
-			// Must be !isTimeout && ue.dialer.NeedAliveState()
-			ue.dialer.ReportUnavailable()
-			return err
-		}
+		return reportRelayOrDialError("UdpEndpoint l -> r relay", "failed to write UDP packet", err,
+			ue.dialer, "", netip.AddrPort{}, netip.AddrPort{}, "", ue.labels)
 	}
 	return nil
 }

@@ -221,13 +221,7 @@ func (g *Gauge) Reset() {
 	g.mu.Unlock()
 }
 
-// DeleteLabelNotIn removes every series whose label at labelIndex is not in
-// keep. It is used by the DNS metrics janitor to drop series for upstreams
-// that are no longer present in the active configuration.
-func (g *Gauge) DeleteLabelNotIn(labelIndex int, keep map[string]struct{}) int {
-	if labelIndex < 0 || labelIndex >= len(g.labelKeys) || labelIndex >= 5 {
-		return 0
-	}
+func (g *Gauge) deleteWhere(match func(*Series) bool) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cur := g.series.Load()
@@ -236,17 +230,16 @@ func (g *Gauge) DeleteLabelNotIn(labelIndex int, keep map[string]struct{}) int {
 	}
 	removed := 0
 	for _, s := range *cur {
-		if _, ok := keep[s.labels[labelIndex]]; ok {
-			continue
+		if match(s) {
+			removed++
 		}
-		removed++
 	}
 	if removed == 0 {
 		return 0
 	}
 	next := make(map[uint64]*Series, len(*cur)-removed)
 	for k, s := range *cur {
-		if _, ok := keep[s.labels[labelIndex]]; ok {
+		if !match(s) {
 			next[k] = s
 		}
 	}
@@ -258,6 +251,19 @@ func (g *Gauge) DeleteLabelNotIn(labelIndex int, keep map[string]struct{}) int {
 	return removed
 }
 
+// DeleteLabelNotIn removes every series whose label at labelIndex is not in
+// keep. It is used by the DNS metrics janitor to drop series for upstreams
+// that are no longer present in the active configuration.
+func (g *Gauge) DeleteLabelNotIn(labelIndex int, keep map[string]struct{}) int {
+	if labelIndex < 0 || labelIndex >= len(g.labelKeys) || labelIndex >= 5 {
+		return 0
+	}
+	return g.deleteWhere(func(s *Series) bool {
+		_, ok := keep[s.labels[labelIndex]]
+		return !ok
+	})
+}
+
 // DeleteLabelValue removes every series whose given label equals value. It is
 // used to drop all metrics of a retired dialer ID after its last connection
 // has drained. The label key is resolved once, so callers do not need to know
@@ -267,33 +273,9 @@ func (g *Gauge) DeleteLabelValue(labelKey, value string) int {
 	if idx < 0 || idx >= 5 {
 		return 0
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	cur := g.series.Load()
-	if cur == nil {
-		return 0
-	}
-	removed := 0
-	for _, s := range *cur {
-		if s.labels[idx] == value {
-			removed++
-		}
-	}
-	if removed == 0 {
-		return 0
-	}
-	next := make(map[uint64]*Series, len(*cur)-removed)
-	for k, s := range *cur {
-		if s.labels[idx] != value {
-			next[k] = s
-		}
-	}
-	if len(next) == 0 {
-		g.series.Store(nil)
-	} else {
-		g.series.Store(&next)
-	}
-	return removed
+	return g.deleteWhere(func(s *Series) bool {
+		return s.labels[idx] == value
+	})
 }
 
 // LabelIndex returns the position of labelKey in this Gauge's label order, or
@@ -307,17 +289,14 @@ func (g *Gauge) LabelIndex(labelKey string) int {
 	return -1
 }
 
-// Visit calls fn for every current series while the Gauge is locked. The
-// callback receives label values in label-key order and the current value. It
-// must not call back into the same Gauge (the lock is not reentrant); the
+// Visit calls fn for every series in the current immutable snapshot. The
+// callback receives label values in label-key order and the current value; the
 // metrics janitor uses it to inspect outbound usage without parsing series
 // identifiers.
 func (g *Gauge) Visit(fn func(labels [5]string, value int64)) {
 	if g == nil || fn == nil {
 		return
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	cur := g.series.Load()
 	if cur == nil {
 		return
@@ -506,9 +485,10 @@ func Snapshot() (idents []string, values []int64) {
 	}
 	// Keep the grown array for the next sample: it is process-wide, unlike a
 	// sync.Pool entry it survives GC instead of being re-allocated (the pool
-	// was losing a 24 KiB slice to every GC cycle). The strings it points to
-	// are the series' own idents, so this retains nothing per-sample.
-	snapshotPairs = pairs
+	// was losing a 24 KiB slice to every GC cycle). Clear ident string headers
+	// so deleted series are not retained past their eviction.
+	clear(pairs)
+	snapshotPairs = pairs[:0]
 	snapshotPairsMu.Unlock()
 	return idents, values
 }
@@ -531,7 +511,7 @@ func parseMetricsNames(csv string) map[string]struct{} {
 		return nil
 	}
 	names := make(map[string]struct{}, 8)
-	for _, part := range strings.Split(csv, ",") {
+	for part := range strings.SplitSeq(csv, ",") {
 		if name := strings.TrimSpace(part); name != "" {
 			names[name] = struct{}{}
 		}
@@ -680,6 +660,7 @@ func GatherColumns(w io.Writer, only map[string]struct{}, schemaHint string) err
 	_, err := w.Write(buf)
 	*bBuf = buf[:0]
 	columnsBufPool.Put(bBuf)
+	clear(pairs)
 	*pBuf = pairs[:0]
 	columnsPairsPool.Put(pBuf)
 	return err
@@ -860,7 +841,7 @@ func ReadRSSKb() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	for _, line := range strings.Split(string(b), "\n") {
+	for line := range strings.SplitSeq(string(b), "\n") {
 		if !strings.HasPrefix(line, "VmRSS:") {
 			continue
 		}

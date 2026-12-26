@@ -141,12 +141,8 @@ func dnsFindOpt(data []byte) (rrStart, rdStart, rdLen int, ok bool) {
 		off = next + 10 + int(binary.BigEndian.Uint16(data[next+8:next+10]))
 		return off <= len(data)
 	}
-	for range anCount(data) {
-		if !skipRr() {
-			return 0, 0, 0, false
-		}
-	}
-	for range nsCount(data) {
+	anNsCount := int(binary.BigEndian.Uint16(data[6:8])) + int(binary.BigEndian.Uint16(data[8:10]))
+	for range anNsCount {
 		if !skipRr() {
 			return 0, 0, 0, false
 		}
@@ -171,9 +167,6 @@ func dnsFindOpt(data []byte) (rrStart, rdStart, rdLen int, ok bool) {
 	}
 	return 0, 0, 0, false
 }
-
-func anCount(data []byte) int { return int(binary.BigEndian.Uint16(data[6:8])) }
-func nsCount(data []byte) int { return int(binary.BigEndian.Uint16(data[8:10])) }
 
 // ecsOption is one parsed EDNS0 Client Subnet option: its span within a
 // buffer and its fields.

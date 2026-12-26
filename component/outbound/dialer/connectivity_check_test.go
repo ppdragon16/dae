@@ -152,7 +152,7 @@ func TestDialer_RunInitialCheck_UsesWarmLatency(t *testing.T) {
 		},
 	}
 
-	returned, err := d.runInitialCheck([]*CheckOption{opt})
+	returned, err := d.runInitialCheck(context.Background(), []*CheckOption{opt})
 	if err != nil {
 		t.Fatalf("runInitialCheck should succeed, got %v", err)
 	}

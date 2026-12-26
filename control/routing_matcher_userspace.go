@@ -12,13 +12,13 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
-	"github.com/daeuniverse/dae/component/routing"
+	"github.com/daeuniverse/dae/component/routing/domain_matcher"
 	"github.com/daeuniverse/dae/pkg/trie"
 )
 
 type RoutingMatcher struct {
 	lpmMatcher    []*trie.Trie
-	domainMatcher routing.DomainMatcher // All domain matchSets use one DomainMatcher.
+	domainMatcher *domain_matcher.AhocorasickSlimtrie // All domain matchSets use one DomainMatcher.
 
 	matches      []bpfMatchSet
 	ifindexAtoms map[uint32]*atomic.Uint32
@@ -137,7 +137,6 @@ func (m *RoutingMatcher) match(
 			common.RecycleDomainBitmap(domainMatchBitmap)
 		}
 	}()
-	bitmapFetched := false
 
 	goodSubrule := false
 	badRule := false
@@ -169,10 +168,9 @@ func (m *RoutingMatcher) match(
 			}
 		case consts.MatchType_DomainSet:
 			if domain != "" {
-				if !bitmapFetched {
+				if domainMatchBitmap == nil {
 					domainMatchBitmap = common.ObtainDomainBitmap()
 					m.domainMatcher.MatchDomainBitmapInplace(domain, domainMatchBitmap)
-					bitmapFetched = true
 				}
 				if (domainMatchBitmap[i>>5] & (1 << (uint(i) & 31))) != 0 {
 					goodSubrule = true

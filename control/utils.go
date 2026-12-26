@@ -45,7 +45,48 @@ func ObtainDialOption() *DialOption {
 }
 
 func RecycleDialOption(option *DialOption) {
+	*option = DialOption{}
 	dialOptionPool.Put(option)
+}
+
+// reportRelayOrDialError classifies a dial/relay error, bumps ErrorCount, and
+// notifies the dialer when a non-timeout net.Error indicates unavailability.
+// Returns (wrappedErr, true) if handled (including nil for closed/ignored errors).
+func reportRelayOrDialError(
+	op, msg string,
+	err error,
+	d *dialer.Dialer,
+	outboundName string,
+	src, dst netip.AddrPort,
+	domain string,
+	labels [5]string,
+) error {
+	isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(err)
+	if isClosed {
+		return nil
+	}
+	if !isNetError || (!isTimeout && d.NeedAliveState()) {
+		e := common.
+			In(op).
+			With("Is NetError", isNetError).
+			With("Is Temporary", isTemporary).
+			With("Is Timeout", isTimeout)
+		if outboundName != "" {
+			e = e.With("Outbound", outboundName)
+		}
+		e = e.With("Dialer", d.Name)
+		if src.IsValid() {
+			e = e.With("src", src.String()).With("dst", dst.String()).With("domain", domain)
+		}
+		err = e.Wrapf(err, "%s", msg)
+		common.Metrics.ErrorCount.With5(labels).Inc()
+		if isNetError {
+			// Must be !isTimeout && d.NeedAliveState()
+			d.ReportUnavailable()
+		}
+		return err
+	}
+	return nil
 }
 
 // GetNetErrorInfo decomposes an error into orthogonal net.Error properties.
@@ -86,19 +127,19 @@ func (c *ControlPlane) RouteDialOption(
 	// mark := p.routingResult.Mark
 
 	globalCfg := c.runtimeConfig()
-	verified, shouldReroute := c.VerifySniff(outboundIndex, dst, domain, src, routingResult)
+	sv := c.newSniffVerifyState(globalCfg.sniffVerifyMode, src, dst, domain, routingResult)
 	switch {
-	case globalCfg.rerouteMode == consts.RerouteMode_WhileNeed && shouldReroute != nil && shouldReroute(),
-		globalCfg.rerouteMode == consts.RerouteMode_Force:
+	case globalCfg.rerouteMode == consts.RerouteMode_Force,
+		globalCfg.rerouteMode == consts.RerouteMode_WhileNeed && outboundIndex != consts.OutboundControlPlaneRouting && sv.shouldReroute():
 		outboundIndex = consts.OutboundControlPlaneRouting
 	}
 
 	switch outboundIndex {
 	case consts.OutboundDirect:
 	case consts.OutboundControlPlaneRouting:
-		domain_ := domain
-		if !verified {
-			domain_ = ""
+		domain_ := ""
+		if sv.isVerified() {
+			domain_ = domain
 		}
 		// if outboundIndex, mark, _, err = c.Route(p.Src, p.Dest, p.Domain, p.networkType.L4Proto.ToL4ProtoType(), p.routingResult); err != nil {
 		if outboundIndex, _, _, err = c.Route(src, dst, domain_, networkType.L4Proto.ToL4ProtoType(), routingResult); err != nil {
@@ -111,7 +152,8 @@ func (c *ControlPlane) RouteDialOption(
 		}
 	default:
 	}
-	if c.outboundTable().isRetired(outboundIndex) {
+	table := c.outboundTable()
+	if table.isRetired(outboundIndex) {
 		// The userspace matcher can still return a retired id in the short
 		// window between publishing the new outbound table and rebuilding the
 		// routing rules. Fail closed rather than resolving the id to a group
@@ -119,7 +161,7 @@ func (c *ControlPlane) RouteDialOption(
 		err = common.Errf("outbound id %v is retired", outboundIndex)
 		return
 	}
-	groups := c.outboundGroups()
+	groups := table.groups
 	if int(outboundIndex) >= len(groups) {
 		if len(groups) == int(consts.OutboundUserDefinedMin) {
 			err = common.Errf("traffic was dropped due to no-load configuration")
@@ -137,12 +179,13 @@ func (c *ControlPlane) RouteDialOption(
 		return
 	}
 	outbound := groups[outboundIndex]
-	shouldOverride := verified && globalCfg.dialTargetOverride
 	// Notes: no need to override target for direct.
-	shouldOverride = shouldOverride && outboundIndex != consts.OutboundDirect
 	// Don't override for udp, this fixes a problem that quic connection to google servers.
 	// Reproduce: docker run --rm --name curl-http3 ymuski/curl-http3 curl --http3 -o /dev/null -v -L https://i.ytimg.com
-	shouldOverride = shouldOverride && networkType.L4Proto != consts.L4ProtoStr_UDP
+	shouldOverride := globalCfg.dialTargetOverride &&
+		outboundIndex != consts.OutboundDirect &&
+		networkType.L4Proto != consts.L4ProtoStr_UDP &&
+		sv.isVerified()
 	dialTarget, dialIp := chooseDialTarget(dst, domain, shouldOverride)
 	dialer, fallback, err := outbound.SelectFallbackIpVersion(networkType, dialIp)
 	fallbackDialer := false

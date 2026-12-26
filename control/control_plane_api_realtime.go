@@ -3,6 +3,7 @@
 package control
 
 import (
+	"cmp"
 	"io"
 	"slices"
 	"strconv"
@@ -128,9 +129,9 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 	})
 	slices.SortFunc(sc.conns, func(a, b realtimeConn) int {
 		if a.out != b.out {
-			return cmpStr(a.out, b.out)
+			return cmp.Compare(a.out, b.out)
 		}
-		return cmpStr(a.sub, b.sub)
+		return cmp.Compare(a.sub, b.sub)
 	})
 	sc.conns = mergeConns(sc.conns)
 
@@ -317,16 +318,6 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 	sc.rtts = sc.rtts[:0]
 	realtimeScratchPool.Put(sc)
 	return err
-}
-
-func cmpStr(a, b string) int {
-	switch {
-	case a < b:
-		return -1
-	case a > b:
-		return 1
-	}
-	return 0
 }
 
 // mergeConns merges adjacent (outbound, subtag) entries of a sorted slice.
