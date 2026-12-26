@@ -1391,7 +1391,11 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	)
 	procs := runtime.GOMAXPROCS(0)
 	udpWorkerCount := min(100, max(16, procs*12))
-	dnsWorkerCount := min(128, max(32, procs*16))
+	// DNS replies share one Anyfrom fastBuf and are flushed through sendmmsg.
+	// A large pool (the old 16 per CPU) only added scheduler and channel
+	// contention on cache hits; keep enough workers for slow upstream misses
+	// without oversubscribing the cache-hit hot path.
+	dnsWorkerCount := min(128, max(16, procs*4))
 	udpTaskChan := c.startUdpWorkers(udpWorkerCount, udpTaskQueueLength)
 	dnsTaskChan := c.startUdpWorkers(dnsWorkerCount, dnsTaskQueueLength)
 	c.startAcceptLoops(tcpListeners, udpConns, udpTaskChan, dnsTaskChan)
