@@ -249,7 +249,35 @@ type DatReaderOptimizer struct {
 	// are released once that build completes — no persistent memory cost.
 	geoSiteCaches  map[string]map[string][]*config_parser.Param // filename -> code -> params
 	geoIpCaches    map[string]map[string][]*config_parser.Param // filename -> code -> params
+	geoIndexCaches map[string]*geodata.Index                    // filePath -> offset index (nil = fallback)
 	geoCachesMutex sync.RWMutex
+}
+
+// getGeoIndex returns a cached single-pass code->offset index for filePath, or
+// nil when the file uses a non-standard layout (caller falls back transparently
+// to UnmarshalGeoSite/UnmarshalGeoIp).
+func (o *DatReaderOptimizer) getGeoIndex(filePath string) *geodata.Index {
+	o.geoCachesMutex.RLock()
+	idx, cached := o.geoIndexCaches[filePath]
+	o.geoCachesMutex.RUnlock()
+	if cached {
+		return idx
+	}
+	built, err := geodata.BuildIndex(filePath)
+	if err != nil {
+		built = nil
+	}
+	o.geoCachesMutex.Lock()
+	if o.geoIndexCaches == nil {
+		o.geoIndexCaches = make(map[string]*geodata.Index)
+	}
+	if existing, ok := o.geoIndexCaches[filePath]; ok {
+		o.geoCachesMutex.Unlock()
+		return existing
+	}
+	o.geoIndexCaches[filePath] = built
+	o.geoCachesMutex.Unlock()
+	return built
 }
 
 func (o *DatReaderOptimizer) loadGeoSite(filename string, code string) (params []*config_parser.Param, err error) {
@@ -275,7 +303,7 @@ func (o *DatReaderOptimizer) loadGeoSite(filename string, code string) (params [
 	}
 	log.Debugf("Read geosite \"%v:%v\" from %v", filename, code, filePath)
 	code, attr, _ := strings.Cut(code, "@")
-	geoSite, err := geodata.UnmarshalGeoSite(filePath, code)
+	geoSite, err := geodata.UnmarshalGeoSiteWithIndex(filePath, o.getGeoIndex(filePath), code)
 	if err != nil {
 		return nil, err
 	}
@@ -358,7 +386,7 @@ func (o *DatReaderOptimizer) loadGeoIp(filename string, code string) (params []*
 		return nil, common.In("optimizer").With("filename", filename).Wrapf(err, "Failed to read geoip")
 	}
 	log.Debugf("Read geoip \"%v:%v\" from %v", filename, code, filePath)
-	geoIp, err := geodata.UnmarshalGeoIp(filePath, code)
+	geoIp, err := geodata.UnmarshalGeoIpWithIndex(filePath, o.getGeoIndex(filePath), code)
 	if err != nil {
 		return nil, err
 	}

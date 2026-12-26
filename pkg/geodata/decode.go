@@ -38,6 +38,18 @@ func isASCII(s string) bool {
 	return true
 }
 
+func lowerCodeBytes(b []byte) string {
+	for i, c := range b {
+		if c >= 0x80 {
+			return strings.ToLower(string(b))
+		}
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
 func equalFoldASCII(b []byte, s string) bool {
 	if len(b) != len(s) {
 		return false
@@ -168,4 +180,123 @@ func Decode(filename, code string) ([]byte, error) {
 		return nil, err
 	}
 	return geoBytes, nil
+}
+
+type entrySpan struct {
+	off    int64
+	length uint64
+}
+
+// Index maps lowercased GeoSite/GeoIP country codes to their byte spans in a
+// .dat file so multiple tag lookups against the same file pay only one scan
+// instead of rescanning from offset 0 per tag.
+type Index struct {
+	spans map[string]entrySpan
+}
+
+// BuildIndex scans filename once and records the (offset, length) of every
+// entry's first occurrence. Memory footprint is a few KB (only code names and
+// 16-byte spans, no entry payloads).
+func BuildIndex(filename string) (*Index, error) {
+	f, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open file: %v: %w", filename, err)
+	}
+	defer f.Close()
+	return buildIndexReaderAt(f)
+}
+
+func buildIndexReaderAt(ra io.ReaderAt) (*Index, error) {
+	spans := make(map[string]entrySpan, 64)
+	var hdr [64]byte
+	var off int64
+
+	for {
+		n, err := ra.ReadAt(hdr[:], off)
+		if n == 0 {
+			if err == io.EOF {
+				return &Index{spans: spans}, nil
+			}
+			return nil, errFailedToReadBytes
+		}
+		if err != nil && err != io.EOF {
+			return nil, errFailedToReadBytes
+		}
+		buf := hdr[:n]
+
+		if buf[0] != 0x0a {
+			return nil, errInvalidGeodataFile
+		}
+		geoDataLen, outerVarintLen := protowire.ConsumeVarint(buf[1:])
+		if outerVarintLen < 0 || geoDataLen == 0 || geoDataLen > maxGeoEntryLength {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		entryRel := 1 + outerVarintLen
+		entryStart := off + int64(entryRel)
+		if entryRel >= len(buf) {
+			return nil, errFailedToReadExpectedLenBytes
+		}
+		if buf[entryRel] != 0x0a {
+			return nil, errInvalidGeodataFile
+		}
+		codeLen, codeVarintLen := protowire.ConsumeVarint(buf[entryRel+1:])
+		if codeVarintLen < 0 || codeLen > maxGeoEntryLength {
+			return nil, errInvalidGeodataVarintLength
+		}
+		headerLen := 1 + uint64(codeVarintLen) + codeLen
+		if geoDataLen < headerLen {
+			return nil, errInvalidGeodataVarintLength
+		}
+
+		codeRel := entryRel + 1 + codeVarintLen
+		codeStart := entryStart + 1 + int64(codeVarintLen)
+		var codeBytes []byte
+		if uint64(codeRel)+codeLen <= uint64(len(buf)) {
+			codeBytes = buf[codeRel : uint64(codeRel)+codeLen]
+		} else {
+			codeBytes = make([]byte, codeLen)
+			cn, cerr := ra.ReadAt(codeBytes, codeStart)
+			if uint64(cn) < codeLen {
+				if cerr == io.EOF || cerr == io.ErrUnexpectedEOF {
+					return nil, errFailedToReadExpectedLenBytes
+				}
+				return nil, errFailedToReadBytes
+			}
+		}
+
+		key := lowerCodeBytes(codeBytes)
+		if _, exists := spans[key]; !exists {
+			spans[key] = entrySpan{off: entryStart, length: geoDataLen}
+		}
+
+		off = entryStart + int64(geoDataLen)
+	}
+}
+
+// DecodeWithIndex reads a single code entry directly from its indexed file
+// offset in one ReadAt call.
+func DecodeWithIndex(filename string, idx *Index, code string) ([]byte, error) {
+	if idx == nil {
+		return Decode(filename, code)
+	}
+	span, ok := idx.spans[strings.ToLower(code)]
+	if !ok {
+		return nil, errCodeNotFound
+	}
+	f, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open file: %v: %w", filename, err)
+	}
+	defer f.Close()
+
+	result := make([]byte, span.length)
+	rn, rerr := f.ReadAt(result, span.off)
+	if uint64(rn) < span.length {
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			return nil, errFailedToReadExpectedLenBytes
+		}
+		return nil, errFailedToReadBytes
+	}
+	return result, nil
 }

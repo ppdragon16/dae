@@ -93,6 +93,7 @@ func (s *Dns) OptimisticCacheAllowed(qname string) bool {
 
 type NewOption struct {
 	LocationFinder        *assets.LocationFinder
+	DatReader             *routing.DatReaderOptimizer
 	UpstreamReadyCallback func(dnsUpstream *Upstream)
 }
 
@@ -274,16 +275,24 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		}
 	}
 
+	// Share one DatReaderOptimizer across request, response, and
+	// no_optimistic_cache (and with the caller's routing optimizer when passed
+	// in) so geosite.dat/geoip.dat entries are read and decoded once.
+	datReader := opt.DatReader
+	if datReader == nil {
+		datReader = &routing.DatReaderOptimizer{LocationFinder: opt.LocationFinder}
+	}
+
 	// Optimize routings.
 	if requestRouting.Rules, err = routing.ApplyRulesOptimizers(requestRouting.Rules,
-		&routing.DatReaderOptimizer{LocationFinder: opt.LocationFinder},
+		datReader,
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	); err != nil {
 		return nil, err
 	}
 	if responseRouting.Rules, err = routing.ApplyRulesOptimizers(responseRouting.Rules,
-		&routing.DatReaderOptimizer{LocationFinder: opt.LocationFinder},
+		datReader,
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	); err != nil {
@@ -334,7 +343,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 					Params: params,
 				}},
 			}},
-			&routing.DatReaderOptimizer{LocationFinder: opt.LocationFinder},
+			datReader,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to expand dns.no_optimistic_cache: %w", err)

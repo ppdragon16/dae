@@ -7,7 +7,6 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -635,19 +634,101 @@ func startPprofServer(port uint16) {
 	runtime.SetMutexProfileFraction(mutexFraction)
 }
 
+// waitForNetwork races all probe URLs concurrently per round so a single
+// blocked or slow probe (e.g. gstatic on a censored ISP) never stalls startup
+// for 5 seconds. The first 2xx-4xx response immediately cancels sibling probes.
+func waitForNetwork(ctx context.Context, client *http.Client, links []string, probeTimeout, initialBackoff, maxBackoff time.Duration) error {
+	if len(links) == 0 {
+		return nil
+	}
+	backoff := initialBackoff
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		roundStart := time.Now()
+		roundCtx, roundCancel := context.WithTimeout(ctx, probeTimeout)
+		okCh := make(chan struct{}, 1)
+		var wg sync.WaitGroup
+		for _, link := range links {
+			wg.Add(1)
+			go func(u string) {
+				defer wg.Done()
+				req, err := http.NewRequestWithContext(roundCtx, http.MethodGet, u, nil)
+				if err != nil {
+					return
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					if roundCtx.Err() == nil {
+						log.Debugf("%+v", common.Wrap(err, "CheckNetwork"))
+					}
+					return
+				}
+				resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+					select {
+					case okCh <- struct{}{}:
+						roundCancel()
+					default:
+					}
+					return
+				}
+				log.Infof("Bad status: %v (%v)", resp.Status, resp.StatusCode)
+			}(link)
+		}
+		allDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(allDone)
+		}()
+
+		select {
+		case <-okCh:
+			roundCancel()
+			<-allDone
+			return nil
+		case <-allDone:
+			roundCancel()
+			select {
+			case <-okCh:
+				return nil
+			default:
+			}
+		case <-ctx.Done():
+			roundCancel()
+			<-allDone
+			return ctx.Err()
+		}
+
+		elapsed := time.Since(roundStart)
+		if sleep := backoff - elapsed; sleep > 0 {
+			timer := time.NewTimer(sleep)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
 func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string, skipPersistCleanup bool) (c *control.ControlPlane, err error) {
 	// Deep copy to prevent modification.
 	conf = deepcopy.Copy(conf).(*config.Config)
-
-	// Free the temp alloc by parsing config.
-	runtime.GC()
 
 	/// Init Direct Dialers.
 	direct.InitDirectDialers(conf.Global.FallbackResolver, conf.Global.Mptcp, int(conf.Global.SoMarkFromDae))
 
 	// Resolve subscriptions to nodes.
 	if !conf.Global.DisableWaitingNetwork {
-		epo := 5 * time.Second
+		const (
+			probeTimeout   = 5 * time.Second
+			initialBackoff = 500 * time.Millisecond
+			maxBackoff     = 5 * time.Second
+		)
 		client := http.Client{
 			Transport: &http.Transport{
 				// One-shot probe: CloseIdleConnections below releases the
@@ -659,29 +740,10 @@ func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string, s
 					return direct.Direct.DialContext(ctx, "tcp", addr)
 				},
 			},
-			Timeout: epo,
 		}
 		defer client.CloseIdleConnections()
 		log.Infoln("Waiting for network...")
-		for i := 0; ; i++ {
-			resp, err := client.Get(CheckNetworkLinks[i%len(CheckNetworkLinks)])
-			if err != nil {
-				log.Debugf("%+v", common.Wrap(err, "CheckNetwork"))
-				neterr, ok := errors.AsType[net.Error](err)
-				if ok && neterr.Timeout() {
-					// Do not sleep.
-					continue
-				}
-				time.Sleep(epo)
-				continue
-			}
-			resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 500 {
-				break
-			}
-			log.Infof("Bad status: %v (%v)", resp.Status, resp.StatusCode)
-			time.Sleep(epo)
-		}
+		_ = waitForNetwork(context.Background(), &client, CheckNetworkLinks, probeTimeout, initialBackoff, maxBackoff)
 		log.Infoln("Network online.")
 	}
 	if len(conf.Subscription) > 0 {
@@ -768,9 +830,6 @@ func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string, s
 			}
 		}
 	}
-
-	// Call GC to release memory.
-	runtime.GC()
 
 	return c, nil
 }

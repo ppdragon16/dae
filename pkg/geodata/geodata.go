@@ -81,8 +81,14 @@ func findEntryInList(listBytes []byte, code string) ([]byte, bool, error) {
 func decodeGeoEntry[T any, PT interface {
 	*T
 	proto.Message
-}](filepath, code, kind, notFoundPrefix string) (*T, error) {
-	raw, err := Decode(filepath, code)
+}](filepath string, idx *Index, code, kind, notFoundPrefix string) (*T, error) {
+	var raw []byte
+	var err error
+	if idx != nil {
+		raw, err = DecodeWithIndex(filepath, idx, code)
+	} else {
+		raw, err = Decode(filepath, code)
+	}
 	switch err {
 	case nil:
 		var msg T
@@ -124,9 +130,17 @@ func decodeGeoEntry[T any, PT interface {
 }
 
 func UnmarshalGeoIp(filepath, code string) (*GeoIP, error) {
-	return decodeGeoEntry[GeoIP](filepath, code, "geoip", "country code")
+	return decodeGeoEntry[GeoIP](filepath, nil, code, "geoip", "country code")
 }
 
 func UnmarshalGeoSite(filepath, code string) (*GeoSite, error) {
-	return decodeGeoEntry[GeoSite](filepath, code, "geosite", "code")
+	return decodeGeoEntry[GeoSite](filepath, nil, code, "geosite", "code")
+}
+
+func UnmarshalGeoIpWithIndex(filepath string, idx *Index, code string) (*GeoIP, error) {
+	return decodeGeoEntry[GeoIP](filepath, idx, code, "geoip", "country code")
+}
+
+func UnmarshalGeoSiteWithIndex(filepath string, idx *Index, code string) (*GeoSite, error) {
+	return decodeGeoEntry[GeoSite](filepath, idx, code, "geosite", "code")
 }

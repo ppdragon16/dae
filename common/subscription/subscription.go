@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/config"
@@ -176,6 +177,8 @@ func ResolveAllSubscriptions(client *http.Client, subscriptionDir string, nodes 
 
 // ResolveAllSubscriptionsContext is ResolveAllSubscriptions bound to ctx so
 // reloads and shutdowns can cancel in-flight HTTP subscription fetches promptly.
+// Multiple subscriptions are fetched concurrently (bounded to 8 in-flight
+// requests) and merged in their declared order for deterministic output.
 func ResolveAllSubscriptionsContext(ctx context.Context, client *http.Client, subscriptionDir string, nodes []string, subscriptions []string) (tagToNodeList map[string][]string) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -184,17 +187,57 @@ func ResolveAllSubscriptionsContext(ctx context.Context, client *http.Client, su
 	if len(nodes) > 0 {
 		tagToNodeList[""] = append(tagToNodeList[""], nodes...)
 	}
-	for _, sub := range subscriptions {
-		if ctx.Err() != nil {
-			break
-		}
-		tag, nodes, err := ResolveSubscriptionContext(ctx, client, subscriptionDir, sub)
+	if len(subscriptions) == 0 || ctx.Err() != nil {
+		return tagToNodeList
+	}
+	if len(subscriptions) == 1 {
+		tag, resolved, err := ResolveSubscriptionContext(ctx, client, subscriptionDir, subscriptions[0])
 		if err != nil {
-			log.Warnf("failed to resolve subscription %q: %v", sub, err)
+			log.Warnf("failed to resolve subscription %q: %v", subscriptions[0], err)
+			return tagToNodeList
+		}
+		if len(resolved) > 0 {
+			tagToNodeList[tag] = append(tagToNodeList[tag], resolved...)
+		}
+		return tagToNodeList
+	}
+
+	type subResult struct {
+		tag   string
+		nodes []string
+		err   error
+	}
+	results := make([]subResult, len(subscriptions))
+	const maxConcurrentSubs = 8
+	sem := make(chan struct{}, min(len(subscriptions), maxConcurrentSubs))
+	var wg sync.WaitGroup
+	for i, sub := range subscriptions {
+		select {
+		case <-ctx.Done():
+			goto done
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(idx int, rawSub string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			tag, resolved, err := ResolveSubscriptionContext(ctx, client, subscriptionDir, rawSub)
+			results[idx] = subResult{tag: tag, nodes: resolved, err: err}
+		}(i, sub)
+	}
+done:
+	wg.Wait()
+
+	for i, r := range results {
+		if r.err != nil {
+			log.Warnf("failed to resolve subscription %q: %v", subscriptions[i], r.err)
 			continue
 		}
-		if len(nodes) > 0 {
-			tagToNodeList[tag] = append(tagToNodeList[tag], nodes...)
+		if len(r.nodes) > 0 {
+			tagToNodeList[r.tag] = append(tagToNodeList[r.tag], r.nodes...)
 		}
 	}
 	return tagToNodeList
