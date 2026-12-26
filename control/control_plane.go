@@ -457,17 +457,19 @@ func NewControlPlane(
 	}
 
 	/// Load pre-compiled programs and maps into the kernel.
+	// On cold start (_bpf == nil), run fullLoadBpfObjects concurrently with
+	// userspace initialization (dialer creation, initial connectivity probes,
+	// geodata loading, and routing/DNS matcher compilation) and join right
+	// before committing live BPF maps in BuildKernspace.
 	if _bpf == nil {
 		log.Infof("Loading eBPF programs and maps into the kernel...")
 		log.Infof("The loading process takes about 120MB free memory, which will be released after loading. Insufficient memory will cause loading failure.")
 	}
-	//var bpf bpfObjects
 	var ProgramOptions = ebpf.ProgramOptions{
 		KernelTypes: nil,
 	}
-	if log.IsLevelEnabled(log.DebugLevel) {
+	if os.Getenv("DAE_BPF_VERIFIER_LOG") == "1" {
 		ProgramOptions.LogLevel = ebpf.LogLevelBranch | ebpf.LogLevelStats
-		// ProgramOptions.LogLevel = ebpf.LogLevelInstruction | ebpf.LogLevelStats
 	}
 	collectionOpts := &ebpf.CollectionOptions{
 		Maps: ebpf.MapOptions{
@@ -475,59 +477,56 @@ func NewControlPlane(
 		},
 		Programs: ProgramOptions,
 	}
-	var bpf *bpfState
-	var ownedBpf *bpfState
+	type bpfLoadResult struct {
+		bpf *bpfState
+		err error
+	}
+	var (
+		bpf       *bpfState
+		ownedBpf  *bpfState
+		bpfLoadCh chan bpfLoadResult
+		bpfJoined bool
+	)
 	if _bpf != nil {
 		if s, ok := _bpf.(*bpfState); ok {
 			bpf = s
 		} else {
 			return nil, common.Errf("unexpected bpf type: %T", _bpf)
 		}
+		log.Infof("Loaded eBPF programs and maps")
 	} else {
-		bpf = &bpfState{bpfObjects: new(bpfObjects)}
-		if err = fullLoadBpfObjects(bpf.bpfObjects, &loadBpfOptions{
-			PinPath:           pinPath,
-			TproxyReuseport:   global.TproxyReuseport,
-			SoMarkFromDae:     global.SoMarkFromDae,
-			CollectionOptions: collectionOpts,
-			KernelVersion:     &kernelVersion,
-		}); err != nil {
-			err = common.Wrap(err, "load eBPF objects")
-			if log.IsLevelEnabled(log.PanicLevel) {
-				log.Panicf("%+v", err)
-			}
-			return nil, err
-		}
-		ownedBpf = bpf
+		bpfLoadCh = make(chan bpfLoadResult, 1)
 		initCleanup = append(initCleanup, func() {
-			if ownedBpf != nil {
+			if !bpfJoined {
+				res := <-bpfLoadCh
+				if res.bpf != nil {
+					_ = res.bpf.Close()
+				}
+			} else if ownedBpf != nil {
 				_ = ownedBpf.Close()
 			}
 		})
-	}
-	log.Infof("Loaded eBPF programs and maps")
-	// Publish the crash policy to the data path before anything can redirect:
-	// on a reload the map is inherited from the running generation, so it has
-	// to be rewritten from the new config every time, not only on a fresh load.
-	if err = bpf.CrashBehaviorMap.Update(uint32(0), uint8(crashBehavior), ebpf.UpdateAny); err != nil {
-		return nil, common.Wrap(err, "set unexpected_exit_behavior")
-	}
-	// exited_map is a two-state contract: 0 while an alive control plane owns
-	// the datapath, 1 once sched_process_exit has seen it go away. The exit
-	// tracepoint is the only writer of 1, and a fresh load starts from an empty
-	// map, but state it explicitly so a reused map can never leave the datapath
-	// in a crash mode after a restart. (Reload keeps the process, so a planned
-	// reload never trips the tracepoint and needs no separate STOPPING state.)
-	if err = bpf.ExitedMap.Update(uint32(0), uint8(0), ebpf.UpdateAny); err != nil {
-		return nil, common.Wrap(err, "reset exited_map")
+		loadOpts := &loadBpfOptions{
+			PinPath:           pinPath,
+			TproxyReuseport:   globalSnapshot.TproxyReuseport,
+			SoMarkFromDae:     globalSnapshot.SoMarkFromDae,
+			CollectionOptions: collectionOpts,
+			KernelVersion:     &kernelVersion,
+		}
+		go func() {
+			loaded := &bpfState{bpfObjects: new(bpfObjects)}
+			if lerr := fullLoadBpfObjects(loaded.bpfObjects, loadOpts); lerr != nil {
+				bpfLoadCh <- bpfLoadResult{err: lerr}
+				return
+			}
+			bpfLoadCh <- bpfLoadResult{bpf: loaded}
+		}()
 	}
 	core := newControlPlaneCore(
 		bpf,
 		&kernelVersion,
 		_bpf != nil,
 	)
-	// core now owns bpf (and closes it only when !isReload); disarm ownedBpf to avoid double-close.
-	ownedBpf = nil
 	initCleanup = append(initCleanup, func() {
 		// Flip back.
 		core.Flip()
@@ -622,6 +621,7 @@ func NewControlPlane(
 	filterLines := make(map[string][]string, len(groups))
 	dialerSet := outbound.NewDialerSetFromLinks(option, tagToNodeList)
 	groupNameRedirects := make(map[string]string)
+	readyNotify := make(chan struct{}, 1)
 	for _, group := range groups {
 		members, err := buildOutboundGroupMembers(group, dialerSet, option, direct, trackDialer)
 		if err != nil {
@@ -629,16 +629,25 @@ func NewControlPlane(
 		}
 		id := uint8(len(outbounds))
 		var groupRef atomic.Pointer[outbound.DialerGroup]
+		baseCb := core.outboundAliveChangeCallbackWithGuard(id, group.Name, runtimeStore, func() bool {
+			cur := groupRef.Load()
+			return cur != nil && cur.IsClosed()
+		})
 		dialerGroup := outbound.NewDialerGroup(
 			members.option,
 			group.Name,
 			members.dialers,
 			members.annotations,
 			members.policy,
-			core.outboundAliveChangeCallbackWithGuard(id, group.Name, runtimeStore, func() bool {
-				cur := groupRef.Load()
-				return cur != nil && cur.IsClosed()
-			}),
+			func(alive bool, networkType *common.NetworkType) {
+				if alive {
+					select {
+					case readyNotify <- struct{}{}:
+					default:
+					}
+				}
+				baseCb(alive, networkType)
+			},
 		)
 		groupRef.Store(dialerGroup)
 		if members.redirect {
@@ -700,12 +709,14 @@ func NewControlPlane(
 	}
 
 	/// Routing.
-	// Apply rules optimizers.
+	// Share one DatReaderOptimizer across routing and DNS rule optimization so
+	// geosite.dat/geoip.dat files are indexed and decoded only once per startup.
 	locationFinder := assets.NewLocationFinder(externGeoDataDirs)
+	datReader := &routing.DatReaderOptimizer{LocationFinder: locationFinder}
 	var rules []*config_parser.RoutingRule
 	if rules, err = routing.ApplyRulesOptimizers(routingA.Rules,
 		&routing.AliasOptimizer{},
-		&routing.DatReaderOptimizer{LocationFinder: locationFinder},
+		datReader,
 		&routing.MergeAndSortRulesOptimizer{},
 		&routing.DeduplicateParamsOptimizer{},
 	); err != nil {
@@ -736,9 +747,6 @@ func NewControlPlane(
 		return nil, common.Errf("RoutingMatcherBuilder.BuildUserspace: %w", err)
 	}
 	initCleanup = append(initCleanup, routingMatcher.Release)
-
-	// Release temporary allocations from rule processing to avoid memory spike.
-	runtime.GC()
 
 	var trafficLogger *TrafficLogger
 	if global.EnableTrafficLog {
@@ -800,11 +808,16 @@ func NewControlPlane(
 	/// DNS upstream.
 	dnsUpstream, err := dns.New(dnsConfig, &dns.NewOption{
 		LocationFinder:        locationFinder,
+		DatReader:             datReader,
 		UpstreamReadyCallback: plane.cacheDnsUpstream,
 	}, outboundName2Id)
+	// Release the shared geodata caches/AST now that both routing and DNS
+	// matchers are compiled, then run one GC pass to keep startup RSS tight.
+	datReader = nil
 	if err != nil {
 		return nil, err
 	}
+	runtime.GC()
 	ownedDns := dnsUpstream
 	initCleanup = append(initCleanup, func() {
 		if ownedDns != nil {
@@ -838,7 +851,44 @@ func NewControlPlane(
 		return nil
 	})
 
-	// Commit live eBPF state only after all fallible userspace setup succeeded.
+	// Join concurrent eBPF loading on cold start, then publish crash/exit
+	// state and commit live eBPF maps only after all userspace setup succeeded.
+	if bpfLoadCh != nil {
+		res := <-bpfLoadCh
+		bpfJoined = true
+		if res.err != nil {
+			err = common.Wrap(res.err, "load eBPF objects")
+			if log.IsLevelEnabled(log.PanicLevel) {
+				log.Panicf("%+v", err)
+			}
+			return nil, err
+		}
+		bpf = res.bpf
+		ownedBpf = bpf
+		log.Infof("Loaded eBPF programs and maps")
+	}
+	// Publish the crash policy to the data path before anything can redirect:
+	// on a reload the map is inherited from the running generation, so it has
+	// to be rewritten from the new config every time, not only on a fresh load.
+	if err = bpf.CrashBehaviorMap.Update(uint32(0), uint8(crashBehavior), ebpf.UpdateAny); err != nil {
+		return nil, common.Wrap(err, "set unexpected_exit_behavior")
+	}
+	// exited_map is a two-state contract: 0 while an alive control plane owns
+	// the datapath, 1 once sched_process_exit has seen it go away. The exit
+	// tracepoint is the only writer of 1, and a fresh load starts from an empty
+	// map, but state it explicitly so a reused map can never leave the datapath
+	// in a crash mode after a restart. (Reload keeps the process, so a planned
+	// reload never trips the tracepoint and needs no separate STOPPING state.)
+	if err = bpf.ExitedMap.Update(uint32(0), uint8(0), ebpf.UpdateAny); err != nil {
+		return nil, common.Wrap(err, "reset exited_map")
+	}
+	if _bpf == nil {
+		// core now owns bpf; disarm ownedBpf to avoid double-close.
+		core.attachLoadedBpf(bpf)
+		ownedBpf = nil
+		builder.bpf = bpf
+	}
+
 	if err = builder.BuildKernspace(); err != nil {
 		if cleanup := builder.TakeIfnameCleanup(); cleanup != nil {
 			cleanup()
@@ -869,7 +919,8 @@ func NewControlPlane(
 	}
 	plane.dnsController.Store(initialDnsController)
 
-	// Wait for that all of the referenced outbounds have tcp4 dialer alive.
+	// Wait for referenced outbounds to have at least one TCP dialer alive,
+	// waking immediately on aliveChangeCallback instead of sleeping 1s per poll.
 	outBoundsToWait := make(map[consts.OutboundIndex]bool)
 	for _, rule := range builder.rules {
 		outbound := consts.OutboundIndex(rule.Outbound)
@@ -881,25 +932,8 @@ func NewControlPlane(
 			outBoundsToWait[outbound] = true
 		}
 	}
-	retryCount := 0
-	for retryCount < 30 {
-		for _, g := range outbounds {
-			outboundIndex := consts.OutboundIndex(outboundName2Id[g.Name])
-			if _, ok := outBoundsToWait[outboundIndex]; !ok {
-				continue
-			}
-			if _, err := g.Select(common.NETWORK_TCP4); err == nil {
-				delete(outBoundsToWait, outboundIndex)
-			}
-		}
-		if len(outBoundsToWait) == 0 {
-			break
-		}
-		time.Sleep(1 * time.Second)
-		retryCount++
-	}
-	if len(outBoundsToWait) > 0 {
-		log.Warnf("Outbounds failed to become ready: %v", outBoundsToWait)
+	if pending := waitForOutboundsReady(outbounds, outboundName2Id, outBoundsToWait, readyNotify, 30*time.Second); len(pending) > 0 {
+		log.Warnf("Outbounds failed to become ready: %v", pending)
 	}
 
 	log.Infof("Initialization is completed. Start to Proxying...")
@@ -959,6 +993,65 @@ func NewControlPlane(
 
 	succeeded = true
 	return plane, nil
+}
+
+// waitForOutboundsReady waits up to timeout for every referenced outbound in
+// toWait to have a live TCP4 (or TCP6) dialer. Wakes immediately via
+// readyNotify when any group's alive callback fires, avoiding the legacy 1s
+// fixed sleep per poll.
+func waitForOutboundsReady(
+	outbounds []*outbound.DialerGroup,
+	outboundName2Id map[string]uint8,
+	toWait map[consts.OutboundIndex]bool,
+	readyNotify <-chan struct{},
+	timeout time.Duration,
+) map[consts.OutboundIndex]bool {
+	check := func() bool {
+		for _, g := range outbounds {
+			if g == nil {
+				continue
+			}
+			outboundIndex := consts.OutboundIndex(outboundName2Id[g.Name])
+			if !toWait[outboundIndex] {
+				continue
+			}
+			if _, err := g.Select(common.NETWORK_TCP4); err == nil {
+				delete(toWait, outboundIndex)
+				continue
+			}
+			if _, err := g.Select(common.NETWORK_TCP6); err == nil {
+				delete(toWait, outboundIndex)
+			}
+		}
+		return len(toWait) == 0
+	}
+
+	if check() || timeout <= 0 {
+		return toWait
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	// Short fallback poll handles edge cases where liveness changed without
+	// invoking the group callback (e.g. direct/static groups).
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-readyNotify:
+			if check() {
+				return toWait
+			}
+		case <-ticker.C:
+			if check() {
+				return toWait
+			}
+		case <-deadline.C:
+			check()
+			return toWait
+		}
+	}
 }
 
 // publishProcessGauges refreshes the slow-moving process gauges (heap, stack,

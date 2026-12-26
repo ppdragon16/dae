@@ -90,7 +90,7 @@ func newControlPlaneCore(
 		coreFlip = coreFlip&1 ^ 1
 	}
 	var deferFuncs []func() error
-	if !isReload {
+	if !isReload && bpf != nil {
 		deferFuncs = append(deferFuncs, bpf.Close)
 	}
 	closed, toClose := context.WithCancel(context.Background())
@@ -103,24 +103,49 @@ func newControlPlaneCore(
 		kernelVersion: kernelVersion,
 		flip:          coreFlip,
 		isReload:      isReload,
-		bpfEjected:    isReload,
+		bpfEjected:    isReload || bpf == nil,
 		ifmgr:         ifmgr,
 		domainStates:  make(map[netip.Addr]*domainState),
 		closed:        closed,
 		close:         toClose,
 	}
-	if isReload {
+	if isReload || bpf == nil {
 		core.connectivitySuppressed.Store(true)
 	}
+	if bpf != nil {
+		core.registerDae0IfindexWatcher()
+	}
 
+	return core
+}
+
+// attachLoadedBpf hands a cold-started bpfState (loaded concurrently with
+// userspace setup) into core's lifecycle and initializes the dae0 ifindex map.
+func (c *controlPlaneCore) attachLoadedBpf(bpf *bpfState) {
+	c.mu.Lock()
+	c.bpf = bpf
+	if !c.isReload && bpf != nil {
+		// Keep bpf.Close at index 0 to match newControlPlaneCore/EjectBpf/InjectBpf:
+		// Close() runs deferFuncs in reverse order (ifmgr.Close before bpf.Close),
+		// and EjectBpf() drops index 0 when handing bpf off to a reloaded core.
+		c.deferFuncs = append([]func() error{bpf.Close}, c.deferFuncs...)
+		c.bpfEjected = false
+	}
+	c.mu.Unlock()
+	if bpf != nil {
+		c.registerDae0IfindexWatcher()
+	}
+}
+
+func (c *controlPlaneCore) registerDae0IfindexWatcher() {
 	// Hot-update dae0 ifindex via dae_ifindex_map when the kernel recreates
 	// the device and assigns a new ifindex. Previously this required a full
 	// dae restart (SIGUSR1 reload reuses bpfObjects and does NOT refresh
 	// PARAM.dae0_ifindex).
-	ifmgr.Register(HostVethName,
+	c.ifmgr.Register(HostVethName,
 		func(link netlink.Link) {
 			// initCallback: set initial ifindex in the runtime map.
-			bpf := core.bpf
+			bpf := c.bpf
 			if bpf == nil || bpf.DaeIfindexMap == nil {
 				return
 			}
@@ -131,7 +156,7 @@ func newControlPlaneCore(
 		func(link netlink.Link) {
 			// newCallback: dae0 was recreated; hot-update if it drifted.
 			newIfindex := uint32(link.Attrs().Index)
-			bpf := core.bpf
+			bpf := c.bpf
 			if bpf == nil || bpf.DaeIfindexMap == nil {
 				return
 			}
@@ -150,8 +175,6 @@ func newControlPlaneCore(
 		},
 		nil,
 	)
-
-	return core
 }
 
 func (c *controlPlaneCore) Flip() {

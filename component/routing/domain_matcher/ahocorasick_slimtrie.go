@@ -9,8 +9,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
-	"io"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -72,12 +72,38 @@ var (
 
 // hashStrings returns a canonical content hash for a sorted list of strings.
 // The caller must sort strs first so the hash is order-independent.
+// Batches strings into a stack buffer to avoid io.WriteString's per-string
+// []byte heap allocation (sha256.Digest does not implement io.StringWriter).
 func hashStrings(strs []string) [32]byte {
 	h := sha256.New()
-	var nul = [1]byte{0}
+	var buf [4096]byte
+	n := 0
 	for _, s := range strs {
-		_, _ = io.WriteString(h, s)
-		_, _ = h.Write(nul[:]) // separator: domain strings never contain NUL
+		if len(s)+1 <= len(buf)-n {
+			n += copy(buf[n:], s)
+			buf[n] = 0 // separator: domain strings never contain NUL
+			n++
+			continue
+		}
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			n = 0
+		}
+		for len(s) > len(buf) {
+			copy(buf[:], s[:len(buf)])
+			_, _ = h.Write(buf[:])
+			s = s[len(buf):]
+		}
+		n = copy(buf[:], s)
+		if n == len(buf) {
+			_, _ = h.Write(buf[:n])
+			n = 0
+		}
+		buf[n] = 0
+		n++
+	}
+	if n > 0 {
+		_, _ = h.Write(buf[:n])
 	}
 	var out [32]byte
 	h.Sum(out[:0])
@@ -87,57 +113,101 @@ func hashStrings(strs []string) [32]byte {
 // hashBytes is the [][]byte analogue of hashStrings.
 func hashBytes(strs [][]byte) [32]byte {
 	h := sha256.New()
-	var nul = [1]byte{0}
+	var buf [4096]byte
+	n := 0
 	for _, s := range strs {
-		_, _ = h.Write(s)
-		_, _ = h.Write(nul[:])
+		if len(s)+1 <= len(buf)-n {
+			n += copy(buf[n:], s)
+			buf[n] = 0
+			n++
+			continue
+		}
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			n = 0
+		}
+		if len(s) >= len(buf) {
+			_, _ = h.Write(s)
+		} else {
+			n = copy(buf[:], s)
+		}
+		buf[n] = 0
+		n++
+	}
+	if n > 0 {
+		_, _ = h.Write(buf[:n])
 	}
 	var out [32]byte
 	h.Sum(out[:0])
 	return out
 }
 
-// internTrie returns a shared *trie.Trie for the given (already "$"-trimmed
-// and reversed) pattern list. It sorts the list in place to obtain a
-// canonical, order-independent hash key; trie.NewTrie sorts again internally,
-// which is a no-op on already-sorted input. created reports whether this was
-// the first build of that content.
+// internTrie returns a shared *trie.Trie for the given (already reversed)
+// pattern list. It sorts and deduplicates the list in place to obtain a
+// canonical, order-independent hash key, releases internMu before running
+// trie.NewTriePreSorted so concurrent slots can build tries in parallel, and
+// double-checks the cache on insert.
 func internTrie(patterns []string) (t *trie.Trie, key [32]byte, created bool, err error) {
 	slices.Sort(patterns)
+	patterns = slices.Compact(patterns)
 	key = hashStrings(patterns)
+
+	internMu.Lock()
+	if e, ok := internTries[key]; ok {
+		e.refs++
+		t = e.trie
+		internMu.Unlock()
+		return t, key, false, nil
+	}
+	internMu.Unlock()
+
+	built, err := trie.NewTriePreSorted(patterns, ValidDomainChars)
+	if err != nil {
+		return nil, key, false, err
+	}
+
 	internMu.Lock()
 	defer internMu.Unlock()
 	if e, ok := internTries[key]; ok {
 		e.refs++
 		return e.trie, key, false, nil
 	}
-	t, err = trie.NewTrie(patterns, ValidDomainChars)
-	if err != nil {
-		return nil, key, false, err
-	}
-	internTries[key] = &trieInternEntry{trie: t, refs: 1}
-	return t, key, true, nil
+	internTries[key] = &trieInternEntry{trie: built, refs: 1}
+	return built, key, true, nil
 }
 
 // internAc returns a shared *ahocorasick.Matcher for the given keyword list.
 // Unlike trie.NewTrie, ahocorasick.NewMatcher does not canonicalize input
-// order, so we sort a copy to obtain both a stable key and a stable build.
+// order, so we sort and deduplicate a copy to obtain both a stable key and a
+// stable build, releasing internMu during matcher construction.
 func internAc(patterns [][]byte) (m *ahocorasick.Matcher, key [32]byte, created bool, err error) {
 	sorted := slices.Clone(patterns)
 	slices.SortFunc(sorted, bytes.Compare)
+	sorted = slices.CompactFunc(sorted, bytes.Equal)
 	key = hashBytes(sorted)
+
+	internMu.Lock()
+	if e, ok := internAcs[key]; ok {
+		e.refs++
+		m = e.matcher
+		internMu.Unlock()
+		return m, key, false, nil
+	}
+	internMu.Unlock()
+
+	built, err := ahocorasick.NewMatcher(sorted)
+	if err != nil {
+		return nil, key, false, err
+	}
+
 	internMu.Lock()
 	defer internMu.Unlock()
 	if e, ok := internAcs[key]; ok {
 		e.refs++
 		return e.matcher, key, false, nil
 	}
-	m, err = ahocorasick.NewMatcher(sorted)
-	if err != nil {
-		return nil, key, false, err
-	}
-	internAcs[key] = &acInternEntry{matcher: m, refs: 1}
-	return m, key, true, nil
+	internAcs[key] = &acInternEntry{matcher: built, refs: 1}
+	return built, key, true, nil
 }
 
 // compileInternedRegexp compiles src, returning a shared *regexp.Regexp.
@@ -236,62 +306,101 @@ func (n *AhocorasickSlimtrie) AddSet(bitIndex int, patterns []string, typ consts
 		n.err = fmt.Errorf("domain rule index %d is out of range [0, %d): too many routing rules", bitIndex, len(n.toBuildTrie))
 		return
 	}
-	// Pre-size the target slice to avoid repeated reallocation across the
-	// pattern loop below. Suffix domains expand to at most two trie patterns.
+	// Pre-size the target slice and pack reversed lowercased trie patterns into
+	// a single contiguous strings.Builder arena (1 heap allocation per AddSet
+	// instead of 2-4 allocations per pattern for ToLower + anchor concat +
+	// reverse in ToSuffixTrieStrings).
 	switch typ {
-	case consts.RoutingDomainKey_Full:
-		n.toBuildTrie[bitIndex] = slices.Grow(n.toBuildTrie[bitIndex], len(patterns))
-	case consts.RoutingDomainKey_Suffix:
-		n.toBuildTrie[bitIndex] = slices.Grow(n.toBuildTrie[bitIndex], 2*len(patterns))
+	case consts.RoutingDomainKey_Full, consts.RoutingDomainKey_Suffix:
+		isSuffix := typ == consts.RoutingDomainKey_Suffix
+		totalBytes := 0
+		for _, d := range patterns {
+			if isSuffix && !strings.HasPrefix(d, ".") {
+				totalBytes += 2 * (len(d) + 1)
+			} else {
+				totalBytes += len(d) + 1
+			}
+		}
+		type span struct{ start, end int }
+		var spans []span
+		if isSuffix {
+			spans = make([]span, 0, 2*len(patterns))
+		} else {
+			spans = make([]span, 0, len(patterns))
+		}
+		var sb strings.Builder
+		sb.Grow(totalBytes)
+		var revBuf [256]byte
+		var heapRev []byte
+	nextTriePattern:
+		for _, d := range patterns {
+			dLen := len(d)
+			var rev []byte
+			if dLen+1 <= len(revBuf) {
+				rev = revBuf[:dLen+1]
+			} else {
+				if cap(heapRev) < dLen+1 {
+					heapRev = make([]byte, dLen+1)
+				}
+				rev = heapRev[:dLen+1]
+			}
+			for i := range dLen {
+				c := d[dLen-1-i]
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				if isInvalidDomainPatternByte(c) {
+					kind := "full"
+					if isSuffix {
+						kind = "suffix"
+					}
+					log.Warnf("DomainMatcher: skip bad %s domain: %v: unexpected char: %v", kind, strings.ToLower(d), string(c))
+					continue nextTriePattern
+				}
+				rev[i] = c
+			}
+			if !isSuffix {
+				// Full: reversed("^" + d) == reverse(d) + "^"
+				rev[dLen] = '^'
+				start := sb.Len()
+				sb.Write(rev[:dLen+1])
+				spans = append(spans, span{start: start, end: sb.Len()})
+			} else if dLen > 0 && d[0] == '.' {
+				// Suffix with leading dot: reversed(d) == reverse(d) (ends with '.')
+				start := sb.Len()
+				sb.Write(rev[:dLen])
+				spans = append(spans, span{start: start, end: sb.Len()})
+			} else {
+				// Suffix without leading dot:
+				//   xxx.example.com -> reverse(d) + "."
+				//   example.com     -> reverse(d) + "^"
+				rev[dLen] = '.'
+				start := sb.Len()
+				sb.Write(rev[:dLen+1])
+				spans = append(spans, span{start: start, end: sb.Len()})
+
+				rev[dLen] = '^'
+				start = sb.Len()
+				sb.Write(rev[:dLen+1])
+				spans = append(spans, span{start: start, end: sb.Len()})
+			}
+		}
+		arena := sb.String()
+		dst := slices.Grow(n.toBuildTrie[bitIndex], len(spans))
+		for _, sp := range spans {
+			dst = append(dst, arena[sp.start:sp.end])
+		}
+		n.toBuildTrie[bitIndex] = dst
+		return
 	case consts.RoutingDomainKey_Keyword:
 		n.toBuildAc[bitIndex] = slices.Grow(n.toBuildAc[bitIndex], len(patterns))
+		for _, d := range patterns {
+			n.toBuildAc[bitIndex] = append(n.toBuildAc[bitIndex], []byte(strings.ToLower(d)))
+		}
+		return
 	case consts.RoutingDomainKey_Regex:
 		n.regexp[bitIndex] = slices.Grow(n.regexp[bitIndex], len(patterns))
-	}
-nextPattern:
-	for _, d := range patterns {
-		switch typ {
-		case consts.RoutingDomainKey_Full,
-			consts.RoutingDomainKey_Suffix,
-			consts.RoutingDomainKey_Keyword:
-			// DNS names are case-insensitive: the matching side lowercases
-			// its input and the trie validation (ValidDomainChars) only
-			// accepts lowercase, so patterns must be normalized here or
-			// mixed-case rules silently never match. Regex patterns keep
-			// their original case.
-			d = strings.ToLower(d)
-		}
-		switch typ {
-		case consts.RoutingDomainKey_Full:
-			for _, r := range []byte(d) {
-				if isInvalidDomainPatternByte(r) {
-					log.Warnf("DomainMatcher: skip bad full domain: %v: unexpected char: %v", d, string(r))
-					continue nextPattern
-				}
-			}
-			n.toBuildTrie[bitIndex] = append(n.toBuildTrie[bitIndex], "^"+d+"$")
-		case consts.RoutingDomainKey_Suffix:
-			for _, r := range []byte(d) {
-				if isInvalidDomainPatternByte(r) {
-					log.Warnf("DomainMatcher: skip bad suffix domain: %v: unexpected char: %v", d, string(r))
-					continue nextPattern
-				}
-			}
-			if strings.HasPrefix(d, ".") {
-				// abc.example.com
-				n.toBuildTrie[bitIndex] = append(n.toBuildTrie[bitIndex], d+"$")
-				// cannot match example.com
-			} else {
-				// xxx.example.com
-				n.toBuildTrie[bitIndex] = append(n.toBuildTrie[bitIndex], "."+d+"$")
-				// example.com
-				n.toBuildTrie[bitIndex] = append(n.toBuildTrie[bitIndex], "^"+d+"$")
-				// cannot match abcexample.com
-			}
-		case consts.RoutingDomainKey_Keyword:
-			// Only use ac automaton for "keyword" matching to save memory.
-			n.toBuildAc[bitIndex] = append(n.toBuildAc[bitIndex], []byte(d))
-		case consts.RoutingDomainKey_Regex:
+		for _, d := range patterns {
 			r, err := compileInternedRegexp(d)
 			if err != nil {
 				n.err = fmt.Errorf("failed to compile regex: %v", d)
@@ -299,10 +408,11 @@ nextPattern:
 			}
 			n.regexp[bitIndex] = append(n.regexp[bitIndex], r)
 			n.regexpSources = append(n.regexpSources, d)
-		default:
-			n.err = fmt.Errorf("unknown RoutingDomainKey: %v", typ)
-			return
 		}
+		return
+	default:
+		n.err = fmt.Errorf("unknown RoutingDomainKey: %v", typ)
+		return
 	}
 }
 func (n *AhocorasickSlimtrie) MatchDomainBitmap(domain string) (bitmap []uint32) {
@@ -428,45 +538,101 @@ func (n *AhocorasickSlimtrie) Build() (err error) {
 	// counts structures shared from an earlier matcher build (dedup savings).
 	var acBuilt, acReused, trieBuilt, trieReused int
 
-	// Build AC automaton.
+	// Collect non-empty AC and Trie slots so multiple large rule lists (e.g.
+	// geosite:cn + geosite:geolocation-!cn) build concurrently across cores.
+	type buildJob struct {
+		isTrie bool
+		index  int
+	}
+	type buildOut struct {
+		ac      *ahocorasick.Matcher
+		tr      *trie.Trie
+		key     [32]byte
+		created bool
+		err     error
+	}
+	var jobs []buildJob
 	for i, toBuild := range n.toBuildAc {
-		if len(toBuild) == 0 {
-			continue
+		if len(toBuild) > 0 {
+			jobs = append(jobs, buildJob{isTrie: false, index: i})
 		}
-		var created bool
-		var key [32]byte
-		n.ac[i], key, created, err = internAc(toBuild)
-		if err != nil {
-			return err
+	}
+	for i, toBuild := range n.toBuildTrie {
+		if len(toBuild) > 0 {
+			jobs = append(jobs, buildJob{isTrie: true, index: i})
 		}
-		n.acInternKeys = append(n.acInternKeys, key)
-		if created {
-			acBuilt++
-		} else {
-			acReused++
-		}
-		n.validAcIndexes = append(n.validAcIndexes, i)
 	}
 
-	// Build succinct trie.
-	for i, toBuild := range n.toBuildTrie {
-		if len(toBuild) == 0 {
+	outs := make([]buildOut, len(jobs))
+	runJob := func(j int) {
+		job := jobs[j]
+		if !job.isTrie {
+			m, key, created, jerr := internAc(n.toBuildAc[job.index])
+			outs[j] = buildOut{ac: m, key: key, created: created, err: jerr}
+			return
+		}
+		// AddSet already stored reversed lowercased patterns.
+		t, key, created, jerr := internTrie(n.toBuildTrie[job.index])
+		outs[j] = buildOut{tr: t, key: key, created: created, err: jerr}
+	}
+
+	if len(jobs) <= 1 || runtime.GOMAXPROCS(0) <= 1 {
+		for j := range jobs {
+			runJob(j)
+		}
+	} else {
+		workers := min(len(jobs), min(runtime.GOMAXPROCS(0), 4))
+		jobCh := make(chan int, len(jobs))
+		for j := range jobs {
+			jobCh <- j
+		}
+		close(jobCh)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobCh {
+					runJob(j)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	// Commit all acquired intern keys before checking errors so defer n.Release()
+	// balances every refcount even when one slot fails.
+	var firstErr error
+	for j, job := range jobs {
+		o := &outs[j]
+		if o.err != nil {
+			if firstErr == nil {
+				firstErr = o.err
+			}
 			continue
 		}
-		toBuild = ToSuffixTrieStrings(toBuild)
-		var created bool
-		var key [32]byte
-		n.trie[i], key, created, err = internTrie(toBuild)
-		if err != nil {
-			return err
-		}
-		n.trieInternKeys = append(n.trieInternKeys, key)
-		if created {
-			trieBuilt++
+		if !job.isTrie {
+			n.ac[job.index] = o.ac
+			n.acInternKeys = append(n.acInternKeys, o.key)
+			if o.created {
+				acBuilt++
+			} else {
+				acReused++
+			}
+			n.validAcIndexes = append(n.validAcIndexes, job.index)
 		} else {
-			trieReused++
+			n.trie[job.index] = o.tr
+			n.trieInternKeys = append(n.trieInternKeys, o.key)
+			if o.created {
+				trieBuilt++
+			} else {
+				trieReused++
+			}
+			n.validTrieIndexes = append(n.validTrieIndexes, job.index)
 		}
-		n.validTrieIndexes = append(n.validTrieIndexes, i)
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 
 	// Regexp.

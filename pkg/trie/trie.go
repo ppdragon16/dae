@@ -9,10 +9,15 @@
 package trie
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"math/bits"
 	"net/netip"
+	"runtime"
 	"slices"
+	"strings"
+	"sync"
+	"weak"
 
 	"github.com/daeuniverse/dae/common/bitlist"
 )
@@ -154,32 +159,154 @@ func Prefix2bin128(prefix netip.Prefix) (bin128 string) {
 	return string(buf[:n])
 }
 
-func NewTrieFromPrefixes(cidrs []netip.Prefix) (*Trie, error) {
-	keys := make([]string, len(cidrs))
-	// Convert netip.Prefix -> '0' '1' string
-	for i, prefix := range cidrs {
-		keys[i] = Prefix2bin128(prefix)
+type prefixTrieCleanupArg struct {
+	key [32]byte
+	wp  weak.Pointer[Trie]
+}
+
+var (
+	prefixTrieCacheMu sync.Mutex
+	prefixTrieCache   = make(map[[32]byte]weak.Pointer[Trie])
+)
+
+func cleanupPrefixTrie(arg prefixTrieCleanupArg) {
+	prefixTrieCacheMu.Lock()
+	if cur, ok := prefixTrieCache[arg.key]; ok && cur == arg.wp {
+		delete(prefixTrieCache, arg.key)
 	}
-	t, err := NewTrie(keys, ValidCidrChars)
+	prefixTrieCacheMu.Unlock()
+}
+
+func hashSortedKeys(keys []string) [32]byte {
+	h := sha256.New()
+	var buf [4096]byte
+	n := 0
+	for _, k := range keys {
+		if len(k)+1 <= len(buf)-n {
+			n += copy(buf[n:], k)
+			buf[n] = 0
+			n++
+			continue
+		}
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+			n = 0
+		}
+		for len(k) > len(buf) {
+			copy(buf[:], k[:len(buf)])
+			_, _ = h.Write(buf[:])
+			k = k[len(buf):]
+		}
+		n = copy(buf[:], k)
+		if n == len(buf) {
+			_, _ = h.Write(buf[:n])
+			n = 0
+		}
+		buf[n] = 0
+		n++
+	}
+	if n > 0 {
+		_, _ = h.Write(buf[:n])
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func NewTrieFromPrefixes(cidrs []netip.Prefix) (*Trie, error) {
+	if len(cidrs) == 0 {
+		return NewTriePreSorted(nil, ValidCidrChars)
+	}
+	// Pack all binary-expanded CIDR strings into a single contiguous backing
+	// buffer via strings.Builder (zero-copy String() conversion) instead of
+	// allocating one heap string per prefix.
+	type span struct{ start, end int }
+	spans := make([]span, len(cidrs))
+	var sb strings.Builder
+	sb.Grow(len(cidrs) * 128)
+	var buf [128]byte
+	for i, prefix := range cidrs {
+		n := prefix.Bits()
+		if n == -1 {
+			panic(fmt.Sprintf("! BadPrefix: %v", prefix))
+		}
+		if prefix.Addr().Is4() {
+			n += 96
+		}
+		start := sb.Len()
+		if n > 0 {
+			ip := prefix.Addr().As16()
+			for j := range len(ip) {
+				copy(buf[j*8:], bin8[ip[j]][:])
+			}
+			sb.Write(buf[:n])
+		}
+		spans[i] = span{start: start, end: sb.Len()}
+	}
+	arena := sb.String()
+	keys := make([]string, len(cidrs))
+	for i, sp := range spans {
+		keys[i] = arena[sp.start:sp.end]
+	}
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+
+	// Weakly intern larger CIDR tries (e.g. geoip:cn shared between routing
+	// and dns.routing.response) so identical lists skip duplicate trie builds
+	// and share resident memory, while GC reclaims them automatically when
+	// unreferenced.
+	if len(keys) < 32 {
+		return NewTriePreSorted(keys, ValidCidrChars)
+	}
+	hashKey := hashSortedKeys(keys)
+	prefixTrieCacheMu.Lock()
+	if wp, ok := prefixTrieCache[hashKey]; ok {
+		if existing := wp.Value(); existing != nil {
+			prefixTrieCacheMu.Unlock()
+			return existing, nil
+		}
+	}
+	prefixTrieCacheMu.Unlock()
+
+	t, err := NewTriePreSorted(keys, ValidCidrChars)
 	if err != nil {
 		return nil, err
 	}
+
+	prefixTrieCacheMu.Lock()
+	if wp, ok := prefixTrieCache[hashKey]; ok {
+		if existing := wp.Value(); existing != nil {
+			prefixTrieCacheMu.Unlock()
+			return existing, nil
+		}
+	}
+	wp := weak.Make(t)
+	prefixTrieCache[hashKey] = wp
+	prefixTrieCacheMu.Unlock()
+	runtime.AddCleanup(t, cleanupPrefixTrie, prefixTrieCleanupArg{key: hashKey, wp: wp})
 	return t, nil
 }
 
-// NewTrie creates a new *Trie struct, from a slice of sorted strings.
+// NewTrie creates a new *Trie struct, sorting and deduplicating keys in place.
 func NewTrie(keys []string, chars *ValidChars) (*Trie, error) {
 	// Sort and deduplicate in place. Since the keys are sorted right after,
 	// deduplication is a single adjacent-element pass instead of building a
 	// map (which used to allocate O(n) buckets).
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
+	return NewTriePreSorted(keys, chars)
+}
+
+// NewTriePreSorted creates a new *Trie from keys that are already sorted in
+// strictly ascending order (no duplicates). Callers that already sorted and
+// compacted keys (e.g. for content-hash interning) avoid a redundant sort pass.
+func NewTriePreSorted(keys []string, chars *ValidChars) (*Trie, error) {
 
 	// Check chars.
 	for _, key := range keys {
-		for _, c := range []byte(key) {
-			if !chars.IsValidChar(c) {
-				return nil, fmt.Errorf("char out of range: %c", c)
+		for i := range len(key) {
+			if !chars.IsValidChar(key[i]) {
+				return nil, fmt.Errorf("char out of range: %c", key[i])
 			}
 		}
 	}

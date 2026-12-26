@@ -13,7 +13,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,7 +146,7 @@ func ensureBatchUpdateFeatureDetected() {
 	})
 }
 
-func BpfMapBatchUpdate(m *ebpf.Map, keys any, values any, opts *ebpf.BatchOptions) (n int, err error) {
+func BpfMapBatchUpdate[K, V any](m *ebpf.Map, keys []K, values []V, opts *ebpf.BatchOptions) (n int, err error) {
 	ensureBatchUpdateFeatureDetected()
 
 	simulate := SimulateBatchUpdate
@@ -160,33 +159,24 @@ func BpfMapBatchUpdate(m *ebpf.Map, keys any, values any, opts *ebpf.BatchOption
 		return m.BatchUpdate(keys, values, opts)
 	}
 
-	// Simulate
-	vKeys := reflect.ValueOf(keys)
-	if vKeys.Kind() != reflect.Slice {
-		return 0, fmt.Errorf("keys must be slice")
-	}
-	vVals := reflect.ValueOf(values)
-	if vVals.Kind() != reflect.Slice {
-		return 0, fmt.Errorf("values must be slice")
-	}
-	length := vKeys.Len()
-	if vVals.Len() != length {
+	if len(values) != len(keys) {
 		return 0, fmt.Errorf("keys and values must have same length")
 	}
-
-	for i := range length {
-		vKey := vKeys.Index(i)
-		vVal := vVals.Index(i)
-		if err = m.Update(vKey.Interface(), vVal.Interface(), ebpf.MapUpdateFlags(opts.ElemFlags)); err != nil {
+	var elemFlags ebpf.MapUpdateFlags
+	if opts != nil {
+		elemFlags = ebpf.MapUpdateFlags(opts.ElemFlags)
+	}
+	for i := range keys {
+		if err = m.Update(&keys[i], &values[i], elemFlags); err != nil {
 			return i, err
 		}
 	}
-	return vKeys.Len(), nil
+	return len(keys), nil
 }
 
 // BpfMapBatchDelete deletes keys and ignores ErrKeyNotExist.
 // Uses kernel batch delete API when available (5.6+), otherwise falls back to loop.
-func BpfMapBatchDelete(m *ebpf.Map, keys any) (n int, err error) {
+func BpfMapBatchDelete[K any](m *ebpf.Map, keys []K) (n int, err error) {
 	ensureBatchUpdateFeatureDetected()
 	if !SimulateBatchUpdate {
 		n, err = m.BatchDelete(keys, &ebpf.BatchOptions{})
@@ -196,19 +186,12 @@ func BpfMapBatchDelete(m *ebpf.Map, keys any) (n int, err error) {
 		return n, nil
 	}
 
-	// Fallback: simulate with individual Delete calls.
-	vKeys := reflect.ValueOf(keys)
-	if vKeys.Kind() != reflect.Slice {
-		return 0, fmt.Errorf("keys must be slice")
-	}
-	length := vKeys.Len()
-	for i := range length {
-		vKey := vKeys.Index(i)
-		if err = m.Delete(vKey.Interface()); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+	for i := range keys {
+		if err = m.Delete(&keys[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return i, fmt.Errorf("batch delete map %s at index %d: %w", m.String(), i, err)
 		}
 	}
-	return vKeys.Len(), nil
+	return len(keys), nil
 }
 
 var (
