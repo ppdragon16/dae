@@ -102,7 +102,7 @@ const metricsText = [
 
 const src = fs.readFileSync(UI + '/dae_dns.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
-const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','PROM','apiText','api',
+const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','apiText','api',
   'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `return { renderLiveFromBlocks, renderAll, refreshHistory, startHistory, renderLatency, initLogToggle,
     renderTop, refreshTop, setTopWindow, initTop,
@@ -134,7 +134,7 @@ const apiStub = async url => {
   if (topMode === 'broken') return { ok: false, status: 500, json: async () => ({}) };
   return { ok: true, status: 200, json: async () => topReport };
 };
-const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
+const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE,
   apiText, apiStub, () => 0, () => {}, console, () => {}, () => {}, localStorage);
 const t = (k, v) => win.I18N.t(k, v);
 
@@ -302,7 +302,7 @@ const eq = (label, got, want) => {
     (hbase + 30) + ' 100 40 20 10',
     (hbase + 60) + ' 101 47 35 14',
   ].join('\n');
-  const modFrac = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
+  const modFrac = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE,
     async () => fracText, async () => ({}), () => 0, () => {}, console, () => {}, () => {}, localStorage);
   await modFrac.refreshHistory();
   const fracRows = legendRows(gid['rate-legend']);
@@ -317,7 +317,7 @@ const eq = (label, got, want) => {
 
   // ---- 空窗口: 各图清空 + 空态文案 ----
   historyCalls = 0;
-  const mod2 = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
+  const mod2 = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE,
     async () => '#dae-metrics-history v1\n#schema 0\n#samples\n', async () => ({}), () => 0, () => {}, console,
     () => {}, () => {}, localStorage);
   await mod2.refreshHistory();

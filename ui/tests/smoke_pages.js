@@ -87,12 +87,12 @@ const mod = (() => {
   const src = fs.readFileSync(UI + '/dae_traffic.html', 'utf8');
   // eslint-disable-next-line no-unused-vars
   const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
-  const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','PROM','apiText','apiJSON',
+  const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','THEME','apiText','apiJSON',
     'getComputedStyle','setInterval','console','localStorage', inline + `
     return { renderRateChart, renderTrafficPie, renderDialerRank, renderHistoryLabels,
       drawChart, initLiveLogToggle, initLogToggle, initPieBy, HIST, CHART,
       setHistory: (up, down) => { history.up = up; history.down = down; } };`);
-  return fn(win, doc, t, win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME, win.PROM, async () => historyText,
+  return fn(win, doc, t, win.I18N, win.HIST, win.CHART, win.RANGE, win.THEME, async () => historyText,
     async () => ({ upTotal: 0, downTotal: 0 }), () => ({ getPropertyValue: () => '#000' }), () => 0, console,
     localStorage);
 })();

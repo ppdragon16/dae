@@ -50,7 +50,7 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 const src = fs.readFileSync(UI + '/index.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
 const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','setInterval','clearInterval','console',
-  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
+  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
   return { renderOutbounds, historyCheckLatency, parseRealtime, pollLive };`);
 // 每秒的 /api/realtime：outbound 行 (daemon 已按 outbound 聚合, 选中 dialer 的 RTT
 // 就在行里)
@@ -67,7 +67,7 @@ const realtime = {
 const apiJSONStub = async (url) => (String(url) === '/api/realtime' ? realtime : {});
 const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N,
   async () => metrics, async () => ({}), apiJSONStub,
-  () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
+  () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE);
 
 let fail = 0;
 const eq = (label, got, want) => {

@@ -72,12 +72,12 @@ const api = async () => ({ ok: false, status: 500, json: async () => ({}) });
 
 const src = fs.readFileSync(UI + '/dae_dns.html', 'utf8');
 const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
-const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','PROM','api','apiText','apiJSON',
+const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','api','apiText','apiJSON',
   'alert','setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage',
   inline + `
   return { loadStatic, renderStatic, summaryText, expanded, NEW_KEY, initStaticCard, syncStaticOpen,
     isStaticOpen: () => staticOpen, putEntry };`);
-const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
+const mod = fn(win, doc, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE,
   api, apiText, apiJSON, () => {}, () => 0, () => {}, console, () => {}, () => {}, localStorage);
 
 let fail = 0;

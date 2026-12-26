@@ -93,6 +93,7 @@
     'live.total': '累计',
     'live.heap': 'heap',
     'live.limit': 'limit',
+    'live.fetchFailed': '实时数据获取失败: {msg}',
 
     'tile.log.name': '日志',
     'tile.conn.name': '连接',
@@ -138,6 +139,7 @@
     'log.fetchFailed': '获取数据失败: {msg}',
     'log.parseFailed': '处理数据失败: {msg}',
     'log.dataEmpty': '数据为空',
+    'log.colInfo': '信息',
     'log.lookup.pending': '正在查询...',
     'log.lookup.notFound': '未找到域名信息',
     'log.lookup.failed': '查询失败: {msg}',
@@ -476,6 +478,7 @@
     'live.total': 'Total',
     'live.heap': 'heap',
     'live.limit': 'limit',
+    'live.fetchFailed': 'Failed to fetch realtime data: {msg}',
 
     'tile.log.name': 'Log',
     'tile.conn.name': 'Connections',
@@ -520,6 +523,7 @@
     'log.fetchFailed': 'Fetch failed: {msg}',
     'log.parseFailed': 'Parsing failed: {msg}',
     'log.dataEmpty': 'No data',
+    'log.colInfo': 'Info',
     'log.lookup.pending': 'Looking up...',
     'log.lookup.notFound': 'No domain information found',
     'log.lookup.failed': 'Lookup failed: {msg}',

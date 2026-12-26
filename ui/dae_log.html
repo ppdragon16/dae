@@ -1068,7 +1068,7 @@
       function renderEmptyTable() {
         tableHeader.innerHTML = '';
         const th = document.createElement('th');
-        th.textContent = '信息';
+        th.textContent = t('log.colInfo');
         tableHeader.appendChild(th);
         tableBody.innerHTML = '<tr><td class="state">' + t('common.noData') + '</td></tr>';
       }
@@ -1595,8 +1595,6 @@
         if (cb) cb.checked = false;
       }
     })();
-
-    // 切语言会整页重载; 开关状态存在 localStorage, 脚本执行时立即恢复,
   </script>
 </body>
 </html>

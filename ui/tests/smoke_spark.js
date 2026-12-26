@@ -52,10 +52,10 @@ for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
 
 const noop = () => {};
 const fn = new Function('document','window','t','I18N','apiText','api','setInterval','clearInterval','console',
-  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM', inline + `
+  'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
   return { rowsFromHistory, rowRate, renderTrends, fmtMemKb, setTrendRows: v => { trendRows = v; } };`);
 const mod = fn(document, win, win.t, win.I18N, async () => '', async () => ({}), () => 0, noop, console,
-  noop, noop, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
+  noop, noop, localStorage, win.HIST, win.CHART, win.RANGE);
 
 let fail = 0;
 const eq = (label, got, want) => {

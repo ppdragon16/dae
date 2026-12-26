@@ -1651,7 +1651,6 @@
     // 写回配置: persist=true 时带上 from (加载时的 spec), 服务端用它做 CAS;
     // 409 时不改配置, 输入框退回原值。
     async function savePriority(outbound, unit, inputPri, persistBox, btn, err) {
-      const first = unit.dialers[0];
       let originalValue = unit.set ? (unit.spec || '') : '';
       const original = btn.textContent;
       btn.disabled = true;

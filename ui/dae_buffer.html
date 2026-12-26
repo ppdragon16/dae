@@ -469,8 +469,6 @@
 
       // 用户态 TCP/UDP 中转缓冲: 按字节档位一行一档。
       const pools = data.pools || [];
-      // 放弃回池的缓冲正常情况下为 0；全为 0 时整列隐藏，有值才显示。
-      const showAbandoned = pools.some(p => (p.abandoned || 0) > 0);
       if (pools.length) {
         const card = document.createElement('div');
         card.className = 'card';

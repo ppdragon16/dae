@@ -72,11 +72,11 @@ function loadPage() {
   const apiText = async url => { calls.apiText.push(String(url)); return ''; };
   const apiJSON = async url => { calls.apiJSON.push(String(url)); return {}; };
   const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','fetch','ensureSession','NAV',
-    'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE','PROM',
+    'setInterval','clearInterval','console','setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE',
     inline + `return { onStatus: (detail) => document.dispatchEvent(new window.CustomEvent('dae-status', { detail })) };`);
   const mod = fn(doc, win, (k, v) => win.I18N.t(k, v), win.I18N, apiText, async () => ({}), apiJSON,
     async () => ({ ok: false, status: 401 }), async () => {}, { setStartedAt() {} },
-    () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE, win.PROM);
+    () => 0, () => {}, console, () => {}, () => {}, localStorage, win.HIST, win.CHART, win.RANGE);
   return { mod, calls };
 }
 (async () => {

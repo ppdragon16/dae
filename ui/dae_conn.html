@@ -553,16 +553,24 @@
     // 列表高度自适应: 填满视口里剩下的空间 (折叠趋势图后就是整屏), 页面不出滚动条。
     // 先按列表顶端估算, 再按"页面实际溢出"收敛一次 —— 卡片和 body 的内边距在不同
     // 主题/缩放下的具体像素不用硬编码。
+    let lastFitScroll = null;
     function fitScroll() {
       const el = connEls && connEls.scroll;
       if (!el || !el.getBoundingClientRect) return;
       const doc = document.documentElement;
       // 内容滚在 nav.js 的 .page-shell 里: 视口高度不可直接用, 要减掉列表顶端
-      const rect = el.getBoundingClientRect();
-      let room = Math.max(180, Math.round((window.innerHeight || doc.clientHeight || 0) - rect.top - 16));
+      const vh = window.innerHeight || doc.clientHeight || 0;
+      const top = el.getBoundingClientRect().top;
+      const shell = window.PAGE_SHELL;
+      if (lastFitScroll && lastFitScroll.el === el && lastFitScroll.vh === vh && lastFitScroll.top === top) {
+        const over = shell
+          ? (shell.scrollHeight || 0) - (shell.clientHeight || 0)
+          : (doc.scrollHeight || 0) - (doc.clientHeight || 0);
+        if (over <= 0) return;
+      }
+      let room = Math.max(180, Math.round(vh - top - 16));
       el.style.maxHeight = room + 'px';
       // 收敛: shell 若还能滚一点点 (内边距), 把这块从列表高度里扣掉
-      const shell = window.PAGE_SHELL;
       const over = shell
         ? (shell.scrollHeight || 0) - (shell.clientHeight || 0)
         : (doc.scrollHeight || 0) - (doc.clientHeight || 0);
@@ -570,6 +578,7 @@
         room = Math.max(180, room - over);
         el.style.maxHeight = room + 'px';
       }
+      lastFitScroll = { el, vh, top };
     }
 
     // 一行 9 个单元格只建一次, 之后只改文本 (第 9 格是"操作"列的关闭按钮)
@@ -819,8 +828,8 @@
         case 'net': return c.network || '';
         case 'src': return clientLabel(c.src, c.mac) || c.src || '';
         case 'dst': {
-          const host = splitHostPort(c.dst).host;
-          return (c.domain || host || '') + ':' + (splitHostPort(c.dst).port || '');
+          const da = splitHostPort(c.dst);
+          return (c.domain || da.host || '') + ':' + (da.port || '');
         }
         case 'out': return c.outbound || '';
         case 'dialer': return c.dialer || '';
@@ -834,14 +843,16 @@
     }
 
     function sortConns(list) {
-      if (!sortKey) return list;
+      if (!sortKey || list.length < 2) return list;
       const dir = sortDir === 'desc' ? -1 : 1;
       const k = sortKey;
-      return list.slice().sort((a, b) => {
-        const x = sortValue(k, a), y = sortValue(k, b);
+      const keyed = list.map(c => ({ c, v: sortValue(k, c) }));
+      keyed.sort((a, b) => {
+        const x = a.v, y = b.v;
         if (typeof x === 'number' && typeof y === 'number') return (x - y) * dir;
         return String(x).localeCompare(String(y)) * dir;
       });
+      return keyed.map(item => item.c);
     }
 
     function toggleSort(key) {
@@ -1132,6 +1143,10 @@
     let streamReady = false;
 
     function stopConnStream() {
+      if (streamRetry) {
+        clearTimeout(streamRetry);
+        streamRetry = null;
+      }
       if (connStream) {
         try { connStream.close(); } catch (_) {}
         connStream = null;
@@ -1245,9 +1260,17 @@
         clearTimeout(trendResizeTimer);
         trendResizeTimer = setTimeout(() => { if (trendBlocks) renderTrend(); }, 150);
       });
-      // 切回页面: 重开流拿一份新 snapshot (后台期间流可能被挂起/断开),
-      // 并立刻刷趋势与定时器
-      onPageVisible(() => { restartConnStream(); refreshTrend(); startTimers(); });
+      // 切到后台时关掉连接流 (避免后台标签页空转服务端推送); 切回页面时重开流拿
+      // 一份新 snapshot, 并立刻刷趋势与定时器
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          stopConnStream();
+        } else {
+          restartConnStream();
+          refreshTrend();
+          startTimers();
+        }
+      });
     });
   </script>
 </body>

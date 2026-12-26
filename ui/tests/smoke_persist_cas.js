@@ -54,11 +54,11 @@ function loadPanel(file, opts) {
       fs.readFileSync(UI + '/' + f, 'utf8'))(
       win, document, win.navigator, localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
   }
-  const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','PROM','api','apiJSON','apiText','alert','setInterval','console',
+  const fn = new Function('window','document','t','I18N','HIST','CHART','RANGE','api','apiJSON','apiText','alert','setInterval','console',
     inline + '\nreturn { savePriority: typeof savePriority !== "undefined" ? savePriority : null,' +
     ' putEntry: typeof putEntry !== "undefined" ? putEntry : null };');
   const stubApi = async () => ({ ok: false, status: 500, json: async () => ({}) });
-  const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE, win.PROM,
+  const mod = fn(win, document, (k, v) => win.I18N.t(k, v), win.I18N, win.HIST, win.CHART, win.RANGE,
     stubApi, apiJSON, apiText, m => alerts.push(m), () => 0, console);
   return { mod, calls, alerts };
 }
