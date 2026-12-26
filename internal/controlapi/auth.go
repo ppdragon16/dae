@@ -58,6 +58,25 @@ func (l *loginBuckets) hasToken(ip string, now time.Time) bool {
 	return tokens >= 1
 }
 
+// evictIfFullLocked drops the oldest entry by lastTry when the bucket map is at
+// capacity so an IP spray cannot grow memory unboundedly. Caller must hold l.mu.
+func (l *loginBuckets) evictIfFullLocked() {
+	if len(l.byIP) < loginBucketCap {
+		return
+	}
+	var oldestIP string
+	var oldest time.Time
+	for k, t := range l.lastTry {
+		if oldestIP == "" || t.Before(oldest) {
+			oldestIP, oldest = k, t
+		}
+	}
+	if oldestIP != "" {
+		delete(l.byIP, oldestIP)
+		delete(l.lastTry, oldestIP)
+	}
+}
+
 // commitAttempt atomically checks whether ip has at least 1 token available
 // and, when valid is false, deducts 1 token under l.mu. It returns true when
 // the request may proceed (as authenticated if valid, or 401 if !valid) and
@@ -78,20 +97,7 @@ func (l *loginBuckets) commitAttempt(ip string, now time.Time, valid bool) bool 
 		return true
 	}
 	if !exists {
-		if len(l.byIP) >= loginBucketCap {
-			var oldestIP string
-			var oldest time.Time
-			for k, t := range l.lastTry {
-				if oldestIP == "" || t.Before(oldest) {
-					oldestIP, oldest = k, t
-				}
-			}
-			if oldestIP != "" {
-				delete(l.byIP, oldestIP)
-				delete(l.lastTry, oldestIP)
-			}
-		}
-		tokens = loginBurst
+		l.evictIfFullLocked()
 	}
 	if !exists || now.After(l.lastTry[ip]) {
 		l.lastTry[ip] = now
@@ -106,24 +112,9 @@ func (l *loginBuckets) commitAttempt(ip string, now time.Time, valid bool) bool 
 func (l *loginBuckets) allow(ip string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	tokens, exists := l.byIP[ip]
+	tokens, exists := l.tokensLocked(ip, now)
 	if !exists {
-		if len(l.byIP) >= loginBucketCap {
-			var oldestIP string
-			var oldest time.Time
-			for k, t := range l.lastTry {
-				if oldestIP == "" || t.Before(oldest) {
-					oldestIP, oldest = k, t
-				}
-			}
-			if oldestIP != "" {
-				delete(l.byIP, oldestIP)
-				delete(l.lastTry, oldestIP)
-			}
-		}
-		tokens = loginBurst
-	} else if elapsed := now.Sub(l.lastTry[ip]); elapsed > 0 {
-		tokens = min(float64(loginBurst), tokens+float64(elapsed)/float64(loginRefillInterval))
+		l.evictIfFullLocked()
 	}
 	if !exists || now.After(l.lastTry[ip]) {
 		l.lastTry[ip] = now

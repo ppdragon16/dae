@@ -52,7 +52,7 @@ routing {}
 		t.Fatal(err)
 	}
 	oldApi := config.Api{Listen: "127.0.0.1:0", Token: "old-token"}
-	if err := startControlAPIServer(cfgFile, dir, nil, oldApi, "info", ""); err != nil {
+	if err := startControlAPIServer(cfgFile, nil, oldApi, "info", ""); err != nil {
 		t.Fatalf("start old API: %v", err)
 	}
 	defer stopControlAPIServer()
@@ -62,7 +62,7 @@ routing {}
 
 	newApi := oldApi
 	newApi.Listen = "127.0.0.1:99999" // invalid port: Start fails after closing old
-	if err := updateControlAPIServer(cfgFile, dir, nil, oldApi, newApi, "info", ""); err == nil {
+	if err := updateControlAPIServer(cfgFile, nil, oldApi, newApi, "info", ""); err == nil {
 		t.Fatal("invalid listen address unexpectedly succeeded")
 	}
 	if controlAPIServer == nil {
@@ -81,7 +81,7 @@ func TestRunDeferredReloadAPIRestartSyncsConfAndLogLevel(t *testing.T) {
 		conf := &config.Config{Api: oldApi}
 		plane := &control.ControlPlane{}
 		called := false
-		runDeferredReloadAPIRestart(ctx, 50*time.Millisecond, "cfg", "sub", plane, conf, &confMu, newApi, "", func(_, _ string, _ *control.ControlPlane, _, _ config.Api, _, _ string) error {
+		runDeferredAPIRestart(ctx, 50*time.Millisecond, "[Reload]", "cfg", plane, conf, &confMu, newApi, "", func(_ string, _ *control.ControlPlane, _, _ config.Api, _, _ string) error {
 			called = true
 			return nil
 		})
@@ -97,7 +97,7 @@ func TestRunDeferredReloadAPIRestartSyncsConfAndLogLevel(t *testing.T) {
 		var confMu sync.RWMutex
 		conf := &config.Config{Api: oldApi, Global: config.Global{LogLevel: "info"}}
 		plane := &control.ControlPlane{}
-		runDeferredReloadAPIRestart(context.Background(), time.Millisecond, "cfg", "sub", plane, conf, &confMu, newApi, "", func(_, _ string, _ *control.ControlPlane, gotOld, gotNew config.Api, gotLog, _ string) error {
+		runDeferredAPIRestart(context.Background(), time.Millisecond, "[Reload]", "cfg", plane, conf, &confMu, newApi, "", func(_ string, _ *control.ControlPlane, gotOld, gotNew config.Api, gotLog, _ string) error {
 			if gotOld != oldApi || gotNew != newApi || gotLog != "info" {
 				t.Errorf("unexpected args: old=%+v new=%+v log=%q", gotOld, gotNew, gotLog)
 			}
@@ -117,7 +117,7 @@ func TestRunDeferredReloadAPIRestartSyncsConfAndLogLevel(t *testing.T) {
 		var gotLog string
 		go func() {
 			defer close(done)
-			runDeferredReloadAPIRestart(context.Background(), 20*time.Millisecond, "cfg", "sub", plane, conf, &confMu, newApi, "", func(_, _ string, _ *control.ControlPlane, o, n config.Api, l, _ string) error {
+			runDeferredAPIRestart(context.Background(), 20*time.Millisecond, "[Reload]", "cfg", plane, conf, &confMu, newApi, "", func(_ string, _ *control.ControlPlane, o, n config.Api, l, _ string) error {
 				gotOld, gotNew, gotLog = o, n, l
 				return nil
 			})

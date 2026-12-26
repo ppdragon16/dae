@@ -759,17 +759,14 @@ func (r *Recorder) drain() {
 	}
 }
 
+// warn rate-limits flush warnings to at most once per minute. Only called on
+// the single aggregator goroutine (run).
 func (r *Recorder) warn(err error) {
-	r.mu.Lock()
-	last := r.lastWarn
 	now := time.Now()
-	if now.Sub(last) >= time.Minute {
-		r.lastWarn = now
-	}
-	r.mu.Unlock()
-	if now.Sub(last) < time.Minute {
+	if now.Sub(r.lastWarn) < time.Minute {
 		return
 	}
+	r.lastWarn = now
 	log.Warnf("dns top: %v", err)
 }
 

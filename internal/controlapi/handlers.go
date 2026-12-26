@@ -212,10 +212,9 @@ func (s *Server) persistStaticEntry(name string, entry StaticEntry, expect *Stat
 
 // PersistResult describes where a persisted change landed.
 type PersistResult struct {
-	File            string `json:"file"`
-	Line            int    `json:"line,omitempty"`
-	DialersOnLine   int    `json:"dialers_on_line,omitempty"`
-	FilterLineCount int    `json:"filter_line_count,omitempty"`
+	File          string `json:"file"`
+	Line          int    `json:"line,omitempty"`
+	DialersOnLine int    `json:"dialers_on_line,omitempty"`
 }
 
 // persistRedirect rewrites the group's `redirect:` value in its config file.
@@ -616,111 +615,22 @@ func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
 }
 
 // streamLogEvents follows the log like streamLogRaw, but only lines matching
-// filter are pushed. Same ticker, same rotation handling, same NDJSON framing;
-// the difference is one LineMatcher pass per complete line.
+// filter are pushed.
 func (s *Server) streamLogEvents(w http.ResponseWriter, r *http.Request, filter LogFilter) {
 	matcher, err := NewLineMatcher(filter)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_filter", err.Error())
 		return
 	}
-	st := newNDJSONStream(w)
-
-	offset, err := s.files.LogFileSize()
-	if err != nil {
-		return
-	}
-	if err := st.send(map[string]any{"type": "started", "size": offset}); err != nil {
-		return
-	}
-
-	interval := s.cfg.LogStreamInterval
-	if interval <= 0 {
-		interval = time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	const maxPerTick = 4 << 20
-	const maxCarry = 1 << 20
-	var carry []byte
-	var lines []string
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-ticker.C:
-		}
-
-		size, err := s.files.LogFileSize()
-		if err != nil {
-			return
-		}
-		if size < offset {
-			offset = size
-			carry = carry[:0]
-			if err := st.send(map[string]any{"type": "reset"}); err != nil {
-				return
-			}
-			continue
-		}
-		if size == offset {
-			continue
-		}
-
-		want := min(size-offset, maxPerTick)
-		data, err := s.files.LogReadFrom(offset, want)
-		if err != nil {
-			return
-		}
-		offset += int64(len(data))
-		buf := append(carry, data...)
-		idx := bytes.LastIndexByte(buf, '\n')
-		if idx < 0 {
-			// A line longer than the carry limit is not worth buffering.
-			if len(buf) > maxCarry {
-				carry = carry[:0]
-			} else {
-				carry = append(carry[:0], buf...)
-			}
-			continue
-		}
-		clear(lines)
-		lines = lines[:0]
-		rem := buf[:idx]
-		for {
-			nl := bytes.IndexByte(rem, '\n')
-			var line []byte
-			if nl < 0 {
-				line = rem
-			} else {
-				line = rem[:nl]
-			}
-			if len(line) > 0 && matcher.Match(line) {
-				lines = append(lines, string(line))
-			}
-			if nl < 0 {
-				break
-			}
-			rem = rem[nl+1:]
-		}
-		// Copy the trailing partial line only AFTER reading buf[:idx]: buf and
-		// carry can share the same backing array when carry had spare capacity.
-		if tail := buf[idx+1:]; len(tail) > maxCarry {
-			carry = carry[:0]
-		} else {
-			carry = append(carry[:0], tail...)
-		}
-		if len(lines) > 0 {
-			if err := st.send(map[string]any{"type": "append", "lines": lines}); err != nil {
-				return
-			}
-		}
-	}
+	s.streamLogTail(w, r, matcher)
 }
 
-// ndjsonStream is the framing both streaming endpoints share: the headers a
+// streamLogRaw follows the log file without filtering.
+func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
+	s.streamLogTail(w, r, nil)
+}
+
+// ndjsonStream is the framing all streaming endpoints share: the headers a
 // browser needs to consume lines as they are produced, and a flush after every
 // message. HTML escaping stays off -- log lines are full of "<->" and escaping
 // every one of them costs six bytes each.
@@ -772,12 +682,12 @@ func (st *ndjsonStream) flush() {
 	}
 }
 
-// streamLogRaw follows the log file: the first message reports the byte offset
+// streamLogTail follows the log file: the first message reports the byte offset
 // the stream starts at (the client loads the history itself), then every tick
-// sends the complete lines appended since. A shrink in file size means rotation,
-// so the client gets a reset marker and reloads instead of being fed the new
-// file's bytes at an offset that no longer means anything.
-func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
+// sends the complete lines appended since (filtered by matcher when non-nil). A
+// shrink in file size means rotation, so the client gets a reset marker and
+// reloads instead of being fed the new file's bytes at an invalid offset.
+func (s *Server) streamLogTail(w http.ResponseWriter, r *http.Request, matcher *LineMatcher) {
 	st := newNDJSONStream(w)
 
 	offset, err := s.files.LogFileSize()
@@ -851,20 +761,31 @@ func (s *Server) streamLogRaw(w http.ResponseWriter, r *http.Request) {
 		rem := buf[:idx]
 		for {
 			nl := bytes.IndexByte(rem, '\n')
+			var line []byte
 			if nl < 0 {
-				lines = append(lines, string(rem))
+				line = rem
+			} else {
+				line = rem[:nl]
+			}
+			if matcher == nil || (len(line) > 0 && matcher.Match(line)) {
+				lines = append(lines, string(line))
+			}
+			if nl < 0 {
 				break
 			}
-			lines = append(lines, string(rem[:nl]))
 			rem = rem[nl+1:]
 		}
+		// Copy the trailing partial line only AFTER reading buf[:idx]: buf and
+		// carry can share the same backing array when carry had spare capacity.
 		if tail := buf[idx+1:]; len(tail) > maxCarry {
 			carry = carry[:0]
 		} else {
 			carry = append(carry[:0], tail...)
 		}
-		if err := st.send(map[string]any{"type": "append", "lines": lines}); err != nil {
-			return
+		if len(lines) > 0 {
+			if err := st.send(map[string]any{"type": "append", "lines": lines}); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -1316,9 +1237,7 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
+	st := newNDJSONStream(w)
 
 	// Reused stack buffer: the line is built with strconv.AppendInt, so a
 	// sample costs no allocation besides whatever net/http does on Write.
@@ -1335,17 +1254,13 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 		b = append(b, `,"downTotal":`...)
 		b = strconv.AppendInt(b, sample.DownTotal, 10)
 		b = append(b, '}', '\n')
-		_, err := w.Write(b)
-		return err
+		return st.sendRaw(b)
 	}
 
 	// First sample immediately, then once per second; the client sees data
 	// without waiting a full tick (clash waits for its first ticker).
 	if err := writeSample(); err != nil {
 		return
-	}
-	if flusher != nil {
-		flusher.Flush()
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -1356,9 +1271,6 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			if err := writeSample(); err != nil {
 				return
-			}
-			if flusher != nil {
-				flusher.Flush()
 			}
 		}
 	}
@@ -1540,8 +1452,8 @@ func (s *Server) handleConnectionClose(w http.ResponseWriter, r *http.Request) {
 	if plane == nil {
 		return
 	}
-	var id uint64
-	if _, err := fmt.Sscanf(r.PathValue("id"), "%d", &id); err != nil {
+	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "id must be a number")
 		return
 	}

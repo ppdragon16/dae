@@ -3,6 +3,7 @@
 package controlapi
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,8 +31,9 @@ func TestConstEq(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := constEq(tc.a, tc.b); got != tc.want {
-				t.Fatalf("constEq(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			s := &Server{tokenHash: sha256.Sum256([]byte(tc.b))}
+			if got := s.matchToken(tc.a); got != tc.want {
+				t.Fatalf("matchToken(%q vs %q) = %v, want %v", tc.a, tc.b, got, tc.want)
 			}
 		})
 	}

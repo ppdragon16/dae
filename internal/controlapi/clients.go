@@ -444,9 +444,8 @@ type clientsResolver struct {
 const (
 	// Bounded: a busy LAN with rotating privacy addresses could otherwise grow
 	// this forever. 2048 addresses is far more than a household sees at once.
-	clientsSeenMax     = 2048
-	clientsSeenTTL     = 12 * time.Hour
-	clientsSeenRefresh = 100 // how many entries are touched per rebuild
+	clientsSeenMax = 2048
+	clientsSeenTTL = 12 * time.Hour
 )
 
 func newClientsResolver(leasesPath, hostsPath, customPath string) *clientsResolver {

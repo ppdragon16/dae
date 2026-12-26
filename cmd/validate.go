@@ -30,21 +30,26 @@ var (
 				fmt.Println(err)
 				os.Exit(1)
 			}
-			if err := validateFixedDomainTtl(conf); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-			if err := validateDnsCachePolicy(conf); err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-			if err := validateApiConfig(conf); err != nil {
+			if err := validateConfig(conf); err != nil {
 				fmt.Println(err)
 				os.Exit(1)
 			}
 		},
 	}
 )
+
+// validateConfig runs all consumer-side validations that config.New itself does
+// not perform, shared between `dae validate` and the Control API config save
+// validator.
+func validateConfig(conf *config.Config) error {
+	if err := validateFixedDomainTtl(conf); err != nil {
+		return err
+	}
+	if err := validateDnsCachePolicy(conf); err != nil {
+		return err
+	}
+	return validateApiConfig(conf)
+}
 
 // validateFixedDomainTtl dry-runs the only consumer-side parsing of the
 // dns.fixed_domain_ttl section. ParseFixedDomainTtl executes in ControlPlane

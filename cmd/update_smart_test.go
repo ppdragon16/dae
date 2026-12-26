@@ -85,7 +85,7 @@ routing {}
 	}()
 
 	var confMu sync.RWMutex
-	if err := smartUpdate(&control.ControlPlane{}, conf, &confMu, cfgFile, dir); err != nil {
+	if err := smartUpdate(&control.ControlPlane{}, conf, &confMu, cfgFile); err != nil {
 		t.Fatal(err)
 	}
 	if got := buf.String(); !strings.Contains(got, "No configuration changes") {

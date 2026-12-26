@@ -136,3 +136,14 @@ func TestUIRejectsSymlinkIndexHTML(t *testing.T) {
 		t.Fatalf("GET /ui/ with escaping index.html symlink = %d (body=%q), want 400", rec.Code, rec.Body.String())
 	}
 }
+
+func TestConnectionCloseRejectsTrailingGarbage(t *testing.T) {
+	s, _, _ := newTestServer(t, "k")
+	req := httptest.NewRequest("DELETE", "/api/connections/12abc", nil)
+	req.Header.Set("Authorization", "Bearer k")
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE /api/connections/12abc = %d (body=%q), want 400", rec.Code, rec.Body.String())
+	}
+}

@@ -39,3 +39,24 @@ func TestValidateApiConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateConfigRejectsInvalidDnsAndApi(t *testing.T) {
+	badTtl := &config.Config{
+		Dns: config.Dns{FixedDomainTtl: []config.KeyableString{`"example.com: bad"`}},
+	}
+	if err := validateConfig(badTtl); err == nil {
+		t.Fatal("validateConfig accepted invalid fixed_domain_ttl")
+	}
+	badNoOpt := &config.Config{
+		Dns: config.Dns{NoOptimisticCache: []string{"unknown_matcher:example.com"}},
+	}
+	if err := validateConfig(badNoOpt); err == nil {
+		t.Fatal("validateConfig accepted invalid no_optimistic_cache")
+	}
+	badApi := &config.Config{
+		Api: config.Api{Listen: "127.0.0.1:1112"},
+	}
+	if err := validateConfig(badApi); err == nil {
+		t.Fatal("validateConfig accepted api.listen without api.token")
+	}
+}

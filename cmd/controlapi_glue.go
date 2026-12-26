@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -70,7 +71,7 @@ var processStartedAt = time.Now()
 // startControlAPIServer builds and starts the JSON control API from the
 // api section. No-op when api.listen is empty; token is required whenever listen
 // is set, and that is checked here too.
-func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, apiCfg config.Api, logLevel, logFile string) error {
+func startControlAPIServer(cfgFile string, c *control.ControlPlane, apiCfg config.Api, logLevel, logFile string) error {
 	controlAPIMu.Lock()
 	defer controlAPIMu.Unlock()
 	if controlAPIServer != nil {
@@ -123,9 +124,9 @@ func startControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPl
 			if err != nil {
 				return err
 			}
-			// 与 `dae validate` 同一套 api 段检查: 面板不能保存一个"看起来配了
-			// 其实起不来/不会采样"的配置。
-			return validateApiConfig(conf)
+			// 与 `dae validate` 同一套完整校验: 面板不能保存一个会被启动/重载
+			// 拒绝或静默失效的配置。
+			return validateConfig(conf)
 		})
 	})
 	ops := &controlapi.OpsImpl{
@@ -181,9 +182,9 @@ func readApiConfig(cfgFile string) (config.Api, error) {
 // server fails, it attempts to restore the previous API config so a bad listen
 // address does not leave the API permanently down. The caller must have
 // validated newApi first.
-func updateControlAPIServer(cfgFile, subscriptionDir string, c *control.ControlPlane, oldApi, newApi config.Api, logLevel, logFile string) error {
-	if err := startControlAPIServer(cfgFile, subscriptionDir, c, newApi, logLevel, logFile); err != nil {
-		if restoreErr := startControlAPIServer(cfgFile, subscriptionDir, c, oldApi, logLevel, logFile); restoreErr != nil {
+func updateControlAPIServer(cfgFile string, c *control.ControlPlane, oldApi, newApi config.Api, logLevel, logFile string) error {
+	if err := startControlAPIServer(cfgFile, c, newApi, logLevel, logFile); err != nil {
+		if restoreErr := startControlAPIServer(cfgFile, c, oldApi, logLevel, logFile); restoreErr != nil {
 			return fmt.Errorf("starting updated Control API: %w; restoring previous Control API: %v", err, restoreErr)
 		}
 		return fmt.Errorf("starting updated Control API: %w", err)
@@ -218,47 +219,44 @@ func stopControlAPIServer() {
 	dnstop.Stop()
 }
 
-// signalReload mirrors `dae reload`: write ReloadSend and signal SIGUSR1,
-// then the progress file carries the outcome.
-func signalReload(ctx context.Context) error {
-	abortCreated := false
-	if os.Remove(AbortFile) == nil {
-		abortCreated = true
+// signalDaemon mirrors the CLI reload/update handshake: reject concurrent
+// operations via the progress file, write the discriminator marker, and send
+// sig to the daemon PID.
+func signalDaemon(marker byte, sig syscall.Signal) error {
+	if signalProgressInProgress() {
+		return fmt.Errorf("%s shows another operation is in progress", SignalProgressFilePath)
 	}
-	if err := os.WriteFile(SignalProgressFilePath, []byte{consts.ReloadSend}, 0644); err != nil {
-		return cleanupReloadAbortMarker(AbortFile, abortCreated, err)
+	if sig == syscall.SIGUSR1 {
+		// API reload never requests --abort; drop any stale abort marker now
+		// that we know no CLI reload/update is in flight.
+		_ = os.Remove(AbortFile)
+	}
+	if err := os.WriteFile(SignalProgressFilePath, []byte{marker}, 0644); err != nil {
+		return err
 	}
 	pid, err := daemonPid()
 	if err != nil {
 		_ = os.Remove(SignalProgressFilePath)
-		return cleanupReloadAbortMarker(AbortFile, abortCreated, err)
+		return err
 	}
-	if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
+	if err := syscall.Kill(pid, sig); err != nil {
 		_ = os.Remove(SignalProgressFilePath)
-		return cleanupReloadAbortMarker(AbortFile, abortCreated, err)
+		return err
 	}
 	return nil
 }
 
+// signalReload mirrors `dae reload`: write ReloadSend and signal SIGUSR1,
+// then the progress file carries the outcome.
+func signalReload(ctx context.Context) error {
+	return signalDaemon(consts.ReloadSend, syscall.SIGUSR1)
+}
+
 // signalUpdate mirrors `dae update sub|dns|routing`: write the progress-file
-// discriminator and signal SIGHUP. The daemon dispatches on that byte; SIGUSR1 is
-// the reload signal and ignores it, so sending it here reloaded the config instead
-// of refreshing what was asked for.
+// discriminator and signal SIGHUP.
 func signalUpdate(marker byte) func(context.Context) error {
 	return func(ctx context.Context) error {
-		if err := os.WriteFile(SignalProgressFilePath, []byte{marker}, 0644); err != nil {
-			return err
-		}
-		pid, err := daemonPid()
-		if err != nil {
-			_ = os.Remove(SignalProgressFilePath)
-			return err
-		}
-		if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
-			_ = os.Remove(SignalProgressFilePath)
-			return err
-		}
-		return nil
+		return signalDaemon(marker, syscall.SIGHUP)
 	}
 }
 
@@ -272,8 +270,8 @@ func daemonPid() (int, error) {
 		}
 		return 0, fmt.Errorf("read %v: %w", PidFilePath, err)
 	}
-	var pid int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &pid); err != nil {
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
 		return 0, fmt.Errorf("parse %v: %w", PidFilePath, err)
 	}
 	return pid, nil

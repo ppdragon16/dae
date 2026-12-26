@@ -21,6 +21,46 @@ var updateCmd = &cobra.Command{
 	},
 }
 
+func newUpdateSubCmd(use, alias, short string, send, done, failed byte) *cobra.Command {
+	return &cobra.Command{
+		Use:     use,
+		Aliases: []string{alias},
+		Short:   short,
+		Run: func(cmd *cobra.Command, args []string) {
+			runUpdateCommand(cmd, args, send, done, failed)
+		},
+	}
+}
+
+var (
+	updateSubCmd = newUpdateSubCmd(
+		"sub [pid]", "update-sub",
+		"Re-fetch subscriptions and update dialers without full reload.",
+		consts.UpdateSubSend, consts.UpdateSubDone, consts.UpdateSubError,
+	)
+	updateDnsCmd = newUpdateSubCmd(
+		"dns [pid]", "update-dns",
+		"Apply DNS configuration changes without full reload.",
+		consts.UpdateDnsSend, consts.UpdateDnsDone, consts.UpdateDnsError,
+	)
+	updateRoutingCmd = newUpdateSubCmd(
+		"routing [pid]", "update-routing",
+		"Apply routing rule changes without full reload.",
+		consts.UpdateRoutingSend, consts.UpdateRoutingDone, consts.UpdateRoutingError,
+	)
+	updateGlobalCmd = newUpdateSubCmd(
+		"global [pid]", "update-global",
+		"Apply hot-updatable global configuration changes without full reload.",
+		consts.UpdateGlobalSend, consts.UpdateGlobalDone, consts.UpdateGlobalError,
+	)
+	updateApiCmd = newUpdateSubCmd(
+		"api [pid]", "update-api",
+		"Apply api configuration changes by restarting the control API server.",
+		consts.UpdateApiSend, consts.UpdateApiDone, consts.UpdateApiError,
+	)
+)
+
 func init() {
 	rootCmd.AddCommand(updateCmd)
+	updateCmd.AddCommand(updateSubCmd, updateDnsCmd, updateRoutingCmd, updateGlobalCmd, updateApiCmd)
 }

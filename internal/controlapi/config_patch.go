@@ -114,10 +114,10 @@ func matchBrace(s string, i int) (int, error) {
 	return 0, syntaxErrorf("unbalanced braces")
 }
 
-// findTopBlock returns the body range [start, end) of the first top-level
-// `name { ... }` block. Nested blocks and substring identifier matches (such as
-// `my_group {` when searching for `group`) are skipped cleanly.
-func findTopBlock(s, name string) (start, end int, err error) {
+// findNamedBlock returns the body range [start, end) of the first `name { ... }`
+// block at the top level of s. Nested blocks and substring identifier matches
+// (such as `my_group {` when searching for `group`) are skipped cleanly.
+func findNamedBlock(s, name, notFoundFmt string) (start, end int, err error) {
 	for pos := 0; pos < len(s); {
 		pos = skipSpaceAndComments(s, pos)
 		if pos >= len(s) {
@@ -158,53 +158,19 @@ func findTopBlock(s, name string) (start, end int, err error) {
 		}
 		pos = p
 	}
-	return 0, 0, syntaxErrorf("%q section not found", name)
+	return 0, 0, syntaxErrorf(notFoundFmt, name)
+}
+
+// findTopBlock returns the body range [start, end) of the first top-level
+// `name { ... }` block.
+func findTopBlock(s, name string) (start, end int, err error) {
+	return findNamedBlock(s, name, "%q section not found")
 }
 
 // findChildBlock returns the body range of a `name { ... }` block inside a
 // section body.
 func findChildBlock(body, name string) (start, end int, err error) {
-	for pos := 0; pos < len(body); {
-		pos = skipSpaceAndComments(body, pos)
-		if pos >= len(body) {
-			break
-		}
-		if body[pos] == '\'' || body[pos] == '"' {
-			pos = skipQuoted(body, pos)
-			continue
-		}
-		if body[pos] == '{' {
-			blockEnd, err := matchBrace(body, pos)
-			if err != nil {
-				return 0, 0, err
-			}
-			pos = blockEnd + 1
-			continue
-		}
-		wordStart := pos
-		for pos < len(body) && isWordChar(body[pos]) {
-			pos++
-		}
-		if pos == wordStart {
-			pos++
-			continue
-		}
-		word := body[wordStart:pos]
-		p := skipSpaceAndComments(body, pos)
-		if p >= len(body) || body[p] != '{' || word == "" {
-			pos = p
-			continue
-		}
-		blockEnd, err := matchBrace(body, p)
-		if err != nil {
-			return 0, 0, err
-		}
-		if word == name {
-			return p + 1, blockEnd, nil
-		}
-		pos = blockEnd + 1
-	}
-	return 0, 0, syntaxErrorf("block %q not found", name)
+	return findNamedBlock(body, name, "block %q not found")
 }
 
 // groupBody locates the body of the block named name inside a `group { ... }`

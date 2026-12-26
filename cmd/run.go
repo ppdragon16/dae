@@ -156,7 +156,7 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 		asyncUpdateWg.Wait()
 	}()
 
-	if err := startControlAPIServer(cfgFile, subscriptionDir, c, conf.Api, conf.Global.LogLevel, logFile); err != nil {
+	if err := startControlAPIServer(cfgFile, c, conf.Api, conf.Global.LogLevel, logFile); err != nil {
 		std.Errorf("Failed to start the control API: %v", err)
 	}
 
@@ -403,7 +403,7 @@ loop:
 
 				startPprofServer(newConf.Global.PprofPort)
 				if !apiSwapped {
-					if err := startControlAPIServer(cfgFile, reloadSubscriptionDir, c, desiredApi, newConf.Global.LogLevel, logFile); err != nil {
+					if err := startControlAPIServer(cfgFile, c, desiredApi, newConf.Global.LogLevel, logFile); err != nil {
 						std.Errorf("Failed to start the control API: %v", err)
 						confMu.Lock()
 						conf.Api = oldConf.Api
@@ -413,14 +413,13 @@ loop:
 					restartCtx := planeCtx
 					restartPlane := c
 					restartConf := conf
-					subDir := reloadSubscriptionDir
 					pendingReloadAPIRestart = func() {
 						asyncUpdateWg.Add(1)
 						go func() {
 							defer asyncUpdateWg.Done()
-							runDeferredReloadAPIRestart(
-								restartCtx, 250*time.Millisecond,
-								cfgFile, subDir, restartPlane, restartConf, &confMu,
+							runDeferredAPIRestart(
+								restartCtx, 250*time.Millisecond, "[Reload]",
+								cfgFile, restartPlane, restartConf, &confMu,
 								desiredApi, logFile, updateControlAPIServer,
 							)
 						}()
@@ -467,7 +466,7 @@ loop:
 							oldApi := conf.Api
 							logLevel := conf.Global.LogLevel
 							confMu.RUnlock()
-							if err := updateControlAPIServer(cfgFile, subscriptionDir, c, oldApi, newApi, logLevel, logFile); err != nil {
+							if err := updateControlAPIServer(cfgFile, c, oldApi, newApi, logLevel, logFile); err != nil {
 								return err
 							}
 							confMu.Lock()
@@ -491,7 +490,7 @@ loop:
 					runUpdateSignal("update-smart", "smart",
 						consts.UpdateSmartProcessing, consts.UpdateSmartDone, consts.UpdateSmartError,
 						&c.UpdatingSmart, false, func() error {
-							return smartUpdateWithPostAction(planeCtx, c, conf, &confMu, cfgFile, subscriptionDir, &afterSmart)
+							return smartUpdateWithPostAction(planeCtx, c, conf, &confMu, cfgFile, &afterSmart)
 						})
 					if afterSmart != nil {
 						afterSmart()
@@ -531,16 +530,17 @@ func exit(c *control.ControlPlane) {
 	cleanupDaemon(c, false)
 }
 
-func runDeferredReloadAPIRestart(
+func runDeferredAPIRestart(
 	ctx context.Context,
 	delay time.Duration,
-	cfgFile, subDir string,
+	tag string,
+	cfgFile string,
 	plane *control.ControlPlane,
 	conf *config.Config,
 	confMu *sync.RWMutex,
 	newApi config.Api,
 	logFile string,
-	apply func(cfgFile, subscriptionDir string, c *control.ControlPlane, oldApi, newApi config.Api, logLevel, logFile string) error,
+	apply func(cfgFile string, c *control.ControlPlane, oldApi, newApi config.Api, logLevel, logFile string) error,
 ) {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -553,7 +553,7 @@ func runDeferredReloadAPIRestart(
 		return
 	}
 	if !plane.UpdatingApi.CompareAndSwap(false, true) {
-		std.Warnln("[Reload] API update already in progress; skipping deferred API restart")
+		std.Warnf("%s API update already in progress; skipping deferred API restart", tag)
 		return
 	}
 	defer plane.UpdatingApi.Store(false)
@@ -561,8 +561,8 @@ func runDeferredReloadAPIRestart(
 	oldApi := conf.Api
 	logLevel := conf.Global.LogLevel
 	confMu.RUnlock()
-	if err := apply(cfgFile, subDir, plane, oldApi, newApi, logLevel, logFile); err != nil {
-		std.Errorf("[Reload] Failed to restart the control API: %v", err)
+	if err := apply(cfgFile, plane, oldApi, newApi, logLevel, logFile); err != nil {
+		std.Errorf("%s Failed to restart the control API: %v", tag, err)
 		return
 	}
 	confMu.Lock()

@@ -38,12 +38,9 @@ var ErrUIDirNotDirectory = errors.New("api.ui_dir is not a directory")
 //   - unknown paths get a plain 404, not a directory listing.
 func (s *Server) registerUI(mux *http.ServeMux) {
 	root := s.cfg.UIDir
-	realRoot, realRootErr := filepath.EvalSymlinks(root)
-	checkWithin := func(path string) bool {
-		if realRootErr == nil {
-			return isPathWithinRealRoot(realRoot, path)
-		}
-		return isPathWithinRoot(root, path)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot = ""
 	}
 	mux.HandleFunc("GET /ui", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
@@ -66,20 +63,25 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 		full := filepath.Join(root, filepath.FromSlash(name))
 		// Guard against symlinks inside the directory pointing outward: serve
 		// only files whose resolved location is still under root.
-		if !checkWithin(full) {
+		if !isPathWithin(realRoot, root, full) {
 			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+		st, err := os.Stat(full)
+		if err != nil {
+			http.NotFound(w, r)
 			return
 		}
 		// A directory serves its index.html when there is one, and falls back
 		// to FileServer's listing otherwise: a layout without an index.html
 		// would 404 on the root page if the name were hard-coded.
-		if st, err := os.Stat(full); err == nil && st.IsDir() {
+		if st.IsDir() {
 			indexPath := filepath.Join(full, "index.html")
 			if _, err := os.Stat(indexPath); err != nil {
 				http.ServeFile(w, r, full) // FileServer's directory listing
 				return
 			}
-			if !checkWithin(indexPath) {
+			if !isPathWithin(realRoot, root, indexPath) {
 				http.Error(w, "invalid path", http.StatusBadRequest)
 				return
 			}
@@ -90,39 +92,24 @@ func (s *Server) registerUI(mux *http.ServeMux) {
 			http.ServeFile(w, r, indexPath)
 			return
 		}
-		if _, err := os.Stat(full); err != nil {
-			http.NotFound(w, r)
-			return
-		}
 		http.ServeFile(w, r, full)
 	})
 }
 
-func isPathWithinRealRoot(realRoot, path string) bool {
+// isPathWithin checks that if path exists and resolves through symlinks, its
+// resolved location stays inside the resolved root directory.
+func isPathWithin(realRoot, root, path string) bool {
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return true // nonexistent paths fall through to 404 handling
 	}
-	return within(realRoot, real)
-}
-
-// isPathWithinRoot checks that if path exists and resolves through symlinks,
-// its resolved location stays inside the resolved root directory.
-func isPathWithinRoot(root, path string) bool {
-	real, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return true // nonexistent paths fall through to 404 handling
+	if realRoot == "" {
+		realRoot, err = filepath.EvalSymlinks(root)
+		if err != nil {
+			return false
+		}
 	}
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return false
-	}
-	return within(realRoot, real)
-}
-
-// within reports whether path stays inside dir (both already resolved).
-func within(dir, path string) bool {
-	rel, err := filepath.Rel(dir, path)
+	rel, err := filepath.Rel(realRoot, real)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 

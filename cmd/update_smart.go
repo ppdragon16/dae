@@ -122,11 +122,11 @@ func applyCommandGlobalUpdate(conf *config.Config, confMu *sync.RWMutex, newGlob
 // only the changed hot-updatable sections. Unsupported global changes fall back
 // to the existing reload path; a partial hot-update failure is returned to the
 // caller and must be repaired with a full reload.
-func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile, subscriptionDir string) error {
-	return smartUpdateWithPostAction(context.Background(), c, conf, confMu, cfgFile, subscriptionDir, nil)
+func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile string) error {
+	return smartUpdateWithPostAction(context.Background(), c, conf, confMu, cfgFile, nil)
 }
 
-func smartUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile, subscriptionDir string, afterDone *func()) error {
+func smartUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile string, afterDone *func()) error {
 	if c == nil || conf == nil {
 		return errors.New("smart update is not initialized")
 	}
@@ -232,32 +232,11 @@ func smartUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, con
 				asyncUpdateWg.Add(1)
 				go func() {
 					defer asyncUpdateWg.Done()
-					timer := time.NewTimer(250 * time.Millisecond)
-					defer timer.Stop()
-					select {
-					case <-ctx.Done():
-						return
-					case <-timer.C:
-					}
-					if ctx.Err() != nil {
-						return
-					}
-					if !c.UpdatingApi.CompareAndSwap(false, true) {
-						log.Warnln("[update-smart] API update already in progress; skipping deferred API restart")
-						return
-					}
-					defer c.UpdatingApi.Store(false)
-					confMu.RLock()
-					oldApi := conf.Api
-					logLevel := conf.Global.LogLevel
-					confMu.RUnlock()
-					if err := updateControlAPIServer(cfgFile, subscriptionDir, c, oldApi, newApi, logLevel, logFile); err != nil {
-						log.WithError(err).Errorln("[update-smart] Failed to restart Control API")
-						return
-					}
-					confMu.Lock()
-					conf.Api = newApi
-					confMu.Unlock()
+					runDeferredAPIRestart(
+						ctx, 250*time.Millisecond, "[update-smart]",
+						cfgFile, c, conf, confMu,
+						newApi, logFile, updateControlAPIServer,
+					)
 				}()
 			}
 		} else {
@@ -265,7 +244,7 @@ func smartUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, con
 			oldApi := conf.Api
 			logLevel := conf.Global.LogLevel
 			confMu.RUnlock()
-			if err := updateControlAPIServer(cfgFile, subscriptionDir, c, oldApi, newConf.Api, logLevel, logFile); err != nil {
+			if err := updateControlAPIServer(cfgFile, c, oldApi, newConf.Api, logLevel, logFile); err != nil {
 				return err
 			}
 			confMu.Lock()

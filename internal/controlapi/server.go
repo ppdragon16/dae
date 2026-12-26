@@ -605,16 +605,6 @@ func (s *Server) matchToken(candidate string) bool {
 	return subtle.ConstantTimeCompare(h[:], s.tokenHash[:]) == 1
 }
 
-// constEq compares two secrets in constant time without leaking length,
-// allowing trailing NUL bypasses, or allocating padding proportional to the
-// attacker's input length. Both inputs are hashed to fixed 32-byte SHA-256
-// digests and compared with subtle.ConstantTimeCompare.
-func constEq(a, b string) bool {
-	ha := sha256.Sum256([]byte(a))
-	hb := sha256.Sum256([]byte(b))
-	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
-}
-
 // ---- shared JSON helpers ----
 
 // prettyResponseWriter remembers whether this request asked for indented JSON.

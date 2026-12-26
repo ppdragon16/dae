@@ -604,25 +604,10 @@ func (f *FilesImpl) LogEventsPage(w io.Writer, filter LogFilter, total int) erro
 	return err
 }
 
-// pageWindow maps a 1-based page onto the half-open match range [start, end).
+// pageWindow maps a 1-based page onto the clamped half-open match range [start, end).
 func pageWindow(filter LogFilter, total int) (int, int) {
-	perPage := filter.PerPage
-	if perPage <= 0 {
-		perPage = 50
-	}
-	page := filter.Page
-	if page < 1 {
-		page = 1
-	}
-	start := (page - 1) * perPage
-	if start > total {
-		start = total
-	}
-	end := start + perPage
-	if end > total {
-		end = total
-	}
-	return start, end
+	start, end := pageRange(filter)
+	return min(start, total), min(end, total)
 }
 
 // OpsImpl implements Ops through the same signal + progress-file protocol
@@ -635,9 +620,6 @@ type OpsImpl struct {
 	opMu sync.Mutex
 	// ProgressPath is /var/run/dae.progress by default.
 	ProgressPath string
-	// SendFunc writes a *Send code and signals the daemon (SIGUSR1 /
-	// SIGHUP+code). Provided by cmd glue.
-	SendFunc func(ctx context.Context, code byte) error
 	// SignalReload / SignalUpdateSubs / SignalUpdateDns / SignalUpdateRouting
 	// are the send functions (one per dae update target).
 	SignalReload        func(ctx context.Context) error
@@ -1030,9 +1012,10 @@ func (f *FilesImpl) writeConfigFileLocked(name string, content []byte) error {
 	return nil
 }
 
-// FindSectionFile locates the one editable config file that defines a top-level
-// section (dns, group, ...). Same "exactly one" rule as FindGroupFile.
-func (f *FilesImpl) FindSectionFile(section string) (name string, content []byte, err error) {
+// findSingleConfigFile locates the unique included editable config file for
+// which match(content) is true. "Exactly one" matters: two definitions would
+// make a rewrite ambiguous, so the caller refuses instead of picking one.
+func (f *FilesImpl) findSingleConfigFile(match func(string) bool, missingMsg, multiFmt string) (name string, content []byte, err error) {
 	files, err := f.ConfigFiles()
 	if err != nil {
 		return "", nil, err
@@ -1047,52 +1030,38 @@ func (f *FilesImpl) FindSectionFile(section string) (name string, content []byte
 		if err != nil {
 			continue
 		}
-		if _, _, err := findTopBlock(string(b), section); err == nil {
+		if match(string(b)) {
 			found = append(found, cf.Name)
 			foundContent = b
 		}
 	}
 	switch len(found) {
 	case 0:
-		return "", nil, fmt.Errorf("config section %q is not defined in any file", section)
+		return "", nil, errors.New(missingMsg)
 	case 1:
 		return found[0], foundContent, nil
 	default:
-		return "", nil, fmt.Errorf("config section %q is defined in several files: %v", section, found)
+		return "", nil, fmt.Errorf(multiFmt, found)
 	}
 }
 
+// FindSectionFile locates the one editable config file that defines a top-level
+// section (dns, group, ...). Same "exactly one" rule as FindGroupFile.
+func (f *FilesImpl) FindSectionFile(section string) (name string, content []byte, err error) {
+	return f.findSingleConfigFile(
+		func(s string) bool { _, _, err := findTopBlock(s, section); return err == nil },
+		fmt.Sprintf("config section %q is not defined in any file", section),
+		fmt.Sprintf("config section %q is defined in several files: %%v", section),
+	)
+}
+
 // FindGroupFile locates the one editable config file that defines a group.
-// "Exactly one" matters: two definitions would make a rewrite ambiguous, so the
-// caller must refuse instead of picking one.
 func (f *FilesImpl) FindGroupFile(group string) (name string, content []byte, err error) {
-	files, err := f.ConfigFiles()
-	if err != nil {
-		return "", nil, err
-	}
-	var found []string
-	var foundContent []byte
-	for _, cf := range files {
-		if !cf.Included {
-			continue
-		}
-		b, err := f.ReadConfigFile(cf.Name)
-		if err != nil {
-			continue
-		}
-		if HasGroup(string(b), group) {
-			found = append(found, cf.Name)
-			foundContent = b
-		}
-	}
-	switch len(found) {
-	case 0:
-		return "", nil, fmt.Errorf("group %q is not defined in any config file", group)
-	case 1:
-		return found[0], foundContent, nil
-	default:
-		return "", nil, fmt.Errorf("group %q is defined in several config files: %v", group, found)
-	}
+	return f.findSingleConfigFile(
+		func(s string) bool { return HasGroup(s, group) },
+		fmt.Sprintf("group %q is not defined in any config file", group),
+		fmt.Sprintf("group %q is defined in several config files: %%v", group),
+	)
 }
 
 // PatchConfigFile applies edit to the content of one editable file and saves it

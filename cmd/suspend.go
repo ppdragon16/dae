@@ -8,8 +8,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strconv"
-	"strings"
 	"syscall"
 
 	"github.com/daeuniverse/dae/cmd/internal"
@@ -22,19 +20,7 @@ var (
 		Short: "To suspend dae. This command puts dae into no-load state. Recover it by 'dae reload'.",
 		Run: func(cmd *cobra.Command, args []string) {
 			internal.AutoSu()
-			if len(args) == 0 {
-				_pid, err := os.ReadFile(PidFilePath)
-				if err != nil {
-					fmt.Println("Failed to read pid file:", err)
-					os.Exit(1)
-				}
-				args = []string{strings.TrimSpace(string(_pid))}
-			}
-			pid, err := strconv.Atoi(args[0])
-			if err != nil {
-				cmd.Help()
-				os.Exit(1)
-			}
+			pid := resolveDaemonPID(cmd, args)
 			abortMarkerCreated := false
 			if abort {
 				if err := createReloadAbortMarker(AbortFile); err != nil {
@@ -43,7 +29,7 @@ var (
 				}
 				abortMarkerCreated = true
 			}
-			if err = syscall.Kill(pid, syscall.SIGUSR2); err != nil {
+			if err := syscall.Kill(pid, syscall.SIGUSR2); err != nil {
 				// The signal never reached dae, so nothing will consume the
 				// marker; leaving it behind would abort the connections of the
 				// next unrelated reload.
