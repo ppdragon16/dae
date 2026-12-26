@@ -126,10 +126,10 @@ const NAV = window.NAV;
   const src = fs.readFileSync(UI + '/dae_log.html', 'utf8');
   let inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   // 调试钩子: 注在页面闭包内部 (启动代码之后), 拿到 raw 视图的内部状态
-  const anchor = '      fetchData().then(syncFollow);\n    });';
+  const anchor = "      setMode(initialParams.mode === 'raw' ? 'raw' : savedMode);\n    });";
   if (!inline.includes(anchor)) throw new Error('log_harness: 页面里找不到注入点');
   inline = inline.replace(anchor,
-    '      fetchData().then(syncFollow);\n' +
+    "      setMode(initialParams.mode === 'raw' ? 'raw' : savedMode);\n" +
     '      window.__dbg = { mergeTail, appendLines, render, loadRaw, setMode, rawFollowAllowed,\n' +
     '        rawLines: () => rawLines, setRaw: v => { rawLines = v; },\n' +
     '        findInput: () => findInput, filterToggle: () => filterToggle,\n' +

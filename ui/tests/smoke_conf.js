@@ -59,7 +59,7 @@ const doc = {
   querySelector: (sel) => (sel === '.editor-head' ? (gid['editorHead'] = gid['editorHead'] || el('div')) : null),
   querySelectorAll: () => [],
 };
-for (const id of ['saveBtn', 'contentArea', 'statusBar', 'statusText', 'fileList',
+for (const id of ['saveBtn', 'contentArea', 'statusBar', 'confStatusText', 'fileList',
   'fileSelect', 'filesHint', 'editingName', 'errLine', 'gutter', 'curLine', 'editorBody', 'mirror']) {
   gid[id] = el('div');
   gid[id].id = id;
@@ -95,14 +95,17 @@ const FILES = {
 };
 const CONTENT = { content: 'global {\n  log_level: info\n}\n\nrouting {\n  fallback: proxy\n}\n' };
 const calls = [];
-const apiJSON = async url => {
+const apiJSON = async (url, o) => {
+  if (o && o.method) {
+    calls.push([String(url), o.method]);
+    throw new Error('HTTP 400 validation failed'); // 保存失败: 校验状态与错误条
+  }
   calls.push(String(url));
   if (String(url).includes('/api/config/files')) return FILES;
   return CONTENT;
 };
-const api = async (url, o) => {
-  calls.push([String(url), o && o.method]);
-  throw new Error('HTTP 409 conflict');   // 保存失败: 校验状态与错误条
+const api = async () => {
+  throw new Error('unexpected raw api() call on save');
 };
 
 const src = fs.readFileSync(UI + '/dae_conf.html', 'utf8');
@@ -269,7 +272,7 @@ const opts = () => gid['fileSelect'].children;
   gid['fileSelect'].value = 'config.d/dns.dae';
   fire(gid['fileSelect'], 'change');
   await new Promise(r => setTimeout(r, 30));
-  eq('状态短标签', gid['statusText'].textContent, t('conf.state.saved'));
+  eq('状态短标签', gid['confStatusText'].textContent, t('conf.state.saved'));
   eq('完整消息在 title', /dns\.dae/.test(gid['statusBar'].title), true);
   eq('成功时没有错误条', gid['errLine'].classList.contains('on'), false);
 
@@ -279,8 +282,8 @@ const opts = () => gid['fileSelect'].children;
   await new Promise(r => setTimeout(r, 20));
   eq('保存 PUT 到当前文件', calls.filter(c => Array.isArray(c)).map(c => c[0].split('?')[0]), ['/api/config/file']);
   eq('保存的是带目录的完整名字', /name=config\.d%2Fdns\.dae/.test(calls.filter(c => Array.isArray(c))[0][0]), true);
-  eq('保存失败时状态是失败', gid['statusText'].textContent, t('conf.state.failed'));
-  eq('错误条显示原因', gid['errLine'].classList.contains('on') && /HTTP/.test(gid['errLine'].textContent), true);
+  eq('保存失败时状态是失败', gid['confStatusText'].textContent, t('conf.state.failed'));
+  eq('错误条显示原因', gid['errLine'].classList.contains('on') && /HTTP 400/.test(gid['errLine'].textContent), true);
 
   // ---- 布局: 宽屏时文件栏分两级加宽, 让文件名尽量不被截断 ----
   {
@@ -330,8 +333,9 @@ const opts = () => gid['fileSelect'].children;
     eq('下拉空值不触发加载', /fileSelect\.addEventListener\('change', \(\) => \{\s*if \(fileSelect\.value\) loadFile\(fileSelect\.value\);/.test(src), true);
     eq('列表失败自动重试', /function scheduleFilesRetry\(\)/.test(src) &&
        /filesRetryTimer = setTimeout\(\(\) => \{[\s\S]*?loadFiles\(\);/.test(src), true);
-    // 统计删掉后手机上也显示状态短标签 (只藏 Ctrl+S 提示)
-    eq('手机不隐藏状态标签', /#statusText\s*\{[^}]*display:\s*none/.test(src), false);
+    // 统计删掉后手机上也显示状态短标签 (只藏 Ctrl+S 提示), 且不与顶栏 #statusText 冲突
+    eq('手机不隐藏状态标签', /#confStatusText\s*\{[^}]*display:\s*none/.test(src), false);
+    eq('配置页不复用顶栏 #statusText', /id="statusText"/.test(src), false);
     eq('手机仍隐藏 Ctrl+S 提示', /\.kbd-hint\s*\{[^}]*display:\s*none/.test(src), true);
   }
 

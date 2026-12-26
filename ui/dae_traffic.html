@@ -477,7 +477,7 @@
     let historyBusy = false;
     let lastBlocks = null;
 
-    const HISTORY_NAMES = 'dae_traffic_up_bytes,dae_traffic_down_bytes,dae_traffic_bytes';
+    const HISTORY_NAMES = 'dae_traffic_bytes';
     // 增量历史 (schema hash + 时间戳合并) 在 chart.js 的 HIST.historyClient 里:
     // 首次/切范围/缺口取全量, 其余每 15s 只取 2m 增量
     const histClient = HIST.historyClient(apiText, HISTORY_NAMES);
@@ -525,8 +525,8 @@
       const now = document.getElementById('rate-now');
       const hint = document.getElementById('step-hint');
 
-      legend.innerHTML = '';
       if (!names.length) {
+        CHART.legend(legend, []);
         svg.innerHTML = '';
         now.textContent = '';
         hint.textContent = t('traffic.rankEmpty');
@@ -693,13 +693,13 @@
     }
 
     // 定时器集中在这里, 回到页面时重建 (后台标签页的 timer 会被节流)
-    let historyTimer = null, pollTimer = null;
+    let historyTimer = null, pollTimer = null, pollBusy = false;
     function startTimers() {
       if (historyTimer) clearInterval(historyTimer);
       if (pollTimer) clearInterval(pollTimer);
       // 历史 15s 一次 (增量 2m + schema hash); 页面隐藏时跳过
       historyTimer = setInterval(() => { if (!document.hidden) refreshHistory(); }, 15000);
-      pollTimer = setInterval(poll, 1000);
+      pollTimer = setInterval(() => { if (!document.hidden) poll(); }, 1000);
     }
 
     function startHistory() {
@@ -710,8 +710,12 @@
     }
 
     async function poll() {
+      if (pollBusy) return;
+      pollBusy = true;
       try {
         render(await apiJSON('/api/traffic'));
+        const bar = document.getElementById('errbar');
+        if (bar) bar.remove();
       } catch (err) {
         // 保持图表；只闪一行错误，瞬时失败不打断轮询。
         const main = document.getElementById('main');
@@ -723,6 +727,8 @@
           main.prepend(bar);
         }
         bar.textContent = t('traffic.fetchFailed', {msg: err.message});
+      } finally {
+        pollBusy = false;
       }
     }
 
@@ -734,6 +740,7 @@
       resizeTimer = setTimeout(() => {
         resizeTimer = null;
         if (rateBlocks) renderRateChart(rateBlocks);
+        const chart = document.getElementById('chart');
         if (chart) drawChart(chart);   // 实时流量画布 (高度变了)
       }, 150);
     });

@@ -675,9 +675,12 @@
       }
 
       function appendRows(lines) {
-        const fresh = lines
-          .map(l => l.trim())
-          .filter(Boolean)
+        const trimmed = lines.map(l => l.trim()).filter(Boolean);
+        if (trimmed.length) {
+          rawLogLines = rawLogLines.concat(trimmed);
+          if (rawLogLines.length > MAX_ROWS) rawLogLines = rawLogLines.slice(-MAX_ROWS);
+        }
+        const fresh = trimmed
           .map(parseLogLine)
           .filter(row => row !== null);
         if (!fresh.length) return;
@@ -722,13 +725,18 @@
         if (followAllowed()) startFollow(); else stopFollow();
       }
 
+      let tableLoaded = false;
+      let tableLoadingNow = false;
+
       async function fetchData() {
+        tableLoadingNow = true;
         try {
           showLoading(true);
           hideError();
           hideTable();
 
           const { total, lines } = await fetchAllMatched();
+          tableLoaded = true;
           logMetaSpan.textContent = total > lines.length
             ? t('log.matchedLoaded', {total: total, loaded: lines.length})
             : t('log.matched', {n: total});
@@ -744,6 +752,7 @@
         } catch (error) {
           showError(t('log.fetchFailed', {msg: error.message}));
         } finally {
+          tableLoadingNow = false;
           showLoading(false);
         }
       }
@@ -1190,11 +1199,7 @@
         try {
           return new RegExp(text, 'g');
         } catch (_) {
-          try {
-            return new RegExp(text, 'gi');
-          } catch (__) {
-            return null;
-          }
+          return null;
         }
       }
 
@@ -1498,6 +1503,11 @@
         return loadRaw().then(() => {});
       }
 
+      function ensureTableLoaded() {
+        if (tableLoaded || tableLoadingNow) return Promise.resolve();
+        return fetchData();
+      }
+
       function setMode(mode) {
         const isRaw = mode === 'raw';
         logMode = isRaw ? 'raw' : 'table';
@@ -1521,7 +1531,7 @@
           ensureRawLoaded().then(syncFollowRaw);
         } else {
           syncFollowRaw();                           // raw 跟随停掉
-          syncFollow();
+          ensureTableLoaded().then(syncFollow);
         }
       }
 
@@ -1576,7 +1586,6 @@
         if (localStorage.getItem('dae.logMode') === 'raw') savedMode = 'raw';
       } catch (_) {}
       setMode(initialParams.mode === 'raw' ? 'raw' : savedMode);
-      fetchData().then(syncFollow);
     });
 
     // 切语言会整页重载; 开关状态存在 localStorage, 脚本执行时立即恢复,

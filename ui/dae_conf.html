@@ -318,7 +318,7 @@
     .status.success { color: var(--green); }
     .status.error { color: var(--red); }
     .status.warning { color: var(--orange); }
-    #statusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+    #confStatusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
     .err-line {
       display: none;
       margin-top: 8px;
@@ -474,7 +474,7 @@
           <span id="editingName" class="editing-name"></span>
           <span class="status" id="statusBar" title="">
             <span class="dot"></span>
-            <span id="statusText" data-i18n="conf.state.ready">就绪</span>
+            <span id="confStatusText" data-i18n="conf.state.ready">就绪</span>
           </span>
           <span class="spacer"></span>
           <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>S</kbd> <span data-i18n="common.save">保存</span></span>
@@ -500,7 +500,7 @@
       const saveBtn = document.getElementById('saveBtn');
       const contentArea = document.getElementById('contentArea');
       const statusBar = document.getElementById('statusBar');
-      const statusText = document.getElementById('statusText');
+      const statusText = document.getElementById('confStatusText');
       const confLayout = document.getElementById('confLayout');
       const filePane = document.getElementById('filePane');
       const fileList = document.getElementById('fileList');
@@ -850,7 +850,7 @@
         saveBtn.textContent = t('conf.state.busy');
         showStatus(t('conf.saving', {name: current}), 'info');
         try {
-          await api('/api/config/file?name=' + encodeURIComponent(current), {
+          await apiJSON('/api/config/file?name=' + encodeURIComponent(current), {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ content })

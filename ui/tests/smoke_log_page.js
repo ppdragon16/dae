@@ -140,8 +140,8 @@ const NAV = window.NAV;
   const src = fs.readFileSync(UI + '/dae_log.html', 'utf8');
   let inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1])[0];
   // 调试钩子: 注在页面闭包内部 (启动代码之后), 让测试能看到 follow 的内部状态
-  inline = inline.replace('      fetchData().then(syncFollow);\n    });',
-    '      fetchData().then(syncFollow);\n' +
+  inline = inline.replace("      setMode(initialParams.mode === 'raw' ? 'raw' : savedMode);\n    });",
+    "      setMode(initialParams.mode === 'raw' ? 'raw' : savedMode);\n" +
     '      window.__dbg = { followAllowed, startFollow, stopFollow, syncFollow, appendRows, currentPage: () => currentPage, allData: () => allData, followChecked: () => followToggle.checked, hasStream: () => !!followStream, parseLogLine, explainRequestFromRow, explainSubtitleFromRow, filteredData: () => filteredData, setMode, logMode: () => logMode, loadRaw, render, rawFollowAllowed, rawLines: () => rawLines, matchEls: () => matchEls, compileFind, highlightLine };\n' +
     '    });');
 
@@ -496,6 +496,7 @@ const flush = () => new Promise(r => setTimeout(r, 30));
     eq('恢复上次的 raw 模式', page.win.__dbg.logMode(), 'raw');
     eq('raw 卡片显示', page.byId['rawCard'].classList.contains('hidden'), false);
     eq('raw 全文已加载', page.urls.some(u => u.includes('/api/log/raw?lines=')), true);
+    eq('raw 首屏不拉 /api/log/events', page.urls.some(u => u.includes('/api/log/events')), false);
     eq('切回表格后记住 table', (() => { page.win.__dbg.setMode('table'); return store['dae.logMode']; })(), 'table');
 
     const page2 = bootPage({ rawText: RAW_TEXT, store: {} , hash: '#mode=raw' });

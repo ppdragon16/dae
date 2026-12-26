@@ -10,7 +10,14 @@ function el(tag) {
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
     removeAttribute(k) { delete this.attrs[k]; }, focus() {},
     appendChild(c) { this.children.push(c); return c; },
-    insertBefore(c) { this.children.unshift(c); return c; },
+    insertBefore(c, ref) {
+      const old = this.children.indexOf(c);
+      if (old >= 0) this.children.splice(old, 1);
+      const at = ref ? this.children.indexOf(ref) : -1;
+      if (at >= 0) this.children.splice(at, 0, c);
+      else this.children.push(c);
+      return c;
+    },
     removeChild(c) { this.children = this.children.filter(x => x !== c); },
     get clientWidth() { return this._width; }, get clientHeight() { return this._height; },
     get parentElement() { return { clientWidth: this._width }; },
@@ -33,8 +40,7 @@ function el(tag) {
 }
 
 let allRows = [];
-const gid = {};
-function makeDoc() {
+function makeDoc(gid) {
   return {
     hidden: false,
     documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
@@ -62,7 +68,8 @@ const historyText = '#schema 1\ndae_check_latency{outbound="us",subtag="a",diale
 // 每次"打开页面"都重新加载页面脚本, 共用一个 localStorage
 function loadPage(store, rows) {
   allRows = [];
-  const doc = makeDoc();
+  const gid = {};
+  const doc = makeDoc(gid);
   const localStorage = {
     getItem: k => (k in store ? store[k] : null),
     setItem: (k, v) => { store[k] = String(v); },
@@ -150,7 +157,7 @@ const store = {};
   const p2 = JSON.parse(JSON.stringify(priorities));
   p2[0].dialers[1].alive = false;      // d2 掉线
   allRows = [];
-  const doc = makeDoc();
+  const doc = makeDoc({});
   const localStorage = {
     getItem: k => (k in storeDead ? storeDead[k] : null),
     setItem: (k, v) => { storeDead[k] = String(v); },

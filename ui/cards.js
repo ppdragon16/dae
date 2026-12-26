@@ -325,12 +325,6 @@
     return null;
   }
 
-  // 被拖卡片的中心是否还在它原来的槽位里 (回到原位 = 没有目标 = 松手放回)
-  function inHome(home, rect) {
-    const cx = (rect.left + rect.right) / 2, cy = (rect.top + rect.bottom) / 2;
-    return cx >= home.left && cx <= home.right && cy >= home.top && cy <= home.bottom;
-  }
-
   function detectTarget() {
     if (!drag) return;
     // 目标判定 (按被抓卡片的中心点):

@@ -629,7 +629,7 @@
 
     // 某个选中项 (outbound\0dialer) 所属的组 (unit); 没有 unit 的单独成组
     function unitKeyOf(key) {
-      const u = trendUnits.get(key);
+      const u = unitByDialer.get(key);
       return u ? u.key : 'single:' + key;
     }
 
@@ -682,8 +682,8 @@
       const legend = document.getElementById('trend-legend');
       if (!svg || !hint || !legend) return;
 
-      legend.innerHTML = '';
       if (!picked.size) {
+        CHART.legend(legend, []);
         svg.innerHTML = '';
         hint.textContent = t('dialer.trendHint');
         return;
@@ -795,7 +795,7 @@
       const byUnit = new Map();
       const out = [];
       for (const key of picked) {
-        const u = trendUnits.get(key);
+        const u = unitByDialer.get(key);
         const unitKey = u ? u.key : 'single:' + key;
         let g = byUnit.get(unitKey);
         if (!g) {
@@ -940,7 +940,7 @@
       // 正常传 (outbound\0dialer); 兼容测试/旧调用传裸名字
       let key = String(arg);
       if (key.indexOf('\u0000') < 0) {
-        const hit = [...trendUnits.keys()].find(k => splitKey(k).name === key);
+        const hit = [...unitByDialer.keys()].find(k => splitKey(k).name === key);
         key = hit || pickKey('', key);
       }
       if (picked.has(key)) {
@@ -1269,6 +1269,7 @@
         lastSig = sig;
         clearGroupCards();
         setGroupsError('');
+        unitByDialer.clear();
       groups.forEach(group => {
         const card = document.createElement('div');
         card.className = 'card';
@@ -1367,9 +1368,7 @@
         units.forEach(u => {
           u.outbound = group.outbound;
           u.dialers.forEach(d => {
-            const key = pickKey(group.outbound, d.name);
-            unitByDialer.set(key, u);
-            trendUnits.set(key, u);
+            unitByDialer.set(pickKey(group.outbound, d.name), u);
           });
         });
 
@@ -1527,7 +1526,6 @@
     }
 
     const unitByDialer = new Map();   // outbound\0name -> unit
-    const trendUnits = new Map();     // dialer 名 -> unit (趋势图归并用)
     let priModal = null;              // 打开中的弹窗
 
     function closePriEditor() {
