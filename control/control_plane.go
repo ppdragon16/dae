@@ -486,12 +486,11 @@ func NewControlPlane(
 	} else {
 		bpf = &bpfState{bpfObjects: new(bpfObjects)}
 		if err = fullLoadBpfObjects(bpf.bpfObjects, &loadBpfOptions{
-			PinPath:             pinPath,
-			BigEndianTproxyPort: uint32(common.Htons(global.TproxyPort)),
-			TproxyReuseport:     global.TproxyReuseport,
-			SoMarkFromDae:       global.SoMarkFromDae,
-			CollectionOptions:   collectionOpts,
-			KernelVersion:       &kernelVersion,
+			PinPath:           pinPath,
+			TproxyReuseport:   global.TproxyReuseport,
+			SoMarkFromDae:     global.SoMarkFromDae,
+			CollectionOptions: collectionOpts,
+			KernelVersion:     &kernelVersion,
 		}); err != nil {
 			err = common.Wrap(err, "load eBPF objects")
 			if log.IsLevelEnabled(log.PanicLevel) {

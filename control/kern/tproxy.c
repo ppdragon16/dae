@@ -192,10 +192,8 @@ struct tuples {
 	__u8 dscp;
 };
 struct dae_param {
-	__u32 tproxy_port;
 	__u32 control_plane_pid;
 	__u32 dae0_ifindex;
-	__u32 dae_netns_id;
 	__u8 dae0peer_mac[6];
 	__u8 padding_after_mac[2]; // pad to align use_redirect_peer
 	__u8 use_redirect_peer;
@@ -336,18 +334,11 @@ static __always_inline void note_dae_event(__u32 type, __u32 site, __s32 err,
 	ev->err = err;
 	ev->l4proto = l4proto;
 	bpf_ringbuf_submit(ev, 0);
-}
-
 #ifdef __DEBUG_ROUTING
-static __always_inline void debug_note_dae_event(__u32 type, __u32 site,
-						 __s32 err)
-{
 	bpf_printk("dae event: type=%d site=%d err=%d", (int)type, (int)site,
 		   (int)err);
-}
-#else
-#define debug_note_dae_event(type, site, err) ((void)0)
 #endif
+}
 
 // Array of LPM tries:
 struct lpm_key {
@@ -551,10 +542,7 @@ struct parsed_packet {
 		struct iphdr iph;
 		struct ipv6hdr ipv6h;
 	};
-	union {
-		struct tcphdr tcph;
-		struct udphdr udph;
-	};
+	struct tcphdr tcph;
 	__u8 l4proto;
 	__u8 listener_l4proto;
 	__u16 pad;
@@ -748,6 +736,78 @@ static __always_inline __u8 iphdr_ihl(const void *p)
 	return ((const __u8 *)p)[0] & 0x0f;
 }
 
+static __always_inline int
+parse_l4_fast(void *data, void *data_end, __u32 l4_offset, __u32 link_h_len,
+	      __u8 l4proto, struct parsed_packet *pkt)
+{
+	struct tuples *tuples = &pkt->tuples;
+	struct tcphdr *tcph = &pkt->tcph;
+
+	switch (l4proto) {
+	case IPPROTO_TCP: {
+		struct tcphdr *tcph_ptr = data + l4_offset;
+
+		if ((void *)(tcph_ptr + 1) > data_end)
+			return -1;
+		tuples->five.sport = pkt_load16(&tcph_ptr->source);
+		tuples->five.dport = pkt_load16(&tcph_ptr->dest);
+		tcph->seq = pkt_load32(&tcph_ptr->seq, link_h_len);
+		// Single-byte copy of TCP flags (fin/syn/rst/psh/ack/urg/ece/cwr)
+		// instead of four separate bitfield read-modify-writes.
+		((__u8 *)tcph)[13] = ((const __u8 *)tcph_ptr)[13];
+		pkt->listener_l4proto = tcp_listener_l4proto(tcph_ptr);
+		return 0;
+	}
+	case IPPROTO_UDP: {
+		struct udphdr *udph_ptr = data + l4_offset;
+
+		if ((void *)(udph_ptr + 1) > data_end)
+			return -1;
+		tuples->five.sport = pkt_load16(&udph_ptr->source);
+		tuples->five.dport = pkt_load16(&udph_ptr->dest);
+		pkt->listener_l4proto = IPPROTO_UDP;
+		pkt->l4_payload_offset = l4_offset + sizeof(struct udphdr);
+		return 0;
+	}
+	default:
+		return 1;
+	}
+}
+
+static __always_inline int
+parse_l4_slow(struct __sk_buff *skb, __u32 offset, __u8 l4proto,
+	      struct parsed_packet *pkt)
+{
+	struct tuples *tuples = &pkt->tuples;
+	struct tcphdr *tcph = &pkt->tcph;
+	int ret;
+
+	switch (l4proto) {
+	case IPPROTO_TCP:
+		ret = bpf_skb_load_bytes(skb, offset, tcph, sizeof(*tcph));
+		if (ret)
+			return -EFAULT;
+		tuples->five.sport = tcph->source;
+		tuples->five.dport = tcph->dest;
+		pkt->listener_l4proto = tcp_listener_l4proto(tcph);
+		return 0;
+	case IPPROTO_UDP: {
+		struct udphdr udph;
+
+		ret = bpf_skb_load_bytes(skb, offset, &udph, sizeof(udph));
+		if (ret)
+			return -EFAULT;
+		tuples->five.sport = udph.source;
+		tuples->five.dport = udph.dest;
+		pkt->listener_l4proto = IPPROTO_UDP;
+		pkt->l4_payload_offset = offset + sizeof(udph);
+		return 0;
+	}
+	default:
+		return 1;
+	}
+}
+
 // Fast-path packet parsing via bpf_skb_pull_data + direct access.
 // Populates pkt->ethh, pkt->tuples, the active L4 header, and metadata in place.
 // Returns 0 on success, -1 for slow-path fallback, -EFAULT for malformed,
@@ -758,8 +818,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 {
 	struct ethhdr *ethh = &pkt->ethh;
 	struct tuples *tuples = &pkt->tuples;
-	struct tcphdr *tcph = &pkt->tcph;
-	struct udphdr *udph = &pkt->udph;
 
 	void *data, *data_end;
 	__u32 offset = 0;
@@ -852,45 +910,8 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		tuples->five.l4proto = l4proto;
 		tuples->dscp = ipv4_get_dscp(iph_ptr);
 
-		switch (l4proto) {
-		case IPPROTO_TCP: {
-			struct tcphdr *tcph_ptr = data + l4_offset;
-
-			if ((void *)(tcph_ptr + 1) > data_end)
-				return -1;
-			__be16 sport = pkt_load16(&tcph_ptr->source);
-			__be16 dport = pkt_load16(&tcph_ptr->dest);
-
-			tuples->five.sport = sport;
-			tuples->five.dport = dport;
-			tcph->source = sport;
-			tcph->dest = dport;
-			tcph->seq = pkt_load32(&tcph_ptr->seq, link_h_len);
-			// Single-byte copy of TCP flags (fin/syn/rst/psh/ack/urg/ece/cwr)
-			// instead of four separate bitfield read-modify-writes.
-			((__u8 *)tcph)[13] = ((const __u8 *)tcph_ptr)[13];
-			pkt->listener_l4proto = tcp_listener_l4proto(tcph_ptr);
-			return 0;
-		}
-		case IPPROTO_UDP: {
-			struct udphdr *udph_ptr = data + l4_offset;
-
-			if ((void *)(udph_ptr + 1) > data_end)
-				return -1;
-			__be16 sport = pkt_load16(&udph_ptr->source);
-			__be16 dport = pkt_load16(&udph_ptr->dest);
-
-			tuples->five.sport = sport;
-			tuples->five.dport = dport;
-			udph->source = sport;
-			udph->dest = dport;
-			pkt->listener_l4proto = IPPROTO_UDP;
-			pkt->l4_payload_offset = l4_offset + sizeof(struct udphdr);
-			return 0;
-		}
-		default:
-			return 1;
-		}
+		return parse_l4_fast(data, data_end, l4_offset, link_h_len,
+				     l4proto, pkt);
 	}
 
 	if (ethh->h_proto == bpf_htons(ETH_P_IPV6)) {
@@ -959,44 +980,8 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 		tuples->five.l4proto = nexthdr;
 
-		// L4 parsing for IPv6
-		switch (nexthdr) {
-		case IPPROTO_TCP: {
-			struct tcphdr *tcph_ptr = data + offset;
-
-			if ((void *)(tcph_ptr + 1) > data_end)
-				return -1;
-			__be16 sport = pkt_load16(&tcph_ptr->source);
-			__be16 dport = pkt_load16(&tcph_ptr->dest);
-
-			tuples->five.sport = sport;
-			tuples->five.dport = dport;
-			tcph->source = sport;
-			tcph->dest = dport;
-			tcph->seq = pkt_load32(&tcph_ptr->seq, link_h_len);
-			((__u8 *)tcph)[13] = ((const __u8 *)tcph_ptr)[13];
-			pkt->listener_l4proto = tcp_listener_l4proto(tcph_ptr);
-			return 0;
-		}
-		case IPPROTO_UDP: {
-			struct udphdr *udph_ptr = data + offset;
-
-			if ((void *)(udph_ptr + 1) > data_end)
-				return -1;
-			__be16 sport = pkt_load16(&udph_ptr->source);
-			__be16 dport = pkt_load16(&udph_ptr->dest);
-
-			tuples->five.sport = sport;
-			tuples->five.dport = dport;
-			udph->source = sport;
-			udph->dest = dport;
-			pkt->listener_l4proto = IPPROTO_UDP;
-			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
-			return 0;
-		}
-		default:
-			return 1;
-		}
+		return parse_l4_fast(data, data_end, offset, link_h_len,
+				     nexthdr, pkt);
 	}
 
 	return 1;
@@ -1011,8 +996,6 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 	struct tuples *tuples = &pkt->tuples;
 	struct iphdr *iph = &pkt->iph;
 	struct ipv6hdr *ipv6h = &pkt->ipv6h;
-	struct tcphdr *tcph = &pkt->tcph;
-	struct udphdr *udph = &pkt->udph;
 
 	__u32 offset = 0;
 	int ret;
@@ -1060,31 +1043,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		tuples->dscp = ipv4_get_dscp(iph);
 
 		offset += ihl * 4;
-
-		switch (iph->protocol) {
-		case IPPROTO_TCP:
-			ret = bpf_skb_load_bytes(skb, offset, tcph,
-						 sizeof(struct tcphdr));
-			if (ret)
-				return -EFAULT;
-			tuples->five.sport = tcph->source;
-			tuples->five.dport = tcph->dest;
-			pkt->listener_l4proto = tcp_listener_l4proto(tcph);
-			break;
-		case IPPROTO_UDP:
-			ret = bpf_skb_load_bytes(skb, offset, udph,
-						 sizeof(struct udphdr));
-			if (ret)
-				return -EFAULT;
-			tuples->five.sport = udph->source;
-			tuples->five.dport = udph->dest;
-			pkt->listener_l4proto = IPPROTO_UDP;
-			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
-			break;
-		default:
-			return 1;
-		}
-		return 0;
+		return parse_l4_slow(skb, offset, iph->protocol, pkt);
 	}
 
 	if (ethh->h_proto == bpf_htons(ETH_P_IPV6)) {
@@ -1126,21 +1085,15 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 				break;
 
 			__u8 cur_hdr = nexthdr;
+			__u8 ext_hdr[2];
 
-			ret = bpf_skb_load_bytes(skb, offset, &nexthdr, 1);
+			ret = bpf_skb_load_bytes(skb, offset, ext_hdr,
+						 sizeof(ext_hdr));
 			if (ret)
 				return -EFAULT;
 
-			__u8 hdr_ext_len = 0;
-
-			ret = bpf_skb_load_bytes(skb, offset + 1, &hdr_ext_len,
-						 sizeof(hdr_ext_len));
-			if (ret)
-				return -EFAULT;
-
-			__u32 ext_len = ipv6_exthdr_len(cur_hdr, hdr_ext_len);
-
-			offset += ext_len;
+			nexthdr = ext_hdr[0];
+			offset += ipv6_exthdr_len(cur_hdr, ext_hdr[1]);
 		}
 
 		if (is_extension_header(nexthdr))
@@ -1148,30 +1101,7 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 
 		pkt->l4proto = nexthdr;
 		tuples->five.l4proto = nexthdr;
-		switch (nexthdr) {
-		case IPPROTO_TCP:
-			ret = bpf_skb_load_bytes(skb, offset, tcph,
-						 sizeof(struct tcphdr));
-			if (ret)
-				return -EFAULT;
-			tuples->five.sport = tcph->source;
-			tuples->five.dport = tcph->dest;
-			pkt->listener_l4proto = tcp_listener_l4proto(tcph);
-			break;
-		case IPPROTO_UDP:
-			ret = bpf_skb_load_bytes(skb, offset, udph,
-						 sizeof(struct udphdr));
-			if (ret)
-				return -EFAULT;
-			tuples->five.sport = udph->source;
-			tuples->five.dport = udph->dest;
-			pkt->listener_l4proto = IPPROTO_UDP;
-			pkt->l4_payload_offset = offset + sizeof(struct udphdr);
-			break;
-		default:
-			return 1;
-		}
-		return 0;
+		return parse_l4_slow(skb, offset, nexthdr, pkt);
 	}
 
 	return 1;
@@ -1187,21 +1117,6 @@ parse_transport(struct __sk_buff *skb, __u32 link_h_len,
 	if (ret == -1)
 		return parse_transport_slow(skb, link_h_len, pkt);
 	return ret;
-}
-
-static __always_inline int
-parse_packet(struct __sk_buff *skb, __u32 link_h_len,
-	     struct parsed_packet *out)
-{
-	int ret = parse_transport(skb, link_h_len, out);
-
-	// Non-zero returns (errors, ARP/ICMPv4/IGMP/other L4, non-initial IP
-	// fragments) are handled immediately by do_tproxy without inspecting *out.
-	if (ret != 0)
-		return ret;
-	if (out->l4proto == IPPROTO_ICMPV6)
-		return 1;
-	return 0;
 }
 
 
@@ -1603,8 +1518,7 @@ static __noinline int route_loop_cb(__u32 index, void *data)
 	return route_finalize_match(ctx, match_set);
 }
 
-static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
-			      const __be32 *saddr, const __be32 *daddr,
+static __noinline __s64 route(const __u32 *flag, const struct tuples_key *five,
 			      const __be32 *mac)
 {
 #define _l4proto_type flag[0]
@@ -1628,15 +1542,8 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 	ctx->domain_bump_cached = false;
 
 	// Variables for further use.
-	if (_l4proto_type == L4ProtoType_TCP) {
-		ctx->h_dport = bpf_ntohs(((struct tcphdr *)l4hdr)->dest);
-		ctx->h_sport =
-			bpf_ntohs(((struct tcphdr *)l4hdr)->source);
-	} else {
-		ctx->h_dport = bpf_ntohs(((struct udphdr *)l4hdr)->dest);
-		ctx->h_sport =
-			bpf_ntohs(((struct udphdr *)l4hdr)->source);
-	}
+	ctx->h_dport = bpf_ntohs(five->dport);
+	ctx->h_sport = bpf_ntohs(five->sport);
 
 	// Rule is like: domain(suffix:baidu.com, suffix:google.com) && port(443) ->
 	// proxy Subrule is like: domain(suffix:baidu.com, suffix:google.com) Match
@@ -1650,9 +1557,9 @@ static __noinline __s64 route(const __u32 *flag, const void *l4hdr,
 	ctx->lpm_key_saddr.trie_key.prefixlen = IPV6_BYTE_LENGTH * 8;
 	ctx->lpm_key_daddr.trie_key.prefixlen = IPV6_BYTE_LENGTH * 8;
 	ctx->lpm_key_mac.trie_key.prefixlen = IPV6_BYTE_LENGTH * 8;
-	__builtin_memcpy(ctx->lpm_key_saddr.data, saddr,
+	__builtin_memcpy(ctx->lpm_key_saddr.data, five->sip.u6_addr32,
 			 IPV6_BYTE_LENGTH);
-	__builtin_memcpy(ctx->lpm_key_daddr.data, daddr,
+	__builtin_memcpy(ctx->lpm_key_daddr.data, five->dip.u6_addr32,
 			 IPV6_BYTE_LENGTH);
 	__builtin_memcpy(ctx->lpm_key_mac.data, mac, IPV6_BYTE_LENGTH);
 
@@ -1825,8 +1732,6 @@ publish_redirect_track_for_packet(struct __sk_buff *skb, __u32 link_h_len,
 	if (map_ret) {
 		note_dae_event(DAE_EVENT_REDIRECT_TRACK_WRITE_FAILED, 0,
 			       (__s32)map_ret, 0);
-		debug_note_dae_event(DAE_EVENT_REDIRECT_TRACK_WRITE_FAILED, 0,
-				     (__s32)map_ret);
 		return (int)map_ret;
 	}
 	return 0;
@@ -1944,8 +1849,6 @@ static __always_inline int maintain_direct_tcp_tuple(
 		if (update_ret) {
 			note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, event_site,
 				       (__s32)update_ret, l4proto);
-			debug_note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED,
-					     event_site, (__s32)update_ret);
 			return -1;
 		}
 		return 0;
@@ -1995,8 +1898,6 @@ save_udp_routing_tuple(struct parsed_packet *pkt,
 	if (update_ret) {
 		note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 1,
 			       (__s32)update_ret, IPPROTO_UDP);
-		debug_note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 1,
-				     (__s32)update_ret);
 	}
 }
 
@@ -2056,7 +1957,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	if (!pkt)
 		return TC_ACT_SHOT;
 
-	int parse_ret = parse_packet(skb, link_h_len, pkt);
+	int parse_ret = parse_transport(skb, link_h_len, pkt);
 	if (parse_ret) {
 		if (parse_ret < 0) {
 			bpf_printk("do_tproxy parse error: %d, dropping", parse_ret);
@@ -2204,12 +2105,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	route_flag[8] = is_wan ? 1 : 0;
 
 	// Route.
-	__s64 s64_ret = route(route_flag,
-			      l4proto == IPPROTO_TCP ? (const void *)&pkt->tcph :
-						      (const void *)&pkt->udph,
-			      pkt->tuples.five.sip.u6_addr32,
-			      pkt->tuples.five.dip.u6_addr32,
-			      mac_be);
+	__s64 s64_ret = route(route_flag, &pkt->tuples.five, mac_be);
 
 	if (s64_ret < 0) {
 		bpf_printk("shot routing: %d", s64_ret);
@@ -2338,8 +2234,6 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		if (update_ret) {
 			note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 3,
 				       (__s32)update_ret, l4proto);
-			debug_note_dae_event(DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED, 3,
-					     (__s32)update_ret);
 			return TC_ACT_SHOT;
 		}
 	}
@@ -2795,8 +2689,6 @@ static __always_inline int _update_map_elem_by_cookie(const __u64 cookie,
 		// A full cookie_pid_map silently degrades pname-based routing; make
 		// the failure visible instead of only returning it.
 		note_dae_event(DAE_EVENT_COOKIE_PID_WRITE_FAILED, 1, (__s32)ret, 0);
-		debug_note_dae_event(DAE_EVENT_COOKIE_PID_WRITE_FAILED, 1,
-				     (__s32)ret);
 		return ret;
 	}
 
@@ -2837,8 +2729,6 @@ static __always_inline int update_map_elem_by_cookie(const __u64 cookie,
 		if (bpf_map_update_elem(&cookie_pid_map, &cookie, &val, BPF_ANY)) {
 			note_dae_event(DAE_EVENT_COOKIE_PID_WRITE_FAILED, 2,
 				       -1, 0);
-			debug_note_dae_event(DAE_EVENT_COOKIE_PID_WRITE_FAILED, 2,
-					     -1);
 		}
 		return ret;
 	}

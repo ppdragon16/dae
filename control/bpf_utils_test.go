@@ -1,6 +1,10 @@
 package control
 
-import "testing"
+import (
+	"testing"
+
+	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
+)
 
 // TestBpfConstantsCarryDaeSocketMark pins that the configured
 // global.so_mark_from_dae reaches the eBPF program's PARAM.dae_socket_mark.
@@ -34,20 +38,16 @@ func TestBpfConstantsCarryDaeSocketMark(t *testing.T) {
 // the constant (a wrong field mapping here would silently break tproxy).
 func TestBpfConstantsCarryTheEnv(t *testing.T) {
 	env := bpfDaeParamEnv{
-		TproxyPort:           12345,
 		ControlPlanePid:      678,
 		Dae0Ifindex:          9,
-		Dae0NetnsId:          42,
 		Dae0PeerMac:          [6]byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff},
 		UseRedirectPeer:      1,
 		HasBpfGetCurrentTask: 1,
 		TproxyReuseport:      1,
 	}
 	constants := bpfConstants(env, 1234)["PARAM"].(daeParamConstant)
-	if constants.tproxyPort != env.TproxyPort ||
-		constants.controlPlanePid != env.ControlPlanePid ||
+	if constants.controlPlanePid != env.ControlPlanePid ||
 		constants.dae0Ifindex != env.Dae0Ifindex ||
-		constants.dae0NetnsId != env.Dae0NetnsId ||
 		constants.dae0peerMac != env.Dae0PeerMac ||
 		constants.useRedirectPeer != env.UseRedirectPeer ||
 		constants.hasBpfGetCurrentTask != env.HasBpfGetCurrentTask ||
@@ -56,5 +56,12 @@ func TestBpfConstantsCarryTheEnv(t *testing.T) {
 	}
 	if constants.paddingAfterMac != [2]byte{} || constants.padding2 != 0 {
 		t.Fatalf("padding must stay zero: %+v", constants)
+	}
+	spec, err := loadBpf()
+	if err != nil {
+		t.Fatalf("loadBpf: %v", err)
+	}
+	if err := internal.RewriteConstants(spec, bpfConstants(env, 1234)); err != nil {
+		t.Fatalf("RewriteConstants failed against compiled BPF spec: %v", err)
 	}
 }

@@ -268,9 +268,8 @@ func scanCgroupPath() (string, error) {
 }
 
 type loadBpfOptions struct {
-	PinPath             string
-	BigEndianTproxyPort uint32
-	TproxyReuseport     uint8
+	PinPath         string
+	TproxyReuseport uint8
 	// SoMarkFromDae is the SO_MARK dae sets on its own sockets (config
 	// global.so_mark_from_dae). It is rewritten into the eBPF program's
 	// PARAM.dae_socket_mark so pid_is_control_plane() can recognise dae's own
@@ -287,10 +286,8 @@ type loadBpfOptions struct {
 // A named type (rather than an anonymous struct at the call site) so the
 // constant can be built and asserted on without loading eBPF.
 type daeParamConstant struct {
-	tproxyPort           uint32
 	controlPlanePid      uint32
 	dae0Ifindex          uint32
-	dae0NetnsId          uint32
 	dae0peerMac          [6]byte
 	paddingAfterMac      [2]byte
 	useRedirectPeer      uint8
@@ -301,12 +298,10 @@ type daeParamConstant struct {
 }
 
 // bpfDaeParamEnv carries the values fullLoadBpfObjects reads from its
-// environment (netns, interfaces, kernel features) into PARAM.
+// environment (interfaces, kernel features) into PARAM.
 type bpfDaeParamEnv struct {
-	TproxyPort           uint32
 	ControlPlanePid      uint32
 	Dae0Ifindex          uint32
-	Dae0NetnsId          uint32
 	Dae0PeerMac          [6]byte
 	UseRedirectPeer      uint8
 	HasBpfGetCurrentTask uint8
@@ -317,10 +312,8 @@ type bpfDaeParamEnv struct {
 func bpfConstants(env bpfDaeParamEnv, daeSocketMark uint32) map[string]any {
 	return map[string]any{
 		"PARAM": daeParamConstant{
-			tproxyPort:           env.TproxyPort,
 			controlPlanePid:      env.ControlPlanePid,
 			dae0Ifindex:          env.Dae0Ifindex,
-			dae0NetnsId:          env.Dae0NetnsId,
 			dae0peerMac:          env.Dae0PeerMac,
 			paddingAfterMac:      [2]byte{},
 			useRedirectPeer:      env.UseRedirectPeer,
@@ -348,10 +341,6 @@ func fullLoadBpfObjects(
 	opts *loadBpfOptions,
 ) (err error) {
 retryLoadBpf:
-	netnsID, err := GetDaeNetns().NetnsID()
-	if err != nil {
-		return fmt.Errorf("failed to get netns id: %w", err)
-	}
 	hasBpfGetCurrentTask := uint8(0)
 	if err := features.HaveProgramHelper(ebpf.CGroupSockAddr, asm.FnGetCurrentTask); err == nil {
 		hasBpfGetCurrentTask = 1
@@ -360,10 +349,8 @@ retryLoadBpf:
 		log.Warnf("Kernel does not support bpf_get_current_task helper: %v; process names may be truncated or less accurate (degraded to bpf_get_current_comm)", err)
 	}
 	constants := bpfConstants(bpfDaeParamEnv{
-		TproxyPort:      uint32(opts.BigEndianTproxyPort),
 		ControlPlanePid: uint32(os.Getpid()),
 		Dae0Ifindex:     uint32(GetDaeNetns().Dae0().Attrs().Index),
-		Dae0NetnsId:     uint32(netnsID),
 		Dae0PeerMac:     [6]byte(GetDaeNetns().Dae0Peer().Attrs().HardwareAddr),
 		UseRedirectPeer: func() uint8 {
 			if opts.KernelVersion != nil && !opts.KernelVersion.Less(consts.RedirectPeerFeatureVersion) {

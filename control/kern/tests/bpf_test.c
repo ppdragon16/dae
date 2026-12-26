@@ -1399,14 +1399,16 @@ int testsetup_route_ifindex_32bit_and_is_wan(struct __sk_buff *skb)
 	route_flag[7] = 257;
 	route_flag[8] = 0; // LAN (is_wan = false)
 
-	struct tcphdr tcph = {};
-	tcph.source = bpf_htons(40009);
-	tcph.dest = bpf_htons(443);
-	__be32 saddr[4] = {0, 0, bpf_htonl(0xffff), bpf_htonl(IPV4(192,168,0,1))};
-	__be32 daddr[4] = {0, 0, bpf_htonl(0xffff), bpf_htonl(IPV4(1,1,1,1))};
+	struct tuples_key five = {
+		.sip = { .u6_addr32 = {0, 0, bpf_htonl(0xffff), bpf_htonl(IPV4(192,168,0,1))} },
+		.dip = { .u6_addr32 = {0, 0, bpf_htonl(0xffff), bpf_htonl(IPV4(1,1,1,1))} },
+		.sport = bpf_htons(40009),
+		.dport = bpf_htons(443),
+		.l4proto = IPPROTO_TCP,
+	};
 	__be32 mac_be[4] = {};
 
-	__s64 ret = route(route_flag, &tcph, saddr, daddr, mac_be);
+	__s64 ret = route(route_flag, &five, mac_be);
 	if (ret < 0)
 		return 0xff;
 	return (__u8)ret;
