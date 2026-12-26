@@ -131,7 +131,13 @@ func (f *FilesImpl) writeConfigLocked(content []byte) error {
 	if err == nil && len(old) > 0 {
 		_ = f.installConfigFile(f.cfgPath+".bak", old, mode)
 	}
-	return f.installConfigFile(f.cfgPath, content, mode)
+	if err := f.installConfigFile(f.cfgPath, content, mode); err != nil {
+		return err
+	}
+	f.incMu.Lock()
+	f.incCachedOk = false
+	f.incMu.Unlock()
+	return nil
 }
 
 // Log scanning runs over the whole file per request (twice for the paginated
@@ -286,7 +292,7 @@ func isWordByte(b byte) bool {
 }
 
 // NewLineMatcher compiles a filter into a reusable per-line predicate.
-func NewLineMatcher(filter LogFilter) (*LineMatcher, error) {
+func NewLineMatcher(filter LogFilter) *LineMatcher {
 	m := &LineMatcher{}
 	if filter.Level != "" {
 		needle := make([]byte, len("level=")+len(filter.Level))
@@ -298,7 +304,7 @@ func NewLineMatcher(filter LogFilter) (*LineMatcher, error) {
 	if filter.Query != "" {
 		m.lowered = []byte(strings.ToLower(filter.Query))
 	}
-	return m, nil
+	return m
 }
 
 // Match reports whether line passes the filter.
@@ -453,10 +459,7 @@ func (f *FilesImpl) matchLogLines(filter LogFilter, from, to int, w io.Writer, o
 		}
 		reader = io.LimitReader(file, limit)
 	}
-	matcher, err := NewLineMatcher(filter)
-	if err != nil {
-		return 0, err
-	}
+	matcher := NewLineMatcher(filter)
 
 	sc, release := newLogScanner(reader)
 	defer release()
@@ -865,12 +868,16 @@ func (f *FilesImpl) ConfigFiles() ([]ConfigFile, error) {
 	}
 
 	patterns := f.includePatterns()
+	// Pass 1: record every included match across all patterns first so a file
+	// matched by a later glob in the same directory is never misclassified as
+	// kind="dir" by an earlier glob's directory scan.
+	seenDirs := make(map[string]struct{}, len(patterns))
+	var globDirs []string
 	for _, pattern := range patterns {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
 			continue
 		}
-		matched := map[string]bool{}
 		for _, m := range matches {
 			if !strings.HasSuffix(m, ".dae") {
 				continue
@@ -878,12 +885,20 @@ func (f *FilesImpl) ConfigFiles() ([]ConfigFile, error) {
 			if fi, err := os.Stat(m); err != nil || fi.IsDir() {
 				continue
 			}
-			matched[m] = true
 			add(m, "include", true)
 		}
-		// Everything else living in that pattern's directory: the operator can
-		// still open it (commented-out include, spare fragment, ...).
 		globDir := filepath.Dir(pattern)
+		if _, ok := seenDirs[globDir]; !ok {
+			seenDirs[globDir] = struct{}{}
+			globDirs = append(globDirs, globDir)
+		}
+	}
+	// Pass 2: surface any remaining .dae files in those include directories
+	// (or conventional config.d/conf.d when no include patterns exist).
+	if len(patterns) == 0 {
+		globDirs = []string{filepath.Join(dir, "config.d"), filepath.Join(dir, "conf.d")}
+	}
+	for _, globDir := range globDirs {
 		entries, err := os.ReadDir(globDir)
 		if err != nil {
 			continue
@@ -892,28 +907,7 @@ func (f *FilesImpl) ConfigFiles() ([]ConfigFile, error) {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".dae") {
 				continue
 			}
-			p := filepath.Join(globDir, e.Name())
-			if matched[p] {
-				continue
-			}
-			add(p, "dir", false)
-		}
-	}
-	// No include at all: still surface the conventional directories so the
-	// panel can show fragments waiting to be wired up.
-	if len(patterns) == 0 {
-		for _, name := range []string{"config.d", "conf.d"} {
-			globDir := filepath.Join(dir, name)
-			entries, err := os.ReadDir(globDir)
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				if e.IsDir() || !strings.HasSuffix(e.Name(), ".dae") {
-					continue
-				}
-				add(filepath.Join(globDir, e.Name()), "dir", false)
-			}
+			add(filepath.Join(globDir, e.Name()), "dir", false)
 		}
 	}
 

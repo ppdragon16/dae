@@ -35,7 +35,7 @@ func (p *rttStreamStubPlane) NewConnectionDiffer() ConnectionDiffer {
 
 func TestStreamConnectionsEmitsRTTMsInDelta(t *testing.T) {
 	srv := &Server{plane: &rttStreamStubPlane{}}
-	ts := httptest.NewServer(http.HandlerFunc(srv.streamConnections))
+	ts := httptest.NewServer(srv.withPlane(srv.streamConnections))
 	defer ts.Close()
 
 	resp, err := http.Get(ts.URL + "/api/connections/stream")

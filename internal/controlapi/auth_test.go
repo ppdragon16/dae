@@ -62,10 +62,7 @@ func TestAuthRejectsNullPaddedToken(t *testing.T) {
 }
 
 func TestLoginBucketsRefillRate(t *testing.T) {
-	b := &loginBuckets{
-		byIP:    make(map[string]float64),
-		lastTry: make(map[string]time.Time),
-	}
+	b := newLoginBuckets()
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	// Initial burst of loginBurst attempts is allowed; next immediate attempt is denied.
@@ -120,10 +117,7 @@ func TestLoginBucketsRefillRate(t *testing.T) {
 }
 
 func TestLoginBucketsEviction(t *testing.T) {
-	b := &loginBuckets{
-		byIP:    make(map[string]float64),
-		lastTry: make(map[string]time.Time),
-	}
+	b := newLoginBuckets()
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	// Fill to capacity with strictly increasing timestamps.
@@ -133,8 +127,8 @@ func TestLoginBucketsEviction(t *testing.T) {
 			t.Fatalf("initial allow for %s failed", ip)
 		}
 	}
-	if len(b.byIP) != loginBucketCap {
-		t.Fatalf("len(byIP) = %d, want %d", len(b.byIP), loginBucketCap)
+	if len(b.buckets) != loginBucketCap {
+		t.Fatalf("len(buckets) = %d, want %d", len(b.buckets), loginBucketCap)
 	}
 
 	// Exhausting an existing IP (even the oldest one) must NOT evict any IP
@@ -149,11 +143,11 @@ func TestLoginBucketsEviction(t *testing.T) {
 	if b.allow(oldestIP, tRetry) {
 		t.Fatalf("existing IP should be rate-limited after burst, not evicted/reset")
 	}
-	if len(b.byIP) != loginBucketCap {
-		t.Fatalf("existing IP retry changed len(byIP) to %d, want %d", len(b.byIP), loginBucketCap)
+	if len(b.buckets) != loginBucketCap {
+		t.Fatalf("existing IP retry changed len(buckets) to %d, want %d", len(b.buckets), loginBucketCap)
 	}
 	// Now 10.0.0.1 is the oldest because 10.0.0.0 had its lastTry updated.
-	if _, ok := b.byIP["10.0.0.1"]; !ok {
+	if _, ok := b.buckets["10.0.0.1"]; !ok {
 		t.Fatalf("10.0.0.1 was unexpectedly evicted by an existing IP retry")
 	}
 
@@ -161,27 +155,24 @@ func TestLoginBucketsEviction(t *testing.T) {
 	if !b.allow("10.1.0.1", tRetry.Add(time.Millisecond)) {
 		t.Fatalf("new IP denied")
 	}
-	if len(b.byIP) != loginBucketCap {
-		t.Fatalf("after new IP, len(byIP) = %d, want %d", len(b.byIP), loginBucketCap)
+	if len(b.buckets) != loginBucketCap {
+		t.Fatalf("after new IP, len(buckets) = %d, want %d", len(b.buckets), loginBucketCap)
 	}
-	if _, ok := b.byIP["10.0.0.1"]; ok {
+	if _, ok := b.buckets["10.0.0.1"]; ok {
 		t.Fatalf("expected oldest IP 10.0.0.1 to be evicted")
 	}
-	if _, ok := b.byIP[oldestIP]; !ok {
+	if _, ok := b.buckets[oldestIP]; !ok {
 		t.Fatalf("expected recently retried IP %s to remain", oldestIP)
 	}
 
 	// Even when all entries have the exact same timestamp >= now, new IPs must
 	// still evict an entry so map size stays bounded by loginBucketCap.
-	bSame := &loginBuckets{
-		byIP:    make(map[string]float64),
-		lastTry: make(map[string]time.Time),
-	}
+	bSame := newLoginBuckets()
 	for i := 0; i < loginBucketCap+20; i++ {
 		ip := fmt.Sprintf("192.168.%d.%d", i/256, i%256)
 		bSame.allow(ip, t0)
-		if len(bSame.byIP) > loginBucketCap {
-			t.Fatalf("at insert %d, len(byIP) = %d exceeds cap %d", i, len(bSame.byIP), loginBucketCap)
+		if len(bSame.buckets) > loginBucketCap {
+			t.Fatalf("at insert %d, len(buckets) = %d exceeds cap %d", i, len(bSame.buckets), loginBucketCap)
 		}
 	}
 }

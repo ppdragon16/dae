@@ -496,7 +496,7 @@ loop:
 						afterSmart()
 					}
 				case consts.DieSend:
-					dieDaemon(c, conf, &confMu)
+					dieDaemon(c, conf, &confMu, cancelPlaneCtx, &asyncUpdateWg)
 				default:
 					// Fall through to subscription update (backward compatible,
 					// UpdateSubSend or unknown codes all trigger update-sub).

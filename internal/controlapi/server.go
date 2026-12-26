@@ -526,18 +526,6 @@ func (s *Server) limiter() *loginBuckets {
 	return loginLimiter
 }
 
-// hasTokenCredential reports whether the request presented any token channel
-// (Authorization header, session cookie, or ?token= query parameter).
-func (s *Server) hasTokenCredential(r *http.Request) bool {
-	if r.Header.Get("Authorization") != "" {
-		return true
-	}
-	if _, err := r.Cookie(AuthCookieName); err == nil {
-		return true
-	}
-	return strings.Contains(r.URL.RawQuery, "token=")
-}
-
 // auth wraps the handler with bearer-token verification. The token comes
 // from the Authorization header (bearer scheme); ?token=<value> is accepted
 // as well so a browser address bar can call read-only endpoints without an
@@ -549,19 +537,8 @@ func (s *Server) auth(next http.Handler) http.Handler {
 				"the control API is enabled without a token; set api.token")
 			return
 		}
-		presented := s.hasTokenCredential(r)
-		if presented {
-			ip := clientIP(r)
-			now := time.Now()
-			lim := s.limiter()
-			if !lim.hasToken(ip, now) {
-				time.Sleep(250 * time.Millisecond)
-				writeErr(w, http.StatusTooManyRequests, "too_many_attempts",
-					"too many authentication attempts; retry later")
-				return
-			}
-			ok := s.tokenOk(r)
-			if !lim.commitAttempt(ip, now, ok) {
+		if ok, presented := s.checkToken(r); presented {
+			if !s.limiter().commitAttempt(clientIP(r), time.Now(), ok) {
 				time.Sleep(250 * time.Millisecond)
 				writeErr(w, http.StatusTooManyRequests, "too_many_attempts",
 					"too many authentication attempts; retry later")
@@ -576,26 +553,33 @@ func (s *Server) auth(next http.Handler) http.Handler {
 	})
 }
 
-// tokenOk accepts three credential channels, most to least preferred:
-// the Authorization header (scripts, Prometheus), the session cookie set by
-// POST /api/auth/login (browser, HttpOnly so page scripts cannot read it), and
-// the ?token= query (address bar; ends up in access logs, so last resort).
-func (s *Server) tokenOk(r *http.Request) bool {
-	auth := r.Header.Get("Authorization")
-	const prefix = "Bearer "
-	if strings.HasPrefix(auth, prefix) && s.matchToken(auth[len(prefix):]) {
-		return true
+// checkToken inspects all three credential channels (Authorization header,
+// session cookie, and ?token= query parameter) in a single pass and reports
+// whether a valid token matched and whether any credential was presented.
+func (s *Server) checkToken(r *http.Request) (ok, presented bool) {
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		presented = true
+		const prefix = "Bearer "
+		if strings.HasPrefix(auth, prefix) && s.matchToken(auth[len(prefix):]) {
+			return true, true
+		}
 	}
-	if cookie, err := r.Cookie(AuthCookieName); err == nil && s.matchToken(cookie.Value) {
-		return true
+	if cookie, err := r.Cookie(AuthCookieName); err == nil {
+		presented = true
+		if s.matchToken(cookie.Value) {
+			return true, true
+		}
 	}
 	// Parsing the query allocates a map; dashboards authenticate with the
 	// cookie, and plain polls carry no query at all, so only pay when the raw
 	// string could actually name a token.
-	if raw := r.URL.RawQuery; strings.Contains(raw, "token=") {
-		return s.matchToken(r.URL.Query().Get("token"))
+	if strings.Contains(r.URL.RawQuery, "token=") {
+		presented = true
+		if s.matchToken(r.URL.Query().Get("token")) {
+			return true, true
+		}
 	}
-	return false
+	return false, presented
 }
 
 // matchToken compares candidate against the server's precomputed SHA-256 token

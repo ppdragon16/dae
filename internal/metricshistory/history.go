@@ -32,13 +32,14 @@ package metricshistory
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,9 +152,11 @@ func New(dir string, step time.Duration, maxSizeMB int) *Recorder {
 	if r.maxBytes <= 0 {
 		r.maxBytes = 10 << 20 // matches the config default (metrics_history_max_size_mb: 10)
 	}
-	// Apply the budget now: otherwise a lowered limit only takes effect at the next
-	// rotation, which can be hours away (one file holds about six hours of samples).
-	_ = r.enforceRetentionLocked()
+	if r.dir != "" {
+		// Apply the budget now: otherwise a lowered limit only takes effect at the next
+		// rotation, which can be hours away (one file holds about six hours of samples).
+		_ = r.enforceRetentionLocked()
+	}
 	return r
 }
 
@@ -288,7 +291,7 @@ func (r *Recorder) sampleLocked(now time.Time) error {
 	switch {
 	case r.schema == nil:
 		r.schema = idents
-	case !equalStrings(r.schema, idents):
+	case !slices.Equal(r.schema, idents):
 		// Keep the old schema for the remap: the buffered rows are aligned to it,
 		// and reading them with the new one would shift every value to the wrong
 		// column. Remap before closing the file so a close error cannot leave
@@ -480,11 +483,8 @@ func (r *Recorder) enforceRetentionLocked() error {
 		files = append(files, file{filepath.Join(r.dir, e.Name()), ts, seq, info.Size()})
 		total += info.Size()
 	}
-	sort.Slice(files, func(i, j int) bool {
-		if files[i].ts != files[j].ts {
-			return files[i].ts < files[j].ts
-		}
-		return files[i].seq < files[j].seq
+	slices.SortFunc(files, func(a, b file) int {
+		return cmp.Or(cmp.Compare(a.ts, b.ts), cmp.Compare(a.seq, b.seq))
 	})
 	removedAny := false
 	for _, f := range files {
@@ -579,7 +579,6 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	bw := streamWriterPool.Get().(*bufio.Writer)
 	bw.Reset(w)
 	defer func() {
-		_ = bw.Flush()
 		bw.Reset(io.Discard)
 		streamWriterPool.Put(bw)
 	}()
@@ -593,6 +592,9 @@ func (r *Recorder) Stream(w io.Writer, from time.Time, names map[string]struct{}
 	}
 	if err == nil {
 		err = streamSamplesUnion(bw, pendingSchema, pending, fromUnix, names, us)
+	}
+	if err == nil {
+		err = bw.Flush()
 	}
 	us.buf, us.spans = us.buf[:0], us.spans[:0]
 	unionScratchPool.Put(us)
@@ -621,16 +623,7 @@ func streamSamplesUnion(w *bufio.Writer, schema []string, rows []sample, fromUni
 	}
 	scratch := streamScratchPool.Get().(*streamScratch)
 	defer streamScratchPool.Put(scratch)
-	unionN := len(us.spans)
-	src := scratch.src[:0]
-	if cap(src) < unionN {
-		src = make([]int32, unionN)
-	} else {
-		src = src[:unionN]
-	}
-	for i := range src {
-		src[i] = -1
-	}
+	src := resetNegOne(scratch.src, len(us.spans))
 	defer func() { scratch.src = src[:0] }()
 	last := -1
 	for col, id := range schema {
@@ -722,11 +715,8 @@ func (r *Recorder) listHistoryFiles() ([]historyFile, error) {
 		}
 		files = append(files, historyFile{filepath.Join(r.dir, e.Name()), ts, seq})
 	}
-	sort.Slice(files, func(i, j int) bool {
-		if files[i].ts != files[j].ts {
-			return files[i].ts < files[j].ts
-		}
-		return files[i].seq < files[j].seq
+	slices.SortFunc(files, func(a, b historyFile) int {
+		return cmp.Or(cmp.Compare(a.ts, b.ts), cmp.Compare(a.seq, b.seq))
 	})
 	r.dirCache, r.dirMtime = files, st.ModTime()
 	return files, nil
@@ -855,6 +845,42 @@ func collectUnion(files []historyFile, pendingSchema []string, pending []sample,
 	return us, nil
 }
 
+// readLineSkipLong reads one newline-delimited line from br without allocating.
+// Lines exceeding the reader's buffer are discarded and skipped.
+func readLineSkipLong(br *bufio.Reader) (line []byte, eof bool, err error) {
+	for {
+		line, readErr := br.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			for readErr == bufio.ErrBufferFull {
+				_, readErr = br.ReadSlice('\n')
+			}
+			if readErr != nil && readErr != io.EOF {
+				return nil, false, readErr
+			}
+			if readErr == io.EOF {
+				return nil, true, nil
+			}
+			continue
+		}
+		if readErr != nil && readErr != io.EOF {
+			return nil, false, readErr
+		}
+		return bytes.TrimRight(line, "\r\n"), readErr == io.EOF, nil
+	}
+}
+
+func resetNegOne(src []int32, n int) []int32 {
+	if cap(src) < n {
+		src = make([]int32, n)
+	} else {
+		src = src[:n]
+	}
+	for i := range src {
+		src[i] = -1
+	}
+	return src
+}
+
 // addFileSchema reads one history file's schema and adds its requested
 // identifiers to the union, then stops: the samples are not read. It is the
 // cheap first pass that builds the union schema before any rows are written.
@@ -876,23 +902,13 @@ func addFileSchema(us *unionScratch, path string, names map[string]struct{}) err
 	}()
 	expect := 0
 	for {
-		line, readErr := br.ReadSlice('\n')
-		if readErr == bufio.ErrBufferFull {
-			for readErr == bufio.ErrBufferFull {
-				_, readErr = br.ReadSlice('\n')
-			}
-			if readErr != nil && readErr != io.EOF {
-				return readErr
-			}
-			if readErr == io.EOF {
-				return nil
-			}
-			continue
-		}
-		if readErr != nil && readErr != io.EOF {
+		line, eof, readErr := readLineSkipLong(br)
+		if readErr != nil {
 			return readErr
 		}
-		line = bytes.TrimRight(line, "\r\n")
+		if eof && len(line) == 0 {
+			return nil
+		}
 		switch {
 		case expect > 0:
 			if names == nil || hasNameBytes(line, names) {
@@ -914,7 +930,7 @@ func addFileSchema(us *unionScratch, path string, names map[string]struct{}) err
 		case bytes.Equal(line, samplesMarkerBytes):
 			return nil
 		}
-		if readErr == io.EOF {
+		if eof {
 			return nil
 		}
 	}
@@ -1040,16 +1056,7 @@ func streamFileUnion(w *bufio.Writer, path string, fromUnix int64, names map[str
 	scratch := streamScratchPool.Get().(*streamScratch)
 	defer streamScratchPool.Put(scratch)
 
-	unionN := len(us.spans)
-	src := scratch.src[:0]
-	if cap(src) < unionN {
-		src = make([]int32, unionN)
-	} else {
-		src = src[:unionN]
-	}
-	for i := range src {
-		src[i] = -1
-	}
+	src := resetNegOne(scratch.src, len(us.spans))
 	rowBuf, spans := scratch.rowBuf[:0], scratch.spans[:0]
 	defer func() {
 		scratch.rowBuf, scratch.spans = rowBuf[:0], spans[:0]
@@ -1063,24 +1070,13 @@ func streamFileUnion(w *bufio.Writer, path string, fromUnix int64, names map[str
 		expect  = 0
 	)
 	for {
-		line, readErr := br.ReadSlice('\n')
-		if readErr == bufio.ErrBufferFull {
-			// A single line longer than the reader buffer: not ours to keep.
-			for readErr == bufio.ErrBufferFull {
-				_, readErr = br.ReadSlice('\n')
-			}
-			if readErr != nil && readErr != io.EOF {
-				return readErr
-			}
-			if readErr == io.EOF {
-				return nil
-			}
-			continue
-		}
-		if readErr != nil && readErr != io.EOF {
+		line, eof, readErr := readLineSkipLong(br)
+		if readErr != nil {
 			return readErr
 		}
-		line = bytes.TrimRight(line, "\r\n")
+		if eof && len(line) == 0 {
+			return nil
+		}
 
 		switch {
 		case expect > 0:
@@ -1129,7 +1125,7 @@ func streamFileUnion(w *bufio.Writer, path string, fromUnix int64, names map[str
 			}
 		}
 	nextLine:
-		if readErr == io.EOF {
+		if eof {
 			return nil
 		}
 	}
@@ -1212,18 +1208,6 @@ func parseIntBytes(b []byte) (int64, error) {
 }
 
 // --- helpers ---
-
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
 
 // remapValues rewrites buffered samples from one schema to another, filling
 // columns that did not exist yet with zero: a series only exists once its

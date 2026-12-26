@@ -287,6 +287,11 @@ func Default() *Recorder { return current.Load() }
 // An empty dir disables collection and returns nil. The caller should Stop the
 // previous recorder first; Start also closes one it finds installed.
 func Start(dir string) (*Recorder, error) {
+	// Stop and flush any installed recorder before loading dir so the new
+	// recorder reads the latest flushed table and never races on dns-top.tsv.tmp.
+	if prev := current.Swap(nil); prev != nil {
+		prev.Close()
+	}
 	r, err := newRecorder(dir)
 	if err != nil || r == nil {
 		return r, err

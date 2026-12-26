@@ -84,7 +84,7 @@ func skipQuoted(s string, i int) int {
 		}
 		i++
 	}
-	return i
+	return min(i, len(s))
 }
 
 // matchBrace returns the index of the closing brace matching the one at i,
@@ -337,21 +337,13 @@ func (e *ConflictError) Error() string {
 	return fmt.Sprintf("%s conflict: config says %q, request expected %q", e.Area, e.Current, e.Expected)
 }
 
-// derefExpect renders the expected value for error messages.
-func derefExpect(expect *string) string {
-	if expect == nil {
-		return ""
-	}
-	return *expect
-}
-
 // expectOK reports whether a compare-and-swap precondition holds. A nil expect
 // means "do not check" (scripts that do not track the old value).
-func expectOK(expect *string, current string) error {
+func expectOK(area string, expect *string, current string) error {
 	if expect == nil || *expect == current {
 		return nil
 	}
-	return &ConflictError{Area: "config", Current: current, Expected: *expect}
+	return &ConflictError{Area: area, Current: current, Expected: *expect}
 }
 
 // PatchRedirect rewrites (or inserts) the `redirect:` value of a group,
@@ -371,8 +363,8 @@ func PatchRedirect(text, group, target string, expect *string) (string, error) {
 			continue
 		}
 		old := body[p.valStart:p.valEnd]
-		if err := expectOK(expect, bareValue(old)); err != nil {
-			return "", &ConflictError{Area: "redirect", Current: bareValue(old), Expected: derefExpect(expect)}
+		if err := expectOK("redirect", expect, bareValue(old)); err != nil {
+			return "", err
 		}
 		if target == "" {
 			// Clearing a redirect removes the `redirect:` line rather than
@@ -383,8 +375,8 @@ func PatchRedirect(text, group, target string, expect *string) (string, error) {
 		patched := body[:p.valStart] + quoteLike(old, target) + body[p.valEnd:]
 		return text[:start] + patched + text[end:], nil
 	}
-	if err := expectOK(expect, ""); err != nil {
-		return "", &ConflictError{Area: "redirect", Current: "", Expected: derefExpect(expect)}
+	if err := expectOK("redirect", expect, ""); err != nil {
+		return "", err
 	}
 	if target == "" {
 		// Already has no redirect; nothing to insert.
@@ -392,17 +384,7 @@ func PatchRedirect(text, group, target string, expect *string) (string, error) {
 	}
 	// No redirect param yet: insert one as the first line of the block, using
 	// the indentation of the block's existing content.
-	indent := "    "
-	for _, p := range params {
-		line := body[p.lineStart:]
-		if k := strings.IndexByte(line, '\n'); k >= 0 {
-			line = line[:k]
-		}
-		if trimmed := strings.TrimLeft(line, " \t"); trimmed != "" {
-			indent = line[:len(line)-len(trimmed)]
-			break
-		}
-	}
+	indent := indentOf(body, "    ")
 	// Insert as the first line of the block. A body that already starts with a
 	// newline keeps its layout; an inline or empty body gains one line.
 	line := indent + "redirect: " + target + "\n"
@@ -489,7 +471,8 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 	val := body[f.valStart:f.valEnd]
 
 	// Find the priority annotation inside any bracket group.
-	for _, span := range annotationSpans(val) {
+	spans := annotationSpans(val)
+	for _, span := range spans {
 		inner := val[span[0]:span[1]]
 		// Scan for standalone `priority:` inside the annotation, skipping
 		// quoted strings and `#...` comments so commented-out or quoted keys
@@ -531,8 +514,8 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 				}
 			}
 			old := inner[vStart:vEnd]
-			if err := expectOK(expect, bareValue(old)); err != nil {
-				return "", &ConflictError{Area: "priority", Current: bareValue(old), Expected: derefExpect(expect)}
+			if err := expectOK("priority", expect, bareValue(old)); err != nil {
+				return "", err
 			}
 			if spec == "" {
 				// "" means "no priority": drop the key, and the whole annotation
@@ -564,15 +547,14 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 		}
 	}
 
-	if err := expectOK(expect, ""); err != nil {
-		return "", &ConflictError{Area: "priority", Current: "", Expected: derefExpect(expect)}
+	if err := expectOK("priority", expect, ""); err != nil {
+		return "", err
 	}
 	if spec == "" {
 		// Clearing a line that has no annotation: nothing to do.
 		return text, nil
 	}
 	// No priority annotation: append one at the end of the filter value.
-	spans := annotationSpans(val)
 	insertAt := len(val)
 	if n := len(spans); n > 0 {
 		insertAt = spans[n-1][1]

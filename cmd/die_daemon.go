@@ -6,6 +6,7 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"sync"
 
@@ -19,7 +20,7 @@ import (
 // connections are released normally, while the eBPF datapath is either removed
 // (bypass, where direct traffic is the configured outcome) or left attached for
 // block/respect_routing to keep enforcing the crash policy after exit.
-func dieDaemon(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex) {
+func dieDaemon(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cancelPlaneCtx context.CancelFunc, asyncUpdateWg *sync.WaitGroup) {
 	log.Warnln("[Die] Received die request; shutting down gracefully")
 	_ = os.WriteFile(SignalProgressFilePath, []byte{consts.DieProcessing}, 0644)
 
@@ -31,6 +32,12 @@ func dieDaemon(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMute
 		log.WithError(err).Errorln("[Die] Invalid unexpected_exit_behavior")
 		_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.DieError}, []byte("\n"+err.Error())...), 0644)
 		return
+	}
+	if cancelPlaneCtx != nil {
+		cancelPlaneCtx()
+	}
+	if asyncUpdateWg != nil {
+		asyncUpdateWg.Wait()
 	}
 	keepDatapath := mode != consts.CrashBehavior_Bypass
 	if err := c.MarkDatapathExited(); err != nil {

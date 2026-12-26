@@ -301,6 +301,7 @@ func restartDaemon(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start %s restart: %w", name, err)
 	}
+	go func() { _ = cmd.Wait() }()
 	// Give the service manager a moment to accept the job before we die.
 	time.Sleep(300 * time.Millisecond)
 	return nil
@@ -335,7 +336,7 @@ func startMetricsHistory(apiCfg config.Api) *metricshistory.Recorder {
 }
 
 // stopMetricsHistory closes the current recorder, if any.
-func stopMetricsHistory() *metricshistory.Recorder {
+func stopMetricsHistory() {
 	metricsHistoryMu.Lock()
 	defer metricsHistoryMu.Unlock()
 	if metricsHistoryCancel != nil {
@@ -346,5 +347,4 @@ func stopMetricsHistory() *metricshistory.Recorder {
 		_ = metricsHistory.Close()
 		metricsHistory = nil
 	}
-	return nil
 }

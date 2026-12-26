@@ -33,10 +33,7 @@ func TestLineMatcherArrowQuery(t *testing.T) {
 		{"<->", dnsLine, true},
 		{"<->", fbLine, false}, // the old query filter dropped it
 	} {
-		matcher, err := NewLineMatcher(LogFilter{Query: tt.query})
-		if err != nil {
-			t.Fatalf("NewLineMatcher(%q): %v", tt.query, err)
-		}
+		matcher := NewLineMatcher(LogFilter{Query: tt.query})
 		if got := matcher.Match([]byte(tt.line)); got != tt.want {
 			t.Fatalf("query %q on %q = %v, want %v", tt.query, tt.line, got, tt.want)
 		}

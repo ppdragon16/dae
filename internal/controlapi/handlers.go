@@ -49,35 +49,35 @@ func (s *Server) apiRoutes() []route {
 		{"POST", "/api/system/restart", s.guardOps, s.handleRestart},
 
 		// Redirects (dae_redir.html)
-		{"GET", "/api/redirects", s.guardPlane, s.handleRedirectsGet},
-		{"PUT", "/api/redirects/{outbound}", s.guardPlane, s.handleRedirectPut},
+		{"GET", "/api/redirects", nil, s.withPlane(s.handleRedirectsGet)},
+		{"PUT", "/api/redirects/{outbound}", nil, s.withPlane(s.handleRedirectPut)},
 
 		// Priorities (dae_pri.html)
-		{"GET", "/api/dialers", s.guardPlane, s.handleDialersGet},
-		{"PUT", "/api/dialers", s.guardPlane, s.handleDialerPut},
+		{"GET", "/api/dialers", nil, s.withPlane(s.handleDialersGet)},
+		{"PUT", "/api/dialers", nil, s.withPlane(s.handleDialerPut)},
 		// Retired dialers (read-only): wrappers no live group selects any more
 		// but which still drain established connections / UDP endpoints.
-		{"GET", "/api/dialers/retired", s.guardPlane, s.handleRetiredDialersGet},
+		{"GET", "/api/dialers/retired", nil, s.withPlane(s.handleRetiredDialersGet)},
 
 		// Logs (dae.log / dae_log.html); ?stream=1 follows in both cases
 		{"GET", "/api/log/raw", s.guardFiles, s.handleLogRaw},
 		{"GET", "/api/log/events", s.guardFiles, s.handleLogEvents},
 
 		// Diagnostics
-		{"GET", "/api/lookup/{ip}", s.guardPlane, s.handleLookup},
+		{"GET", "/api/lookup/{ip}", nil, s.withPlane(s.handleLookup)},
 		// Routing explanation for the connection panel: same matcher the dial
 		// path uses, evaluated in userspace with no side effects.
-		{"POST", "/api/explain", s.guardPlane, s.handleExplain},
-		{"GET", "/api/static", s.guardPlane, s.handleStaticList},
-		{"GET", "/api/static/{name}", s.guardPlane, s.handleStaticGet},
-		{"PUT", "/api/static/{name}", s.guardPlane, s.handleStaticPut},
-		{"DELETE", "/api/static/{name}", s.guardPlane, s.handleStaticDelete},
-		{"GET", "/api/buffer", s.guardPlane, s.handleBuffer},
-		{"GET", "/api/traffic", s.guardPlane, s.handleTraffic},
+		{"POST", "/api/explain", nil, s.withPlane(s.handleExplain)},
+		{"GET", "/api/static", nil, s.withPlane(s.handleStaticList)},
+		{"GET", "/api/static/{name}", nil, s.withPlane(s.handleStaticGet)},
+		{"PUT", "/api/static/{name}", nil, s.withPlane(s.handleStaticPut)},
+		{"DELETE", "/api/static/{name}", nil, s.withPlane(s.handleStaticDelete)},
+		{"GET", "/api/buffer", nil, s.withPlane(s.handleBuffer)},
+		{"GET", "/api/traffic", nil, s.withPlane(s.handleTraffic)},
 		// Per-second overview payload: connection count, traffic rate, memory
 		// and RTT samples (the overview polls this every second; cumulative
 		// totals and the check latency come from /api/metrics every 30s).
-		{"GET", "/api/realtime", s.guardPlane, s.handleRealtime},
+		{"GET", "/api/realtime", nil, s.withPlane(s.handleRealtime)},
 		// Native same-origin Prometheus output: no separate listener and no port
 		// config, token-checked like every other /api route.
 		{"GET", "/api/metrics", nil, s.handleMetrics},
@@ -88,9 +88,9 @@ func (s *Server) apiRoutes() []route {
 		// Address -> client name for the log/connection panels: needs the
 		// host's lease and neighbour tables, not the plane, so guardFiles.
 		{"GET", "/api/clients", s.guardFiles, s.handlerClients},
-		{"GET", "/api/connections", s.guardPlane, s.handleConnections},
-		{"DELETE", "/api/connections", s.guardPlane, s.handleConnectionsDelete},
-		{"DELETE", "/api/connections/{id}", s.guardPlane, s.handleConnectionClose},
+		{"GET", "/api/connections", nil, s.withPlane(s.handleConnections)},
+		{"DELETE", "/api/connections", nil, s.withPlane(s.handleConnectionsDelete)},
+		{"DELETE", "/api/connections/{id}", nil, s.withPlane(s.handleConnectionClose)},
 	}
 }
 
@@ -139,17 +139,15 @@ func guardWired(ok func() bool, code, msg string, h http.HandlerFunc) http.Handl
 	}
 }
 
-func (s *Server) guardPlane(h http.HandlerFunc) http.HandlerFunc {
-	return guardWired(func() bool { return s.currentPlane() != nil },
-		"plane_unavailable", "control plane is not wired into the API", h)
-}
-
-func (s *Server) requirePlane(w http.ResponseWriter) Plane {
-	p := s.currentPlane()
-	if p == nil {
-		writeErr(w, http.StatusServiceUnavailable, "plane_unavailable", "control plane is not wired into the API")
+func (s *Server) withPlane(h func(http.ResponseWriter, *http.Request, Plane)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p := s.currentPlane()
+		if p == nil {
+			writeErr(w, http.StatusServiceUnavailable, "plane_unavailable", "control plane is not wired into the API")
+			return
+		}
+		h(w, r, p)
 	}
-	return p
 }
 
 func (s *Server) guardOps(h http.HandlerFunc) http.HandlerFunc {
@@ -413,11 +411,7 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 
 // ---- redirects ----
 
-func (s *Server) handleRedirectsGet(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleRedirectsGet(w http.ResponseWriter, r *http.Request, plane Plane) {
 	// Already ordered by the plane (config declaration order); writing it
 	// directly keeps the dashboard's row order stable across refreshes.
 	out := plane.Redirects()
@@ -427,7 +421,7 @@ func (s *Server) handleRedirectsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request, plane Plane) {
 	outbound := r.PathValue("outbound")
 	if outbound == "" {
 		writeErr(w, http.StatusBadRequest, "bad_request", "outbound path segment is empty")
@@ -458,10 +452,6 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
 	// Validate against live runtime before touching disk so an invalid
 	// outbound/target never leaves a broken redirect persisted on disk.
 	if v, ok := plane.(interface{ ValidateRedirect(from, to string) error }); ok {
@@ -494,23 +484,15 @@ func (s *Server) handleRedirectPut(w http.ResponseWriter, r *http.Request) {
 
 // ---- dialers ----
 
-func (s *Server) handleDialersGet(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleDialersGet(w http.ResponseWriter, r *http.Request, plane Plane) {
 	writeJSON(w, http.StatusOK, plane.PrioritiesSnapshot())
 }
 
-func (s *Server) handleRetiredDialersGet(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleRetiredDialersGet(w http.ResponseWriter, r *http.Request, plane Plane) {
 	writeJSON(w, http.StatusOK, plane.RetiredDialers())
 }
 
-func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request, plane Plane) {
 	var body struct {
 		// Outbound is the dialer group to change (path segment in the old
 		// /api/priorities/{outbound} shape).
@@ -540,10 +522,6 @@ func (s *Server) handleDialerPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
 	// Validate against live runtime before touching disk so an invalid
 	// outbound or priority syntax never gets persisted to disk.
 	if v, ok := plane.(interface {
@@ -617,12 +595,7 @@ func (s *Server) handleLogRaw(w http.ResponseWriter, r *http.Request) {
 // streamLogEvents follows the log like streamLogRaw, but only lines matching
 // filter are pushed.
 func (s *Server) streamLogEvents(w http.ResponseWriter, r *http.Request, filter LogFilter) {
-	matcher, err := NewLineMatcher(filter)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "bad_filter", err.Error())
-		return
-	}
-	s.streamLogTail(w, r, matcher)
+	s.streamLogTail(w, r, NewLineMatcher(filter))
 }
 
 // streamLogRaw follows the log file without filtering.
@@ -901,11 +874,7 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 // answer. It is read-only: the request describes the inputs, the plane
 // evaluates the live matcher, and nothing about the datapath, the DNS cache or
 // a dialer's health changes.
-func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request, plane Plane) {
 	var req ExplainRequest
 	if err := readJSONBody(r, &req, 64<<10); err != nil {
 		badJSON(w, err)
@@ -919,11 +888,7 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request, plane Plane) {
 	ip := r.PathValue("ip")
 	res, err := plane.LookupDomainsByIP(ip)
 	if err != nil {
@@ -937,19 +902,11 @@ func (s *Server) handleLookup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleStaticList(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleStaticList(w http.ResponseWriter, r *http.Request, plane Plane) {
 	writeJSON(w, http.StatusOK, plane.StaticEntries())
 }
 
-func (s *Server) handleStaticGet(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleStaticGet(w http.ResponseWriter, r *http.Request, plane Plane) {
 	entry, ok := plane.StaticEntry(r.PathValue("name"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "no such static entry")
@@ -958,7 +915,7 @@ func (s *Server) handleStaticGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, entry)
 }
 
-func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request, plane Plane) {
 	name := r.PathValue("name")
 	var body struct {
 		StaticEntry
@@ -977,10 +934,6 @@ func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 	}
 	entry := body.StaticEntry
 
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
 	exists := true
 	current, ok := plane.StaticEntry(name)
 	if !ok {
@@ -1027,11 +980,7 @@ func (s *Server) handleStaticPut(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleStaticDelete(w http.ResponseWriter, r *http.Request, plane Plane) {
 	// Clearing records keeps the entry: it is an upstream dns.routing may
 	// reference, so removing it outright would break the config.
 	name := r.PathValue("name")
@@ -1217,22 +1166,14 @@ func setGauge(g *common.Gauge, v int64) {
 // consecutive lines to get a rate, so the server needs no rate sampler.
 // handleRealtime writes the control plane's per-second overview payload. The
 // payload is written straight to the response (one Write from a pooled buffer).
-func (s *Server) handleRealtime(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleRealtime(w http.ResponseWriter, r *http.Request, plane Plane) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = plane.WriteRealtime(w)
 }
 
-func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request, plane Plane) {
 	if r.URL.Query().Get("stream") == "" {
-		plane := s.requirePlane(w)
-		if plane == nil {
-			return
-		}
 		writeJSON(w, http.StatusOK, plane.TrafficSnapshot())
 		return
 	}
@@ -1276,16 +1217,12 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request, plane Plane) {
 	if r.URL.Query().Get("stream") == "" {
-		plane := s.requirePlane(w)
-		if plane == nil {
-			return
-		}
 		writeJSON(w, http.StatusOK, map[string]any{"connections": plane.Connections()})
 		return
 	}
-	s.streamConnections(w, r)
+	s.streamConnections(w, r, plane)
 }
 
 // streamConnections writes the connection table as NDJSON: one snapshot line
@@ -1296,11 +1233,7 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 // for a closed row). clash's /connections over WebSocket re-sends the whole
 // table every interval (724 bytes per connection, measured); a dashboard only
 // needs the rows that changed, so the steady state here is a few dozen bytes.
-func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request, plane Plane) {
 	st := newNDJSONStream(w)
 
 	differ := plane.NewConnectionDiffer()
@@ -1392,7 +1325,7 @@ func (s *Server) streamConnections(w http.ResponseWriter, r *http.Request) {
 // handleConnectionsDelete closes a filtered set of connections. A bare
 // DELETE is rejected: wiping every live connection must be asked for with
 // all=true, so a mistyped URL cannot drop the whole table.
-func (s *Server) handleConnectionsDelete(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleConnectionsDelete(w http.ResponseWriter, r *http.Request, plane Plane) {
 	q := r.URL.Query()
 	filter := ConnectionCloseFilter{
 		All:      q.Get("all") == "true",
@@ -1439,19 +1372,11 @@ func (s *Server) handleConnectionsDelete(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
 	closed, failed := plane.CloseConnections(filter)
 	writeJSON(w, http.StatusOK, map[string]int{"closed": closed, "failed": failed})
 }
 
-func (s *Server) handleConnectionClose(w http.ResponseWriter, r *http.Request) {
-	plane := s.requirePlane(w)
-	if plane == nil {
-		return
-	}
+func (s *Server) handleConnectionClose(w http.ResponseWriter, r *http.Request, plane Plane) {
 	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "id must be a number")
@@ -1485,7 +1410,7 @@ func (s *Server) handleConnectionClose(w http.ResponseWriter, r *http.Request) {
 // Capturing a stack per buffer operation costs microseconds, so recording only
 // runs while explicitly enabled (or when the daemon started with
 // DAE_BUFFER_TRACK_STACK=1); ?stacks without tracking answers 503.
-func (s *Server) handleBuffer(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleBuffer(w http.ResponseWriter, r *http.Request, plane Plane) {
 	q := r.URL.Query()
 	switch q.Get("track") {
 	case "1":
@@ -1508,10 +1433,6 @@ func (s *Server) handleBuffer(w http.ResponseWriter, r *http.Request) {
 		}
 		gets, puts := bufpool.PoolStackTrace(class)
 		writeJSON(w, http.StatusOK, map[string]any{"class": class, "gets": gets, "puts": puts})
-		return
-	}
-	plane := s.requirePlane(w)
-	if plane == nil {
 		return
 	}
 	raw := plane.BufferStats()

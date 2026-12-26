@@ -20,16 +20,19 @@ const (
 	loginBucketCap      = 512             // distinct IPs remembered before the oldest is dropped
 )
 
+type loginBucket struct {
+	tokens  float64
+	lastTry time.Time
+}
+
 type loginBuckets struct {
 	mu      sync.Mutex
-	byIP    map[string]float64 // ip -> tokens currently in the bucket
-	lastTry map[string]time.Time
+	buckets map[string]loginBucket
 }
 
 func newLoginBuckets() *loginBuckets {
 	return &loginBuckets{
-		byIP:    make(map[string]float64),
-		lastTry: make(map[string]time.Time),
+		buckets: make(map[string]loginBucket),
 	}
 }
 
@@ -37,43 +40,33 @@ var loginLimiter = newLoginBuckets()
 
 // tokensLocked returns the current refilled token count for ip without mutating
 // the map. Caller must hold l.mu.
-func (l *loginBuckets) tokensLocked(ip string, now time.Time) (float64, bool) {
-	tokens, exists := l.byIP[ip]
+func (l *loginBuckets) tokensLocked(ip string, now time.Time) (float64, time.Time, bool) {
+	b, exists := l.buckets[ip]
 	if !exists {
-		return loginBurst, false
+		return loginBurst, time.Time{}, false
 	}
-	if elapsed := now.Sub(l.lastTry[ip]); elapsed > 0 {
+	tokens := b.tokens
+	if elapsed := now.Sub(b.lastTry); elapsed > 0 {
 		tokens = min(float64(loginBurst), tokens+float64(elapsed)/float64(loginRefillInterval))
 	}
-	return tokens, true
-}
-
-// hasToken reports whether ip currently has at least 1 token available without
-// consuming a token (used to gate credentialed API calls so valid tokens are
-// never throttled while brute-force IPs are blocked even on a lucky guess).
-func (l *loginBuckets) hasToken(ip string, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	tokens, _ := l.tokensLocked(ip, now)
-	return tokens >= 1
+	return tokens, b.lastTry, true
 }
 
 // evictIfFullLocked drops the oldest entry by lastTry when the bucket map is at
 // capacity so an IP spray cannot grow memory unboundedly. Caller must hold l.mu.
 func (l *loginBuckets) evictIfFullLocked() {
-	if len(l.byIP) < loginBucketCap {
+	if len(l.buckets) < loginBucketCap {
 		return
 	}
 	var oldestIP string
 	var oldest time.Time
-	for k, t := range l.lastTry {
-		if oldestIP == "" || t.Before(oldest) {
-			oldestIP, oldest = k, t
+	for k, b := range l.buckets {
+		if oldestIP == "" || b.lastTry.Before(oldest) {
+			oldestIP, oldest = k, b.lastTry
 		}
 	}
 	if oldestIP != "" {
-		delete(l.byIP, oldestIP)
-		delete(l.lastTry, oldestIP)
+		delete(l.buckets, oldestIP)
 	}
 }
 
@@ -85,11 +78,10 @@ func (l *loginBuckets) evictIfFullLocked() {
 func (l *loginBuckets) commitAttempt(ip string, now time.Time, valid bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	tokens, exists := l.tokensLocked(ip, now)
+	tokens, lastTry, exists := l.tokensLocked(ip, now)
 	if tokens < 1 {
-		if exists && now.After(l.lastTry[ip]) {
-			l.byIP[ip] = tokens
-			l.lastTry[ip] = now
+		if exists && now.After(lastTry) {
+			l.buckets[ip] = loginBucket{tokens: tokens, lastTry: now}
 		}
 		return false
 	}
@@ -99,10 +91,11 @@ func (l *loginBuckets) commitAttempt(ip string, now time.Time, valid bool) bool 
 	if !exists {
 		l.evictIfFullLocked()
 	}
-	if !exists || now.After(l.lastTry[ip]) {
-		l.lastTry[ip] = now
+	ts := lastTry
+	if !exists || now.After(lastTry) {
+		ts = now
 	}
-	l.byIP[ip] = tokens - 1
+	l.buckets[ip] = loginBucket{tokens: tokens - 1, lastTry: ts}
 	return true
 }
 
@@ -112,18 +105,19 @@ func (l *loginBuckets) commitAttempt(ip string, now time.Time, valid bool) bool 
 func (l *loginBuckets) allow(ip string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	tokens, exists := l.tokensLocked(ip, now)
+	tokens, lastTry, exists := l.tokensLocked(ip, now)
 	if !exists {
 		l.evictIfFullLocked()
 	}
-	if !exists || now.After(l.lastTry[ip]) {
-		l.lastTry[ip] = now
+	ts := lastTry
+	if !exists || now.After(lastTry) {
+		ts = now
 	}
 	if tokens < 1 {
-		l.byIP[ip] = tokens
+		l.buckets[ip] = loginBucket{tokens: tokens, lastTry: ts}
 		return false
 	}
-	l.byIP[ip] = tokens - 1
+	l.buckets[ip] = loginBucket{tokens: tokens - 1, lastTry: ts}
 	return true
 }
 
