@@ -510,7 +510,7 @@
   }
 
   // 带纵横坐标的折线图. seriesList: [{points:[{t,v}], color}]
-  // opts: {fmtY, zeroBased, height}
+  // opts: {fmtY, zeroBased, logY, nonNegative, allowNegative, height}
   // 采样步长: 相同时间点去重后相邻间隔的中位数 (缺采样时也不会被拉偏)
   function medianStep(points) {
     const times = [...new Set(points.map(p => p.t))].sort((a, b) => a - b);
@@ -569,13 +569,25 @@
       if (p.v < vMin) vMin = p.v;
       if (p.v > vMax) vMax = p.v;
     }
-    if (vMax === vMin) vMax = vMin + Math.abs(vMin || 1) * 0.1;
+    // 默认数据全部非负时视为非负折线图 (仪表盘所有监控指标都不可能 < 0);
+    // 仅当显式传入 allowNegative:true 或数据本身含负数时才允许纵轴出现负标尺。
+    const nonNegative = o.allowNegative ? false : (o.nonNegative !== undefined ? !!o.nonNegative : vMin >= 0);
+    const rawMin = vMin;
+    const rawMax = vMax;
+
+    const padL = 2, padR = 46, padT = 6, padB = 14;
+    const plotW = width - padL - padR;
+    const plotH = h - padT - padB;
 
     // 对数纵轴 (opts.logY): 数据跨几个数量级时, 线性刻度会让一个尖峰把其余曲线
     // 压成一条贴底的线。领域上下取整到 10 的幂, 刻度按十进制档画。
-    // 只对正值有意义 (速率 0/s 的点贴到底部); 全非正时自动退回线性。
-    let logLo = 0, logHi = 0;
+    // 当存在 0 值或 zeroBased 时, 在最低正数档下方留一档线性过渡到 0 (symlog),
+    // 让纵坐标底部在精确位置标出 "0", 零值点不再与最低正档混在一起;
+    // 全非正时自动退回线性。
+    let eLo = 0, eHi = 0, eStep = 1;
+    let expLo = 1, logLo = 0, logHi = 0, logStep = Math.LN10, logSpan = Math.LN10;
     let useLog = false;
+    let logZero = false;
     if (o.logY) {
       let pMin = Infinity, pMax = 0;
       for (const p of pts) {
@@ -584,17 +596,43 @@
         if (p.v > pMax) pMax = p.v;
       }
       if (pMax > 0 && Number.isFinite(pMin)) {
-        logLo = Math.log(Math.pow(10, Math.floor(Math.log10(pMin))));
-        logHi = Math.log(Math.pow(10, Math.ceil(Math.log10(pMax))));
-        if (!(logHi > logLo)) logHi = logLo + Math.LN10;
+        eLo = Math.floor(Math.log10(pMin));
+        eHi = Math.ceil(Math.log10(pMax));
+        if (eHi <= eLo) eHi = eLo + 1;
+        // 避免极小正值 (如 0.01 B/s) 生成被格式化成重复 "0" 的无效底档
+        const zeroText = fmtY(0);
+        while (eLo < 0 && fmtY(Math.pow(10, eLo)) === zeroText) eLo++;
+        if (eHi <= eLo) eHi = eLo + 1;
+        expLo = Math.pow(10, eLo);
+        logZero = nonNegative && (zeroBased || rawMin <= 0 || pMin < expLo);
+        const rawDecades = eHi - eLo;
+        const maxSteps = Math.max(2, Math.floor(plotH / 16));
+        if (rawDecades + (logZero ? 1 : 0) > maxSteps) {
+          eStep = Math.ceil(rawDecades / Math.max(1, maxSteps - (logZero ? 1 : 0)));
+          eHi = eLo + Math.ceil(rawDecades / eStep) * eStep;
+        }
+        logLo = Math.log(expLo);
+        logHi = Math.log(Math.pow(10, eHi));
+        logStep = eStep * Math.LN10;
+        logSpan = (logHi - logLo) + (logZero ? logStep : 0);
         useLog = true;
       }
     }
     if (!useLog) {
-      const span = vMax - vMin;
-      if (zeroBased) vMin = Math.min(0, vMin);
-      vMax += span * 0.12;
-      if (!zeroBased) vMin -= span * 0.12;
+      if (nonNegative && rawMin === 0 && rawMax === 0) {
+        // 全 0 序列: 标尺取 0 / 1 / 2, 避免出现负底档或三个重复的 "0"
+        vMin = 0;
+        vMax = 2;
+      } else {
+        if (vMax === vMin) vMax = vMin + Math.abs(vMin || 1) * 0.1;
+        const span = vMax - vMin;
+        if (zeroBased) vMin = nonNegative ? 0 : Math.min(0, vMin);
+        vMax += span * 0.12;
+        if (!zeroBased) {
+          vMin -= span * 0.12;
+          if (nonNegative && vMin < 0) vMin = 0;
+        }
+      }
     }
 
     // 采样缺口: dialer 掉线时 exporter 会删掉那条 series (见 latency_selector 的
@@ -603,22 +641,32 @@
     // 超过 gapFactor 倍即视为缺口。
     const gapLimit = medianStep(pts) * (o.gapFactor || 3);
 
-    const padL = 2, padR = 46, padT = 6, padB = 14;
-    const plotW = width - padL - padR;
-    const plotH = h - padT - padB;
     const x = t => padL + ((t - t0) / Math.max(1, t1 - t0)) * plotW;
     const y = useLog
-      ? v => padT + plotH - ((Math.log(Math.max(v, Math.exp(logLo))) - logLo) / (logHi - logLo)) * plotH
+      ? (logZero
+        ? v => {
+          if (v <= 0) return padT + plotH;
+          const u = v < expLo
+            ? (v / expLo) * logStep
+            : logStep + (Math.log(v) - logLo);
+          return padT + plotH - (u / logSpan) * plotH;
+        }
+        : v => padT + plotH - ((Math.log(Math.max(v, expLo)) - logLo) / (logHi - logLo)) * plotH)
       : v => padT + plotH - ((v - vMin) / Math.max(1e-9, vMax - vMin)) * plotH;
 
-    // 水平网格 + 右侧刻度: 线性三条等分; 对数取 10 的幂 (一档太疏时补 2x/5x)
+    // 水平网格 + 右侧刻度: 线性三条等分; 对数取 10 的幂 (含 0 基线时底部标 0,
+    // 无 0 且只有一档时补 2x/5x)
     let ticks;
     if (useLog) {
       ticks = [];
-      for (let e = Math.round(logLo / Math.LN10); e <= Math.round(logHi / Math.LN10); e++) {
+      if (logZero) ticks.push(0);
+      for (let e = eLo; e <= eHi; e += eStep) {
         ticks.push(Math.pow(10, e));
       }
-      if (ticks.length < 3) {
+      if (logZero && eHi - eLo === 1 && eStep === 1) {
+        // 单正数量级含 0 基线: [0, 10^e, 5*10^e, 10^(e+1)], 4 条网格线清晰不拥挤
+        ticks.splice(2, 0, Math.pow(10, eLo) * 5);
+      } else if (!logZero && ticks.length < 3) {
         const more = [];
         for (let i = 0; i < ticks.length - 1; i++) more.push(ticks[i], ticks[i] * 2, ticks[i] * 5);
         more.push(ticks[ticks.length - 1]);
@@ -635,7 +683,7 @@
       }));
       const label = svgEl('text', { x: width - 2, y: gy + 3, 'text-anchor': 'end', 'font-size': 9 });
       label.style.fill = 'var(--grey)';
-      label.textContent = fmtY(v);
+      label.textContent = fmtY(v === 0 ? 0 : v);
       svg.appendChild(label);
     }
 

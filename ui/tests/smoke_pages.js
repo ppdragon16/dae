@@ -200,8 +200,11 @@ eq('排行顺序(数据层)', ordered, ['d1', 'd2']);
   const logLabels = rec.labels.slice();
   eq('两种刻度的刻度值不同', JSON.stringify(linearLabels) !== JSON.stringify(logLabels), true);
   eq('标签条数一致 (onchange 自己会重绘, 不重复画)', logLabels.length, linearLabels.length);
-  // 对数刻度: 最低一档 = 峰值/1000 (线性是 0)
-  eq('对数刻度最低一档 = 峰值/1000', logLabels[0], '2.00 KiB/s');
+  // 对数刻度: 顶部为峰值, 底部显式标 0 B/s (次低档为峰值/1000), 无负标尺
+  eq('对数刻度顶档 = 峰值', logLabels[0], '2.00 KiB/s');
+  eq('对数刻度底档 = 0 B/s', logLabels[logLabels.length - 1], '0 B/s');
+  eq('对数刻度次低档 = 峰值/1000', logLabels[logLabels.length - 2], '2 B/s');
+  eq('实时图两种刻度均无负值', [...linearLabels, ...logLabels].every(s => !s.startsWith('-')), true);
 }
 
 // ---- 饼图分组: 出口·子标签 / 出口·协议 ----

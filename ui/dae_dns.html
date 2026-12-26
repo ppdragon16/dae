@@ -624,6 +624,7 @@
       const drawn = CHART.line(document.getElementById(o.chartId), series, {
         height: o.height || 130,
         fmtY: o.fmtY,
+        zeroBased: !!o.zeroBased,
         logY: !!o.logY,
       });
       if (o.emptyId) {
@@ -665,7 +666,7 @@
       drawLines(defs, {
         prefix: 'rate:', chartId: 'rate-chart', legendId: 'rate-legend', nowId: 'rate-now',
         legendFirst: 'rate:total',
-        fmt: fmtPerMin, fmtY: fmtPerMin,
+        fmt: fmtPerMin, fmtY: fmtPerMin, zeroBased: true,
         onToggle: () => renderRate(blocks),
         // 各项数值之和就是右上角那个总量
         nowText: items => {
@@ -766,7 +767,7 @@
       }
       drawLines(defs, {
         prefix: prefix + ':', chartId: chartId, legendId: legendId, nowId: nowId,
-        fmt: fmtPerMin, fmtY: fmtPerMin,
+        fmt: fmtPerMin, fmtY: fmtPerMin, zeroBased: true,
         onToggle: () => renderCounters(bl, metric, labelKey, chartId, legendId, nowId, prefix, nameOfKey, tipOfKey),
         nowText: items => {
           let total = 0;

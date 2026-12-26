@@ -456,10 +456,80 @@ eq('无 value 时数值列隐藏 (节点保留, 便于就地更新)', (() => {
   eq('线性: 1 和 10 几乎重叠', linGap < 3, true);
   eq('对数: 1 和 10 拉开一档 (约 1/3 图高)', logGap > 25 && logGap < 45, true);
 
-  // 全为 0 / 非正数: 自动退回线性 (不能出现 NaN 坐标)
+  // 含 0 的对数纵轴: 底部显式标 0 且 0 点落在 0 网格线上, 不与最低正档混叠, 无 NaN
   const zerosvg = el('svg');
   CHART.line(zerosvg, mk([{ t: 1000, v: 0 }, { t: 1030, v: 0 }, { t: 1060, v: 5 }]), { logY: true, fmtY: v => String(v) });
-  eq('含 0 也不产生 NaN', /NaN/.test(zerosvg.children.filter(c => c.tagName === 'path')[1].attrs.d), false);
+  const zeroStroke = zerosvg.children.filter(c => c.tagName === 'path')[1].attrs.d;
+  const zeroGridYs = zerosvg.children.filter(c => c.tagName === 'line').map(c => Number(c.attrs.y1));
+  const zeroLabels = zerosvg.children.filter(c => c.tagName === 'text').slice(0, zeroGridYs.length).map(c => c.textContent);
+  eq('含 0 也不产生 NaN', /NaN/.test(zeroStroke), false);
+  eq('含 0 对数刻度底部标 0 且无负值', zeroLabels, ['0', '1', '5', '10']);
+  // 第 1 个点 (v=0) 的 y 必须正好等于 "0" 网格线, 第 3 个点 (v=5) 等于 "5" 网格线
+  const zeroParts = zeroStroke.split(' ');
+  eq('含 0 对数: v=0 落在 0 标尺位置', Math.abs(Number(zeroParts[1]) - zeroGridYs[0]) < 0.2, true);
+  eq('含 0 对数: v=5 落在 5 标尺位置', Math.abs(Number(zeroParts[5]) - zeroGridYs[2]) < 0.2, true);
+
+  // zeroBased + logY (流量图): 即使全是正值也在底部显示 0 标尺
+  const zbLog = el('svg');
+  CHART.line(zbLog, mk([{ t: 1000, v: 2000 }, { t: 1030, v: 500000 }]),
+    { zeroBased: true, logY: true, fmtY: CHART.fmtRate });
+  const zbGridN = zbLog.children.filter(c => c.tagName === 'line').length;
+  const zbLabels = zbLog.children.filter(c => c.tagName === 'text').slice(0, zbGridN).map(c => c.textContent);
+  eq('zeroBased 对数底部标 0 B/s', zbLabels[0], '0 B/s');
+  eq('zeroBased 对数无负标尺', zbLabels.every(s => !s.startsWith('-')), true);
+
+  // 极小正值 (0.03 B/s) 不产生重复的 "0 B/s" 标尺
+  const tinyLog = el('svg');
+  CHART.line(tinyLog, mk([{ t: 1000, v: 0.03 }, { t: 1030, v: 1024 }]),
+    { zeroBased: true, logY: true, fmtY: CHART.fmtRate });
+  const tinyN = tinyLog.children.filter(c => c.tagName === 'line').length;
+  const tinyLabels = tinyLog.children.filter(c => c.tagName === 'text').slice(0, tinyN).map(c => c.textContent);
+  eq('极小正值只显示一个 0 B/s 且无重复', [tinyLabels[0], tinyLabels.filter(s => s === '0 B/s').length], ['0 B/s', 1]);
+})();
+
+// ---- 非负折线图纵轴标尺不出现负数, 并在正确位置显示 0 ----
+(function () {
+  const mk = pts => [{ points: pts, color: 'red' }];
+
+  // 1) 线性图 zeroBased:false 且接近/含 0 (如延迟 4..117ms 或速率 0..100): 底部显示 0, 不显示负数
+  const nearZero = el('svg');
+  CHART.line(nearZero, mk([{ t: 1000, v: 4 }, { t: 1030, v: 117 }]),
+    { zeroBased: false, fmtY: v => Math.round(v) + 'ms' });
+  const nzGridYs = nearZero.children.filter(c => c.tagName === 'line').map(c => Number(c.attrs.y1));
+  const nzLabels = nearZero.children.filter(c => c.tagName === 'text').slice(0, nzGridYs.length).map(c => c.textContent);
+  eq('接近 0 的线性图底部标 0ms (无负值)', nzLabels[0], '0ms');
+  eq('接近 0 的线性图无任何负标尺', nzLabels.every(s => !s.startsWith('-')), true);
+
+  // 2) 线性图含 0 值: v=0 的点精确落在 0 标尺网格线上
+  const hasZero = el('svg');
+  CHART.line(hasZero, mk([{ t: 1000, v: 0 }, { t: 1030, v: 100 }]),
+    { zeroBased: false, fmtY: v => Math.round(v) + '/min' });
+  const hzGridYs = hasZero.children.filter(c => c.tagName === 'line').map(c => Number(c.attrs.y1));
+  const hzLabels = hasZero.children.filter(c => c.tagName === 'text').slice(0, hzGridYs.length).map(c => c.textContent);
+  const hzY0 = Number(hasZero.children.filter(c => c.tagName === 'path')[1].attrs.d.split(' ')[1]);
+  eq('含 0 线性图底部标 0/min', hzLabels[0], '0/min');
+  eq('含 0 线性图 v=0 精确落在 0 标尺位置', Math.abs(hzY0 - hzGridYs[0]) < 0.2, true);
+
+  // 3) 全为 0 (无论是否开 logY): 回退线性, 底部为 0, 无负值且无重复 0
+  const allZero = el('svg');
+  CHART.line(allZero, mk([{ t: 1000, v: 0 }, { t: 1030, v: 0 }]),
+    { zeroBased: false, logY: true, fmtY: v => Math.round(v) + 'ms' });
+  const azLabels = allZero.children.filter(c => c.tagName === 'text').slice(0, 3).map(c => c.textContent);
+  eq('全 0 序列标尺清晰无负值无重复 0', azLabels, ['0ms', '1ms', '2ms']);
+
+  // 4) 远离 0 的正数序列 (如内存 40..42 MiB) 仍自动放大区间, 不强拉到 0
+  const highPos = el('svg');
+  CHART.line(highPos, mk([{ t: 1000, v: 40 }, { t: 1030, v: 42 }]),
+    { zeroBased: false, fmtY: v => v.toFixed(1) });
+  const hpLabels = highPos.children.filter(c => c.tagName === 'text').slice(0, 3).map(c => Number(c.textContent));
+  eq('远离 0 的正序列仍缩放聚焦', hpLabels[0] > 35 && hpLabels[0] < 40, true);
+
+  // 5) 真含负值的数据仍允许负标尺
+  const signed = el('svg');
+  CHART.line(signed, mk([{ t: 1000, v: -10 }, { t: 1030, v: 20 }]),
+    { fmtY: v => String(Math.round(v)) });
+  const sLabels = signed.children.filter(c => c.tagName === 'text').slice(0, 3).map(c => Number(c.textContent));
+  eq('真含负值的数据保留负标尺', sLabels[0] < 0, true);
 })();
 
 // 延迟配色阈值 (总览与 dialer 面板共用)

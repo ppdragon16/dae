@@ -315,21 +315,28 @@
       ctx.clearRect(0, 0, w, h);
 
       // y 轴取两侧的最大值，一个刻度共用到两个序列，图形可直接比大小。
-      const peak = Math.max(1, ...history.up, ...history.down);
-      // "对数"开关 (与历史趋势图分开记: 实时图刻度短, 常常需要单独切)
-      const useLog = CHART.logPref('trafficLive');
-      // 对数刻度需要一个大于 0 的底: 取峰值的千分之一, 至少 1 B/s;
-      // 0 速率的点会被贴到底部。
+      const rawPeak = Math.max(0, ...history.up, ...history.down);
+      // "对数"开关 (与历史趋势图分开记: 实时图刻度短, 常常需要单独切);
+      // 全为 0 (<= 1 B/s) 时退回线性, 避免对数底把 0 掩盖掉。
+      const useLog = CHART.logPref('trafficLive') && rawPeak > 1;
+      const grid = 4;
+      const peak = rawPeak > 0 ? rawPeak : grid;
+      // 对数模式在最底部留一档 [0, floor] 线性过渡到 0 B/s, 上方 3 档按对数分布
+      // [floor, peak]: 0 速率精确落在底部的 "0 B/s" 线上, 视觉上清楚看到零值位置。
       const floor = useLog ? Math.max(peak / 1000, 1) : 0;
-      const norm = v => (useLog
-        ? (Math.log(Math.max(v, floor)) - Math.log(floor)) / Math.max(1e-9, Math.log(peak) - Math.log(floor))
-        : v / peak);
+      const logFloor = useLog ? Math.log(floor) : 0;
+      const logSpan = useLog ? Math.max(1e-9, Math.log(peak) - logFloor) : 1;
+      const norm = v => {
+        if (!useLog) return Math.max(0, v) / peak;
+        if (v <= 0) return 0;
+        if (v < floor) return (v / floor) / grid;
+        return (1 / grid) + (1 - 1 / grid) * (Math.log(v) - logFloor) / logSpan;
+      };
       // 和别的折线图一样: 纵轴刻度在右边 (右对齐), 图形区不再画当前值 ——
       // 当前流量在指标条那张卡里已经显示了, 写图里反而会压住曲线.
       const padL = 2, padR = 54, padT = 2, padB = 14;
       const plotW = Math.max(10, w - padL - padR);
       const plotH = Math.max(10, h - padT - padB);
-      const grid = 4;
       ctx.strokeStyle = cssVar('--grid-line');
       ctx.fillStyle = cssVar('--muted');
       ctx.font = '10px -apple-system';
@@ -337,9 +344,9 @@
       for (let i = 0; i <= grid; i++) {
         const y = padT + plotH * i / grid;
         const frac = (grid - i) / grid;   // 0 = 底部, 1 = 顶部
-        const val = useLog
-          ? Math.exp(Math.log(floor) + frac * (Math.log(peak) - Math.log(floor)))
-          : peak * frac;
+        const val = !useLog
+          ? peak * frac
+          : (i === grid ? 0 : Math.exp(logFloor + ((grid - 1 - i) / (grid - 1)) * logSpan));
         ctx.beginPath();
         ctx.moveTo(padL, y);
         ctx.lineTo(padL + plotW, y);
