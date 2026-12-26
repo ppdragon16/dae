@@ -1334,7 +1334,7 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 			return common.Errf("failed to retrieve copy of the underlying UDP connection file")
 		}
 		if !c.addDeferFunc(func() error {
-			uc.SetDeadline(time.Unix(0, 1)) // unblock ReadMsgUDPAddrPort
+			uc.SetDeadline(time.Unix(0, 1)) // unblock recvmmsg / ReadMsgUDPAddrPort
 			return f.Close()
 		}) {
 			return nil
@@ -1580,7 +1580,98 @@ func recycleUdpRoutineParam(param *udpRoutineParam) {
 	udpRoutineParamPool.Put(param)
 }
 
+func (c *ControlPlane) dispatchUdpParam(param *udpRoutineParam, udpTaskChan, dnsTaskChan chan *udpRoutineParam) bool {
+	if !param.dst.IsValid() {
+		// Malformed oob: drop the packet and keep reading.
+		putUdpRxBuf(param.buf)
+		recycleUdpRoutineParam(param)
+		return true
+	}
+	if param.dst.Port() == 53 {
+		// DNS runs on its own pool: a slow/unreachable upstream must not
+		// consume the workers that static and domestic lookups need, nor
+		// those of the other latency-sensitive UDP protocols.
+		select {
+		case dnsTaskChan <- param:
+			return true
+		case <-c.ctx.Done():
+			putUdpRxBuf(param.buf)
+			recycleUdpRoutineParam(param)
+			return false
+		}
+	} else if shouldBypassUdpOrdering(param.dst.Port()) {
+		// Latency-sensitive / reorder-immune traffic (STUN, VoIP, QUIC):
+		// hand off to the unordered worker pool.
+		select {
+		case udpTaskChan <- param:
+			return true
+		case <-c.ctx.Done():
+			putUdpRxBuf(param.buf)
+			recycleUdpRoutineParam(param)
+			return false
+		}
+	} else {
+		// Ordering-sensitive traffic (e.g. games): emit from the serial
+		// read loop so same-(src,dst) packets enter the per-flow queue in
+		// arrival order, preserving FIFO up to handlePkt.
+		emitTask := obtainUdpEmitTask(param.src, param.dst, param.buf, c)
+		if !c.udpTaskPool.EmitTask(AddrPortPair{Src: param.src, Dst: param.dst}, emitTask) {
+			recycleUdpEmitTask(emitTask)
+		}
+		recycleUdpRoutineParam(param)
+		return true
+	}
+}
+
 func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan chan *udpRoutineParam) {
+	rawConn, err := udpConn.SyscallConn()
+	if err != nil {
+		log.Warnf("UDP SyscallConn unavailable (%v); falling back to single-packet recvmsg", err)
+		c.loopUdpSingle(udpConn, udpTaskChan, dnsTaskChan)
+		return
+	}
+	rx := newUdpBatchReceiver()
+	defer rx.close()
+
+	var batch [udpRecvBatchSize]*udpRoutineParam
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		default:
+		}
+		n, err := rx.recvBatch(rawConn, &batch)
+		if err != nil {
+			if isRecvmmsgUnsupported(err) {
+				log.Warnf("recvmmsg unavailable (%v); falling back to single-packet recvmsg", err)
+				rx.close()
+				c.loopUdpSingle(udpConn, udpTaskChan, dnsTaskChan)
+				return
+			}
+			if !strings.Contains(err.Error(), "use of closed network connection") && !errors.Is(err, os.ErrDeadlineExceeded) {
+				if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+					log.Errorf("recvmmsg failed: %v", err)
+				}
+			}
+			break
+		}
+		for i := range n {
+			param := batch[i]
+			batch[i] = nil
+			if !c.dispatchUdpParam(param, udpTaskChan, dnsTaskChan) {
+				// Context cancelled mid-batch: release remaining undispatched packets.
+				for j := i + 1; j < n; j++ {
+					putUdpRxBuf(batch[j].buf)
+					recycleUdpRoutineParam(batch[j])
+					batch[j] = nil
+				}
+				return
+			}
+		}
+	}
+}
+
+func (c *ControlPlane) loopUdpSingle(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan chan *udpRoutineParam) {
 	var oobBuf [128]byte
 	for {
 		select {
@@ -1600,40 +1691,8 @@ func (c *ControlPlane) loopUdp(udpConn *net.UDPConn, udpTaskChan, dnsTaskChan ch
 			}
 			break
 		}
-		if !param.dst.IsValid() {
-			// Malformed oob: drop the packet and keep reading.
-			putUdpRxBuf(param.buf)
-			recycleUdpRoutineParam(param)
-			continue
-		}
-		if param.dst.Port() == 53 {
-			// DNS runs on its own pool: a slow/unreachable upstream must not
-			// consume the workers that static and domestic lookups need, nor
-			// those of the other latency-sensitive UDP protocols.
-			select {
-			case dnsTaskChan <- param:
-			case <-c.ctx.Done():
-				putUdpRxBuf(param.buf)
-				recycleUdpRoutineParam(param)
-			}
-		} else if shouldBypassUdpOrdering(param.dst.Port()) {
-			// Latency-sensitive / reorder-immune traffic (STUN, VoIP, QUIC):
-			// hand off to the unordered worker pool.
-			select {
-			case udpTaskChan <- param:
-			case <-c.ctx.Done():
-				putUdpRxBuf(param.buf)
-				recycleUdpRoutineParam(param)
-			}
-		} else {
-			// Ordering-sensitive traffic (e.g. games): emit from the serial
-			// read loop so same-(src,dst) packets enter the per-flow queue in
-			// arrival order, preserving FIFO up to handlePkt.
-			emitTask := obtainUdpEmitTask(param.src, param.dst, param.buf, c)
-			if !c.udpTaskPool.EmitTask(AddrPortPair{Src: param.src, Dst: param.dst}, emitTask) {
-				recycleUdpEmitTask(emitTask)
-			}
-			recycleUdpRoutineParam(param)
+		if !c.dispatchUdpParam(param, udpTaskChan, dnsTaskChan) {
+			return
 		}
 	}
 }
