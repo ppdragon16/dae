@@ -103,7 +103,6 @@ func (c *ControlPlane) RouteDialOption(
 		}
 		// if outboundIndex, mark, _, err = c.Route(p.Src, p.Dest, p.Domain, p.networkType.L4Proto.ToL4ProtoType(), p.routingResult); err != nil {
 		if outboundIndex, _, _, err = c.Route(src, dst, domain_, networkType.L4Proto.ToL4ProtoType(), routingResult); err != nil {
-			common.Wrap(err, "")
 			return
 		}
 		if log.IsLevelEnabled(log.TraceLevel) {

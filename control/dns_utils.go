@@ -230,6 +230,9 @@ func dnsDomain(data []byte, startOffset int) (qname string, nextOff int, err err
 			}
 			continue
 		}
+		if length&0xC0 != 0 {
+			return "", 0, errors.New("invalid DNS label length")
+		}
 
 		// 2. 结束符 (0x00)
 		if length == 0 {
@@ -282,6 +285,9 @@ func dnsSkipDomain(data []byte, off int) (int, error) {
 				return 0, fmt.Errorf("truncated pointer")
 			}
 			return off + 2, nil
+		}
+		if b&0xc0 != 0 {
+			return 0, fmt.Errorf("invalid DNS label length")
 		}
 		// 普通标签：b 是长度，跳过 b 字节再加长度字节本身
 		off += int(b) + 1
@@ -486,12 +492,14 @@ func dnsAnswersInto(data []byte, dst []netip.Addr) (ips []netip.Addr, minTTL uin
 	}
 
 	minTTL = ^uint32(0)
+	parsedAny := false
 	if cap(dst) >= lenRRs {
 		ips = dst[:0]
 	} else {
 		ips = make([]netip.Addr, 0, lenRRs)
 	}
 	for off, ok := it.Next(); ok; off, ok = it.Next() {
+		parsedAny = true
 		ttl := binary.BigEndian.Uint32(data[off+4 : off+8])
 		if ttl < minTTL {
 			minTTL = ttl
@@ -518,6 +526,9 @@ func dnsAnswersInto(data []byte, dst []netip.Addr) (ips []netip.Addr, minTTL uin
 				ips = dnsSVCBHints(data[rdataOff:rdataOff+rdLen], ips)
 			}
 		}
+	}
+	if !parsedAny {
+		minTTL = 0
 	}
 	return ips, minTTL
 }

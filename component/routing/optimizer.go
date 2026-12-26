@@ -327,25 +327,16 @@ func (o *DatReaderOptimizer) loadMMDB(filename string, field string, value strin
 	}
 	log.Debugf("Read mmdb \"%v:%v=%v\" from %v", filename, field, value, filePath)
 
-	if o.mmdbCaches == nil {
-		o.mmdbCaches = make(map[string]mmdbCache)
-	}
-
-	// 检查缓存中是否已有结果
+	// 检查缓存中是否已有该字段的完整缓存
 	o.mmdbCachesMutex.RLock()
 	if cache, ok := o.mmdbCaches[filePath]; ok {
 		if fieldCache, ok := cache.fieldCache[field]; ok {
-			if subnets, ok := fieldCache[value]; ok {
-				for _, subnet := range subnets {
-					params = append(params, &config_parser.Param{
-						Key: "",
-						Val: subnet,
-					})
-				}
-				o.mmdbCachesMutex.RUnlock()
-				log.Infof("loaded %d entries from mmdb cache, field: '%s', value: '%s'", len(params), field, value)
-				return params, nil
+			for _, subnet := range fieldCache[value] {
+				params = append(params, &config_parser.Param{Val: subnet})
 			}
+			o.mmdbCachesMutex.RUnlock()
+			log.Infof("loaded %d entries from mmdb cache, field: '%s', value: '%s'", len(params), field, value)
+			return params, nil
 		}
 	}
 	o.mmdbCachesMutex.RUnlock()
@@ -360,15 +351,22 @@ func (o *DatReaderOptimizer) loadMMDB(filename string, field string, value strin
 	o.mmdbCachesMutex.Lock()
 	defer o.mmdbCachesMutex.Unlock()
 
-	// 缓存结构初始化
+	if o.mmdbCaches == nil {
+		o.mmdbCaches = make(map[string]mmdbCache)
+	}
 	if _, ok := o.mmdbCaches[filePath]; !ok {
 		o.mmdbCaches[filePath] = mmdbCache{
 			fieldCache: make(map[string]map[string][]string),
 		}
 	}
-	if _, ok := o.mmdbCaches[filePath].fieldCache[field]; !ok {
-		o.mmdbCaches[filePath].fieldCache[field] = make(map[string][]string)
+	if fieldCache, ok := o.mmdbCaches[filePath].fieldCache[field]; ok {
+		for _, subnet := range fieldCache[value] {
+			params = append(params, &config_parser.Param{Val: subnet})
+		}
+		return params, nil
 	}
+	fc := make(map[string][]string)
+	o.mmdbCaches[filePath].fieldCache[field] = fc
 
 	// 构建该字段的完整缓存
 	pathParts := strings.Split(field, "/")
@@ -378,30 +376,17 @@ func (o *DatReaderOptimizer) loadMMDB(filename string, field string, value strin
 	}
 	for result := range db.Networks() {
 		var v string
-		err := result.DecodePath(&v, pathAny...)
-
-		if err != nil {
+		if err := result.DecodePath(&v, pathAny...); err != nil {
+			delete(o.mmdbCaches[filePath].fieldCache, field)
 			return nil, err
 		}
 
 		subnet := result.Prefix().String()
 		v = strings.ToLower(v)
-
 		if v == value {
-			params = append(params, &config_parser.Param{
-				Key: "",
-				Val: subnet,
-			})
+			params = append(params, &config_parser.Param{Val: subnet})
 		}
-
-		if _, ok := o.mmdbCaches[filePath].fieldCache[field]; !ok {
-			o.mmdbCaches[filePath].fieldCache[field] = make(map[string][]string)
-		}
-		if _, ok := o.mmdbCaches[filePath].fieldCache[field][v]; !ok {
-			o.mmdbCaches[filePath].fieldCache[field][v] = []string{subnet}
-		} else {
-			o.mmdbCaches[filePath].fieldCache[field][v] = append(o.mmdbCaches[filePath].fieldCache[field][v], subnet)
-		}
+		fc[v] = append(fc[v], subnet)
 	}
 	log.Infof("loaded %d entries from mmdb file '%s', field: '%s', value: '%s'", len(params), filename, field, value)
 	return params, nil

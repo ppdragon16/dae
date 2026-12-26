@@ -119,7 +119,13 @@ func dnsQuestionSectionEnd(data []byte) (int, bool) {
 // Returns (rrStart, rdStart, rdLen, ok): rrStart is the offset of the
 // record name; rdStart/rdLen delimit its RDATA.
 func dnsFindOpt(data []byte) (rrStart, rdStart, rdLen int, ok bool) {
+	if len(data) < 12 {
+		return 0, 0, 0, false
+	}
 	arCount := int(binary.BigEndian.Uint16(data[10:12]))
+	if arCount == 0 {
+		return 0, 0, 0, false
+	}
 	off, qdOk := dnsQuestionSectionEnd(data)
 	if !qdOk {
 		return 0, 0, 0, false

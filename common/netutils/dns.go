@@ -145,6 +145,12 @@ func ResolveStream(stream io.ReadWriter, data []byte, quic bool, respBuf []byte)
 // ResolveStreamWithTimeout is ResolveStream with a caller-chosen I/O deadline,
 // used by DNS forwarders to enforce their end-to-end budget.
 func ResolveStreamWithTimeout(stream io.ReadWriter, data []byte, quic bool, respBuf []byte, timeout time.Duration) ([]byte, error) {
+	if len(data) > math.MaxUint16 {
+		return nil, errors.New("dns message exceeds 65535 bytes")
+	}
+	if quic && len(data) < 2 {
+		return nil, errors.New("dns message too short for DoQ")
+	}
 	if d, ok := stream.(deadlineStream); ok {
 		deadline := time.Now().Add(timeout)
 		d.SetReadDeadline(deadline)

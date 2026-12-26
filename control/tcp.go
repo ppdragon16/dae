@@ -280,7 +280,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		// the sniffed domain overrides the dial target. Everything else starts
 		// relaying immediately: the sniff rides the relay's read path and only
 		// feeds the log.
-		if needsBlockingSniff(consts.OutboundIndex(routingResult.Outbound), globalCfg.rerouteMode, globalCfg.dialTargetOverride) {
+		outboundIdx := consts.OutboundIndex(routingResult.Outbound)
+		if c.outboundTable().isRetired(outboundIdx) {
+			outboundIdx = consts.OutboundControlPlaneRouting
+		}
+		if needsBlockingSniff(outboundIdx, globalCfg.rerouteMode, globalCfg.dialTargetOverride) {
 			// ConnSniffer should be used later, so we cannot close it now.
 			sniffer := sniffing.NewConnSniffer(lConn, sniffingTimeout)
 			defer sniffer.Close()
@@ -669,11 +673,10 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 			// signal (multiplexed streams die in bulk when a session or a
 			// dialer abort tears them down) — same normal-termination class
 			// as a plain conn's EOF/net.ErrClosed.
-			if netErr, ok := rerr.(net.Error); ok && netErr.Timeout() {
+			var netErr net.Error
+			if errors.As(rerr, &netErr) && netErr.Timeout() {
 				err = nil
-			} else if rerr == io.EOF || rerr == io.ErrClosedPipe {
-				err = nil
-			} else if errors.Is(rerr, net.ErrClosed) {
+			} else if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrClosedPipe) || errors.Is(rerr, net.ErrClosed) {
 				err = nil
 			} else {
 				err = rerr
@@ -846,7 +849,7 @@ func RelayTCP(lConn, rConn net.Conn) error {
 			return common.In("rConn -> lConn Relay").Wrap(r2lErr)
 		}
 	case 2: // l -> r
-		if l2rErr == io.EOF {
+		if errors.Is(l2rErr, io.EOF) {
 			return nil
 		}
 		errMsg := l2rErr.Error()

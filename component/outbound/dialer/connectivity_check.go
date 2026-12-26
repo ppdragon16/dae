@@ -606,7 +606,6 @@ func (d *Dialer) runInitialCheck(checkOpts []*CheckOption) (opt *CheckOption, ch
 	if d.closed.Load() || d.retired.Load() {
 		return nil, context.Canceled
 	}
-	defer d.NotifyStatusChange()
 
 	// The support matrix is NOT reset here: every probe of this round overwrites
 	// its own bit in place as it completes (checkOpts covers every type that has

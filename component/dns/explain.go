@@ -333,7 +333,7 @@ func (snap *explainSnapshot) conditionText(request bool, step MatchStep) string 
 	case consts.MatchType_RCode:
 		return "rcode(" + dnsRcodeName(step.Value) + ")"
 	case consts.MatchType_Upstream:
-		return "upstream(" + snap.name(request, uint8(step.Value)) + ")"
+		return "upstream(" + snap.name(true, uint8(step.Value)) + ")"
 	case consts.MatchType_Static:
 		return "static(" + step.StaticName + ")"
 	case consts.MatchType_Fallback:

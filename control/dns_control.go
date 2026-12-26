@@ -1178,22 +1178,7 @@ Dial:
 		// empty. Both proceed with the zero values — the same results the
 		// eager parse of the no-response-rules path would have produced.
 		ips, ttl := finalIps, finalTtl
-		// SniffVerifyMode_None never uses sniffDomainCache — skip entirely.
-		sniffVerifyMode := c.getSniffVerifyMode()
-		if len(ips) > 0 && sniffVerifyMode != consts.SniffVerifyMode_None {
-			qHash := c.QnameHash(queryInfo.qname)
-			lookupTTL := max(time.Duration(ttl)*time.Second, c.minSniffingTtl)
-			switch sniffVerifyMode {
-			case consts.SniffVerifyMode_Loose:
-				// Loose mode: key by qname only; existence signals "was resolved".
-				c.sniffDomainCache.SaveWithTTL(qHash, struct{}{}, lookupTTL)
-			case consts.SniffVerifyMode_Strict:
-				// Strict mode: key by qname+ip for per-IP exact matching.
-				for _, ip := range ips {
-					c.sniffDomainCache.SaveWithTTL(QnameIpHash(qHash, ip), struct{}{}, lookupTTL)
-				}
-			}
-		}
+		c.saveSniffDomainCache(queryInfo.qname, ips, ttl)
 		// Update eBPF lookup cache. Always register the domain — even when its
 		// bitmap is all zero — so domainStates[ip].total counts every cached
 		// domain and the domain_routing_map invariant (matched[i] == total)
@@ -1587,9 +1572,18 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 		if entry != nil {
 			defer func() { entry.finishRefresh(upstream, token, refreshSucceeded) }()
 		}
+		postpone := func() {
+			if entry != nil {
+				entry.postponeRefresh(upstream, token, time.Now())
+			} else {
+				c.dnsCache.PostponeRefresh(hashKey, time.Now())
+			}
+		}
 		// The refresh captured the dialer at request time; update-sub may have
-		// removed it since. Fail fast instead of dialing a dead/closed dialer.
+		// removed it since. Fail fast with backoff instead of dialing a dead/
+		// closed dialer or spawning a goroutine on every expired query.
 		if p.dialArg.Dialer != nil && (!p.dialArg.Dialer.Alive() || p.dialArg.Dialer.Closed()) {
+			postpone()
 			return
 		}
 		_, saved, leader, _, err := c.singleFlightForwardDNSWithSaved(p.qi, p.data, p.upstream, &p.dialArg, true)
@@ -1597,11 +1591,7 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 			// Only the singleflight leader postpones: shared callers observed
 			// the same failure/uncacheable reply and would double-count the attempt.
 			if leader {
-				if entry != nil {
-					entry.postponeRefresh(upstream, token, time.Now())
-				} else {
-					c.dnsCache.PostponeRefresh(hashKey, time.Now())
-				}
+				postpone()
 			}
 			if err != nil {
 				log.Warnf("failed to refresh dns cache for %v: %+v", p.qi, err)
@@ -1651,6 +1641,27 @@ func (c *DnsController) forwardError(err error, dialArg *dialArgument, queryInfo
 	return err, demote
 }
 
+// saveSniffDomainCache populates sniffDomainCache for qname/ips under the
+// active sniff_verify_mode.
+func (c *DnsController) saveSniffDomainCache(qname string, ips []netip.Addr, ttl uint32) {
+	sniffVerifyMode := c.getSniffVerifyMode()
+	if len(ips) == 0 || sniffVerifyMode == consts.SniffVerifyMode_None {
+		return
+	}
+	qHash := c.QnameHash(qname)
+	lookupTTL := max(time.Duration(ttl)*time.Second, c.minSniffingTtl)
+	switch sniffVerifyMode {
+	case consts.SniffVerifyMode_Loose:
+		// Loose mode: key by qname only; existence signals "was resolved".
+		c.sniffDomainCache.SaveWithTTL(qHash, struct{}{}, lookupTTL)
+	case consts.SniffVerifyMode_Strict:
+		// Strict mode: key by qname+ip for per-IP exact matching.
+		for _, ip := range ips {
+			c.sniffDomainCache.SaveWithTTL(QnameIpHash(qHash, ip), struct{}{}, lookupTTL)
+		}
+	}
+}
+
 // ResolveForVerification triggers a real DNS query through DAE's full DNS pipeline
 // (routing, upstream selection, forwarding, caching, and eBPF domain sync).
 // It is used by VerifySniff as the slow path when sniffDomainCache misses,
@@ -1691,11 +1702,17 @@ func (c *DnsController) ResolveForVerification(fqdn string, src netip.AddrPort, 
 			log.WithField("qname", fqdn).WithField("qtype", qtype).
 				Warnf("ResolveForVerification: %v", pipeErr)
 		} else {
-			resolvedIps, _ := dnsAnswers(dnsResp.respData)
+			resolvedIps, resolvedTTL := dnsAnswers(dnsResp.respData)
 			if len(resolvedIps) == 0 {
 				log.WithField("qname", fqdn).WithField("qtype", qtype).
 					Warnf("ResolveForVerification: no IPs resolved")
 				pipeErr = io.EOF // Sasify the nil check below.
+			} else if !dnsResp.isNew {
+				// handleDNSRequest only writes sniffDomainCache when isNew is
+				// true; repopulate it on a dnsCache hit (e.g. after update-dns
+				// or toggling sniff_verify_mode) so subsequent VerifySniff
+				// lookups hit the fast path.
+				c.saveSniffDomainCache(fqdn, resolvedIps, resolvedTTL)
 			}
 		}
 		if dnsResp.respData != nil && dnsResp.fromPool {

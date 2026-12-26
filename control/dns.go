@@ -649,8 +649,13 @@ func NewUdpForwarder(dialArg dialArgument) *DoTcpOrUdp {
 func (d *DoTcpOrUdp) ForwardDNS(data []byte) (resp []byte, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dnsForwardTimeout)
 	defer cancel()
-	// Retry once on net.ErrClosed which may happen when race condition between DnsManager's Resolve() and read().
-	maxRetries := 1
+	return d.forwardWithRetry(ctx, data)
+}
+
+// forwardWithRetry executes one DNS exchange and retries once on net.ErrClosed
+// (which can occur when a pooled DnsManager closes concurrently with Resolve).
+func (d *DoTcpOrUdp) forwardWithRetry(ctx context.Context, data []byte) (resp []byte, err error) {
+	const maxRetries = 1
 	for i := 0; i <= maxRetries; i++ {
 		if d.closed.Load() {
 			return nil, net.ErrClosed
@@ -819,7 +824,7 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 	copy(tcpData, data)
 	go func() {
 		defer pool.PutBuffer(tcpData)
-		r, err := d.doTcp.forwardDnsWithContext(tcpCtx, tcpData)
+		r, err := d.doTcp.forwardWithRetry(tcpCtx, tcpData)
 		resCh <- dnsResult{true, r, err}
 	}()
 
@@ -830,7 +835,7 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 			defer pool.PutBuffer(udpData)
 			var r []byte
 			var e error
-			if r, e = d.doUdp.forwardDnsWithContext(deadlineCtx, udpData); e != nil {
+			if r, e = d.doUdp.forwardWithRetry(deadlineCtx, udpData); e != nil {
 				// The TCP-success cancel is not a UDP failure.
 				if !errors.Is(e, context.Canceled) {
 					d.maybeSuspendUdp()

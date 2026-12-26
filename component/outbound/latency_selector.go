@@ -1,6 +1,7 @@
 package outbound
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -95,15 +96,9 @@ func (s *LatencyBasedSelector) getSortedAliveDialers(networkType *common.Network
 		latencyI, latencyJ := s.getSortingLatency(dI), s.getSortingLatency(dJ)
 		priorityI, priorityJ := s.dialerGroup.GetPriority(dI, latencyI), s.dialerGroup.GetPriority(dJ, latencyJ)
 		if priorityI == priorityJ {
-			if latencyI < latencyJ {
-				return -1
-			}
-			if latencyI > latencyJ {
-				return 1
-			}
-			return 0
+			return cmp.Compare(latencyI, latencyJ)
 		}
-		return priorityJ - priorityI
+		return cmp.Compare(priorityJ, priorityI)
 	})
 	return aliveDialers
 }

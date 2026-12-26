@@ -8,28 +8,7 @@ package common
 import (
 	"errors"
 	"fmt"
-	"strings"
 )
-
-// Join joins multiple errors into one.
-func Join(errs ...error) error {
-	var sb strings.Builder
-	var first error
-	for _, err := range errs {
-		if err != nil {
-			if first == nil {
-				first = err
-			} else {
-				sb.WriteString("; ")
-				sb.WriteString(err.Error())
-			}
-		}
-	}
-	if sb.Len() == 0 {
-		return nil
-	}
-	return fmt.Errorf("%w%s", first, sb.String())
-}
 
 // Err creates a simple error with context information.
 // This is a lightweight replacement for oops to avoid massive memory allocation
@@ -110,8 +89,10 @@ func (e *Err) Wrapf(err error, format string, args ...any) error {
 
 // Wrap wraps an error without adding a message.
 func (e *Err) Wrap(err error) error {
+	if err == nil {
+		return nil
+	}
 	e.wrapped = err
-	e.msg = err.Error()
 	return e
 }
 
@@ -120,7 +101,7 @@ func Errf(format string, args ...any) error {
 	return fmt.Errorf(format, args...)
 }
 
-// Wrap wraps an error with a simple message.
+// Wrap wraps an error with a simple message while preserving %w unwrapping.
 func Wrap(err error, format string, args ...any) error {
 	if err == nil {
 		return nil
@@ -128,9 +109,5 @@ func Wrap(err error, format string, args ...any) error {
 	if len(args) == 0 {
 		return fmt.Errorf("%s: %w", format, err)
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, format, args...)
-	b.WriteString(": ")
-	b.WriteString(err.Error())
-	return fmt.Errorf("%s", b.String())
+	return fmt.Errorf("%s: %w", fmt.Sprintf(format, args...), err)
 }

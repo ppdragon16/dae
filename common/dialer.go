@@ -113,7 +113,7 @@ func NetworkTypeToIndex(typ *NetworkType) int {
 }
 
 func IndexToNetworkType(index int) *NetworkType {
-	if index < 0 || index > len(allNetworkTypes) {
+	if index < 0 || index >= len(allNetworkTypes) {
 		panic("invalid network type index")
 	}
 	return allNetworkTypes[index]
