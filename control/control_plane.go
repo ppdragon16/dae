@@ -793,17 +793,9 @@ func NewControlPlane(
 	plane.filterLines.Store(&filterLines)
 	plane.lastSubHash = plane.subStateHash(tagToNodeList, groups)
 
-	// Validate redirect targets before mutating BPF.
-	for _, g := range groups {
-		if g.Redirect == "" || g.Name == g.Redirect {
-			continue
-		}
-		if _, err := OutboundIndexByName(outbounds, g.Name); err != nil {
-			return nil, fmt.Errorf("redirect source %q: %w", g.Name, err)
-		}
-		if _, err := OutboundIndexByName(outbounds, g.Redirect); err != nil {
-			return nil, fmt.Errorf("redirect target %q: %w", g.Redirect, err)
-		}
+	// Validate redirect targets and cycles before mutating BPF.
+	if _, err := buildOutboundRedirects(groups, outbounds); err != nil {
+		return nil, err
 	}
 
 	/// DNS upstream.
@@ -918,7 +910,7 @@ func NewControlPlane(
 		outbound := consts.OutboundIndex(rule.Outbound)
 		if outbound >= consts.OutboundUserDefinedMin &&
 			outbound <= consts.OutboundUserDefinedMax {
-			if outbound2, isRedirect := plane.outboundRedirects[outbound]; isRedirect {
+			if outbound2, isRedirect := plane.lookupOutboundRedirect(outbound); isRedirect {
 				outbound = outbound2
 			}
 			outBoundsToWait[outbound] = true
@@ -2469,19 +2461,67 @@ func (c *ControlPlane) reparseDynamicSections() (groups []config.Group, nodes, s
 	return groups, nodes, subs, entries, nil
 }
 
-// outboundRedirectTable is a lock-free O(1) snapshot of outboundRedirects
-// (-1 means no redirect; >=0 is the redirected OutboundIndex).
+// outboundRedirectTable is a lock-free O(1) snapshot of transitively resolved
+// outboundRedirects (-1 means no redirect; >=0 is the terminal OutboundIndex).
 type outboundRedirectTable [256]int16
 
-// publishOutboundRedirectsLocked snapshots c.outboundRedirects into an
-// immutable table. Must hold c.muOutboundRedirects.Lock().
+// resolveRedirectTarget follows outbound redirects from `from` to its terminal
+// target. Returns (0, false) if `from` is not redirected or if a cycle exists.
+func resolveRedirectTarget(redirects map[consts.OutboundIndex]consts.OutboundIndex, from consts.OutboundIndex) (consts.OutboundIndex, bool) {
+	cur, ok := redirects[from]
+	if !ok {
+		return 0, false
+	}
+	for range len(redirects) {
+		if cur == from {
+			return 0, false
+		}
+		next, exists := redirects[cur]
+		if !exists {
+			return cur, true
+		}
+		cur = next
+	}
+	return 0, false
+}
+
+// buildOutboundRedirects builds the redirect map from config groups and rejects
+// unknown names or redirect cycles.
+func buildOutboundRedirects(groups []config.Group, outbounds []*outbound.DialerGroup) (map[consts.OutboundIndex]consts.OutboundIndex, error) {
+	redirects := make(map[consts.OutboundIndex]consts.OutboundIndex)
+	for _, g := range groups {
+		if g.Redirect == "" || g.Name == g.Redirect {
+			continue
+		}
+		fromIdx, err := OutboundIndexByName(outbounds, g.Name)
+		if err != nil {
+			return nil, fmt.Errorf("redirect source %q: %w", g.Name, err)
+		}
+		toIdx, err := OutboundIndexByName(outbounds, g.Redirect)
+		if err != nil {
+			return nil, fmt.Errorf("redirect target %q: %w", g.Redirect, err)
+		}
+		redirects[fromIdx] = toIdx
+	}
+	for fromIdx := range redirects {
+		if _, ok := resolveRedirectTarget(redirects, fromIdx); !ok {
+			return nil, fmt.Errorf("outbound redirect cycle detected for %q", outbounds[fromIdx].Name)
+		}
+	}
+	return redirects, nil
+}
+
+// publishOutboundRedirectsLocked snapshots transitively resolved redirects into
+// an immutable O(1) lookup table. Must hold c.muOutboundRedirects.Lock().
 func (c *ControlPlane) publishOutboundRedirectsLocked() {
 	tbl := new(outboundRedirectTable)
 	for i := range tbl {
 		tbl[i] = -1
 	}
-	for fromIdx, toIdx := range c.outboundRedirects {
-		tbl[fromIdx] = int16(toIdx)
+	for fromIdx := range c.outboundRedirects {
+		if toIdx, ok := resolveRedirectTarget(c.outboundRedirects, fromIdx); ok {
+			tbl[fromIdx] = int16(toIdx)
+		}
 	}
 	c.outboundRedirectsSnap.Store(tbl)
 	if c.core != nil {
@@ -2497,28 +2537,31 @@ func (c *ControlPlane) lookupOutboundRedirect(idx consts.OutboundIndex) (consts.
 		return 0, false
 	}
 	c.muOutboundRedirects.RLock()
-	redirected, exists := c.outboundRedirects[idx]
+	redirected, exists := resolveRedirectTarget(c.outboundRedirects, idx)
 	c.muOutboundRedirects.RUnlock()
 	return redirected, exists
 }
 
+// syncAllRedirectsToEbpfLocked writes the terminal target of every active
+// redirect into outbound_connectivity_map. Caller must hold
+// c.muOutboundRedirects (R or W) and c.core.connectivityMu (when c.core != nil).
+func (c *ControlPlane) syncAllRedirectsToEbpfLocked() error {
+	var errs []error
+	for fromIdx := range c.outboundRedirects {
+		if toIdx, ok := resolveRedirectTarget(c.outboundRedirects, fromIdx); ok {
+			if err := c.syncRedirectToEbpfLocked(fromIdx, toIdx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // rebuildOutboundRedirects rebuilds the redirect lookup map from config groups.
 func (c *ControlPlane) rebuildOutboundRedirects(groups []config.Group) error {
-	redirects := make(map[consts.OutboundIndex]consts.OutboundIndex)
-	for _, g := range groups {
-		if g.Redirect == "" || g.Name == g.Redirect {
-			continue
-		}
-		groups := c.outboundGroups()
-		fromIdx, err := OutboundIndexByName(groups, g.Name)
-		if err != nil {
-			return fmt.Errorf("redirect source %q: %w", g.Name, err)
-		}
-		toIdx, err := OutboundIndexByName(groups, g.Redirect)
-		if err != nil {
-			return fmt.Errorf("redirect target %q: %w", g.Redirect, err)
-		}
-		redirects[fromIdx] = toIdx
+	redirects, err := buildOutboundRedirects(groups, c.outboundGroups())
+	if err != nil {
+		return err
 	}
 	c.muOutboundRedirects.Lock()
 	if c.core != nil {
@@ -2530,13 +2573,7 @@ func (c *ControlPlane) rebuildOutboundRedirects(groups []config.Group) error {
 	// Sync eBPF outbound_connectivity_map for kernel-space short-circuit
 	// atomically with publishing the new redirect table so concurrent
 	// outboundAliveChangeCallback invocations cannot overwrite a redirect.
-	var syncErr error
-	for fromIdx, toIdx := range redirects {
-		if err := c.syncRedirectToEbpfLocked(fromIdx, toIdx); err != nil {
-			syncErr = err
-			break
-		}
-	}
+	syncErr := c.syncAllRedirectsToEbpfLocked()
 	if c.core != nil {
 		c.core.connectivityMu.Unlock()
 	}
@@ -2653,10 +2690,8 @@ func (c *ControlPlane) RefreshOutboundConnectivity() error {
 	var errs []error
 	c.muOutboundRedirects.RLock()
 	c.core.connectivityMu.Lock()
-	for fromIdx, toIdx := range c.outboundRedirects {
-		if err := c.syncRedirectToEbpfLocked(fromIdx, toIdx); err != nil {
-			errs = append(errs, err)
-		}
+	if err := c.syncAllRedirectsToEbpfLocked(); err != nil {
+		errs = append(errs, err)
 	}
 	c.core.connectivityMu.Unlock()
 	c.muOutboundRedirects.RUnlock()
@@ -3361,12 +3396,31 @@ func (c *ControlPlane) buildRoutingCandidate(routingCfg *config.Routing, outboun
 // tables. dnsRoutingResultCache holds the datapath bpfRoutingResult per DNS
 // client IP; its Must flag gates whether the DNS module handles a query, so a
 // routing update must not keep handing the old verdicts to new queries.
+// Also evict LAN UDP DNS wildcard entries (sport=0, dport=53) from
+// routing_tuples_map so active LAN clients pick up new DNS routing rules
+// immediately instead of keeping the old verdict pinned indefinitely.
 func (c *ControlPlane) clearRoutingCaches() {
 	if old := c.dnsRouteCache.Swap(common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)); old != nil {
 		_ = old.Close()
 	}
 	if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
 		_ = old.Close()
+	}
+	if c.core == nil || c.core.bpf == nil || c.core.bpf.RoutingTuplesMap == nil {
+		return
+	}
+	dnsPort := common.Htons(53)
+	var stale []bpfTuplesKey
+	var key bpfTuplesKey
+	var val bpfRoutingResult
+	iter := c.core.bpf.RoutingTuplesMap.Iterate()
+	for iter.Next(&key, &val) {
+		if key.L4proto == unix.IPPROTO_UDP && key.Sport == 0 && key.Dport == dnsPort {
+			stale = append(stale, key)
+		}
+	}
+	for i := range stale {
+		_ = c.core.bpf.RoutingTuplesMap.Delete(&stale[i])
 	}
 }
 

@@ -8,6 +8,7 @@ package fastlog
 import (
 	"net/netip"
 	"strconv"
+	"unicode/utf8"
 )
 
 // All append functions return the extended slice and perform zero
@@ -57,7 +58,6 @@ func appendAddrPortField(buf []byte, key string, ap netip.AddrPort) []byte {
 
 // appendHexField appends:  key="16 03 01 02 00"  without allocating.
 func appendHexField(buf []byte, key string, b []byte) []byte {
-	const hexDigits = "0123456789abcdef"
 	buf = append(buf, ' ')
 	buf = append(buf, key...)
 	buf = append(buf, `="`...)
@@ -184,34 +184,78 @@ func appendPnameField(buf []byte, pname [16]uint8) []byte {
 	return appendQuotedBytes(buf, pname[:end])
 }
 
-// appendQuotedBytes appends b wrapped in double quotes with quotes,
-// backslashes, and control characters escaped (preventing log injection)
-// without allocating.
-func appendQuotedBytes(buf, b []byte) []byte {
-	const hexDigits = "0123456789abcdef"
-	buf = append(buf, '"')
-	for _, c := range b {
-		switch c {
-		case '"':
-			buf = append(buf, '\\', '"')
-		case '\\':
-			buf = append(buf, '\\', '\\')
-		case '\n':
-			buf = append(buf, '\\', 'n')
-		case '\r':
-			buf = append(buf, '\\', 'r')
-		case '\t':
-			buf = append(buf, '\\', 't')
-		default:
-			if c < 0x20 || c == 0x7f {
-				buf = append(buf, '\\', 'x', hexDigits[c>>4], hexDigits[c&0x0f])
-			} else {
-				buf = append(buf, c)
-			}
+// appendEscapedASCII escapes quotes, backslashes, and ASCII control chars.
+func appendEscapedASCII(buf []byte, c byte) []byte {
+	switch c {
+	case '"':
+		return append(buf, '\\', '"')
+	case '\\':
+		return append(buf, '\\', '\\')
+	case '\n':
+		return append(buf, '\\', 'n')
+	case '\r':
+		return append(buf, '\\', 'r')
+	case '\t':
+		return append(buf, '\\', 't')
+	default:
+		if c < 0x20 || c == 0x7f {
+			return append(buf, '\\', 'x', hexDigits[c>>4], hexDigits[c&0x0f])
 		}
+		return append(buf, c)
 	}
-	buf = append(buf, '"')
+}
+
+// appendEscapedBytes appends b with quotes, backslashes, control characters,
+// and invalid UTF-8 bytes escaped (preventing log injection and ByteValidator
+// rejections) without allocating.
+func appendEscapedBytes(buf, b []byte) []byte {
+	for i := 0; i < len(b); {
+		c := b[i]
+		if c < utf8.RuneSelf {
+			buf = appendEscapedASCII(buf, c)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			buf = append(buf, '\\', 'x', hexDigits[c>>4], hexDigits[c&0x0f])
+			i++
+			continue
+		}
+		buf = append(buf, b[i:i+size]...)
+		i += size
+	}
 	return buf
+}
+
+// appendEscapedString is the string variant of appendEscapedBytes (zero alloc).
+func appendEscapedString(buf []byte, s string) []byte {
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			buf = appendEscapedASCII(buf, c)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			buf = append(buf, '\\', 'x', hexDigits[c>>4], hexDigits[c&0x0f])
+			i++
+			continue
+		}
+		buf = append(buf, s[i:i+size]...)
+		i += size
+	}
+	return buf
+}
+
+// appendQuotedBytes appends b wrapped in double quotes with quotes,
+// backslashes, control characters, and invalid UTF-8 bytes escaped without
+// allocating.
+func appendQuotedBytes(buf, b []byte) []byte {
+	buf = append(buf, '"')
+	buf = appendEscapedBytes(buf, b)
+	return append(buf, '"')
 }
 
 // appendMacField appends " mac="aa:bb:cc:dd:ee:ff"" (MAC always quoted

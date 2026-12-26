@@ -217,11 +217,13 @@ func (s *Sniffer) sniffQuicBlock(buf []byte) (next []byte, err error) {
 	// Now, we confirm it is exact a quic frame.
 	// After here, we should not return NotApplicableError.
 	// And we should return nextFrame.
-	if s.quicCryptos, err = quicutils.ReassembleCryptos(s.quicCryptos, plaintext); err != nil {
+	cryptos, err := quicutils.ReassembleCryptos(s.quicCryptos, plaintext)
+	if err != nil {
 		if errors.Is(err, fs.ErrClosed) {
 			return nil, err
 		}
 		return buf[blockEnd:], ErrNotApplicable
 	}
+	s.quicCryptos = cryptos
 	return buf[blockEnd:], nil
 }

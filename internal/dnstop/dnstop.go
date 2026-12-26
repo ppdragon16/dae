@@ -476,7 +476,8 @@ func (r *Recorder) pruneLocked() {
 		}
 		var total int64
 		for _, sc := range e.slots {
-			total += sc.Queries + sc.Rejected
+			// Queries already includes rejected queries (see apply).
+			total += sc.Queries
 		}
 		rows = append(rows, pruneRow{key: key, total: total})
 	}
@@ -697,22 +698,25 @@ func (r *Recorder) run() {
 				r.warn(err)
 			}
 		case <-r.doneWake:
-			for {
-				// Clear pending before scanning all shards so concurrent
-				// producers cannot miss a wakeup.
-				r.doneWakePending.Store(false)
-				drainedAny := false
-				for {
-					doneBuf = r.drainDoneShards(doneBuf[:0])
-					if len(doneBuf) == 0 {
-						break
-					}
-					drainedAny = true
-					r.apply(doneBuf, false, time.Now())
-					clear(doneBuf)
-				}
-				if !drainedAny {
+			// Cap the work per turn so sustained DNS QPS cannot starve
+			// rejectQueue, the periodic flush ticker, or shutdown.
+			const maxDoneBatchesPerTurn = 4
+			r.doneWakePending.Store(false)
+			more := false
+			for range maxDoneBatchesPerTurn {
+				doneBuf = r.drainDoneShards(doneBuf[:0])
+				if len(doneBuf) == 0 {
+					more = false
 					break
+				}
+				more = true
+				r.apply(doneBuf, false, time.Now())
+				clear(doneBuf)
+			}
+			if more && r.doneWakePending.CompareAndSwap(false, true) {
+				select {
+				case r.doneWake <- struct{}{}:
+				default:
 				}
 			}
 		case q := <-r.rejectQueue:

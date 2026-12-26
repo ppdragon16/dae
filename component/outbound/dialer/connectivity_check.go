@@ -947,6 +947,9 @@ func (d *Dialer) Update(ok bool, latency time.Duration, networkType *common.Netw
 			}
 		}
 		alpha := g.GetEmaAlpha()
+		if alpha <= 0 {
+			alpha = DefaultEmaAlpha
+		}
 		if d.MovingAverage[g] == 0 {
 			d.MovingAverage[g] = groupLatency
 		} else {

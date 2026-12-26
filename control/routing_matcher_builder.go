@@ -427,39 +427,41 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 		return fmt.Errorf("LPM trie count %d exceeds LpmArrayMap max entries %d", len(b.simulatedLpmTries), maxLpm)
 	}
 
-	// Slots active in the last committed build are replaced below. Only reset
-	// the tail inherited from a larger previous rule set.
-	if err = b.forEachStaleLpmSlot(func(i uint32) error {
-		return b.bpf.LpmArrayMap.Update(i, b.bpf.UnusedLpmType, ebpf.UpdateAny)
-	}); err != nil {
-		return err
-	}
-
-	// Update lpm_array_map.
-	for i, cidrs := range b.simulatedLpmTries {
-		var keys []_bpfLpmKey
-		var values []uint32
-		for _, cidr := range cidrs {
-			keys = append(keys, cidrToBpfLpmKey(cidr))
-			values = append(values, 1)
+	// Pre-build all inner LPM trie maps before mutating any live BPF map so a
+	// mid-build failure leaves the active routing table untouched.
+	newLpmMaps := make([]*ebpf.Map, 0, len(b.simulatedLpmTries))
+	defer func() {
+		for _, m := range newLpmMaps {
+			m.Close()
+		}
+	}()
+	for _, cidrs := range b.simulatedLpmTries {
+		keys := make([]_bpfLpmKey, len(cidrs))
+		values := make([]uint32, len(cidrs))
+		for j, cidr := range cidrs {
+			keys[j] = cidrToBpfLpmKey(cidr)
+			values[j] = 1
 		}
 		m, err := b.bpf.newLpmMap(keys, values)
 		if err != nil {
 			return fmt.Errorf("newLpmMap: %w", err)
 		}
-		// We cannot invoke BpfMapBatchUpdate when value is ebpf.Map.
-		if err = b.bpf.LpmArrayMap.Update(uint32(i), m, ebpf.UpdateAny); err != nil {
-			m.Close()
-			return fmt.Errorf("update LpmArrayMap: %w", err)
-		}
-		m.Close()
+		newLpmMaps = append(newLpmMaps, m)
 	}
-	// Write routings under routingMapMu so stale ifname callbacks from the
-	// previous routing table cannot race with BpfMapBatchUpdate and overwrite a
-	// newly committed slot before routingGen is bumped.
+
+	// Write LpmArrayMap and RoutingMap back-to-back under routingMapMu so stale
+	// ifname callbacks from the previous routing table cannot race with the
+	// update and overwrite a newly committed slot before routingGen is bumped.
 	routingsLen := uint32(len(b.rules))
 	routingsKeys := common.ARangeU32(routingsLen)
 	b.bpf.routingMapMu.Lock()
+	for i, m := range newLpmMaps {
+		// We cannot invoke BpfMapBatchUpdate when value is ebpf.Map.
+		if err = b.bpf.LpmArrayMap.Update(uint32(i), m, ebpf.UpdateAny); err != nil {
+			b.bpf.routingMapMu.Unlock()
+			return fmt.Errorf("update LpmArrayMap: %w", err)
+		}
+	}
 	var oldLen uint32
 	haveOldLen := b.bpf.RoutingMetaMap.Lookup(uint32(0), &oldLen) == nil
 	growing := haveOldLen && oldLen > 0 && routingsLen > oldLen
@@ -503,6 +505,14 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	// RoutingMap is updated so a failed batch update keeps live callbacks working.
 	gen := b.bpf.routingGen.Add(1)
 	b.bpf.routingMapMu.Unlock()
+
+	// Reset trailing LPM slots left over from a larger previous rule set only
+	// after RoutingMap/RoutingMetaMap stop referencing them.
+	if err = b.forEachStaleLpmSlot(func(i uint32) error {
+		return b.bpf.LpmArrayMap.Update(i, b.bpf.UnusedLpmType, ebpf.UpdateAny)
+	}); err != nil {
+		return err
+	}
 	log.Infof("Routing match set len: %v/%v", len(b.rules), consts.MaxMatchSetLen)
 
 	b.bpf.activeLpmTrieCount = uint32(len(b.simulatedLpmTries))

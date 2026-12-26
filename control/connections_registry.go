@@ -3,9 +3,10 @@
 package control
 
 import (
+	"cmp"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,20 +164,25 @@ func unregisterConnection(id uint64) {
 	s.mu.Unlock()
 }
 
-// connectionsSnapshot lists live connections.
-func connectionsSnapshot() []*connectionEntry {
-	var out []*connectionEntry
+// appendConnections appends all live connections to dst without sorting.
+func appendConnections(dst []*connectionEntry) []*connectionEntry {
 	for i := range connectionRegistryShards {
 		s := &connectionRegistry.shards[i]
 		s.mu.Lock()
 		for _, e := range s.byID {
-			out = append(out, e)
+			dst = append(dst, e)
 		}
 		s.mu.Unlock()
 	}
+	return dst
+}
+
+// connectionsSnapshot lists live connections sorted newest-first.
+func connectionsSnapshot() []*connectionEntry {
+	out := appendConnections(nil)
 	// Order is map-iteration random; sort newest-first so dashboards show
 	// recent activity on top (and get a stable order between fetches).
-	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	slices.SortFunc(out, func(a, b *connectionEntry) int { return cmp.Compare(b.ID, a.ID) })
 	return out
 }
 
@@ -212,8 +218,9 @@ type connectionDifferRow struct {
 }
 
 type connectionDiffer struct {
-	prev map[uint64]connectionDifferRow // id -> last reported state
-	seen map[uint64]struct{}            // ids present in the current scan
+	prev    map[uint64]connectionDifferRow // id -> last reported state
+	seen    map[uint64]struct{}            // ids present in the current scan
+	scratch []*connectionEntry             // reused across Next() ticks
 }
 
 // NewConnectionDiffer starts a stream view over the live connection table.
@@ -305,9 +312,10 @@ func connectionEntries(entries []*connectionEntry) []controlapi.ConnectionEntry 
 // a closed row is shown with those). clear() keeps the maps' capacity, so a
 // tick allocates nothing after the first one.
 func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []controlapi.ConnectionEntry, removed []uint64) ([]controlapi.ConnectionUpdate, []controlapi.ConnectionEntry, []uint64) {
-	entries := connectionsSnapshot()
+	d.scratch = appendConnections(d.scratch[:0])
+	defer clear(d.scratch)
 	clear(d.seen)
-	for _, e := range entries {
+	for _, e := range d.scratch {
 		d.seen[e.ID] = struct{}{}
 		prev, known := d.prev[e.ID]
 		routed := e.routed.Load()
@@ -383,7 +391,7 @@ func closeConnections(filter controlapi.ConnectionCloseFilter) (closed, failed i
 			ids[id] = struct{}{}
 		}
 	}
-	for _, e := range connectionsSnapshot() {
+	for _, e := range appendConnections(nil) {
 		if ids != nil {
 			if _, ok := ids[e.ID]; !ok {
 				continue

@@ -281,12 +281,10 @@ func (c *ControlPlane) outboundName(idx consts.OutboundIndex) string {
 	return idx.String()
 }
 
-// effectiveOutbound applies the runtime redirect map, reporting the target name
-// and index so the caller can explain the difference.
+// effectiveOutbound applies the runtime redirect map (transitively), reporting
+// the terminal target name and index so the caller can explain the difference.
 func (c *ControlPlane) effectiveOutbound(idx consts.OutboundIndex) (string, consts.OutboundIndex, bool) {
-	c.muOutboundRedirects.RLock()
-	to, exists := c.outboundRedirects[idx]
-	c.muOutboundRedirects.RUnlock()
+	to, exists := c.lookupOutboundRedirect(idx)
 	if !exists || to == idx {
 		return "", 0, false
 	}

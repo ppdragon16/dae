@@ -3,8 +3,13 @@
 package fastlog
 
 import (
+	"bytes"
+	"net/netip"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	log "github.com/sirupsen/logrus"
 )
 
 func TestAppendStrAndPnameEscapeQuotesAndNewlines(t *testing.T) {
@@ -24,5 +29,37 @@ func TestAppendStrAndPnameEscapeQuotesAndNewlines(t *testing.T) {
 	}
 	if !strings.Contains(gotPname, `\"`) || !strings.Contains(gotPname, `\n`) {
 		t.Fatalf("appendPnameField did not escape quote/newline: %q", gotPname)
+	}
+}
+
+func TestTruncatedUTF8PnameAndUntrustedDialTargetPassByteValidator(t *testing.T) {
+	// Simulate Linux TASK_COMM_LEN (15 bytes + NUL) truncating a 3-byte UTF-8 rune.
+	var pname [16]uint8
+	copy(pname[:15], "中文进程名称测试"[:15])
+	gotPname := appendPnameField(nil, pname)
+	if !utf8.Valid(gotPname) {
+		t.Fatalf("appendPnameField produced invalid UTF-8: %q", gotPname)
+	}
+
+	var out bytes.Buffer
+	oldStd := std
+	oldLvl := log.GetLevel()
+	Configure(&out)
+	log.SetLevel(log.InfoLevel)
+	defer func() {
+		std = oldStd
+		log.SetLevel(oldLvl)
+	}()
+
+	src := netip.MustParseAddrPort("127.0.0.1:12345")
+	dst := netip.MustParseAddrPort("1.1.1.1:443")
+	LogDial(src, dst, "tcp4", "bad\"name\n\xff.example", pname, [6]uint8{1, 2, 3, 4, 5, 6},
+		10, 2, 0, false, false, "1.1.1.1:443", false, "proxy", "min", "n1", "", "", "")
+	line := out.String()
+	if line == "" {
+		t.Fatal("LogDial line was dropped by ByteValidator")
+	}
+	if strings.Count(line, "\n") != 1 {
+		t.Fatalf("LogDial line contained injected newline: %q", line)
 	}
 }

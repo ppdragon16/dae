@@ -61,11 +61,11 @@ func LogDial(
 	if sniffed != "" {
 		// Show sniffed domain:port for human readability.
 		// The original IP is preserved in the ip="..." field.
-		buf = append(buf, sniffed...)
+		buf = appendEscapedString(buf, sniffed)
 		buf = append(buf, ':')
 		buf = strconv.AppendUint(buf, uint64(dst.Port()), 10)
 	} else {
-		buf = append(buf, dialTarget...)
+		buf = appendEscapedString(buf, dialTarget)
 	}
 	buf = append(buf, '"')
 

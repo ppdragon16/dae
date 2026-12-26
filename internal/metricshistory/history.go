@@ -291,36 +291,38 @@ func (r *Recorder) sampleLocked(now time.Time) error {
 	case !equalStrings(r.schema, idents):
 		// Keep the old schema for the remap: the buffered rows are aligned to it,
 		// and reading them with the new one would shift every value to the wrong
-		// column.
+		// column. Remap before closing the file so a close error cannot leave
+		// r.pending misaligned with r.schema.
 		old := r.schema
 		r.schema = idents
-		switch {
-		case r.file != nil:
+		if len(r.pending) > 0 {
+			r.pending = remapValues(old, r.pending, idents)
+		}
+		if r.file != nil {
 			// One schema per file: close and let the next sample start a new one.
 			if err := r.closeFileLocked(); err != nil {
 				return err
 			}
-		case len(r.pending) > 0:
-			// Still on the first (buffered) file: remap instead of rotating.
-			r.pending = remapValues(old, r.pending, idents)
 		}
 	}
 
 	s := sample{ts: now.Unix(), vals: values}
-	if r.file != nil {
-		return r.appendLocked(s)
-	}
-	if r.everFlushed {
-		// A rotation (size or schema change): start the next file at once.
-		if err := r.openFileLocked(s.ts); err != nil {
-			return err
+	if len(r.pending) == 0 {
+		if r.file != nil {
+			return r.appendLocked(s)
 		}
-		return r.appendLocked(s)
+		if r.everFlushed {
+			// A rotation (size or schema change): start the next file at once.
+			if err := r.openFileLocked(s.ts); err != nil {
+				return err
+			}
+			return r.appendLocked(s)
+		}
 	}
-	// First file: buffer it, so startup schema churn remaps memory instead of
-	// creating one tiny file per newly used dialer.
+	// Buffer the first file so startup schema churn remaps in memory, or queue
+	// behind pending rows left over from a prior failed flush.
 	r.pending = append(r.pending, s)
-	if len(r.pending) < bufferSamples && now.Sub(time.Unix(r.pending[0].ts, 0)) < bufferMaxAge {
+	if !r.everFlushed && len(r.pending) < bufferSamples && now.Sub(time.Unix(r.pending[0].ts, 0)) < bufferMaxAge {
 		return nil
 	}
 	return r.flushLocked()
@@ -371,9 +373,6 @@ func (r *Recorder) openFileLocked(start int64) error {
 		return err
 	}
 
-	r.file, r.fileStart, r.fileBytes = f, start, 0
-	r.everFlushed = true
-	r.invalidateDirCache()
 	r.buf = r.buf[:0]
 	r.buf = append(r.buf, formatHeader+"\n"...)
 	r.buf = append(r.buf, schemaMarker...)
@@ -385,11 +384,13 @@ func (r *Recorder) openFileLocked(start int64) error {
 	}
 	r.buf = append(r.buf, samplesMarker+"\n"...)
 	if _, err := f.Write(r.buf); err != nil {
-		f.Close()
-		r.file = nil
+		_ = f.Close()
+		_ = os.Remove(path)
 		return err
 	}
-	r.fileBytes = int64(len(r.buf))
+	r.file, r.fileStart, r.fileBytes = f, start, int64(len(r.buf))
+	r.everFlushed = true
+	r.invalidateDirCache()
 	return nil
 }
 

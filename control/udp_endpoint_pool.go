@@ -235,24 +235,6 @@ func (ue *UdpEndpoint) run() {
 			recordTraffic(false, int64(n))
 		}
 		ue.markNatTraffic()
-		// A reply that fits inside the next smaller buffer step and uses less
-		// than half of the current buffer does not need this size; release the
-		// buffer a past large datagram made the flow hold, one step at a time
-		// and only after a sustained run of small replies. Requiring n <= next
-		// prevents 1501..2047 B replies from shrinking 4096 -> 1500 and
-		// dropping every 9th datagram in an oscillation loop.
-		// This follows the datagram the transport handed us, so it counts
-		// whether or not the write to the client succeeds below.
-		next := udpReadSizeAfterShrinkStep(readSize)
-		if readSize > udpReadSize && n <= next && n < readSize>>1 {
-			smallReplies++
-			if smallReplies >= udpReadShrinkAfter {
-				smallReplies = 0
-				resizeReadBuf(next)
-			}
-		} else {
-			smallReplies = 0
-		}
 		// Only print routing for new connection to avoid the log exploded (Quic and BT).
 		if !ue.receivedReply {
 			fastlog.LogUdpReply(ue.Src, from)
@@ -272,7 +254,26 @@ func (ue *UdpEndpoint) run() {
 				}
 			}
 		}
-		if _, writeErr := writeFunc(buf[:n], ue.Src); writeErr != nil {
+		_, writeErr := writeFunc(buf[:n], ue.Src)
+		// A reply that fits inside the next smaller buffer step and uses less
+		// than half of the current buffer does not need this size; release the
+		// buffer a past large datagram made the flow hold, one step at a time
+		// and only after a sustained run of small replies. Requiring n <= next
+		// prevents 1501..2047 B replies from shrinking 4096 -> 1500 and
+		// dropping every 9th datagram in an oscillation loop.
+		// Runs after writeFunc finishes so reuseBuf (aliased by buf when !ownsBuf)
+		// is never returned to the pool while still being written.
+		next := udpReadSizeAfterShrinkStep(readSize)
+		if readSize > udpReadSize && n <= next && n < readSize>>1 {
+			smallReplies++
+			if smallReplies >= udpReadShrinkAfter {
+				smallReplies = 0
+				resizeReadBuf(next)
+			}
+		} else {
+			smallReplies = 0
+		}
+		if writeErr != nil {
 			// Write to client failed (NAT rebinding, etc.) — continue;
 			// don't kill the endpoint because the proxy side is still alive.
 			continue

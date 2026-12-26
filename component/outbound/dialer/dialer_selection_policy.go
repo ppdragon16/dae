@@ -52,6 +52,7 @@ func NewDialerSelectionPolicyFromGroupParam(param *config.Group) (policy *Dialer
 		}
 		return &DialerSelectionPolicy{
 			Policy:         fName,
+			EmaAlpha:       DefaultEmaAlpha,
 			TimeoutPenalty: penalty,
 		}, nil
 	case consts.DialerSelectionPolicy_MinMovingAverageLatencies:
@@ -93,6 +94,7 @@ func NewDialerSelectionPolicyFromGroupParam(param *config.Group) (policy *Dialer
 		return &DialerSelectionPolicy{
 			Policy:     consts.DialerSelectionPolicy(fName),
 			FixedIndex: index,
+			EmaAlpha:   DefaultEmaAlpha,
 		}, nil
 
 	default:

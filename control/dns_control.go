@@ -1165,12 +1165,11 @@ Dial:
 		dnsResp.cacheEntry = nil
 		if dnsResp.respData != nil && dnsResp.fromPool {
 			putDnsRespBuf(dnsResp.respData)
-			// Clear both: the next round overwrites respData only on success,
-			// and an error before that would make Handle's deferred cleanup
-			// return the same array to the pool a second time.
-			dnsResp.respData = nil
-			dnsResp.fromPool = false
 		}
+		// Always clear both: non-pooled responses from an earlier round must
+		// also be dropped so a failed next round never observes stale bytes.
+		dnsResp.respData = nil
+		dnsResp.fromPool = false
 	}
 
 	if dnsResp.isNew && isDnsResponseValid(dnsResp.respData) {
@@ -1305,8 +1304,7 @@ func (c *DnsController) forwardDNSSingle(
 }
 
 // forwardOne sends the query to one already-chosen upstream and files the
-// answer, applying the forwarding-failure policy (nil means the error came with
-// a usable response and the caller carries on with it).
+// answer, applying the forwarding-failure policy.
 func (c *DnsController) forwardOne(
 	data []byte,
 	upstream *dns.Upstream,
@@ -1315,14 +1313,13 @@ func (c *DnsController) forwardOne(
 	dnsResp *dnsResponseData,
 ) error {
 	if err := c.dialSend(data, upstream, dialArg, queryInfo, dnsResp); err != nil {
-		if err, demote := c.forwardError(err, dialArg, queryInfo, dnsResp); err != nil {
-			// Nothing can absorb this failure: both callers treat it as fatal.
-			if demote {
-				dialArg.Dialer.ReportUnavailable()
-			}
-			common.Metrics.ErrorCount.With5(dnsDialErrorLabels(dialArg)).Inc()
-			return err
+		err, demote := c.forwardError(err, dialArg, queryInfo)
+		// Nothing can absorb this failure: both callers treat it as fatal.
+		if demote {
+			dialArg.Dialer.ReportUnavailable()
 		}
+		common.Metrics.ErrorCount.With5(dnsDialErrorLabels(dialArg)).Inc()
+		return err
 	}
 	return nil
 }
@@ -1491,7 +1488,7 @@ func (c *DnsController) forwardDNSRaceGroup(
 			err := c.dialSend(dataCopy, cand.upstream, &cand.dialArg, queryInfo, localResp)
 			var demote bool
 			if err != nil {
-				err, demote = c.forwardError(err, &cand.dialArg, queryInfo, localResp)
+				err, demote = c.forwardError(err, &cand.dialArg, queryInfo)
 			}
 			win := err == nil && winnerFlag.CompareAndSwap(false, true)
 			if win {
@@ -1628,39 +1625,30 @@ func dnsDialErrorLabels(dialArg *dialArgument) [5]string {
 }
 
 // forwardError applies the forwarding-failure policy: wrap the error with its
-// routing context and report whether the failure also says something about the
-// route (in which case the dialer should be marked unavailable). It returns a
-// nil error when the failure came with a usable response, in which case the
-// caller carries on with that response.
+// routing context and report whether the failure indicates a broken route (in
+// which case the dialer should be marked unavailable).
 //
 // Marking the dialer unavailable is left to the caller: only it knows whether a
 // race sibling absorbed the failure, and an absorbed failure must not move the
 // dialer away.
-func (c *DnsController) forwardError(err error, dialArg *dialArgument, queryInfo queryInfo, dnsResp *dnsResponseData) (error, bool) {
+func (c *DnsController) forwardError(err error, dialArg *dialArgument, queryInfo queryInfo) (error, bool) {
 	isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(err)
-	if !isNetError || isClosed || !dnsResponse(dnsResp.respData) || (!isTimeout && dialArg.Dialer.NeedAliveState()) {
-		err = common.
-			In("DialContext").
-			With("Is NetError", isNetError).
-			With("Is Temporary", isTemporary).
-			With("Is Timeout", isTimeout).
-			With("qname", queryInfo.qname).
-			With("qtype", queryInfo.qtype).
-			With("Outbound", dialArg.Outbound.Name).
-			With("Dialer", dialArg.Dialer.Name).
-			Wrapf(err, "DNS dialSend error")
-		// Counting is deliberately NOT done here: this function cannot know
-		// whether a race sibling will absorb the failure. The callers that do
-		// know count it -- forwardOne for a fatal single-upstream failure, and
-		// the race loop only when no member answered at all.
-
-		if !isNetError || isClosed || !dnsResponse(dnsResp.respData) {
-			return err, false
-		}
-		// !isTimeout && dialArgument.Dialer.NeedAliveState()
-		return err, true
-	}
-	return nil, false
+	err = common.
+		In("DialContext").
+		With("Is NetError", isNetError).
+		With("Is Temporary", isTemporary).
+		With("Is Timeout", isTimeout).
+		With("qname", queryInfo.qname).
+		With("qtype", queryInfo.qtype).
+		With("Outbound", dialArg.Outbound.Name).
+		With("Dialer", dialArg.Dialer.Name).
+		Wrapf(err, "DNS dialSend error")
+	// Counting is deliberately NOT done here: this function cannot know
+	// whether a race sibling will absorb the failure. The callers that do
+	// know count it -- forwardOne for a fatal single-upstream failure, and
+	// the race loop only when no member answered at all.
+	demote := isNetError && !isClosed && !isTimeout && dialArg.Dialer.NeedAliveState()
+	return err, demote
 }
 
 // ResolveForVerification triggers a real DNS query through DAE's full DNS pipeline
@@ -2082,6 +2070,8 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 	dnsResp.isNew = leader
 	dnsResp.upstreamFrom = upstream
 	dnsResp.cacheEntry = nil
+	dnsResp.respData = nil
+	dnsResp.fromPool = false
 	if respData != nil {
 		if !shared {
 			dnsResp.respData = respData
