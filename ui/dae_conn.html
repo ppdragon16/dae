@@ -713,7 +713,6 @@
       // 手机点一下弹 popup 看 IP/MAC (api.js 的 clientPopup)
       src._conn = c;
       src.textContent = clientLabel(c.src, c.mac) || (sa.host + ':' + sa.port);
-      src._fullSrc = c.src;
       const dstText = (c.domain || da.host) + (da.port ? ':' + da.port : '');
       const dstShown = midEllipsis(dstText, DST_MAX);
       dst.textContent = dstShown;
@@ -992,14 +991,12 @@
         off: !allVisible,
       });
 
-      let visibleGroupTotal = 0;
       names.forEach((name, i) => {
         const points = seriesOf(name);
         const color = CHART.pieColor(i);
         const hidden = hiddenGroup.has(name);
         if (!hidden) {
           seriesList.push({ points, color, label: name });
-          visibleGroupTotal += lastOf(points);
         }
         items.push({ name, color, value: lastOf(points), off: hidden });
       });
@@ -1022,8 +1019,9 @@
       }
     }
 
+    let trendPending = false;
     async function refreshTrend() {
-      if (trendBusy) return;
+      if (trendBusy) { trendPending = true; return; }
       trendBusy = true;
       try {
         trendBlocks = await histClient.poll();
@@ -1032,6 +1030,10 @@
         console.debug('connections history unavailable:', err.message);
       } finally {
         trendBusy = false;
+        if (trendPending) {
+          trendPending = false;
+          refreshTrend();
+        }
       }
     }
 
@@ -1048,7 +1050,7 @@
       listTimer = setInterval(() => {
         if (document.hidden) return;
         loadClients().catch(() => {});
-        render();
+        if (streamReady) render();
       }, 1000);
     }
 

@@ -196,19 +196,6 @@
     .switch input:checked + .track::after { transform: translateX(12px); }
     .switch span:last-child { font-size: 11.5px; color: var(--grey); }
 
-    .btn-link {
-      font-size: 12.5px;
-      font-weight: 600;
-      padding: 8px 12px;
-      border-radius: 8px;
-      border: 1px solid var(--divider-color);
-      background: var(--card-bg);
-      color: var(--text-color);
-      text-decoration: none;
-      white-space: nowrap;
-    }
-    .btn-link:hover { background: var(--row-hover); }
-
     input[type="search"], select {
       font-size: 13px;
       padding: 8px 10px;
@@ -652,7 +639,7 @@
       // 首屏仍然用 /api/log/events 拿"匹配行"的全量 (服务端过滤 <->);
       // 之后挂一条 /api/log/raw?stream=1 的连接, 新行在这里解析成表格行追加。
       let followStream = null;
-      let followRows = 0;
+      let followRetryTimer = null;
 
       function followAllowed() {
         // 搜索词只影响"追加的行要不要显示", 不影响要不要跟随 —— 新行进来后按
@@ -687,7 +674,6 @@
         allData = allData.concat(fresh);
         if (allData.length > MAX_ROWS) allData = allData.slice(-MAX_ROWS);
         applySearchFilter();
-        followRows += fresh.length;
         logMetaSpan.textContent = t('log.matched', {n: allData.length});
         updateTable();
         showTable();
@@ -695,7 +681,6 @@
 
       function startFollow() {
         if (followStream || !followAllowed()) return;
-        followRows = 0;
         // 跟随"匹配行"的流: 服务端用同一个 LogFilter 过滤, 首屏和增量口径一致。
         // 以前跟的是原始尾部, 诊断行 ([NOT ALIVE --> ALIVE]、Group re-selects
         // dialer…) 会被当成连接混进来, 刷新又消失。
@@ -709,7 +694,8 @@
           },
           onError: () => {                    // 断线: 3s 后重连 (重连后整份补一次最稳)
             stopFollow();
-            setTimeout(() => {
+            followRetryTimer = setTimeout(() => {
+              followRetryTimer = null;
               if (!followAllowed()) return;
               fetchData().then(syncFollow);
             }, 3000);
@@ -718,6 +704,7 @@
       }
 
       function stopFollow() {
+        if (followRetryTimer) { clearTimeout(followRetryTimer); followRetryTimer = null; }
         if (followStream) { followStream.close(); followStream = null; }
       }
 
@@ -1182,10 +1169,11 @@
       const RAW_LARGE_BYTES = 1 << 20;
       let confirmedBytes = 0;
       let rawLines = [];
-      let viewLines = [];
       let currentMatch = -1;
       let matchEls = [];
+      let prevMatchEl = null;
       let lastMatchedLines = 0;
+      let rawSkipped = false;
 
       const escapeHtml = (s) => s
         .replace(/&/g, '&amp;')
@@ -1244,10 +1232,9 @@
           const { html, matched } = highlightLine(rawLines[i], re);
           if (matched) matchedLines++;
           if (filterOn && re && !matched) continue;   // filter 开: 只留有匹配的行
-          rows.push({ i, html });
+          rows.push(html);
         }
 
-        viewLines = rows.map(r => r.i);
         lastMatchedLines = matchedLines;
 
         const gen = ++renderGen;
@@ -1265,6 +1252,7 @@
 
         const finish = () => {
           matchEls = Array.from(logView.querySelectorAll('mark'));
+          prevMatchEl = null;
           currentMatch = matchEls.length ? 0 : -1;
           applyCurrent();
           updateFindInfo(re);
@@ -1282,7 +1270,7 @@
           if (gen !== renderGen) return;   // 被新一轮渲染取代
           const end = Math.min(at + RENDER_CHUNK, rows.length);
           let buf = '';
-          for (; at < end; at++) buf += '<div class="line">' + (rows[at].html || '&nbsp;') + '</div>';
+          for (; at < end; at++) buf += '<div class="line">' + (rows[at] || '&nbsp;') + '</div>';
           logView.insertAdjacentHTML('beforeend', buf);
           if (at < rows.length) {
             if (slow) setProgress(at);
@@ -1312,12 +1300,17 @@
       }
 
       function applyCurrent() {
+        if (prevMatchEl && prevMatchEl.classList) prevMatchEl.classList.remove('current');
+        prevMatchEl = null;
         if (!matchEls.length) return;
         if (currentMatch >= matchEls.length) currentMatch = 0;
         if (currentMatch < 0) currentMatch = matchEls.length - 1;
-        matchEls.forEach((el, idx) => el.classList.toggle('current', idx === currentMatch));
         const el = matchEls[currentMatch];
-        if (el) el.scrollIntoView({ block: 'center', behavior: 'auto' });
+        if (el) {
+          el.classList.add('current');
+          prevMatchEl = el;
+          el.scrollIntoView({ block: 'center', behavior: 'auto' });
+        }
       }
 
       function stepMatch(delta) {
@@ -1344,6 +1337,7 @@
       }
 
       function showLargeSkipped(bytes) {
+        rawSkipped = true;
         rawErrorSection.textContent = t('raw.largeSkipped', {size: CHART.fmtBytes(bytes)});
         rawErrorSection.className = 'state';
         rawErrorSection.classList.remove('hidden');
@@ -1352,6 +1346,7 @@
       }
 
       async function loadRaw() {
+        rawSkipped = false;
         rawErrorSection.classList.add('hidden');
         if (!(await confirmLarge())) return false;
 
@@ -1393,9 +1388,10 @@
       // ---- raw 跟随 (服务端长连接, 每秒推送新增行) ----
       const RESYNC_WINDOW = 200;
       let rawFollowStream = null;
+      let rawRetryTimer = null;
 
       function rawFollowAllowed() {
-        return logMode === 'raw' && rawFollowToggle.checked && !document.hidden;
+        return logMode === 'raw' && rawFollowToggle.checked && !document.hidden && !rawSkipped;
       }
 
       // 返回合并后的数组; 没有任何重叠说明文件被轮转/截断, 返回 null
@@ -1472,7 +1468,8 @@
           },
           onError: () => {
             rawStopFollow();
-            setTimeout(() => {
+            rawRetryTimer = setTimeout(() => {
+              rawRetryTimer = null;
               if (!rawFollowAllowed()) return;
               resyncTail().catch(() => {}).then(syncFollowRaw);
             }, 3000);
@@ -1481,6 +1478,7 @@
       }
 
       function rawStopFollow() {
+        if (rawRetryTimer) { clearTimeout(rawRetryTimer); rawRetryTimer = null; }
         if (rawFollowStream) { rawFollowStream.close(); rawFollowStream = null; }
       }
 

@@ -40,7 +40,7 @@
 }
 .explain-mark:hover::after { opacity: 0.9; }
 .ex-overlay {
-  position: fixed; inset: 0; z-index: 60; display: flex; align-items: flex-start;
+  position: fixed; inset: 0; z-index: 300; display: flex; align-items: flex-start;
   justify-content: center; padding: 24px 12px; overflow-y: auto;
   background: var(--overlay-bg);
 }
@@ -283,8 +283,7 @@
     return sec;
   }
 
-  function ruleSection(rule) {
-    const sec = section(_t('explain.rule'));
+  function ruleBox(rule) {
     const box = exEl('div', 'ex-rule');
     if (!rule) {
       box.textContent = _t('explain.unknownValue');
@@ -295,7 +294,12 @@
       box.appendChild(exEl('div', null, rule.text || ''));
       box.appendChild(exEl('span', 'ex-rule-idx', '#' + rule.index));
     }
-    sec.appendChild(box);
+    return box;
+  }
+
+  function ruleSection(rule) {
+    const sec = section(_t('explain.rule'));
+    sec.appendChild(ruleBox(rule));
     return sec;
   }
 
@@ -491,17 +495,7 @@
         row.appendChild(exEl('strong', null, stage.from_upstream));
       }
       sec.appendChild(row);
-      if (stage.rule) {
-        const box = exEl('div', 'ex-rule');
-        if (stage.rule.fallback) {
-          box.appendChild(exEl('div', null, _t('explain.fallback')));
-          box.appendChild(exEl('div', null, stage.rule.text || ''));
-        } else {
-          box.appendChild(exEl('div', null, stage.rule.text || ''));
-          box.appendChild(exEl('span', 'ex-rule-idx', '#' + stage.rule.index));
-        }
-        sec.appendChild(box);
-      }
+      if (stage.rule) sec.appendChild(ruleBox(stage.rule));
       els.body.appendChild(sec);
       const steps = stepsSection(stage.steps, 'upstream');
       if (steps) els.body.appendChild(steps);

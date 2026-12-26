@@ -11,6 +11,15 @@ let sessionPending = null;
 // 把这里清回未知, 下一次调用再走探测/登录流程。
 let sessionOk = false;
 
+async function apiErrorMessage(resp) {
+  let msg = `HTTP ${resp.status}`;
+  try {
+    const body = await resp.json();
+    if (body && body.message) msg = body.message;
+  } catch (_) {}
+  return msg;
+}
+
 // 多个调用方同时发现"没有会话"时只登录一次: 顶栏的状态探测和页面第一次 api()
 // 会在加载时几乎同时触发, 否则会连着弹两个输入框。
 async function ensureSession(force = false) {
@@ -29,11 +38,7 @@ async function ensureSession(force = false) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token })
     });
-    if (!resp.ok) {
-      let msg = `HTTP ${resp.status}`;
-      try { const b = await resp.json(); if (b && b.message) msg = b.message; } catch (_) {}
-      throw new Error('登录失败: ' + msg);
-    }
+    if (!resp.ok) throw new Error('登录失败: ' + await apiErrorMessage(resp));
     sessionOk = true;
   })();
   try {
@@ -67,26 +72,12 @@ async function api(path, opts = {}) {
 }
 async function apiText(path, opts = {}) {
   const resp = await api(path, opts);
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`;
-    try {
-      const body = await resp.json();
-      if (body && body.message) msg = body.message;
-    } catch (_) {}
-    throw new Error(msg);
-  }
+  if (!resp.ok) throw new Error(await apiErrorMessage(resp));
   return resp.text();
 }
 async function apiJSON(path, opts = {}) {
   const resp = await api(path, opts);
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`;
-    try {
-      const body = await resp.json();
-      if (body && body.message) msg = body.message;
-    } catch (_) {}
-    throw new Error(msg);
-  }
+  if (!resp.ok) throw new Error(await apiErrorMessage(resp));
   return resp.json();
 }
 
@@ -163,6 +154,7 @@ async function loadClients() {
         clientsTable = (d && d.clients) || {};
         clientsLoadedAt = Date.now();
         macNameIndex = null;
+        return clientsTable;
       })
       .catch(() => (clientsTable = clientsTable || {}))
       .finally(() => { clientsLoading = null; });
@@ -304,7 +296,7 @@ function injectPopupStyle() {
   style.textContent = `
 #client-popup {
   position: fixed;
-  z-index: 40;
+  z-index: 260;
   max-width: calc(100vw - 16px);
   padding: 8px 10px 9px;
   border-radius: 10px;

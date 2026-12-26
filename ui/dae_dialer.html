@@ -871,8 +871,9 @@
       };
     }
 
+    let trendPending = false;
     async function refreshTrend() {
-      if (trendBusy) return;
+      if (trendBusy) { trendPending = true; return; }
       trendBusy = true;
       try {
         trendBlocks = await histClient.poll();
@@ -881,6 +882,10 @@
         console.debug('dialer history unavailable:', err.message);
       } finally {
         trendBusy = false;
+        if (trendPending) {
+          trendPending = false;
+          refreshTrend();
+        }
       }
     }
 
@@ -1791,6 +1796,10 @@
       });
     }
 
+    function refreshRedirectsIfClean() {
+      if (!redirDirty.size) refreshRedirects();
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
       load();
@@ -1799,7 +1808,7 @@
       refreshRedirects();
       startTimers();
       // 切回页面: 立刻取一次列表/时延/趋势, 再重建定时器 (不等被节流的旧 timer)
-      onPageVisible(() => { load(); loadLatencies(); loadRetired(); refreshRedirects(); refreshTrend(); startTimers(); });
+      onPageVisible(() => { load(); loadLatencies(); loadRetired(); refreshRedirectsIfClean(); refreshTrend(); startTimers(); });
     });
   </script>
 </body>

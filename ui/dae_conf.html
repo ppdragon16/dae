@@ -681,10 +681,6 @@
           if (contentArea.clientWidth === cw) break;
         }
         lineHeights = heights;
-        // 内容总高度: 直接量镜像 (它在文档流外), 不再把 textarea 高度清成 auto
-        // 再读 scrollHeight —— 那一下会把整页高度瞬间抽掉, 滚动中会被浏览器夹回去。
-        const box = mirror.getBoundingClientRect();
-        return { total: Math.ceil(box.height) };
       }
 
       // gutter 宽度只取决于行数位数; 它一变, .editor-body 的可用宽度就变,

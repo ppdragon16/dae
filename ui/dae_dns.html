@@ -188,8 +188,6 @@
     .live-item .v { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
     .live-item .sub { font-size: 11px; color: var(--muted); }
 
-    .trend-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11.5px; color: var(--grey); margin-top: 4px; }
-
     .pie-body { display: flex; align-items: center; gap: 18px; }
     .pie-body svg { width: 132px; height: 132px; flex: none; }
     .pie-legend { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
@@ -639,8 +637,8 @@
     // ---- 查询速率: 总量 + hit / stale / miss 三条分解线 ----
     // 只看三条分解线没法一眼看出"一共多少查询", 所以再画一条总量线 (带填充,
     // 画在最上层), 三条分解线只描边, 避免四层填充叠在一起。
-    function renderRate(bl) {
-      const per = HIST.groupedSeries(bl, 'dae_dns_cache_lookups_total', 'result');
+    function renderRate(bl, lookupPer) {
+      const per = lookupPer || HIST.groupedSeries(bl, 'dae_dns_cache_lookups_total', 'result');
       const parts = OUTCOME.map(o => ({ o: o, pts: ratePerMin(per.get(o.key) || []) }));
 
       // 总量: 三个结果的逐点相加
@@ -682,8 +680,8 @@
     //   命中            hit / (hit+stale+miss)     —— 拿到的是未过期的缓存答案
     //   含过期命中      (hit+stale) / 总数          —— 根本没去上游, 由缓存回答
     // 两个口径差得大就说明缓存条目大量过期后还在被继续使用。
-    function renderHitRate(bl) {
-      const per = HIST.groupedSeries(bl, 'dae_dns_cache_lookups_total', 'result');
+    function renderHitRate(bl, lookupPer) {
+      const per = lookupPer || HIST.groupedSeries(bl, 'dae_dns_cache_lookups_total', 'result');
       const rates = new Map();
       for (const o of OUTCOME) {
         for (const p of HIST.rate(per.get(o.key) || [])) {
@@ -882,8 +880,9 @@
     }
 
     function renderAll() {
-      renderRate(blocks);
-      renderHitRate(blocks);
+      const lookupPer = HIST.groupedSeries(blocks, 'dae_dns_cache_lookups_total', 'result');
+      renderRate(blocks, lookupPer);
+      renderHitRate(blocks, lookupPer);
       renderQtypes(blocks);
       renderCounters(blocks, 'dae_dns_rejects_total', 'reason', 'reject-chart', 'reject-legend',
         'reject-now', 'rej',
@@ -896,8 +895,9 @@
       renderCacheSize(blocks);
     }
 
+    let historyPending = false;
     async function refreshHistory() {
-      if (historyBusy) return;
+      if (historyBusy) { historyPending = true; return; }
       historyBusy = true;
       try {
         blocks = await histClient.poll();
@@ -907,6 +907,10 @@
         console.debug('dns history unavailable:', err.message);
       } finally {
         historyBusy = false;
+        if (historyPending) {
+          historyPending = false;
+          refreshHistory();
+        }
       }
     }
 
@@ -949,11 +953,15 @@
       }
     }
 
+    function escHtml(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
     // 文案在调用处翻译: 传变量 key 的话, 检查脚本扫不到字面量, 会报缺失
     function renderTopMessage(text) {
       const body = document.getElementById('top-body');
       topReport = null;
-      body.innerHTML = '<tr><td class="empty" colspan="4">' + text + '</td></tr>';
+      body.innerHTML = '<tr><td class="empty" colspan="4">' + escHtml(text) + '</td></tr>';
       setText('top-now', '');
     }
 
@@ -1414,6 +1422,7 @@
       root.innerHTML = '';
       if (!names.length) {
         root.innerHTML = '<div class="error">' + t('static.empty') + '</div>';
+        root.appendChild(buildCreateRow());
         return;
       }
       // 新建条目也是一行 (点开才显示表单)

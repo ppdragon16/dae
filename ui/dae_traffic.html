@@ -674,8 +674,9 @@
       }
     }
 
+    let historyPending = false;
     async function refreshHistory() {
-      if (historyBusy) return;
+      if (historyBusy) { historyPending = true; return; }
       historyBusy = true;
       try {
         lastBlocks = await histClient.poll();
@@ -689,6 +690,10 @@
         console.debug('traffic history unavailable:', err.message);
       } finally {
         historyBusy = false;
+        if (historyPending) {
+          historyPending = false;
+          refreshHistory();
+        }
       }
     }
 

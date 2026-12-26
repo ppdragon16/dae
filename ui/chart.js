@@ -80,8 +80,20 @@
   }
 
   function labelOf(id, key) {
-    const m = new RegExp(key + '="([^"]*)"').exec(id);
-    return m ? m[1] : '';
+    const needle = key + '="';
+    const brace = id.indexOf('{');
+    let pos = brace >= 0 ? brace + 1 : 0;
+    while (pos < id.length) {
+      const idx = id.indexOf(needle, pos);
+      if (idx < 0) return '';
+      if (idx === 0 || id.charCodeAt(idx - 1) === 123 /* '{' */ || id.charCodeAt(idx - 1) === 44 /* ',' */) {
+        const valStart = idx + needle.length;
+        const end = id.indexOf('"', valStart);
+        return end < 0 ? '' : id.slice(valStart, end);
+      }
+      pos = idx + 1;
+    }
+    return '';
   }
 
   // 分组键: outbound|subtag (没有 subtag 时只用 outbound)
@@ -106,6 +118,32 @@
     return true;
   }
 
+  // 按 series ID 收集满足 name (及可选 match) 的时间点数组: Map<id, [{t,v}]>。
+  // 先在每个 block 的 schema 上筛出匹配列索引, 再遍历行, 避免对每行重复解析 schema。
+  function collectPerId(bl, name, match) {
+    const perId = new Map();
+    for (const b of bl) {
+      const cols = [];
+      for (let i = 0; i < b.schema.length; i++) {
+        const id = b.schema[i];
+        if (nameOf(id) === name && matches(id, match)) cols.push({ col: i + 1, id });
+      }
+      if (!cols.length) continue;
+      for (const row of b.rows) {
+        const ts = row[0];
+        for (let k = 0; k < cols.length; k++) {
+          const v = row[cols[k].col];
+          if (!Number.isFinite(v)) continue;
+          const id = cols[k].id;
+          let arr = perId.get(id);
+          if (!arr) perId.set(id, arr = []);
+          arr.push({ t: ts, v });
+        }
+      }
+    }
+    return perId;
+  }
+
   // 一个指标的序列 [{t,v}]。opts.sum 把该指标的全部标签组合相加;
   // opts.match 只取指定标签值的 series (如 {dialer: 'xxx'})。
   function series(bl, name, opts) {
@@ -113,13 +151,17 @@
     const match = opts && opts.match;
     const byTs = new Map();
     for (const b of bl) {
+      const cols = [];
+      for (let i = 0; i < b.schema.length; i++) {
+        const id = b.schema[i];
+        if (nameOf(id) === name && matches(id, match)) cols.push(i + 1);
+      }
+      if (!cols.length) continue;
       for (const row of b.rows) {
         let acc = 0;
         let hit = false;
-        for (let i = 0; i < b.schema.length; i++) {
-          const id = b.schema[i];
-          if (nameOf(id) !== name || !matches(id, match)) continue;
-          const v = row[i + 1];
+        for (let k = 0; k < cols.length; k++) {
+          const v = row[cols[k]];
           if (!Number.isFinite(v)) continue;
           hit = true;
           if (sum) acc += v; else byTs.set(row[0], v);
@@ -161,16 +203,21 @@
       : (id) => labelOf(id, labelKey) || id;
     const perKeyTs = new Map();
     for (const b of bl) {
+      const cols = [];
+      for (let i = 0; i < b.schema.length; i++) {
+        const id = b.schema[i];
+        if (nameOf(id) === name) cols.push({ col: i + 1, key: keyOf(id) });
+      }
+      if (!cols.length) continue;
       for (const row of b.rows) {
-        for (let i = 0; i < b.schema.length; i++) {
-          const id = b.schema[i];
-          if (nameOf(id) !== name) continue;
-          const v = row[i + 1];
+        const ts = row[0];
+        for (let k = 0; k < cols.length; k++) {
+          const v = row[cols[k].col];
           if (!Number.isFinite(v)) continue;
-          const key = keyOf(id);
+          const key = cols[k].key;
           let m = perKeyTs.get(key);
           if (!m) perKeyTs.set(key, m = new Map());
-          m.set(row[0], (m.get(row[0]) || 0) + v);
+          m.set(ts, (m.get(ts) || 0) + v);
         }
       }
     }
@@ -188,20 +235,7 @@
     const keyOf = typeof labelKey === 'function'
       ? labelKey
       : (id) => labelOf(id, labelKey) || id;
-    const perId = new Map();
-    for (const b of bl) {
-      for (const row of b.rows) {
-        for (let i = 0; i < b.schema.length; i++) {
-          const id = b.schema[i];
-          if (nameOf(id) !== name) continue;
-          const v = row[i + 1];
-          if (!Number.isFinite(v)) continue;
-          let arr = perId.get(id);
-          if (!arr) perId.set(id, arr = []);
-          arr.push({ t: row[0], v });
-        }
-      }
-    }
+    const perId = collectPerId(bl, name);
     const out = new Map();
     for (const [id, arr] of perId) {
       arr.sort((a, b) => a.t - b.t);
@@ -231,20 +265,7 @@
 
   // 每个 series 的窗口增量, 按分组键 (outbound|subtag) 汇总
   function groupDeltas(bl, name, keyFn) {
-    const perId = new Map();
-    for (const b of bl) {
-      for (const row of b.rows) {
-        for (let i = 0; i < b.schema.length; i++) {
-          const id = b.schema[i];
-          if (nameOf(id) !== name) continue;
-          const v = row[i + 1];
-          if (!Number.isFinite(v)) continue;
-          let arr = perId.get(id);
-          if (!arr) perId.set(id, arr = []);
-          arr.push({ t: row[0], v });
-        }
-      }
-    }
+    const perId = collectPerId(bl, name);
     const out = new Map();
     for (const [id, arr] of perId) {
       arr.sort((a, b) => a.t - b.t);
@@ -287,20 +308,7 @@
   // 每个指定标签值的窗口增量, 如 perLabelDeltas(bl, 'dae_traffic_bytes', 'dialer')。
   // match 可选, 只统计标签值匹配的 series (如 {result:'error'})。
   function perLabelDeltas(bl, name, labelKey, match) {
-    const perId = new Map();
-    for (const b of bl) {
-      for (const row of b.rows) {
-        for (let i = 0; i < b.schema.length; i++) {
-          const id = b.schema[i];
-          if (nameOf(id) !== name || !matches(id, match)) continue;
-          const v = row[i + 1];
-          if (!Number.isFinite(v)) continue;
-          let arr = perId.get(id);
-          if (!arr) perId.set(id, arr = []);
-          arr.push({ t: row[0], v });
-        }
-      }
-    }
+    const perId = collectPerId(bl, name, match);
     const out = new Map();
     for (const [id, arr] of perId) {
       arr.sort((a, b) => a.t - b.t);
@@ -357,7 +365,6 @@
   // 首次悬停时才建竖线与高亮点
   function ensureHoverNodes(svg, colors, geom) {
     if (svg._chGuide) return;
-    var doc = global.document;
     var guide = svgEl('line', {
       x1: 0, x2: 0, y1: geom.padT, y2: geom.padT + geom.plotH,
       stroke: 'var(--grey)', 'stroke-width': 1, 'stroke-dasharray': '3 3',
@@ -452,7 +459,6 @@
     if (svg._chBound) return;
     svg._chBound = true;
 
-    var times = geom.times;   // 与几何一起更新
     var nearest = function (x) {
       var g = svg._chGeom;
       var span = g.t1 - g.t0;
@@ -484,6 +490,7 @@
       var touch = !!forceTouch || ev.pointerType === 'touch' || ev.pointerType === 'pen';
       if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
       var g = svg._chGeom;
+      if (!g) return;
       var rect = svg.getBoundingClientRect();
       var x = toViewX(ev.clientX, rect);
       if (x < g.padL || x > g.padL + g.plotW) { hide(); return; }
@@ -504,7 +511,6 @@
       }
       fillTip(svg._chTip, t, svg._chSeries, svg._chMaps, g, svg._chFmt);
       placeTip(svg._chTip, ev, touch);
-      if (touch) svg._chTip.style.display = 'block';
     };
     var hide = function () {
       if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
@@ -578,7 +584,11 @@
 
     const pts = [];
     for (const s of seriesList) for (const p of s.points) if (p.v != null) pts.push(p);
-    if (pts.length < 2) return false;
+    if (pts.length < 2) {
+      svg._chGeom = null;
+      if (svg._chTip) svg._chTip.style.display = 'none';
+      return false;
+    }
 
     let t0 = Infinity, t1 = -Infinity, vMin = Infinity, vMax = -Infinity;
     for (const p of pts) {
@@ -1228,7 +1238,7 @@
 
     async function full() {
       const gen = ++reqGen;
-      const r = RANGE.current;
+      const r = RANGE.current || '1h';
       const res = await fetchWindow(r, '');
       if (gen !== reqGen) return acc ? [acc] : [];
       hint = '';
@@ -1239,7 +1249,8 @@
     }
 
     async function poll() {
-      if (!acc || range !== RANGE.current) return full();
+      const cur = RANGE.current || '1h';
+      if (!acc || range !== cur) return full();
       const gen = ++reqGen;
       const sentHint = hint;
       const res = await fetchWindow(HISTORY_INCR_WINDOW, sentHint);

@@ -383,10 +383,18 @@
   function dragFrame() {
     if (!drag) return;
     drag.raf = 0;
-    const delta = edgeScrollDelta(drag.py, global.innerHeight || 0);
-    if (delta && typeof global.scrollBy === 'function') {
-      global.scrollBy(0, delta);
-      detectTarget();
+    const shell = global.PAGE_SHELL;
+    const vh = (shell && shell.clientHeight) || global.innerHeight || 0;
+    const top = shell && shell.getBoundingClientRect ? shell.getBoundingClientRect().top : 0;
+    const delta = edgeScrollDelta(drag.py - top, vh);
+    if (delta) {
+      if (shell && shell.scrollHeight > shell.clientHeight) {
+        shell.scrollTop += delta;
+        detectTarget();
+      } else if (typeof global.scrollBy === 'function') {
+        global.scrollBy(0, delta);
+        detectTarget();
+      }
     }
     if (global.requestAnimationFrame) drag.raf = global.requestAnimationFrame(dragFrame);
   }
