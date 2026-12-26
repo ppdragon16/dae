@@ -331,8 +331,9 @@ loop:
 				if err != nil {
 					reloadingErr = err
 					std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to reload; try to roll back configuration"))
-					// Load last config back.
-					newC, err = newControlPlane(obj, &oldConf, externGeoDataDirs, false)
+					// Load last config back; skip persist.d cleanup so rolling
+					// back into suspend (emptyConfig) never wipes cached .sub files.
+					newC, err = newControlPlane(obj, &oldConf, externGeoDataDirs, true)
 					if err != nil {
 						// Both the reload and the rollback failed: keep the
 						// running plane untouched (it still owns the datapath)
@@ -713,33 +714,6 @@ func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string, s
 	}
 	tagToNodeList := subscription.ResolveAllSubscriptions(&client, subscriptionDir, nodeStrs, subStrs)
 
-	if !skipPersistCleanup {
-		// Delete stale persist.d files whose tags are no longer declared in
-		// conf.Subscription (instead of relying on tagToNodeList, so a single
-		// transient subscription fetch failure does not delete cached .sub files).
-		declaredSubTags := make(map[string]struct{}, len(subStrs))
-		for _, sub := range subStrs {
-			tag, _ := common.GetTagFromLinkLikePlaintext(sub)
-			declaredSubTags[tag] = struct{}{}
-		}
-		files, err := os.ReadDir(filepath.Join(subscriptionDir, "persist.d"))
-		if err != nil && !os.IsNotExist(err) {
-			return nil, err
-		}
-		for _, file := range files {
-			if !strings.HasSuffix(file.Name(), ".sub") {
-				continue
-			}
-			tag := strings.TrimSuffix(file.Name(), ".sub")
-			if _, ok := declaredSubTags[tag]; !ok {
-				err := os.Remove(filepath.Join(subscriptionDir, "persist.d", file.Name()))
-				if err != nil && !os.IsNotExist(err) {
-					return nil, err
-				}
-			}
-		}
-	}
-
 	if len(tagToNodeList) == 0 {
 		if len(conf.Subscription) > 0 {
 			log.Warnln("No node found because all subscription resolving failed.")
@@ -768,6 +742,33 @@ func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string, s
 	if err != nil {
 		return nil, err
 	}
+
+	if !skipPersistCleanup {
+		// Delete stale persist.d files only after NewControlPlane succeeds,
+		// keying on declared conf.Subscription tags so a failed reload or
+		// single transient fetch failure never deletes cached .sub files.
+		declaredSubTags := make(map[string]struct{}, len(subStrs))
+		for _, sub := range subStrs {
+			tag, _ := common.GetTagFromLinkLikePlaintext(sub)
+			declaredSubTags[tag] = struct{}{}
+		}
+		files, err := os.ReadDir(filepath.Join(subscriptionDir, "persist.d"))
+		if err != nil && !os.IsNotExist(err) {
+			log.Warnf("Failed to read subscription persist.d for cleanup: %v", err)
+		}
+		for _, file := range files {
+			if !strings.HasSuffix(file.Name(), ".sub") {
+				continue
+			}
+			tag := strings.TrimSuffix(file.Name(), ".sub")
+			if _, ok := declaredSubTags[tag]; !ok {
+				if err := os.Remove(filepath.Join(subscriptionDir, "persist.d", file.Name())); err != nil && !os.IsNotExist(err) {
+					log.Warnf("Failed to remove stale subscription cache %s: %v", file.Name(), err)
+				}
+			}
+		}
+	}
+
 	// Call GC to release memory.
 	runtime.GC()
 

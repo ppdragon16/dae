@@ -2252,7 +2252,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	if c.closed.Load() || ctx.Err() != nil {
 		return false, context.Canceled
 	}
-	if len(newTagToNodeList) == 0 {
+	if len(subStrs) > 0 && len(newTagToNodeList) == 0 {
 		return false, fmt.Errorf("no nodes resolved from any subscription")
 	}
 
