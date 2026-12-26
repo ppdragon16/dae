@@ -8,7 +8,6 @@
 package geodata
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -154,130 +153,6 @@ func emitBytesReaderAt(ra io.ReaderAt, code string) ([]byte, error) {
 		}
 
 		off = entryStart + int64(geoDataLen)
-	}
-}
-
-func readVarintFromReader(r io.Reader, scratch *[binary.MaxVarintLen64]byte) (uint64, int, error) {
-	for i := 0; i < binary.MaxVarintLen64; i++ {
-		_, err := io.ReadFull(r, scratch[i:i+1])
-		if err != nil {
-			if err == io.EOF {
-				if i == 0 {
-					return 0, 0, errFailedToReadExpectedLenBytes
-				}
-				return 0, 0, errInvalidGeodataVarintLength
-			}
-			if err == io.ErrUnexpectedEOF {
-				return 0, 0, errFailedToReadExpectedLenBytes
-			}
-			return 0, 0, errFailedToReadBytes
-		}
-		if scratch[i] <= 127 {
-			v, n := protowire.ConsumeVarint(scratch[:i+1])
-			if n < 0 {
-				return 0, 0, errInvalidGeodataVarintLength
-			}
-			return v, n, nil
-		}
-	}
-	return 0, 0, errInvalidGeodataVarintLength
-}
-
-func emitBytes(f io.ReadSeeker, code string) ([]byte, error) {
-	if ra, ok := f.(io.ReaderAt); ok {
-		return emitBytesReaderAt(ra, code)
-	}
-
-	codeASCII := isASCII(code)
-	var tagBuf [1]byte
-	var varintBuf [binary.MaxVarintLen64]byte
-	var codeStack [64]byte
-
-	for {
-		_, err := io.ReadFull(f, tagBuf[:])
-		if err == io.EOF {
-			return nil, errCodeNotFound
-		}
-		if err == io.ErrUnexpectedEOF {
-			return nil, errFailedToReadExpectedLenBytes
-		}
-		if err != nil {
-			return nil, errFailedToReadBytes
-		}
-		if tagBuf[0] != 0x0a {
-			return nil, errInvalidGeodataFile
-		}
-
-		geoDataLen, _, err := readVarintFromReader(f, &varintBuf)
-		if err != nil {
-			return nil, err
-		}
-		if geoDataLen == 0 || geoDataLen > maxGeoEntryLength {
-			return nil, errInvalidGeodataVarintLength
-		}
-
-		_, err = io.ReadFull(f, tagBuf[:])
-		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil, errFailedToReadExpectedLenBytes
-			}
-			return nil, errFailedToReadBytes
-		}
-		if tagBuf[0] != 0x0a {
-			return nil, errInvalidGeodataFile
-		}
-
-		codeLen, codeVarintLen, err := readVarintFromReader(f, &varintBuf)
-		if err != nil {
-			return nil, err
-		}
-		if codeLen > maxGeoEntryLength {
-			return nil, errInvalidGeodataVarintLength
-		}
-
-		headerLen := 1 + uint64(codeVarintLen) + codeLen
-		if geoDataLen < headerLen {
-			return nil, errInvalidGeodataVarintLength
-		}
-
-		var codeBytes []byte
-		if codeLen <= uint64(len(codeStack)) {
-			codeBytes = codeStack[:codeLen]
-		} else {
-			codeBytes = make([]byte, codeLen)
-		}
-		_, err = io.ReadFull(f, codeBytes)
-		if err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil, errFailedToReadExpectedLenBytes
-			}
-			return nil, errFailedToReadBytes
-		}
-
-		matched := false
-		if codeASCII {
-			matched = equalFoldASCII(codeBytes, code)
-		} else {
-			matched = strings.EqualFold(string(codeBytes), code)
-		}
-
-		if matched {
-			if _, err := f.Seek(-int64(headerLen), io.SeekCurrent); err != nil {
-				return nil, errFailedToReadBytes
-			}
-			result := make([]byte, geoDataLen)
-			if _, err := io.ReadFull(f, result); err != nil {
-				if err == io.EOF || err == io.ErrUnexpectedEOF {
-					return nil, errFailedToReadExpectedLenBytes
-				}
-				return nil, errFailedToReadBytes
-			}
-			return result, nil
-		}
-
-		if _, err := f.Seek(int64(geoDataLen-headerLen), io.SeekCurrent); err != nil {
-			return nil, errFailedToReadBytes
-		}
 	}
 }
 

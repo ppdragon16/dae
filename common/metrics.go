@@ -120,22 +120,6 @@ func (g *Gauge) With2(v [2]string) *Series {
 	return g.createSlow(key, [5]string{v[0], v[1]})
 }
 
-func (g *Gauge) With3(v [3]string) *Series {
-	var h maphash.Hash
-	h.SetSeed(metricSeed)
-	h.WriteString(v[0])
-	_ = h.WriteByte(0)
-	h.WriteString(v[1])
-	_ = h.WriteByte(0)
-	h.WriteString(v[2])
-	key := h.Sum64()
-
-	if s, ok := g.lookup(key); ok {
-		return s
-	}
-	return g.createSlow(key, [5]string{v[0], v[1], v[2]})
-}
-
 func (g *Gauge) With4(v [4]string) *Series {
 	var h maphash.Hash
 	h.SetSeed(metricSeed)
@@ -189,23 +173,6 @@ func (g *Gauge) deleteKey(key uint64) bool {
 	}
 	g.series.Store(&next)
 	return true
-}
-
-// Delete4 removes the series with the given labels and reports whether it
-// existed. Deleting (instead of writing 0) keeps a gauge from reporting a stale
-// value after the thing it measured is gone — e.g. a network type that lost
-// support would otherwise sit at the last written sample forever.
-func (g *Gauge) Delete4(v [4]string) bool {
-	var h maphash.Hash
-	h.SetSeed(metricSeed)
-	h.WriteString(v[0])
-	_ = h.WriteByte(0)
-	h.WriteString(v[1])
-	_ = h.WriteByte(0)
-	h.WriteString(v[2])
-	_ = h.WriteByte(0)
-	h.WriteString(v[3])
-	return g.deleteKey(h.Sum64())
 }
 
 // Delete5 removes the series with the given labels and reports whether it
@@ -630,24 +597,6 @@ func hashMatchesString(hash [16]byte, s string) bool {
 // bytes.
 var columnsBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 1024); return &b }}
 
-// GatherColumns writes the current values of the requested gauges in the
-// compact column format: each identifier once, then one line with the values in
-// the same order. The schema hash lets a caller that already has the identifiers
-// ask for the values only:
-//
-//	#dae-metrics v1
-//	#schema-hash 9a1c2f...
-//	#schema 3
-//	dae_check_latency{...}
-//	...
-//	#values
-//	120 130 ...
-//
-// When schemaHint matches this response's identifier set the identifier lines
-// are omitted and the header says "#schema-reuse" instead. The identifiers are
-// sorted, so the hash is deterministic; the values are the same ones GatherAll
-// writes (a snapshot of the gauges). Unlike the Prometheus exposition this does
-// not repeat every identifier on every line.
 // columnsPairsPool reuses the (ident, value) list GatherColumns sorts: the
 // dialer latency gauges alone are a hundred-plus series and the endpoint is
 // polled by the dashboards every 15s.

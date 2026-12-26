@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/daeuniverse/dae/common"
@@ -40,10 +42,7 @@ func (m *Merger) Merge() (sections []*config_parser.Section, entries []string, e
 	if err != nil {
 		return nil, nil, err
 	}
-	entries, err = common.MapKeys(m.entryToSectionMap)
-	if err != nil {
-		return nil, nil, err
-	}
+	entries = slices.Collect(maps.Keys(m.entryToSectionMap))
 	return m.convertMapToSections(m.entryToSectionMap[m.entry]), entries, nil
 }
 

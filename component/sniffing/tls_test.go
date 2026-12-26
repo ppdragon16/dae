@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"io"
 	"testing"
-	"time"
 
 	"github.com/daeuniverse/dae/component/sniffing/internal/quicutils"
 	log "github.com/sirupsen/logrus"
@@ -41,7 +40,7 @@ func TestSniffer_SniffTls(t *testing.T) {
 	}}
 	log.SetLevel(log.DebugLevel)
 	for _, test := range tests {
-		sniffer := NewStreamSniffer(test.Stream, 300*time.Millisecond)
+		sniffer := NewStreamSniffer(test.Stream)
 		d, err := sniffer.SniffTcp()
 		if err != nil {
 			t.Fatal(err)

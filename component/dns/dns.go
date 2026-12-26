@@ -415,7 +415,7 @@ func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, ups
 		predefined[tag] = s.upstream[memberIdx].Raw
 		return nil
 	}
-	placeholder, err := s.registerRaceGroup(tag, specs, memberIndices, opt)
+	placeholder, err := s.registerRaceGroup(tag, specs, memberIndices)
 	if err != nil {
 		return err
 	}
@@ -463,12 +463,12 @@ func (s *Dns) shadowRaceGroup(baseIdx uint8, shadowName, outboundName string, vi
 		}
 		memberIndices = append(memberIndices, subIdx)
 	}
-	return s.registerRaceGroup(shadowName, base.Specs, memberIndices, opt)
+	return s.registerRaceGroup(shadowName, base.Specs, memberIndices)
 }
 
 // registerRaceGroup appends the group placeholder upstream and wires the
 // tag/group mappings. Returns the placeholder index.
-func (s *Dns) registerRaceGroup(tag string, specs []string, memberIndices []uint8, opt *NewOption) (uint8, error) {
+func (s *Dns) registerRaceGroup(tag string, specs []string, memberIndices []uint8) (uint8, error) {
 	if len(s.upstream) >= int(consts.OutboundUserDefinedMax) {
 		return 0, fmt.Errorf("too many upstreams")
 	}

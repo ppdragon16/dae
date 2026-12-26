@@ -8,7 +8,6 @@ package control
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -556,23 +555,6 @@ func setSendRedirects(ifname string, ipversion consts.IpVersionStr, val string) 
 
 func SetSendRedirects(ifname string, val string) {
 	_ = setSendRedirects(ifname, consts.IpVersionStr_4, val)
-}
-
-func ProcessName2String(pname []uint8) string {
-	return string(bytes.TrimRight(pname[:], string([]byte{0})))
-}
-
-func Mac2String(mac []uint8) string {
-	ori := []byte(hex.EncodeToString(mac))
-	// Insert ":".
-	b := make([]byte, len(ori)/2*3-1)
-	for i, j := 0, 0; i < len(ori); i, j = i+2, j+3 {
-		copy(b[j:j+2], ori[i:i+2])
-		if j+2 < len(b) {
-			b[j+2] = ':'
-		}
-	}
-	return string(b)
 }
 
 func OutboundIndexByName(outbounds []*outbound.DialerGroup, name string) (consts.OutboundIndex, error) {

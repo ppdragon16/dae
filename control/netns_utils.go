@@ -54,15 +54,6 @@ func GetDaeNetns() *DaeNetns {
 	return daeNetns
 }
 
-func (ns *DaeNetns) NetnsID() (int, error) {
-	ns.mu.RLock()
-	defer ns.mu.RUnlock()
-	if !ns.handlesInitialized || !ns.daeNs.IsOpen() {
-		return -1, fmt.Errorf("dae netns is closed")
-	}
-	return netlink.GetNetNsIdByFd(int(ns.daeNs))
-}
-
 func (ns *DaeNetns) Dae0() netlink.Link {
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()

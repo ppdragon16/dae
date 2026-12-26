@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
-	"time"
 )
 
 // tlsTestRecord wraps payload in one handshake TLS record.
@@ -41,14 +40,14 @@ func tlsFirstRecordPayload(t *testing.T, stream []byte) []byte {
 // newSeededStreamSniffer seeds the stream buffer directly so SniffTls can be
 // tested without driving SniffTcp's read loop.
 func newSeededStreamSniffer(data []byte) *Sniffer {
-	s := NewStreamSniffer(bytes.NewReader(data), time.Second)
+	s := NewStreamSniffer(bytes.NewReader(data))
 	_, _ = s.buf.Write(data)
 	return s
 }
 
 // sniffSegmentsTcp drives a full stream sniff over the given reads.
 func sniffSegmentsTcp(segments ...[]byte) (string, error) {
-	sniffer := NewStreamSniffer(&segmentedConn{segments: segments}, 2*time.Second)
+	sniffer := NewStreamSniffer(&segmentedConn{segments: segments})
 	defer func() { _ = sniffer.Close() }()
 	return sniffer.SniffTcp()
 }

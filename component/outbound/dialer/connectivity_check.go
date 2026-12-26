@@ -7,7 +7,6 @@ package dialer
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"net"
 	"net/netip"
@@ -119,30 +118,30 @@ func resolveCheckHostWith(resolve func(context.Context, string) ([]string, error
 
 func ParseCheckDnsOption(dnsHostPort []string) (opt *CheckDnsOption, err error) {
 	if len(dnsHostPort) == 0 {
-		return nil, common.Errf("ParseCheckDnsOption: bad format: empty")
+		return nil, common.Errf("failed to parse udp_check_dns: bad format: empty")
 	}
 
 	host, _port, err := net.SplitHostPort(dnsHostPort[0])
 	if err != nil {
-		return nil, common.Wrap(err, "ParseCheckDnsOption: failed to split host and port")
+		return nil, common.Wrap(err, "failed to parse udp_check_dns: failed to split host and port")
 	}
 	port, err := strconv.ParseUint(_port, 10, 16)
 	if err != nil {
-		return nil, common.Errf("bad port: %v", err)
+		return nil, common.Errf("failed to parse udp_check_dns: bad port: %v", err)
 	}
 	var ip46 netutils.Ip46
 	if len(dnsHostPort) > 1 {
 		ip46, err = parseIp46FromList(dnsHostPort[1:])
 		if err != nil {
-			return nil, common.Wrap(err, "ParseCheckDnsOption: failed to parse ip from list")
+			return nil, common.Wrap(err, "failed to parse udp_check_dns: failed to parse ip from list")
 		}
 	} else {
 		ip46, err = resolveCheckHost(host)
 		if err != nil {
-			return nil, common.Wrap(err, "ParseCheckDnsOption: failed to resolve ip for %v", host)
+			return nil, common.Wrap(err, "failed to parse udp_check_dns: failed to resolve ip for %v", host)
 		}
 		if !ip46.IsValid() {
-			return nil, common.Errf("ResolveIp46: no valid ip for %v", host)
+			return nil, common.Errf("failed to parse udp_check_dns: no valid ip for %v", host)
 		}
 	}
 	return &CheckDnsOption{
@@ -150,25 +149,6 @@ func ParseCheckDnsOption(dnsHostPort []string) (opt *CheckDnsOption, err error) 
 		DnsPort: uint16(port),
 		Ip46:    ip46,
 	}, nil
-}
-
-type CheckDnsOptionRaw struct {
-	opt *CheckDnsOption
-	mu  sync.Mutex
-	Raw []string
-}
-
-func (c *CheckDnsOptionRaw) Option() (opt *CheckDnsOption, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.opt == nil {
-		udpCheckOption, err := ParseCheckDnsOption(c.Raw)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse udp_check_dns: %w", err)
-		}
-		c.opt = udpCheckOption
-	}
-	return c.opt, nil
 }
 
 type CheckOption struct {
@@ -211,7 +191,7 @@ func (d *Dialer) checkServers() (server4, server6 string) {
 		d.checkDNSCacheValid = true
 		return "", ""
 	}
-	opt, err := (&CheckDnsOptionRaw{Raw: raw}).Option()
+	opt, err := ParseCheckDnsOption(raw)
 	if err != nil {
 		// Leave checkDNSCacheValid unset so transient startup DNS resolution
 		// failures retry on the next discovery round instead of pinning "".

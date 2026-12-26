@@ -275,7 +275,7 @@ func (snap *explainSnapshot) render(request bool, steps []MatchStep, rules []str
 	var conditions []ExplainCondition
 	for _, step := range steps {
 		conditions = append(conditions, ExplainCondition{
-			Expression: snap.conditionText(request, step),
+			Expression: snap.conditionText(step),
 			Evaluated:  step.Evaluated,
 			Hit:        step.Hit,
 			Negated:    step.Not,
@@ -315,7 +315,7 @@ func ruleText(index int, fallback bool, rules []string, fallbackText string) str
 
 // conditionText renders one compiled match set. The rule text carries the real
 // config expression; this names the matcher and the set or value it used.
-func (snap *explainSnapshot) conditionText(request bool, step MatchStep) string {
+func (snap *explainSnapshot) conditionText(step MatchStep) string {
 	switch step.Type {
 	case consts.MatchType_DomainSet:
 		// The bitmap bit is the match-set index, not the Value field.

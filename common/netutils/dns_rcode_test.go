@@ -112,18 +112,6 @@ func startUDPDNSRaw(t *testing.T, payload []byte) netip.AddrPort {
 	return netip.MustParseAddrPort(pc.LocalAddr().String())
 }
 
-func TestResolveNetipNXDOMAINStaysNonError(t *testing.T) {
-	srv := startUDPDNSRcode(t, dnsmessage.RcodeNameError)
-
-	addrs, err := ResolveNetip(&testNetDialer{}, srv, "example.com", dnsmessage.TypeA, "udp")
-	if err != nil {
-		t.Fatalf("NXDOMAIN must stay a non-error, got err=%v", err)
-	}
-	if len(addrs) != 0 {
-		t.Fatalf("unexpected addresses: %v", addrs)
-	}
-}
-
 // startUDPImpostor starts a UDP "server" that answers every query with
 // non-DNS bytes: what a REALITY cover-traffic fallback (an HTTP error page
 // from the fallback site) or a hijacking middlebox looks like to a probe.

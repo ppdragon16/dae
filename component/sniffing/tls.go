@@ -150,8 +150,6 @@ func reassembleTlsClientHello(data []byte, recordStart int, firstPayload []byte,
 			if len(handshake) >= 6 && !isTlsClientHelloVersion(handshake[4:6]) {
 				return "", ErrNotApplicable
 			}
-		} else if len(handshake) > 0 && handshake[0] != HandShakeType_Hello {
-			return "", ErrNotApplicable
 		}
 
 		if recordStart >= len(data) {

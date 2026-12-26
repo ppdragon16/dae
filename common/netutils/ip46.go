@@ -30,19 +30,9 @@ func FromAddr(addr netip.Addr) (ip46 Ip46) {
 	return
 }
 
-func ParseOrResolveIp46(host string) (Ip46, error) {
-	return ParseOrResolveIp46Context(context.Background(), host)
-}
-
 func ParseOrResolveIp46Context(ctx context.Context, host string) (Ip46, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
-		ipv46 := Ip46{}
-		if addr.Is4() || addr.Is4In6() {
-			ipv46.Ip4 = addr
-		} else if addr.Is6() {
-			ipv46.Ip6 = addr
-		}
-		return ipv46, nil
+		return FromAddr(addr), nil
 	}
 	return ResolveIp46Context(ctx, host)
 }
@@ -81,18 +71,12 @@ func ResolveIp46Context(ctx context.Context, host string) (ipv46 Ip46, err error
 	}
 	ipv46 = Ip46{}
 	for _, addr := range addrs {
-		if ipv46.Ip4.IsValid() {
+		if ipv46.Ip4.IsValid() && ipv46.Ip6.IsValid() {
 			break
 		}
-		if addr.Is4() || addr.Is4In6() {
+		if !ipv46.Ip4.IsValid() && (addr.Is4() || addr.Is4In6()) {
 			ipv46.Ip4 = addr
-		}
-	}
-	for _, addr := range addrs {
-		if ipv46.Ip6.IsValid() {
-			break
-		}
-		if addr.Is6() {
+		} else if !ipv46.Ip6.IsValid() && addr.Is6() {
 			ipv46.Ip6 = addr
 		}
 	}

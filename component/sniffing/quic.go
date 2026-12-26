@@ -29,14 +29,6 @@ const (
 	QuicFlag_LongPacketType_Initial = 0
 )
 
-type QuicReassemblePolicy int
-
-const (
-	QuicReassemblePolicy_ReassembleCryptoToBytesFromPool QuicReassemblePolicy = iota
-	QuicReassemblePolicy_LinearLocator
-	QuicReassemblePolicy_Slow
-)
-
 // IsLikelyQuicInitialPacket reports whether buf starts like a QUIC Initial
 // packet: the long header form bit and the Initial long packet type. Version
 // and the FixedBit are deliberately not checked, to stay liberal toward QUIC

@@ -58,7 +58,7 @@ func TestRegisterRaceGroupRejectsOverflow(t *testing.T) {
 	s := &Dns{
 		upstream: make([]*UpstreamResolver, int(consts.OutboundUserDefinedMax)),
 	}
-	if _, err := s.registerRaceGroup("overflow", []string{"a", "b"}, []uint8{0, 1}, &NewOption{}); err == nil {
+	if _, err := s.registerRaceGroup("overflow", []string{"a", "b"}, []uint8{0, 1}); err == nil {
 		t.Fatal("expected registerRaceGroup to reject exceeding OutboundUserDefinedMax")
 	}
 }

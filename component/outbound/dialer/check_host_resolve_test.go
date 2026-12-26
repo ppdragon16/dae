@@ -208,9 +208,7 @@ func TestIp46FromStrings(t *testing.T) {
 // TestCheckDnsOptionRawErrorNamesConfigKey covers the error text: a bad
 // udp_check_dns used to be reported as a tcp_check_url failure.
 func TestCheckDnsOptionRawErrorNamesConfigKey(t *testing.T) {
-	raw := &CheckDnsOptionRaw{Raw: []string{"dns.google"}}
-
-	_, err := raw.Option()
+	_, err := ParseCheckDnsOption([]string{"dns.google"})
 	if err == nil {
 		t.Fatal("expected an error for a missing port")
 	}

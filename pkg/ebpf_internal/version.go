@@ -6,15 +6,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/daeuniverse/dae/pkg/ebpf_internal/internal/unix"
-)
-
-const (
-	// Version constant used in ELF binaries indicating that the loader needs to
-	// substitute the eBPF program's version with the value of the kernel's
-	// KERNEL_VERSION compile-time macro. Used for compatibility with BCC, gobpf
-	// and RedSift.
-	MagicKernelVersion = 0xFFFFFFFE
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -67,11 +59,6 @@ func (v Version) Less(other Version) bool {
 	return false
 }
 
-// Unspecified returns true if the version is all zero.
-func (v Version) Unspecified() bool {
-	return v[0] == 0 && v[1] == 0 && v[2] == 0
-}
-
 // Kernel implements the kernel's KERNEL_VERSION macro from linux/version.h.
 // It represents the kernel version and patch level as a single value.
 func (v Version) Kernel() uint32 {
@@ -86,16 +73,6 @@ func (v Version) Kernel() uint32 {
 	return uint32(uint8(v[0]))<<16 | uint32(uint8(v[1]))<<8 | uint32(uint8(s))
 }
 
-// utsnameToString converts the utsname to a string and returns it.
-func utsnameToString(unameArray [65]byte) string {
-	var byteString [65]byte
-	var indexLength int
-	for ; unameArray[indexLength] != 0; indexLength++ {
-		byteString[indexLength] = unameArray[indexLength]
-	}
-	return string(byteString[:indexLength])
-}
-
 // KernelVersion returns the version of the currently running kernel.
 func KernelVersion() (Version, error) {
 	kernelVersion.once.Do(func() {
@@ -107,7 +84,7 @@ func KernelVersion() (Version, error) {
 				kernelVersion.err = fmt.Errorf("%w; %v", kernelVersion.err, err)
 				return
 			}
-			version, err := NewVersion(utsnameToString(utsname.Release))
+			version, err := NewVersion(unix.ByteSliceToString(utsname.Release[:]))
 			if err != nil {
 				kernelVersion.err = fmt.Errorf("%w; %v", kernelVersion.err, err)
 				return
@@ -130,17 +107,4 @@ func detectKernelVersion() (Version, error) {
 		return Version{}, err
 	}
 	return NewVersionFromCode(vc), nil
-}
-
-// KernelRelease returns the release string of the running kernel.
-// Its format depends on the Linux distribution and corresponds to directory
-// names in /lib/modules by convention. Some examples are 5.15.17-1-lts and
-// 4.19.0-16-amd64.
-func KernelRelease() (string, error) {
-	var uname unix.Utsname
-	if err := unix.Uname(&uname); err != nil {
-		return "", fmt.Errorf("uname failed: %w", err)
-	}
-
-	return unix.ByteSliceToString(uname.Release[:]), nil
 }

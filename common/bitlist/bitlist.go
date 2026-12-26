@@ -38,19 +38,6 @@ func NewCompactBitListWithCap(unitBitSize, unitCap int) *CompactBitList {
 	}
 }
 
-// Reserve pre-allocates the underlying buffer so that unitNum units can be
-// appended without further reallocation. It is a no-op for non-positive counts
-// and when the buffer already has enough space.
-func (m *CompactBitList) Reserve(unitNum int) {
-	if unitNum <= 0 {
-		return
-	}
-	need := (unitNum*m.unitBitSize + 15) / 16
-	if d := need - len(m.b); d > 0 {
-		m.b = slices.Grow(m.b, d)
-	}
-}
-
 // Set writes the unitBitSize-bit value v at unit index iUnit using word-level
 // bitmask writes rather than per-bit loops.
 func (m *CompactBitList) Set(iUnit int, v uint64) {

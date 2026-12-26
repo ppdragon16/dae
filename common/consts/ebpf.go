@@ -8,7 +8,6 @@ package consts
 import (
 	"net/netip"
 	"strconv"
-	"strings"
 
 	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
 )
@@ -20,26 +19,6 @@ const (
 )
 
 type ParamKey uint32
-
-const (
-	ZeroKey ParamKey = iota
-	BigEndianTproxyPortKey
-	DisableL4TxChecksumKey
-	DisableL4RxChecksumKey
-	ControlPlanePidKey
-	ControlPlaneNatDirectKey
-	ControlPlaneDnsRoutingKey
-
-	OneKey ParamKey = 1
-)
-
-type DisableL4ChecksumPolicy uint32
-
-const (
-	DisableL4ChecksumPolicy_EnableL4Checksum DisableL4ChecksumPolicy = iota
-	DisableL4ChecksumPolicy_Restore
-	DisableL4ChecksumPolicy_SetZero
-)
 
 type MatchType uint8
 
@@ -105,7 +84,7 @@ func (i OutboundIndex) String() string {
 }
 
 func (i OutboundIndex) IsReserved() bool {
-	return !strings.HasPrefix(i.String(), "<index: ")
+	return i < OutboundUserDefinedMin || i > OutboundUserDefinedMax
 }
 
 const (
@@ -142,15 +121,10 @@ func IpVersionFromAddr(addr netip.Addr) (ipversion IpVersionType) {
 }
 
 var (
-	BasicFeatureVersion = internal.Version{5, 2, 0}
-	// Deprecated: Ftrace does not support arm64 yet (Linux 6.2).
-	FtraceFeatureVersion                      = internal.Version{5, 5, 0}
+	BasicFeatureVersion                       = internal.Version{5, 2, 0}
 	UserspaceBatchUpdateFeatureVersion        = internal.Version{5, 6, 0}
-	CgSocketCookieFeatureVersion              = internal.Version{5, 7, 0}
 	SkAssignFeatureVersion                    = internal.Version{5, 7, 0}
 	ChecksumFeatureVersion                    = internal.Version{5, 8, 0}
-	ProgTypeSkLookupFeatureVersion            = internal.Version{5, 9, 0}
-	SockmapFeatureVersion                     = internal.Version{5, 10, 0}
 	UserspaceBatchUpdateLpmTrieFeatureVersion = internal.Version{5, 13, 0}
 	BpfTimerFeatureVersion                    = internal.Version{5, 15, 0}
 	HelperBpfGetFuncIpVersionFeatureVersion   = internal.Version{5, 15, 0}
@@ -159,10 +133,8 @@ var (
 )
 
 var (
-	TproxyMark       uint32 = 0x08000000
-	TproxyMarkString string = "0x08000000" // Should be aligned with nftables
-	Recognize        uint16 = 0x2017
-	LoopbackIfIndex         = 1
+	TproxyMark      uint32 = 0x08000000
+	LoopbackIfIndex        = 1
 )
 
 const (

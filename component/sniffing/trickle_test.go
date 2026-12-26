@@ -38,7 +38,7 @@ func (c *segmentedConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *segmentedConn) SetWriteDeadline(time.Time) error { return nil }
 
 func sniffSegments(segments ...[]byte) (string, error) {
-	sniffer := NewStreamSniffer(&segmentedConn{segments: segments}, 2*time.Second)
+	sniffer := NewStreamSniffer(&segmentedConn{segments: segments})
 	defer func() { _ = sniffer.Close() }()
 	d, err := sniffer.SniffTcp()
 	return d, err

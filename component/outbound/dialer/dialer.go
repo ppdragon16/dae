@@ -37,6 +37,9 @@ var (
 
 func init() {
 	protocol.SetHandshakeObserver(func(addr string, d time.Duration) {
+		if common.Metrics.DialerHandshakeMs == nil {
+			return
+		}
 		ms := d.Milliseconds()
 		if ms < 1 {
 			// A sub-millisecond handshake is still a measurement; 0 in the gauge
@@ -83,11 +86,6 @@ func unregisterHandshakeDialer(d *Dialer) {
 	}
 	handshakeDialersMu.Unlock()
 }
-
-var (
-	UnexpectedFieldErr  = fmt.Errorf("unexpected field")
-	InvalidParameterErr = fmt.Errorf("invalid parameters")
-)
 
 // underlyingRefs counts Dialer wrappers that share one underlying
 // netproxy.Dialer. Clones (created for group-level option overrides) wrap the
@@ -248,7 +246,6 @@ func NewStaticCheckOptionsProvider(opts CheckOptions) CheckOptionsProvider {
 type GlobalOption struct {
 	D.ExtraOption
 	CheckOptionsProvider CheckOptionsProvider
-	CheckDnsTcp          bool
 }
 
 type Property struct {
@@ -270,7 +267,6 @@ func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
 			TlsFragmentInterval: global.TlsFragmentInterval,
 			UDPHopInterval:      global.UDPHopInterval,
 		},
-		CheckDnsTcp: true,
 	}
 }
 

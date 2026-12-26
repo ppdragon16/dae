@@ -28,14 +28,6 @@ type SingleFlight[K comparable, V any, P any] struct {
 	m  map[K]*call[V] // lazily initialized
 }
 
-// Result holds the results of Do, so they can be passed
-// on a channel.
-type Result struct {
-	Val    any
-	Err    error
-	Shared bool
-}
-
 // Do executes and returns the results of the given function, making
 // sure that only one execution is in-flight for a given key at a
 // time. If a duplicate comes in, the duplicate caller waits for the

@@ -10,7 +10,6 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/daeuniverse/outbound/netproxy"
 )
@@ -36,11 +35,11 @@ func (c *ConnSnifferCloseWriter) CloseWrite() error {
 	return c.Conn.(netproxy.CloseWriter).CloseWrite()
 }
 
-func NewConnSniffer(conn net.Conn, timeout time.Duration) ConnSnifferInterface {
+func NewConnSniffer(conn net.Conn) ConnSnifferInterface {
 	s := &ConnSniffer{
 		Conn: conn,
 	}
-	s.sniffer.Store(NewStreamSniffer(conn, timeout))
+	s.sniffer.Store(NewStreamSniffer(conn))
 	if _, ok := conn.(netproxy.CloseWriter); ok {
 		return &ConnSnifferCloseWriter{
 			ConnSniffer: s,
@@ -109,7 +108,6 @@ type WatchOnlyConnSniffer struct {
 	net.Conn
 	mu       sync.Mutex
 	sniffer  *Sniffer
-	timeout  time.Duration
 	onDomain func(domain string)
 	decided  atomic.Bool
 }
@@ -118,10 +116,9 @@ type WatchOnlyConnSniffer struct {
 // classifies the stream on its reads. When the underlay supports a
 // half-close, the returned conn keeps that capability (a wrapper that faked
 // CloseWrite would tell the relay the peer received a FIN it never got).
-func NewWatchOnlyConnSniffer(conn net.Conn, timeout time.Duration, onDomain func(domain string)) WatchOnlyConnSnifferInterface {
+func NewWatchOnlyConnSniffer(conn net.Conn, onDomain func(domain string)) WatchOnlyConnSnifferInterface {
 	w := &WatchOnlyConnSniffer{
 		Conn:     conn,
-		timeout:  timeout,
 		onDomain: onDomain,
 	}
 	if w.onDomain == nil {
@@ -161,7 +158,7 @@ func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 		if decided {
 			w.decided.Store(true)
 		} else {
-			w.sniffer = NewStreamSniffer(w.Conn, w.timeout)
+			w.sniffer = NewStreamSniffer(w.Conn)
 			w.sniffer.AppendTcpData(p[:n])
 		}
 	} else {

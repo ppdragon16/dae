@@ -96,10 +96,6 @@ func SysctlKeyf(format string, a ...any) SysctlKey {
 	return SysctlKey(SysctlPrefixPath + fmt.Sprintf(strings.ReplaceAll(format, ".", "/"), a...))
 }
 
-func (s *SysctlManager) Keyf(format string, a ...any) SysctlKey {
-	return SysctlKeyf(format, a...)
-}
-
 func (k SysctlKey) Get() (value string, err error) {
 	return GetSysctlManager().get(string(k))
 }

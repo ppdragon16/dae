@@ -63,9 +63,6 @@ const (
 )
 
 var (
-	UnspecifiedAddressA        = netip.MustParseAddr("0.0.0.0")
-	UnspecifiedAddressAAAA     = netip.MustParseAddr("::")
-	ErrUnsupportedQuestionType = fmt.Errorf("unsupported question type")
 	// ErrDnsForwardersClosed is returned when a forwarder is requested
 	// after the controller's forwarder cache has been swept by Close.
 	// In-flight queries that outlived the close handle-gate must fail
@@ -1740,18 +1737,11 @@ func (c *DnsController) logDnsResponse(req *dnsRequest, dialArgument *dialArgume
 	)
 }
 
-func (c *DnsController) isDomainBitmapAllZero(qname string, domainBitmap []uint32) bool {
-	if domainBitmap == nil {
-		domainBitmap = common.ObtainDomainBitmap()
-		defer common.RecycleDomainBitmap(domainBitmap)
-	}
+func (c *DnsController) isDomainBitmapAllZero(qname string) bool {
+	domainBitmap := common.ObtainDomainBitmap()
+	defer common.RecycleDomainBitmap(domainBitmap)
 	c.matchBitmap(qname, domainBitmap)
-	for _, v := range domainBitmap {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
+	return isBitmapZero(domainBitmap)
 }
 
 // zeroDomainBitmap is a shared, immutable all-zero bitmap used for domains

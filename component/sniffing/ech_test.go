@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
-	"time"
 )
 
 // buildECHConfigList encodes an ECHConfigList (RFC 9849) carrying a single
@@ -108,7 +107,7 @@ func TestSniffTlsECH(t *testing.T) {
 	RegisterECHConfigList(buildECHConfigList("public.example.net"))
 
 	t.Run("real ECH", func(t *testing.T) {
-		s := NewStreamSniffer(bytes.NewReader(buildClientHello("public.example.net", true)), time.Second)
+		s := NewStreamSniffer(bytes.NewReader(buildClientHello("public.example.net", true)))
 		d, err := s.SniffTcp()
 		if !errors.Is(err, ErrEncryptedClientHello) {
 			t.Fatalf("SniffTcp() = %q, %v, want ErrEncryptedClientHello", d, err)
@@ -116,7 +115,7 @@ func TestSniffTlsECH(t *testing.T) {
 	})
 
 	t.Run("GREASE ECH keeps the real SNI", func(t *testing.T) {
-		s := NewStreamSniffer(bytes.NewReader(buildClientHello("www.example.com", true)), time.Second)
+		s := NewStreamSniffer(bytes.NewReader(buildClientHello("www.example.com", true)))
 		d, err := s.SniffTcp()
 		if err != nil {
 			t.Fatalf("SniffTcp() error = %v", err)
@@ -127,7 +126,7 @@ func TestSniffTlsECH(t *testing.T) {
 	})
 
 	t.Run("no ECH", func(t *testing.T) {
-		s := NewStreamSniffer(bytes.NewReader(buildClientHello("www.example.com", false)), time.Second)
+		s := NewStreamSniffer(bytes.NewReader(buildClientHello("www.example.com", false)))
 		d, err := s.SniffTcp()
 		if err != nil || d != "www.example.com" {
 			t.Fatalf("SniffTcp() = %q, %v", d, err)
@@ -139,7 +138,7 @@ func TestSniffTlsECH(t *testing.T) {
 // the SNI: without a registered public name the outer name is genuine (this is
 // what Chrome's GREASE ECH looks like, e.g. the Telegram sample in tls_test.go).
 func TestSniffTlsECHWithoutRegistry(t *testing.T) {
-	s := NewStreamSniffer(bytes.NewReader(buildClientHello("web.telegram.org", true)), time.Second)
+	s := NewStreamSniffer(bytes.NewReader(buildClientHello("web.telegram.org", true)))
 	d, err := s.SniffTcp()
 	if err != nil || d != "web.telegram.org" {
 		t.Fatalf("SniffTcp() = %q, %v; want the outer SNI", d, err)

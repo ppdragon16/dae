@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net"
 	"testing"
-	"time"
 
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -68,7 +67,7 @@ var parityWrapperCases = []parityWrapperCase{
 	{
 		name: "ConnSniffer (CloseWriter-capable inner)",
 		build: func(stub *parityStubConn) net.Conn {
-			return sniffing.NewConnSniffer(stub, time.Second)
+			return sniffing.NewConnSniffer(stub)
 		},
 		requireCloseWriter: true,
 	},
@@ -82,7 +81,7 @@ var parityWrapperCases = []parityWrapperCase{
 	{
 		name: "ConnSniffer (plain inner)",
 		build: func(stub *parityStubConn) net.Conn {
-			return sniffing.NewConnSniffer(&parityPlainConn{Conn: stub.Conn}, time.Second)
+			return sniffing.NewConnSniffer(&parityPlainConn{Conn: stub.Conn})
 		},
 		requireCloseWriter: false,
 		// Documented degradation: without a CloseWriter inner, the sniffer
@@ -93,14 +92,14 @@ var parityWrapperCases = []parityWrapperCase{
 	{
 		name: "WatchOnlyConnSniffer (CloseWriter-capable inner)",
 		build: func(stub *parityStubConn) net.Conn {
-			return sniffing.NewWatchOnlyConnSniffer(stub, time.Second, nil)
+			return sniffing.NewWatchOnlyConnSniffer(stub, nil)
 		},
 		requireCloseWriter: true,
 	},
 	{
 		name: "WatchOnlyConnSniffer (plain inner)",
 		build: func(stub *parityStubConn) net.Conn {
-			return sniffing.NewWatchOnlyConnSniffer(&parityPlainConn{Conn: stub.Conn}, time.Second, nil)
+			return sniffing.NewWatchOnlyConnSniffer(&parityPlainConn{Conn: stub.Conn}, nil)
 		},
 		requireCloseWriter: false,
 		reason:             "half-close is impossible without a CloseWriter inner; the relay's ok-form fallback covers it",

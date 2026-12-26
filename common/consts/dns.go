@@ -5,10 +5,7 @@
 
 package consts
 
-import (
-	"strconv"
-	"strings"
-)
+import "strconv"
 
 type DnsRequestOutboundIndex int16
 
@@ -64,5 +61,5 @@ func (i DnsResponseOutboundIndex) String() string {
 }
 
 func (i DnsResponseOutboundIndex) IsReserved() bool {
-	return !strings.HasPrefix(i.String(), "<index: ")
+	return i >= DnsResponseOutboundIndex_Accept
 }

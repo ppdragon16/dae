@@ -22,12 +22,6 @@ import (
 
 var ValidDomainChars = trie.NewValidChars([]byte("0123456789abcdefghijklmnopqrstuvwxyz-.^_"))
 
-var bitmapPool = sync.Pool{
-	New: func() any {
-		return make([]uint32, 128)
-	},
-}
-
 // regexpDomainBufPool holds a 256-byte scratch buffer solely for regexp.Match,
 // whose internal (*Regexp).find leaks its []byte argument. Isolating it keeps
 // MatchDomainBitmapInplace's primary stack [256]byte non-escaping (0 allocs,
@@ -310,19 +304,8 @@ nextPattern:
 	}
 }
 func (n *AhocorasickSlimtrie) MatchDomainBitmap(domain string) (bitmap []uint32) {
-	N := len(n.ac) / 32
-	if len(n.ac)%32 != 0 {
-		N++
-	}
-	bitmapPtr := bitmapPool.Get().([]uint32)
-	if cap(bitmapPtr) < N {
-		bitmapPtr = make([]uint32, N)
-	}
-	bitmap = bitmapPtr[:N]
-	for i := range bitmap {
-		bitmap[i] = 0
-	}
-
+	N := (len(n.ac) + 31) / 32
+	bitmap = make([]uint32, N)
 	n.MatchDomainBitmapInplace(domain, bitmap)
 	return bitmap
 }
@@ -413,17 +396,6 @@ func (n *AhocorasickSlimtrie) MatchDomainBitmapInplace(domain string, bitmap []u
 	}
 }
 
-// ReleaseBitmap returns the bitmap to the pool.
-func ReleaseBitmap(bitmap []uint32) {
-	if bitmap == nil {
-		return
-	}
-	// Only pool buffers with the exact expected capacity (128) to avoid
-	// large buffer pollution. Oversized buffers are left for GC.
-	if cap(bitmap) == 128 {
-		bitmapPool.Put(bitmap[:128])
-	}
-}
 func ToSuffixTrieString(s string) string {
 	// No need for end char "$".
 	b := []byte(strings.TrimSuffix(s, "$"))

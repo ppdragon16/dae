@@ -443,7 +443,7 @@ func (c *controlPlaneCore) setupExitHandler() (err error) {
 
 // bindWan supports lazy-bind if interface `ifname` is not found.
 // bindWan supports rebinding when the interface `ifname` is detected in the future.
-func (c *controlPlaneCore) bindWan(ifname string, autoConfigKernelParameter bool) {
+func (c *controlPlaneCore) bindWan(ifname string) {
 	initlinkCallback := func(link netlink.Link) {
 		if link.Attrs().Name == HostVethName {
 			return

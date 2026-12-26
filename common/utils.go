@@ -14,7 +14,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/netip"
-	"net/url"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -22,19 +21,9 @@ import (
 	"time"
 	"unsafe"
 
-	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
-
-var (
-	ErrOverlayHierarchicalKey = fmt.Errorf("overlay hierarchical key")
-)
-
-type UrlOrEmpty struct {
-	Url   *url.URL
-	Empty bool
-}
 
 func ARangeU32(n uint32) []uint32 {
 	ret := make([]uint32, n)
@@ -46,7 +35,7 @@ func ARangeU32(n uint32) []uint32 {
 
 func Ipv6ByteSliceToUint32Array(_ip []byte) (ip [4]uint32) {
 	for j := 0; j < 16; j += 4 {
-		ip[j/4] = internal.NativeEndian.Uint32(_ip[j : j+4])
+		ip[j/4] = binary.NativeEndian.Uint32(_ip[j : j+4])
 	}
 	return ip
 }
@@ -218,27 +207,6 @@ func FuzzyDecode(to any, val string) bool {
 		}
 	case reflect.String:
 		v.SetString(val)
-	case reflect.Struct:
-		switch v.Interface().(type) {
-		case UrlOrEmpty:
-			if val == "" {
-				v.Set(reflect.ValueOf(UrlOrEmpty{
-					Url:   nil,
-					Empty: true,
-				}))
-			} else {
-				u, err := url.Parse(val)
-				if err != nil {
-					return false
-				}
-				v.Set(reflect.ValueOf(UrlOrEmpty{
-					Url:   u,
-					Empty: false,
-				}))
-			}
-		default:
-			return false
-		}
 	case reflect.Slice:
 		switch v.Interface().(type) {
 		case []string:
@@ -277,22 +245,6 @@ func EnsureFileInSubDir(filePath string, dir string) (err error) {
 	return nil
 }
 
-func MapKeys(m any) (keys []string, err error) {
-	v := reflect.ValueOf(m)
-	if v.Kind() != reflect.Map {
-		return nil, fmt.Errorf("MapKeys requires map[string]*")
-	}
-	if v.Type().Key().Kind() != reflect.String {
-		return nil, fmt.Errorf("MapKeys requires map[string]*")
-	}
-	_keys := v.MapKeys()
-	keys = make([]string, 0, len(_keys))
-	for _, k := range _keys {
-		keys = append(keys, k.String())
-	}
-	return keys, nil
-}
-
 func GetTagFromLinkLikePlaintext(link string) (tag string, afterTag string) {
 	iColon := strings.Index(link, ":")
 	if iColon == -1 {
@@ -326,12 +278,6 @@ func Htons(i uint16) uint16 {
 	var b [2]byte
 	binary.BigEndian.PutUint16(b[:], i)
 	return *(*uint16)(unsafe.Pointer(&b[0]))
-}
-
-// Ntohs converts the unsigned short integer hostshort from host byte order to network byte order.
-func Ntohs(i uint16) uint16 {
-	bytes := *(*[2]byte)(unsafe.Pointer(&i))
-	return binary.BigEndian.Uint16(bytes[:])
 }
 
 func GetDefaultIfnames() (defaultIfs []string, err error) {

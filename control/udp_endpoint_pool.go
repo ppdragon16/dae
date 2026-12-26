@@ -25,8 +25,6 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-type UdpHandler func(data []byte, from netip.AddrPort) error
-
 type UdpEndpoint struct {
 	UdpEndpointKey
 	conn          net.PacketConn
@@ -503,16 +501,4 @@ func (p *UdpEndpointPool) newEndpoint(
 	}
 	ue.lastTrafficNano.Store(udpNatNowNano())
 	return ue, nil
-}
-
-func (p *UdpEndpointPool) Create(
-	key UdpEndpointKey,
-	udpConn net.PacketConn,
-	initNatTimeout time.Duration) (ue *UdpEndpoint, err error) {
-	ue, err = p.newEndpoint(key, udpConn, initNatTimeout)
-	if err != nil {
-		return nil, err
-	}
-	p.store(key, ue)
-	return
 }

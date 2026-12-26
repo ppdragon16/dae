@@ -72,10 +72,6 @@ type Global struct {
 	EnableTrafficLog       bool          `mapstructure:"enable_traffic_log" default:"false"`
 }
 
-type Utls struct {
-	Imitate string `mapstructure:"imitate"`
-}
-
 type FunctionOrString any
 
 func FunctionOrStringToFunctionE(fs FunctionOrString) (*config_parser.Function, error) {

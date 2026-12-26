@@ -15,27 +15,19 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/outbound/netproxy"
-	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
-	dnsmessage "github.com/miekg/dns"
 )
 
 const (
 	resolveTcpTimeout       = 5 * time.Second
 	resolveUdpRetryInterval = 2 * time.Second
 	resolveUdpRetryCount    = 3
-)
-
-var (
-	ErrBadDnsAns  = fmt.Errorf("bad dns answer")
-	ErrNoIpRecord = fmt.Errorf("no ip record found")
 )
 
 // RejectRedirect forbids HTTP redirects for DoH upstreams.
@@ -195,9 +187,6 @@ func readResolveStream(stream io.ReadWriter, lenBuf []byte, respBuf []byte) (res
 	}
 	respLen := int(binary.BigEndian.Uint16(lenBuf[:2]))
 	if respBuf == nil {
-		if respLen > consts.DnsMaxMessageSize {
-			return nil, fmt.Errorf("DNS resp payload is too large")
-		}
 		respBuf = make([]byte, respLen)
 	} else if respLen > len(respBuf) {
 		return nil, fmt.Errorf("DNS resp payload is too large")
@@ -237,79 +226,6 @@ func resolveUDPWithRetry(conn net.Conn, data []byte, respBuf []byte, retryInterv
 	}
 
 	return nil, errors.New("dns lookup timeout")
-}
-
-func ResolveNetip(d netproxy.Dialer, dns netip.AddrPort, host string, typ uint16, network string) (addrs []netip.Addr, err error) {
-	resources, err := resolve(d, dns, host, typ, network)
-	if err != nil {
-		return nil, err
-	}
-	for _, ans := range resources {
-		if ans.Header().Rrtype != typ {
-			continue
-		}
-		var (
-			ip  netip.Addr
-			okk bool
-		)
-		switch typ {
-		case dnsmessage.TypeA:
-			a, ok := ans.(*dnsmessage.A)
-			if !ok {
-				return nil, ErrBadDnsAns
-			}
-			ip, okk = netip.AddrFromSlice(a.A)
-		case dnsmessage.TypeAAAA:
-			a, ok := ans.(*dnsmessage.AAAA)
-			if !ok {
-				return nil, ErrBadDnsAns
-			}
-			ip, okk = netip.AddrFromSlice(a.AAAA)
-		}
-		if !okk {
-			continue
-		}
-		addrs = append(addrs, ip)
-	}
-	return addrs, nil
-}
-
-func ResolveNS(d netproxy.Dialer, dns netip.AddrPort, host string, network string) (records []string, err error) {
-	typ := dnsmessage.TypeNS
-	resources, err := resolve(d, dns, host, typ, network)
-	if err != nil {
-		return nil, err
-	}
-	for _, ans := range resources {
-		if ans.Header().Rrtype != typ {
-			continue
-		}
-		ns, ok := ans.(*dnsmessage.NS)
-		if !ok {
-			return nil, ErrBadDnsAns
-		}
-		records = append(records, ns.Ns)
-	}
-	return records, nil
-}
-
-func ResolveSOA(d netproxy.Dialer, dns netip.AddrPort, host string, network string) (records []string, err error) {
-	typ := dnsmessage.TypeSOA
-	resources, err := resolve(d, dns, host, typ, network)
-	if err != nil {
-		return nil, err
-	}
-	for _, ans := range resources {
-		if ans.Header().Rrtype != typ {
-			continue
-		}
-		ns, ok := ans.(*dnsmessage.SOA)
-		if !ok {
-			return nil, ErrBadDnsAns
-		}
-		records = append(records, ns.Ns)
-	}
-	return records, nil
 }
 
 // DnsCheck sends one DNS query through the dialer and validates the reply.
@@ -371,40 +287,4 @@ func resolveMsg(dialer netproxy.Dialer, server string, network string, data []by
 		return nil, 0, err
 	}
 	return resp, time.Since(start), nil
-}
-
-func resolve(dialer netproxy.Dialer, server netip.AddrPort, host string, typ uint16, network string) (ans []dnsmessage.RR, err error) {
-	// Build DNS req.
-	msg := dnsmessage.Msg{
-		MsgHdr: dnsmessage.MsgHdr{
-			Id:               uint16(fastrand.Intn(math.MaxUint16 + 1)),
-			Response:         false,
-			Opcode:           0,
-			Truncated:        false,
-			RecursionDesired: true,
-			Authoritative:    false,
-		},
-	}
-	msg.SetQuestion(common.CanonicalName(host), typ)
-
-	data := pool.GetBuffer(consts.EthernetMtu)
-	defer pool.PutBuffer(data)
-	if data, err = msg.PackBuffer(data); err != nil {
-		return nil, err
-	}
-
-	// Read buffer: see consts.DnsMaxMessageSize. The query buffer above stays
-	// MTU-sized because a query is small by construction.
-	respBuf := pool.GetBuffer(consts.DnsMaxMessageSize)
-	defer pool.PutBuffer(respBuf)
-	resp, _, err := resolveMsg(dialer, server.String(), network, data, respBuf)
-	if err != nil {
-		return nil, err
-	}
-	msg = dnsmessage.Msg{}
-	if err = msg.Unpack(resp); err != nil {
-		return nil, err
-	}
-	return msg.Answer, nil
-
 }

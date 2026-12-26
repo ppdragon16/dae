@@ -264,7 +264,6 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	defer RecycleDialOption(dialOption)
 	sniffedDomain := ""
 	watchOnly := false
-	var watchOnlyTimeout time.Duration
 	lConnRelay := lConn
 	globalCfg := c.runtimeConfig()
 	if globalCfg.sniffingTimeout > 0 {
@@ -286,7 +285,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		}
 		if needsBlockingSniff(outboundIdx, globalCfg.rerouteMode, globalCfg.dialTargetOverride) {
 			// ConnSniffer should be used later, so we cannot close it now.
-			sniffer := sniffing.NewConnSniffer(lConn, sniffingTimeout)
+			sniffer := sniffing.NewConnSniffer(lConn)
 			defer sniffer.Close()
 			lConn.SetReadDeadline(sniffStart.Add(sniffingTimeout))
 			domain, err := sniffer.SniffTcp()
@@ -332,7 +331,6 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			// after RouteDialOption succeeds so both routingResult and
 			// dialOption are snapshotted by value before recycling.
 			watchOnly = true
-			watchOnlyTimeout = sniffingTimeout
 		}
 	}
 	// Route
@@ -361,7 +359,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	if watchOnly {
 		snap := *routingResult
 		dialOptSnap := *dialOption
-		w := sniffing.NewWatchOnlyConnSniffer(lConn, watchOnlyTimeout, func(domain string) {
+		w := sniffing.NewWatchOnlyConnSniffer(lConn, func(domain string) {
 			LogDial(src, dst, domain, &dialOptSnap, networkType, &snap)
 			// The connection table learned nothing about the domain on this
 			// path: the entry was registered at accept time and the dial

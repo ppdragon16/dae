@@ -318,16 +318,6 @@ func (c *TimeWheelCache[K, V]) Get(key K) (V, bool) {
 	return val, ok
 }
 
-func (c *TimeWheelCache[K, V]) GetWithKey(key K) (V, K, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if entry, ok := c.data[key]; ok {
-		return entry.value, entry.key, true
-	}
-	var zeroV V
-	return zeroV, key, false
-}
-
 // Range calls fn for each (key, value, ttl) currently in the cache.
 // ttl is the remaining time until the entry expires from the time wheel.
 // Iteration order is unspecified. The cache's read lock is held for the

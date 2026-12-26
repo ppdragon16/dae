@@ -25,9 +25,7 @@ import (
 const CacheTimeout = 5 * time.Second
 
 type CacheItem struct {
-	Filename string
-	Path     string
-
+	Path          string
 	CacheDeadline time.Time
 }
 
@@ -55,7 +53,6 @@ func (c *LocationFinder) GetLocationAsset(filename string) (path string, err err
 	defer func() {
 		if err == nil {
 			c.m[filename] = CacheItem{
-				Filename:      filename,
 				Path:          path,
 				CacheDeadline: time.Now().Add(CacheTimeout),
 			}

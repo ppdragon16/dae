@@ -26,7 +26,6 @@ import (
 const (
 	FilterInput_Name            = "name"
 	FilterInput_SubscriptionTag = "subtag"
-	FilterInput_Link            = "link"
 )
 
 const (
@@ -98,7 +97,6 @@ type DialerSet struct {
 	option       *dialer.GlobalOption
 	nodeInfos    []*NodeInfo
 	nodeInfosMap map[dialer.Property]*NodeInfo
-	nodeToTagMap map[*dialer.Dialer]string // Only for created dialers
 	// reusable lets a hot transport update keep wrappers whose underlying
 	// dialer is unaffected, avoiding construction of a replacement that would
 	// be discarded immediately.
@@ -144,7 +142,6 @@ func NewDialerSetFromLinks(option *dialer.GlobalOption, tagToNodeList map[string
 		option:       option,
 		nodeInfos:    make([]*NodeInfo, 0),
 		nodeInfosMap: make(map[dialer.Property]*NodeInfo),
-		nodeToTagMap: make(map[*dialer.Dialer]string),
 		reusable:     make(map[dialer.Property]*dialer.Dialer),
 	}
 	// Map iteration order is randomized, which made the dialer order (and
@@ -286,11 +283,6 @@ func (s *DialerSet) filterHitWithCache(nodeInfo *NodeInfo, filters []*config_par
 		}
 	}
 	return true, nil
-}
-
-func (s *DialerSet) FilterAndAnnotate(filters [][]*config_parser.Function, annotations [][]*config_parser.Param, nextHop string) (dialers []*dialer.Dialer, filterAnnotations []*dialer.Annotation, err error) {
-	dialers, filterAnnotations, _, err = s.FilterAndAnnotateOwners(filters, annotations, nextHop)
-	return dialers, filterAnnotations, err
 }
 
 func (s *DialerSet) createDialerForNode(nodeInfo, nextHopInfo *NodeInfo) (*dialer.Dialer, error) {

@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"testing"
-	"time"
 )
 
 // timeoutThenDataConn returns one deadline error during the sniff window, then
@@ -36,7 +35,7 @@ func (c *timeoutThenDataConn) Read(p []byte) (int, error) {
 // sniff gave up instead of relaying. Only a real stream error may be stored.
 func TestSniffTimeoutIsNotReplayedIntoRelay(t *testing.T) {
 	conn := &timeoutThenDataConn{}
-	s := NewStreamSniffer(conn, time.Second)
+	s := NewStreamSniffer(conn)
 	defer func() { _ = s.Close() }()
 
 	if _, err := s.SniffTcp(); err == nil {
@@ -59,7 +58,7 @@ func TestSniffTimeoutIsNotReplayedIntoRelay(t *testing.T) {
 // or a reset is not mistaken for "nothing arrived yet" and the relay blocks on
 // a dead connection.
 func TestSniffRealReadErrorIsStillReplayed(t *testing.T) {
-	s := NewStreamSniffer(&failingConn{}, time.Second)
+	s := NewStreamSniffer(&failingConn{})
 	defer func() { _ = s.Close() }()
 	if _, err := s.SniffTcp(); err == nil {
 		t.Fatal("SniffTcp succeeded on a closed stream")

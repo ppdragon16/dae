@@ -34,7 +34,6 @@ type Keys struct {
 	key                 []byte
 	iv                  []byte
 	headerProtectionKey []byte
-	newAead             func(key []byte) (cipher.AEAD, error)
 	aead                cipher.AEAD
 	block               cipher.Block
 	nonce               []byte
@@ -48,9 +47,11 @@ type Keys struct {
 // and 32B class residuals go negative at two puts per one) and seeds the ring
 // with donated heap arrays. Leave them to the GC instead.
 func (k *Keys) Close() error {
-	for _, buf := range [][]byte{k.clientInitialSecret, k.key, k.iv, k.headerProtectionKey, k.nonce} {
-		clear(buf)
-	}
+	clear(k.clientInitialSecret)
+	clear(k.key)
+	clear(k.iv)
+	clear(k.headerProtectionKey)
+	clear(k.nonce)
 	return nil
 }
 
@@ -62,11 +63,9 @@ func NewKeys(clientDstConnectionId []byte, version Version, newAead func(key []b
 	keys = &Keys{
 		clientInitialSecret: clientInitialSecret,
 		version:             version,
-		newAead:             newAead,
 		dcid:                append([]byte(nil), clientDstConnectionId...),
 	}
-	// We differentiated a deriveKeys func is just for example test.
-	if err = keys.deriveKeys(); err != nil {
+	if err = keys.deriveKeys(newAead); err != nil {
 		keys.Close()
 		return nil, err
 	}
@@ -74,13 +73,13 @@ func NewKeys(clientDstConnectionId []byte, version Version, newAead func(key []b
 	return keys, nil
 }
 
-func (k *Keys) deriveKeys() (err error) {
-	k.key = utls.HKDFExpandLabel(crypto.SHA256, k.clientInitialSecret, string(k.version.KeyLabel()), nil, 16)
-	k.iv = utls.HKDFExpandLabel(crypto.SHA256, k.clientInitialSecret, string(k.version.IvLabel()), nil, 12)
-	k.headerProtectionKey = utls.HKDFExpandLabel(crypto.SHA256, k.clientInitialSecret, string(k.version.HpLabel()), nil, 16)
+func (k *Keys) deriveKeys(newAead func(key []byte) (cipher.AEAD, error)) (err error) {
+	k.key = utls.HKDFExpandLabel(crypto.SHA256, k.clientInitialSecret, k.version.KeyLabel(), nil, 16)
+	k.iv = utls.HKDFExpandLabel(crypto.SHA256, k.clientInitialSecret, k.version.IvLabel(), nil, 12)
+	k.headerProtectionKey = utls.HKDFExpandLabel(crypto.SHA256, k.clientInitialSecret, k.version.HpLabel(), nil, 16)
 	// Derive the cipher objects once, so repeated Initial packets of the same
 	// connection reuse them instead of rebuilding AES/GCM per packet.
-	if k.aead, err = k.newAead(k.key); err != nil {
+	if k.aead, err = newAead(k.key); err != nil {
 		return err
 	}
 	k.nonce = make([]byte, len(k.iv))

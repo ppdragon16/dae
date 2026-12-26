@@ -56,7 +56,7 @@ func relayThrough(t *testing.T, w WatchOnlyConnSnifferInterface, stream []byte, 
 func TestWatchOnlyLearnsAndRelaysIntact(t *testing.T) {
 	var got []byte
 	fired := make(chan string, 1)
-	w := NewWatchOnlyConnSniffer(&scriptedConn{data: tlsStreamGoogle}, 300*time.Millisecond, func(domain string) {
+	w := NewWatchOnlyConnSniffer(&scriptedConn{data: tlsStreamGoogle}, func(domain string) {
 		fired <- domain
 		close(fired)
 	})
@@ -81,7 +81,7 @@ func TestWatchOnlyLearnsAndRelaysIntact(t *testing.T) {
 func TestWatchOnlyReportsEmptyOnJunk(t *testing.T) {
 	stream := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05}
 	fired := make(chan string, 1)
-	w := NewWatchOnlyConnSniffer(&scriptedConn{data: stream}, 300*time.Millisecond, func(domain string) {
+	w := NewWatchOnlyConnSniffer(&scriptedConn{data: stream}, func(domain string) {
 		fired <- domain
 	})
 
@@ -101,7 +101,7 @@ func TestWatchOnlyReportsEmptyOnJunk(t *testing.T) {
 // any data still reports (empty domain), exactly once.
 func TestWatchOnlyCloseBeforeDataFiresOnce(t *testing.T) {
 	count := 0
-	w := NewWatchOnlyConnSniffer(&scriptedConn{data: nil}, 300*time.Millisecond, func(domain string) {
+	w := NewWatchOnlyConnSniffer(&scriptedConn{data: nil}, func(domain string) {
 		count++
 		if domain != "" {
 			t.Fatalf("domain = %q", domain)
@@ -132,7 +132,7 @@ func TestWatchOnlyDecidesAtExactHTTPBufferCap(t *testing.T) {
 	stream := append(exactCap, bytes.Repeat([]byte{'b'}, 4096)...)
 
 	fired := make(chan string, 1)
-	w := NewWatchOnlyConnSniffer(&scriptedConn{data: stream}, 300*time.Millisecond, func(domain string) {
+	w := NewWatchOnlyConnSniffer(&scriptedConn{data: stream}, func(domain string) {
 		fired <- domain
 	})
 
@@ -155,7 +155,7 @@ func TestWatchOnlyDecidesAtExactHTTPBufferCap(t *testing.T) {
 func TestConnSnifferConcurrentReadClose(t *testing.T) {
 	for i := 0; i < 64; i++ {
 		c1, c2 := net.Pipe()
-		cs := NewConnSniffer(c2, 50*time.Millisecond)
+		cs := NewConnSniffer(c2)
 		go func() {
 			_, _ = c1.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\nhello"))
 			_ = c1.Close()

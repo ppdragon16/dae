@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"sync"
-	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/sniffing/internal/quicutils"
@@ -52,7 +51,7 @@ type Sniffer struct {
 	plaintextBufs [][]byte
 }
 
-func NewStreamSniffer(r io.Reader, timeout time.Duration) *Sniffer {
+func NewStreamSniffer(r io.Reader) *Sniffer {
 	buffer := pool.NewPooledBuffer()
 	buffer.Grow(AssumedTlsClientHelloMaxLength)
 	s := &Sniffer{

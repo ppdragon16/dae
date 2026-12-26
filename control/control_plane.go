@@ -977,7 +977,7 @@ func NewControlPlane(
 					}
 				}
 			}
-			core.bindWan(ifname, global.AutoConfigKernelParameter)
+			core.bindWan(ifname)
 		}
 	}
 	// Bind to dae0 and dae0peer
@@ -1187,7 +1187,7 @@ func (c *ControlPlane) VerifySniff(outbound consts.OutboundIndex, dst netip.Addr
 		shouldRerouteFunc = func() bool { return false }
 	} else {
 		shouldRerouteFunc = func() bool {
-			return !dc.isDomainBitmapAllZero(fqdn, nil)
+			return !dc.isDomainBitmapAllZero(fqdn)
 		}
 	}
 
