@@ -190,18 +190,6 @@ func TestParseCheckDnsOptionAddressListNeedsNoLookup(t *testing.T) {
 	}
 }
 
-func TestParseTcpCheckOptionAddressListNeedsNoLookup(t *testing.T) {
-	swapDirect(t, foreignDialer{})
-
-	opt, err := ParseTcpCheckOption([]string{"http://example.com/generate_204", "8.8.8.8", "2001:4860:4860::8888"}, "GET")
-	if err != nil {
-		t.Fatalf("ParseTcpCheckOption: %v", err)
-	}
-	if want := netip.MustParseAddr("8.8.8.8"); opt.Ip46.Ip4 != want {
-		t.Errorf("expected IPv4 %v, got %v", want, opt.Ip46.Ip4)
-	}
-}
-
 // TestIp46FromStrings covers the projection from resolved strings to the
 // address pair a check option carries.
 func TestIp46FromStrings(t *testing.T) {

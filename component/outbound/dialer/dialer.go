@@ -270,7 +270,6 @@ func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
 			TlsFragmentInterval: global.TlsFragmentInterval,
 			UDPHopInterval:      global.UDPHopInterval,
 		},
-		// TcpCheckOptionRaw: TcpCheckOptionRaw{Raw: global.TcpCheckUrl, Method: global.TcpCheckHttpMethod},
 		CheckDnsTcp: true,
 	}
 }

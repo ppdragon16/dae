@@ -11,7 +11,6 @@ import (
 	"math/bits"
 	"net/netip"
 	"os"
-	"regexp"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -23,7 +22,6 @@ import (
 	"github.com/daeuniverse/dae/component"
 	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
 	"github.com/mohae/deepcopy"
-	"github.com/safchain/ethtool"
 	log "github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -32,7 +30,6 @@ import (
 // coreFlip should be 0 or 1
 var coreFlip = 0
 var exitHandlerClose func() error
-var dockerIfaceRe = regexp.MustCompile(`^docker\d+$`)
 
 type filterDeferKey struct {
 	linkIndex int
@@ -207,38 +204,6 @@ func (c *controlPlaneCore) Close() (err error) {
 	return err
 }
 
-func getIfParamsFromLink(link netlink.Link) (ifParams bpfIfParams, err error) {
-	// Get link offload features.
-	et, err := ethtool.NewEthtool()
-	if err != nil {
-		return bpfIfParams{}, err
-	}
-	defer et.Close()
-	features, err := et.Features(link.Attrs().Name)
-	if err != nil {
-		return bpfIfParams{}, err
-	}
-	if features["tx-checksum-ip-generic"] {
-		ifParams.TxL4CksmIp4Offload = true
-		ifParams.TxL4CksmIp6Offload = true
-	}
-	if features["tx-checksum-ipv4"] {
-		ifParams.TxL4CksmIp4Offload = true
-	}
-	if features["tx-checksum-ipv6"] {
-		ifParams.TxL4CksmIp6Offload = true
-	}
-	if features["rx-checksum"] {
-		ifParams.RxCksmOffload = true
-	}
-	switch {
-	case dockerIfaceRe.MatchString(link.Attrs().Name):
-		ifParams.UseNonstandardOffloadAlgorithm = true
-	default:
-	}
-	return ifParams, nil
-}
-
 func (c *controlPlaneCore) linkHdrLen(ifname string) (uint32, error) {
 	link, err := netlink.LinkByName(ifname)
 	if err != nil {
@@ -335,14 +300,6 @@ func (c *controlPlaneCore) _bindLan(ifname string) error {
 	_ = c.addQdisc(ifname)
 	linkHdrLen, err := c.linkHdrLen(ifname)
 	if err != nil {
-		return err
-	}
-	/// Insert an elem into IfindexParamsMap.
-	ifParams, err := getIfParamsFromLink(link)
-	if err != nil {
-		return err
-	}
-	if err = ifParams.CheckVersionRequirement(c.kernelVersion); err != nil {
 		return err
 	}
 
@@ -538,15 +495,6 @@ func (c *controlPlaneCore) _bindWan(ifname string) error {
 	_ = c.addQdisc(ifname)
 	linkHdrLen, err := c.linkHdrLen(ifname)
 	if err != nil {
-		return err
-	}
-
-	/// Insert an elem into IfindexParamsMap.
-	ifParams, err := getIfParamsFromLink(link)
-	if err != nil {
-		return err
-	}
-	if err = ifParams.CheckVersionRequirement(c.kernelVersion); err != nil {
 		return err
 	}
 

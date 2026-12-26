@@ -8,21 +8,20 @@ package bitlist
 import (
 	"fmt"
 	"math/bits"
-
-	"github.com/daeuniverse/dae/pkg/anybuffer"
+	"slices"
 )
 
 // CompactBitList allows your units to be of arbitrary bit size.
 type CompactBitList struct {
 	unitBitSize int
-	b           *anybuffer.Buffer[uint16]
+	b           []uint16
 	unitNum     int
 }
 
 func NewCompactBitList(unitBitSize int) *CompactBitList {
 	return &CompactBitList{
 		unitBitSize: unitBitSize,
-		b:           anybuffer.NewBuffer[uint16](8),
+		b:           make([]uint16, 0, 8),
 	}
 }
 
@@ -35,7 +34,7 @@ func NewCompactBitListWithCap(unitBitSize, unitCap int) *CompactBitList {
 	}
 	return &CompactBitList{
 		unitBitSize: unitBitSize,
-		b:           anybuffer.NewBuffer[uint16](wordCap),
+		b:           make([]uint16, 0, wordCap),
 	}
 }
 
@@ -47,8 +46,8 @@ func (m *CompactBitList) Reserve(unitNum int) {
 		return
 	}
 	need := (unitNum*m.unitBitSize + 15) / 16
-	if d := need - m.b.Len(); d > 0 {
-		m.b.Grow(d)
+	if d := need - len(m.b); d > 0 {
+		m.b = slices.Grow(m.b, d)
 	}
 }
 
@@ -59,7 +58,7 @@ func (m *CompactBitList) Set(iUnit int, v uint64) {
 		panic(fmt.Sprintf("value %v exceeds unit bit size", v))
 	}
 	m.growByUnitIndex(iUnit)
-	b := m.b.Slice()
+	b := m.b
 	bitPos := iUnit * m.unitBitSize
 	i := bitPos >> 4
 	j := bitPos & 15
@@ -85,58 +84,29 @@ func (m *CompactBitList) Set(iUnit int, v uint64) {
 
 func (m *CompactBitList) Get(iUnit int) (v uint64) {
 	bitBoundary := (iUnit + 1) * m.unitBitSize
-	if m.b.Len()*16 < bitBoundary {
+	if len(m.b)*16 < bitBoundary {
 		return 0
 	}
 
-	b := m.b.Slice()
-	i := iUnit * m.unitBitSize / 16
-	j := iUnit * m.unitBitSize % 16
+	b := m.b
+	bitPos := iUnit * m.unitBitSize
+	i := bitPos >> 4
+	j := bitPos & 15
 
 	// Fast path: value fits in single uint16.
 	if j+m.unitBitSize <= 16 {
 		return uint64((b[i] >> j) & (1<<m.unitBitSize - 1))
 	}
 
-	var val uint16
-	byteSpace := 16 - j
-	// 11111111
-	//      |
-	//      j   byteSpace = 6, unitBitSize = 2
-	//     11   We only copy those 2 bits, so we left shift 4 and right shift 4+2.
-	if byteSpace > m.unitBitSize {
-		toTrimLeft := byteSpace - m.unitBitSize
-		return uint64((b[i] << toTrimLeft) >> (toTrimLeft + j))
-	} else {
-		// Trim right only.
-		val = b[i] >> j
-	}
-	v |= uint64(val)
-
+	v = uint64(b[i] >> j)
 	offset := 16 - j
 	i++
-	// Now we have multiple of 16 bits spaces to move.
 	unitToTravel := m.unitBitSize - offset
 	for ; unitToTravel >= 16; unitToTravel, i, offset = unitToTravel-16, i+1, offset+16 {
-		// 11111111
-		//        |
-		//        p
-		// 11111111 We copy whole 16 bits
 		v |= uint64(b[i]) << offset
 	}
-	if unitToTravel == 0 {
-		return v
-	}
-
-	// 11111111
-	//        |
-	//        p   unitToTravel = 3
-	//      111   We only copy those 3 bits, so we left shift 5 and right shift 5.
-	toTrimLeft := 16 - unitToTravel
-	if offset > toTrimLeft {
-		v |= uint64(b[i]<<toTrimLeft) << (offset - toTrimLeft)
-	} else {
-		v |= uint64(b[i]<<toTrimLeft) >> (toTrimLeft - offset)
+	if unitToTravel > 0 {
+		v |= uint64(b[i]&((1<<unitToTravel)-1)) << offset
 	}
 	return v
 }
@@ -146,24 +116,23 @@ func (m *CompactBitList) Append(v uint64) {
 }
 
 func (m *CompactBitList) growByUnitIndex(i int) {
-	if bitBoundary := (i + 1) * m.unitBitSize; m.b.Len()*16 < bitBoundary {
-		needBytes := bitBoundary / 16
-		if bitBoundary%16 != 0 {
-			needBytes++
-		}
-		m.b.Extend(needBytes - m.b.Len())
+	if bitBoundary := (i + 1) * m.unitBitSize; len(m.b)*16 < bitBoundary {
+		oldLen := len(m.b)
+		need := (bitBoundary + 15) / 16
+		m.b = slices.Grow(m.b, need-oldLen)[:need]
+		clear(m.b[oldLen:need])
 	}
 }
 
 func (m *CompactBitList) Tighten() {
-	if m.b.Cap() == m.b.Len() {
+	if cap(m.b) == len(m.b) {
 		return
 	}
-	a := make([]uint16, m.b.Len())
-	copy(a, m.b.Slice())
-	m.b = anybuffer.NewBufferFrom(a)
+	a := make([]uint16, len(m.b))
+	copy(a, m.b)
+	m.b = a
 }
 
 func (m *CompactBitList) Raw() []uint16 {
-	return m.b.Slice()
+	return m.b
 }

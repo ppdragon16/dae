@@ -267,25 +267,6 @@ func scanCgroupPath() (string, error) {
 	return "", errors.New("cgroup2 not mounted")
 }
 
-type bpfIfParams struct {
-	RxCksmOffload                  bool
-	TxL4CksmIp4Offload             bool
-	TxL4CksmIp6Offload             bool
-	UseNonstandardOffloadAlgorithm bool
-}
-
-func (p bpfIfParams) CheckVersionRequirement(version *internal.Version) (err error) {
-	if !p.TxL4CksmIp4Offload ||
-		!p.TxL4CksmIp6Offload {
-		// Need calc checksum on CPU. And need BPF_F_ADJ_ROOM_NO_CSUM_RESET.
-		if version.Less(consts.ChecksumFeatureVersion) {
-			return fmt.Errorf("your NIC does not support checksum offload and your kernel version %v does not support related BPF features; expect >=%v; upgrade your kernel and try again", version.String(),
-				consts.ChecksumFeatureVersion.String())
-		}
-	}
-	return nil
-}
-
 type loadBpfOptions struct {
 	PinPath             string
 	BigEndianTproxyPort uint32

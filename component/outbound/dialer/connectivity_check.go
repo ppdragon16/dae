@@ -7,15 +7,10 @@ package dialer
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net"
-	"net/http"
 	"net/netip"
-	"net/url"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,7 +22,6 @@ import (
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
-	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	dnsmessage "github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
@@ -83,45 +77,6 @@ func parseIp46FromList(ip []string) (ip46 netutils.Ip46, err error) {
 		}
 	}
 	return ip46, nil
-}
-
-type TcpCheckOption struct {
-	Url *netutils.URL
-	netutils.Ip46
-	Method string
-}
-
-func ParseTcpCheckOption(rawURL []string, method string) (opt *TcpCheckOption, err error) {
-	if method == "" {
-		method = http.MethodGet
-	}
-	if len(rawURL) == 0 {
-		return nil, common.Errf("ParseTcpCheckOption: bad format: empty")
-	}
-	u, err := url.Parse(rawURL[0])
-	if err != nil {
-		return nil, err
-	}
-	var ip46 netutils.Ip46
-	if len(rawURL) > 1 {
-		ip46, err = parseIp46FromList(rawURL[1:])
-		if err != nil {
-			return nil, common.Wrap(err, "ParseTcpCheckOption: failed to parse ip from list")
-		}
-	} else {
-		ip46, err = resolveCheckHost(u.Hostname())
-		if err != nil {
-			return nil, common.Wrap(err, "ParseTcpCheckOption: failed to resolve ip for %v", u.Hostname())
-		}
-		if !ip46.IsValid() {
-			return nil, common.Errf("ResolveIp46: no valid ip for %v", u.Hostname())
-		}
-	}
-	return &TcpCheckOption{
-		Url:    &netutils.URL{URL: u},
-		Ip46:   ip46,
-		Method: method,
-	}, nil
 }
 
 type CheckDnsOption struct {
@@ -197,26 +152,6 @@ func ParseCheckDnsOption(dnsHostPort []string) (opt *CheckDnsOption, err error) 
 	}, nil
 }
 
-type TcpCheckOptionRaw struct {
-	opt    *TcpCheckOption
-	mu     sync.Mutex
-	Raw    []string
-	Method string
-}
-
-func (c *TcpCheckOptionRaw) Option() (opt *TcpCheckOption, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.opt == nil {
-		tcpCheckOption, err := ParseTcpCheckOption(c.Raw, c.Method)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse tcp_check_url: %w", err)
-		}
-		c.opt = tcpCheckOption
-	}
-	return c.opt, nil
-}
-
 type CheckDnsOptionRaw struct {
 	opt *CheckDnsOption
 	mu  sync.Mutex
@@ -240,35 +175,6 @@ type CheckOption struct {
 	networkType *common.NetworkType
 	CheckFunc   func() (ok bool, err error)
 }
-
-// // createTcpCheckFunc 创建TCP检查函数
-// func (d *Dialer) createHttpCheckFunc(ipVersion consts.IpVersionStr, network string) func(typ *NetworkType) (ok bool, err error) {
-// 	return func(typ *NetworkType) (ok bool, err error) {
-// 		opt, err := d.TcpCheckOptionRaw.Option()
-// 		if err != nil {
-// 			return false, err
-// 		}
-
-// 		var ip netip.Addr
-// 		switch ipVersion {
-// 		case consts.IpVersionStr_4:
-// 			ip = opt.Ip4
-// 		case consts.IpVersionStr_6:
-// 			ip = opt.Ip6
-// 		}
-
-// 		if !ip.IsValid() {
-// 			log.WithFields(log.Fields{
-// 				"link":    d.TcpCheckOptionRaw.Raw,
-// 				"dialer":  d.Name,
-// 				"network": typ.String(),
-// 			}).Debugln("Skip check due to no DNS record.")
-// 			return false, nil
-// 		}
-
-// 		return d.HttpCheck(opt.Url, ip, opt.Method, network)
-// 	}
-// }
 
 func checkFunc(d *Dialer, networkType *common.NetworkType, network string, data []byte) func() (ok bool, err error) {
 	return func() (ok bool, err error) {
@@ -1106,54 +1012,4 @@ func (d *Dialer) Check(opts *CheckOption) (ok bool, latency time.Duration, err e
 		}
 	}
 	return
-}
-
-func (d *Dialer) HttpCheck(u *netutils.URL, ip netip.Addr, method string, network string) (ok bool, err error) {
-	// HTTP(S) check.
-	if method == "" {
-		method = http.MethodGet
-	}
-	cli := http.Client{
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (c net.Conn, err error) {
-				// Force to dial "ip".
-				// TODO: 对于开了 sniff 的节点来说, 这仍然可能导致测得错误的连接性
-				return d.Dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), u.Port()))
-			},
-		},
-	}
-	ctx, cancel := context.WithTimeout(context.TODO(), consts.DefaultDialTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
-	if err != nil {
-		return false, err
-	}
-	resp, err := cli.Do(req)
-	if err != nil {
-		netErr, ok := errors.AsType[net.Error](err)
-		if ok && netErr.Timeout() {
-			err = fmt.Errorf("timeout")
-		}
-		return false, err
-	}
-	defer resp.Body.Close()
-	// Judge the status code.
-	if page := path.Base(req.URL.Path); strings.HasPrefix(page, "generate_") {
-		if strconv.Itoa(resp.StatusCode) != strings.TrimPrefix(page, "generate_") {
-			b, _ := io.ReadAll(resp.Body)
-			if log.IsLevelEnabled(log.DebugLevel) {
-				buf := pool.PooledBuffer{}
-				defer buf.Reset()
-				_ = resp.Request.Write(&buf)
-				log.Debugln(buf.String(), "Resp: ", string(b))
-			}
-			return false, fmt.Errorf("unexpected status code: %v", resp.StatusCode)
-		}
-		return true, nil
-	} else {
-		if resp.StatusCode < 200 || resp.StatusCode >= 500 {
-			return false, fmt.Errorf("bad status code: %v", resp.StatusCode)
-		}
-		return true, nil
-	}
 }

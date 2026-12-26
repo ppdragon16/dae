@@ -25,8 +25,8 @@ func TestBitList6(t *testing.T) {
 		t.Fatal(fmt.Errorf("expect 0b%08b, got 0b%08b", 0b110010, v))
 	}
 	bm.Tighten()
-	if bm.b.Cap() != 6 {
-		t.Fatal("failed to tighten", bm.b.Cap())
+	if cap(bm.b) != 6 {
+		t.Fatal("failed to tighten", cap(bm.b))
 	}
 	if v := bm.Get(13); v != 0b110010 {
 		t.Fatal(fmt.Errorf("expect 0b%08b, got 0b%08b", 0b110010, v))
@@ -35,12 +35,12 @@ func TestBitList6(t *testing.T) {
 	if v := bm.Get(14); v != 0b110010 {
 		t.Fatal(fmt.Errorf("expect 0b%08b, got 0b%08b", 0b110010, v))
 	}
-	if bm.b.Cap() != 6 {
-		t.Fatal("unexpected grow behavior", bm.b.Cap())
+	if cap(bm.b) != 6 {
+		t.Fatal("unexpected grow behavior", cap(bm.b))
 	}
 	bm.Tighten()
-	if bm.b.Cap() != 6 {
-		t.Fatal("failed to tighten", bm.b.Cap())
+	if cap(bm.b) != 6 {
+		t.Fatal("failed to tighten", cap(bm.b))
 	}
 }
 
@@ -59,8 +59,8 @@ func TestBitList19(t *testing.T) {
 		t.Fatal(fmt.Errorf("expect 0b%019b, got 0b%019b", 0b1110010110010110010, v))
 	}
 	bm.Tighten()
-	if bm.b.Cap() != 17 {
-		t.Fatal("failed to tighten", bm.b.Cap())
+	if cap(bm.b) != 17 {
+		t.Fatal("failed to tighten", cap(bm.b))
 	}
 	if v := bm.Get(13); v != 0b1110010110010110010 {
 		t.Fatal(fmt.Errorf("expect 0b%019b, got 0b%019b", 0b1110010110010110010, v))
@@ -69,12 +69,12 @@ func TestBitList19(t *testing.T) {
 	if v := bm.Get(14); v != 0b1110010110010110010 {
 		t.Fatal(fmt.Errorf("expect 0b%019b, got 0b%019b", 0b1110010110010110010, v))
 	}
-	if bm.b.Cap() != 35 {
-		t.Fatal("unexpected grow behavior", bm.b.Cap())
+	if cap(bm.b) < 18 {
+		t.Fatal("unexpected grow behavior", cap(bm.b))
 	}
 	bm.Tighten()
-	if bm.b.Cap() != 18 {
-		t.Fatal("failed to tighten", bm.b.Cap())
+	if cap(bm.b) != 18 {
+		t.Fatal("failed to tighten", cap(bm.b))
 	}
 	bm.Set(1, 0b0000000000000000000)
 	if v := bm.Get(1); v != 0b0000000000000000000 {
