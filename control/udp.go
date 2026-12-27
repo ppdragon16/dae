@@ -43,12 +43,12 @@ func (r *sniffingResult) release() {
 	r.pending = nil
 }
 
-func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *sniffingResult, err error) {
+func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result sniffingResult, ready bool, err error) {
 	// Check if the destination port is in the configured udp_sniff_ports list.
 	port := key.Dst.Port()
 	shouldSniff := slices.Contains(c.runtimeConfig().udpSniffPorts, port)
 	if !shouldSniff {
-		return &sniffingResult{ignored: true}, nil
+		return sniffingResult{ignored: true}, true, nil
 	}
 	var domain string
 	// Fast path for brand-new flows: >95% of UDP/443 packets finish sniffing on
@@ -67,11 +67,14 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 		}
 	}
 	if sniffer == nil {
+		if !sniffing.IsLikelyQuicInitialPacket(data) {
+			return sniffingResult{}, true, nil
+		}
 		local := sniffing.NewPacketSniffer(data)
 		domain, err = local.SniffUdp()
 		if err != nil && !sniffing.IsSniffingError(err) {
 			local.Close()
-			return nil, common.In("sniffUDP").
+			return sniffingResult{}, false, common.In("sniffUDP").
 				With("from", key.Src).
 				With("to", key.Dst).
 				Wrapf(err, "non sniffing error")
@@ -81,10 +84,10 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 		}
 		if !local.NeedMore() {
 			local.Close()
-			return &sniffingResult{domain: domain}, nil
+			return sniffingResult{domain: domain}, true, nil
 		}
 		DefaultPacketSnifferSessionMgr.Register(key, local, nil)
-		return nil, nil
+		return sniffingResult{}, false, nil
 	}
 
 	// Existing multi-packet sniffer session (sniffer.Mu is already locked above).
@@ -92,7 +95,7 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 	sniffer.AppendData(data)
 	domain, err = sniffer.SniffUdp()
 	if err != nil && !sniffing.IsSniffingError(err) {
-		return nil, common.In("sniffUDP").
+		return sniffingResult{}, false, common.In("sniffUDP").
 			With("from", key.Src).
 			With("to", key.Dst).
 			Wrapf(err, "non sniffing error")
@@ -115,15 +118,16 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result *snif
 				pending[i] = cp
 			}
 		}
-		result = &sniffingResult{
+		result = sniffingResult{
 			domain:  domain,
 			pending: pending,
 		}
+		ready = true
 		// Sniffing is complete — reclaim the sniffer immediately instead
 		// of waiting for the TTL timer to expire.
 		DefaultPacketSnifferSessionMgr.removeLocked(key, sniffer)
 	}
-	return result, nil
+	return result, ready, nil
 }
 
 // retrieveUdpEndpointRoutingResult reads the routing tuple for a brand-new UDP
@@ -157,9 +161,8 @@ func retrieveUdpEndpointRoutingResult(
 
 func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue *UdpEndpoint, err error) {
 	networkType := common.GetNetworkType(consts.L4ProtoStr_UDP, ueKey.Dst.Addr())
-	var sniffingResult *sniffingResult
-	sniffingResult, err = c.sniffPkt(ueKey, data)
-	if sniffingResult == nil {
+	sniffingResult, ready, err := c.sniffPkt(ueKey, data)
+	if !ready {
 		return nil, err
 	}
 	defer sniffingResult.release()

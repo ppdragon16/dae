@@ -12,7 +12,6 @@ import (
 	"net"
 	"sync"
 
-	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/sniffing/internal/quicutils"
 	"github.com/daeuniverse/outbound/pool"
 )
@@ -53,7 +52,6 @@ type Sniffer struct {
 
 func NewStreamSniffer(r io.Reader) *Sniffer {
 	buffer := pool.NewPooledBuffer()
-	buffer.Grow(AssumedTlsClientHelloMaxLength)
 	s := &Sniffer{
 		r:      r,
 		buf:    buffer,
@@ -124,7 +122,7 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 			err = fmt.Errorf("%w: %w", oerr, err)
 		}
 	}()
-	buf := pool.GetBuffer(consts.EthernetMtu)
+	buf := pool.GetBuffer(2048)
 	defer pool.PutBuffer(buf)
 	for {
 		n, rerr := s.r.Read(buf)

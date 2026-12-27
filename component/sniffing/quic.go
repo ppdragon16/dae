@@ -76,15 +76,22 @@ func (s *Sniffer) SniffQuic() (d string, err error) {
 
 	// Is quic.
 	s.quicNextRead = s.buf.Len()
-	// Reuse the per-Sniffer LinearLocator across SniffQuic calls instead of
-	// allocating a new one each time (NewLinearLocator was a leading QUIC
-	// allocation). Reset repoints it at the current crypto frame offsets.
-	if s.quicLocator == nil {
-		s.quicLocator = quicutils.NewLinearLocator(s.quicCryptos)
+	// Fast path: single CRYPTO frame starting at offset 0 needs no LinearLocator.
+	var sni string
+	var ech bool
+	if len(s.quicCryptos) == 1 && s.quicCryptos[0].UpperAppOffset == 0 {
+		sni, ech, err = extractSniFromTls(quicutils.BuiltinBytesLocator(s.quicCryptos[0].Data))
 	} else {
-		s.quicLocator.Reset(s.quicCryptos)
+		// Reuse the per-Sniffer LinearLocator across SniffQuic calls instead of
+		// allocating a new one each time (NewLinearLocator was a leading QUIC
+		// allocation). Reset repoints it at the current crypto frame offsets.
+		if s.quicLocator == nil {
+			s.quicLocator = quicutils.NewLinearLocator(s.quicCryptos)
+		} else {
+			s.quicLocator.Reset(s.quicCryptos)
+		}
+		sni, ech, err = extractSniFromTls(s.quicLocator)
 	}
-	sni, ech, err := extractSniFromTls(s.quicLocator)
 	if ech && err == nil && IsECHPublicName(sni) {
 		// The outer SNI is an ECH public name; the real destination is inside
 		// the encrypted inner ClientHello. No domain is known.

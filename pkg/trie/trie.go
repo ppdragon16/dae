@@ -98,7 +98,7 @@ func (v *ValidChars) IsValidChar(c byte) bool {
 //	leaves: 0001001111
 type Trie struct {
 	leaves, labelBitmap []uint64
-	ranks, selects      []int32
+	selects             []int32
 	labels              *bitlist.CompactBitList
 
 	chars *ValidChars
@@ -313,7 +313,7 @@ func NewTriePreSorted(keys []string, chars *ValidChars) (*Trie, error) {
 
 	if len(keys) == 0 {
 		// A trie with no keys matches nothing. Build a degenerate trie
-		// instead of panicking on the ranks/selects bookkeeping below.
+		// instead of panicking on the selects bookkeeping below.
 		return &Trie{chars: chars}, nil
 	}
 
@@ -399,7 +399,6 @@ func NewTriePreSorted(keys []string, chars *ValidChars) (*Trie, error) {
 		ss.labelBitmap = labelBitmap
 	}
 
-	ss.ranks = ss.ranks[:len(ss.ranks):len(ss.ranks)]
 	ss.selects = ss.selects[:len(ss.selects):len(ss.selects)]
 
 	return ss, nil
@@ -444,14 +443,18 @@ func (ss *Trie) HasPrefixAddr(ip [16]byte) bool {
 				}
 
 				off := bmIdx - nodeId
-				if byte((labelsRaw[off>>4]>>uint(off&15))&1) == bit {
-					break
+				lbl := byte((labelsRaw[off>>4] >> uint(off&15)) & 1)
+				if lbl >= bit {
+					if lbl == bit {
+						break
+					}
+					return false
 				}
 			}
 
 			// go to next level
-			nodeId = countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
-			bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
+			nodeId = bmIdx - nodeId + 1
+			bmIdx = selectIthOne(ss.labelBitmap, ss.selects, nodeId-1) + 1
 		}
 
 		return (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0
@@ -470,14 +473,18 @@ func (ss *Trie) HasPrefixAddr(ip [16]byte) bool {
 				return false
 			}
 
-			if byte(ss.labels.Get(bmIdx-nodeId)) == byte(bit) {
-				break
+			lbl := byte(ss.labels.Get(bmIdx - nodeId))
+			if lbl >= bit {
+				if lbl == bit {
+					break
+				}
+				return false
 			}
 		}
 
 		// go to next level
-		nodeId = countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
-		bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
+		nodeId = bmIdx - nodeId + 1
+		bmIdx = selectIthOne(ss.labelBitmap, ss.selects, nodeId-1) + 1
 	}
 
 	return (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0
@@ -525,8 +532,8 @@ func (ss *Trie) HasPrefix(word string) bool {
 
 		// go to next level
 
-		nodeId = countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
-		bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
+		nodeId = bmIdx - nodeId + 1
+		bmIdx = selectIthOne(ss.labelBitmap, ss.selects, nodeId-1) + 1
 	}
 
 	return getBit(ss.leaves, nodeId) != 0
@@ -585,11 +592,8 @@ func (ss *Trie) HasSuffix(word []byte) bool {
 				}
 			}
 
-			rankIdx := bmIdx + 1
-			rankVal := int(ss.ranks[rankIdx>>6])
-			bitCnt := bits.OnesCount64(ss.labelBitmap[rankIdx>>6] & ((1 << uint(rankIdx&63)) - 1))
-			nodeId = rankIdx - rankVal - bitCnt
-			bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
+			nodeId = bmIdx - nodeId + 1
+			bmIdx = selectIthOne(ss.labelBitmap, ss.selects, nodeId-1) + 1
 		}
 		return (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0
 	}
@@ -620,11 +624,8 @@ func (ss *Trie) HasSuffix(word []byte) bool {
 			}
 		}
 
-		rankIdx := bmIdx + 1
-		rankVal := int(ss.ranks[rankIdx>>6])
-		bitCnt := bits.OnesCount64(ss.labelBitmap[rankIdx>>6] & ((1 << uint(rankIdx&63)) - 1))
-		nodeId = rankIdx - rankVal - bitCnt
-		bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
+		nodeId = bmIdx - nodeId + 1
+		bmIdx = selectIthOne(ss.labelBitmap, ss.selects, nodeId-1) + 1
 	}
 
 	return (ss.leaves[nodeId>>6] & (1 << uint(nodeId&63))) != 0
@@ -641,17 +642,14 @@ func getBit(bm []uint64, i int) uint64 {
 	return bm[i>>6] & (1 << uint(i&63))
 }
 
-// init builds pre-calculated cache to speed up rank() and select()
+// init builds the pre-calculated select sample table and IPv4 prefix state.
 func (ss *Trie) init() {
-	nWords := len(ss.labelBitmap)
-	ss.ranks = make([]int32, nWords+1)
-	var total int32
-	for i, w := range ss.labelBitmap {
-		total += int32(bits.OnesCount64(w))
-		ss.ranks[i+1] = total
+	var total int
+	for _, w := range ss.labelBitmap {
+		total += bits.OnesCount64(w)
 	}
 
-	nSelects := (int(total) + 63) / 64
+	nSelects := (total + 63) / 64
 	ss.selects = make([]int32, 0, nSelects)
 	nextTarget := 0
 	seen := 0
@@ -665,7 +663,7 @@ func (ss *Trie) init() {
 	}
 
 	// For binary CIDR tries, pre-walk the 96-bit ::ffff:0:0/96 prefix once at
-	// build time so IPv4 lookups skip 96 levels of rank/select traversal.
+	// build time so IPv4 lookups skip 96 levels of select traversal.
 	if ss.chars == ValidCidrChars && len(ss.leaves) > 0 {
 		ss.v4Ready = true
 		nodeId, bmIdx := 0, 0
@@ -696,8 +694,8 @@ func (ss *Trie) init() {
 				dead = true
 				break
 			}
-			nodeId = countZeros(ss.labelBitmap, ss.ranks, bmIdx+1)
-			bmIdx = selectIthOne(ss.labelBitmap, ss.ranks, ss.selects, nodeId-1) + 1
+			nodeId = bmIdx - nodeId + 1
+			bmIdx = selectIthOne(ss.labelBitmap, ss.selects, nodeId-1) + 1
 		}
 		if matchedAll || (!dead && (ss.leaves[nodeId>>6]&(1<<uint(nodeId&63))) != 0) {
 			ss.v4AlwaysMatch = true
@@ -710,35 +708,29 @@ func (ss *Trie) init() {
 	}
 }
 
-// countZeros counts the number of "0" in a bitmap before the i-th bit(excluding
-// the i-th bit) on behalf of rank index.
-// E.g.:
-//
-//	countZeros("010010", 4) == 3
-//	//          012345
-func countZeros(bm []uint64, ranks []int32, i int) int {
-	return i - int(ranks[i>>6]) - bits.OnesCount64(bm[i>>6]&(1<<uint(i&63)-1))
-}
-
-// selectIthOne returns the index of the i-th "1" in a bitmap, on behalf of rank
-// and select indexes.
+// selectIthOne returns the index of the i-th "1" in a bitmap using the exact
+// 64-one sample table.
 // E.g.:
 //
 //	selectIthOne("010010", 1) == 4
 //	//            012345
-func selectIthOne(bm []uint64, ranks, selects []int32, i int) int {
-	base := int(selects[i>>6]) & ^63
-	findIthOne := i - int(ranks[base>>6])
-
-	for i := base >> 6; i < len(bm); i++ {
-		w := bm[i]
+func selectIthOne(bm []uint64, selects []int32, i int) int {
+	pos := int(selects[i>>6])
+	rem := i & 63
+	wIdx := pos >> 6
+	w := bm[wIdx] & (^uint64(0) << uint(pos&63))
+	for {
 		c := bits.OnesCount64(w)
-		if findIthOne < c {
-			return i<<6 + select64(w, findIthOne)
+		if rem < c {
+			return wIdx<<6 + select64(w, rem)
 		}
-		findIthOne -= c
+		rem -= c
+		wIdx++
+		if wIdx >= len(bm) {
+			panic("no more ones")
+		}
+		w = bm[wIdx]
 	}
-	panic("no more ones")
 }
 
 // selectByte holds the popcount of a byte and the offsets of its set bits, so

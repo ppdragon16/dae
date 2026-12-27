@@ -228,20 +228,20 @@ func TestSniffPkt_PendingOwnedAfterReclaim(t *testing.T) {
 	}
 	t.Cleanup(func() { removeTestPacketSniffer(DefaultPacketSnifferSessionMgr, key) })
 
-	res1, err := cp.sniffPkt(key, pkt1)
+	res1, ready1, err := cp.sniffPkt(key, pkt1)
 	if err != nil {
 		t.Fatalf("sniffPkt(pkt1): %v", err)
 	}
-	if res1 != nil {
+	if ready1 {
 		res1.release()
 		t.Fatalf("expected NeedMore after first QUIC Initial packet, got result %+v", res1)
 	}
 
-	res2, err := cp.sniffPkt(key, pkt2)
+	res2, ready2, err := cp.sniffPkt(key, pkt2)
 	if err != nil {
 		t.Fatalf("sniffPkt(pkt2): %v", err)
 	}
-	if res2 == nil {
+	if !ready2 {
 		t.Fatal("expected sniffingResult after second QUIC Initial packet")
 	}
 	defer res2.release()

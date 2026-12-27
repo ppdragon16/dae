@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"sync/atomic"
 
-	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/routing/domain_matcher"
 	"github.com/daeuniverse/dae/pkg/trie"
@@ -131,12 +130,8 @@ func (m *RoutingMatcher) match(
 	bin128s[consts.MatchType_SourceIpSet] = sourceAddr
 	bin128s[consts.MatchType_Mac] = mac
 
-	var domainMatchBitmap []uint32
-	defer func() {
-		if domainMatchBitmap != nil {
-			common.RecycleDomainBitmap(domainMatchBitmap)
-		}
-	}()
+	var preparedDomain domain_matcher.PreparedDomain
+	domainPrepared := false
 
 	goodSubrule := false
 	badRule := false
@@ -168,11 +163,11 @@ func (m *RoutingMatcher) match(
 			}
 		case consts.MatchType_DomainSet:
 			if domain != "" {
-				if domainMatchBitmap == nil {
-					domainMatchBitmap = common.ObtainDomainBitmap()
-					m.domainMatcher.MatchDomainBitmapInplace(domain, domainMatchBitmap)
+				if !domainPrepared {
+					preparedDomain = domain_matcher.PrepareDomain(domain)
+					domainPrepared = true
 				}
-				if (domainMatchBitmap[i>>5] & (1 << (uint(i) & 31))) != 0 {
+				if m.domainMatcher.MatchRule(i, &preparedDomain) {
 					goodSubrule = true
 				}
 			}

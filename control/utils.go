@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -444,7 +445,10 @@ func recycleBpfTuplesKey(tuples *bpfTuplesKey) {
 func (c *controlPlaneCore) RetrieveTCPRoutingResult(src, dst netip.AddrPort, outResult *bpfRoutingResult) error {
 	tuples := obtainBpfTuplesKey(src, dst, unix.IPPROTO_TCP)
 	defer recycleBpfTuplesKey(tuples)
-	if err := c.bpf.RoutingTuplesMap.Lookup(tuples, outResult); err != nil {
+	err := c.bpf.RoutingTuplesMap.Lookup(unsafe.Pointer(tuples), unsafe.Pointer(outResult))
+	runtime.KeepAlive(tuples)
+	runtime.KeepAlive(outResult)
+	if err != nil {
 		return fmt.Errorf("reading map for tcp: key [%v, tcp, %v]: %w", src.String(), dst.String(), err)
 	}
 	return nil
@@ -453,7 +457,10 @@ func (c *controlPlaneCore) RetrieveTCPRoutingResult(src, dst netip.AddrPort, out
 func (c *controlPlaneCore) RetrieveUDPRoutingResult(src, dst netip.AddrPort, outResult *bpfRoutingResult) error {
 	tuples := obtainBpfTuplesKey(src, dst, unix.IPPROTO_UDP)
 	defer recycleBpfTuplesKey(tuples)
-	if err := c.bpf.RoutingTuplesMap.Lookup(tuples, outResult); err != nil {
+	err := c.bpf.RoutingTuplesMap.Lookup(unsafe.Pointer(tuples), unsafe.Pointer(outResult))
+	runtime.KeepAlive(tuples)
+	runtime.KeepAlive(outResult)
+	if err != nil {
 		return fmt.Errorf("reading map for udp: key [%v, udp, %v]: %w", src.String(), dst.String(), err)
 	}
 	return nil
@@ -466,8 +473,12 @@ func (c *controlPlaneCore) closeRoutingTuplesEntry(src, dst netip.AddrPort, l4pr
 	tuples := obtainBpfTuplesKey(src, dst, l4proto)
 	defer recycleBpfTuplesKey(tuples)
 
-	var result bpfRoutingResult
-	if err := c.bpf.RoutingTuplesMap.Lookup(tuples, &result); err != nil {
+	result := ObtainBpfRoutingResult()
+	defer RecycleBpfRoutingResult(result)
+	err := c.bpf.RoutingTuplesMap.Lookup(unsafe.Pointer(tuples), unsafe.Pointer(result))
+	runtime.KeepAlive(tuples)
+	runtime.KeepAlive(result)
+	if err != nil {
 		return // entry doesn't exist or already closed, nothing to do
 	}
 	// Do not overwrite an already-closing entry or a newer TCP connection that
@@ -476,7 +487,10 @@ func (c *controlPlaneCore) closeRoutingTuplesEntry(src, dst netip.AddrPort, l4pr
 		return
 	}
 	result.State = 1 // CLOSING — janitor will delete within 10s
-	if err := c.bpf.RoutingTuplesMap.Update(tuples, &result, ebpf.UpdateExist); err != nil {
+	err = c.bpf.RoutingTuplesMap.Update(unsafe.Pointer(tuples), unsafe.Pointer(result), ebpf.UpdateExist)
+	runtime.KeepAlive(tuples)
+	runtime.KeepAlive(result)
+	if err != nil {
 		log.WithError(err).Errorf("closeRoutingTuplesEntry: src=%v dst=%v l4proto=%v", src, dst, l4proto)
 	}
 }

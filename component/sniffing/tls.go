@@ -227,7 +227,7 @@ func isTlsRecordHeaderPrefix(data []byte) bool {
 	return len(data) < 2 || data[1] == 0x03
 }
 
-func extractSniFromTls(search quicutils.Locator) (sni string, ech bool, err error) {
+func extractSniFromTls[L quicutils.Locator](search L) (sni string, ech bool, err error) {
 	boundary := 39
 	if search.Len() < boundary {
 		return "", false, ErrNotApplicable
@@ -298,7 +298,7 @@ func extractSniFromTls(search quicutils.Locator) (sni string, ech bool, err erro
 	return findSniExtension(search, base, extensionsLength)
 }
 
-func findSniExtension(search quicutils.Locator, base, length int) (d string, ech bool, err error) {
+func findSniExtension[L quicutils.Locator](search L, base, length int) (d string, ech bool, err error) {
 	i := 0
 	var b []byte
 	for {

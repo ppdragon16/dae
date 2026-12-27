@@ -415,6 +415,75 @@ func (n *AhocorasickSlimtrie) AddSet(bitIndex int, patterns []string, typ consts
 		return
 	}
 }
+
+// PreparedDomain holds a normalized domain string prepared for lazy per-rule
+// evaluation via (*AhocorasickSlimtrie).MatchRule. Keep it on the stack.
+type PreparedDomain struct {
+	buf       [256]byte
+	dLen      int
+	hasAnchor bool
+	valid     bool
+}
+
+// PrepareDomain normalizes domain into a stack-allocated PreparedDomain.
+func PrepareDomain(domain string) (p PreparedDomain) {
+	dLen := len(domain)
+	if dLen == 0 {
+		return p
+	}
+	// Strip trailing root dot before enforcing RFC 1035 max FQDN length (253).
+	if domain[dLen-1] == '.' {
+		dLen--
+	}
+	if dLen == 0 || dLen > 253 {
+		return p
+	}
+	p.buf[0] = '^'
+	for i := 0; i < dLen; i++ {
+		c := domain[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		} else if c == '^' || c == '$' {
+			p.hasAnchor = true
+		}
+		p.buf[i+1] = c
+	}
+	p.buf[dLen+1] = '$'
+	p.dLen = dLen
+	p.valid = true
+	return p
+}
+
+// MatchRule evaluates a single domain rule index against a prepared domain.
+func (n *AhocorasickSlimtrie) MatchRule(ruleIdx int, p *PreparedDomain) bool {
+	if !p.valid || ruleIdx < 0 || ruleIdx >= len(n.ac) {
+		return false
+	}
+	if !p.hasAnchor {
+		if tr := n.trie[ruleIdx]; tr != nil && tr.HasSuffix(p.buf[:p.dLen+1]) {
+			return true
+		}
+		if ac := n.ac[ruleIdx]; ac != nil && ac.Contains(p.buf[:p.dLen+2]) {
+			return true
+		}
+	}
+	if regexps := n.regexp[ruleIdx]; len(regexps) > 0 {
+		regBuf := regexpDomainBufPool.Get().(*[256]byte)
+		copy(regBuf[:p.dLen], p.buf[1:p.dLen+1])
+		domainBytes := regBuf[:p.dLen]
+		matched := false
+		for _, r := range regexps {
+			if r.Match(domainBytes) {
+				matched = true
+				break
+			}
+		}
+		regexpDomainBufPool.Put(regBuf)
+		return matched
+	}
+	return false
+}
+
 func (n *AhocorasickSlimtrie) MatchDomainBitmap(domain string) (bitmap []uint32) {
 	N := (len(n.ac) + 31) / 32
 	bitmap = make([]uint32, N)

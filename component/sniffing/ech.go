@@ -7,8 +7,10 @@ package sniffing
 
 import (
 	"encoding/binary"
+	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,9 +32,19 @@ const (
 type echRegistry struct {
 	mu    sync.RWMutex
 	names map[string]time.Time
+	snap  atomic.Pointer[map[string]time.Time]
 }
 
 var echPublicNames = &echRegistry{names: make(map[string]time.Time)}
+
+func (r *echRegistry) publishSnapLocked() {
+	if len(r.names) == 0 {
+		r.snap.Store(nil)
+		return
+	}
+	cp := maps.Clone(r.names)
+	r.snap.Store(&cp)
+}
 
 // RegisterECHConfigList parses one ech SvcParam value (an ECHConfigList in wire
 // format, RFC 9460 section 7.5) and remembers every public_name it advertises.
@@ -50,12 +62,11 @@ func registerECHPublicName(name string) {
 	}
 	now := time.Now()
 	// Fast path: skip write lock if already registered with > half TTL remaining.
-	echPublicNames.mu.RLock()
-	if exp, ok := echPublicNames.names[name]; ok && exp.Sub(now) > echPublicNameTTL/2 {
-		echPublicNames.mu.RUnlock()
-		return
+	if snap := echPublicNames.snap.Load(); snap != nil {
+		if exp, ok := (*snap)[name]; ok && exp.Sub(now) > echPublicNameTTL/2 {
+			return
+		}
 	}
-	echPublicNames.mu.RUnlock()
 
 	echPublicNames.mu.Lock()
 	if len(echPublicNames.names) >= echMaxPublicNames {
@@ -77,19 +88,22 @@ func registerECHPublicName(name string) {
 		}
 	}
 	echPublicNames.names[name] = now.Add(echPublicNameTTL)
+	echPublicNames.publishSnapLocked()
 	echPublicNames.mu.Unlock()
 }
 
 // IsECHPublicName reports whether name was advertised as an ECH public_name.
 // Such an outer SNI is a decoy, not the real destination.
 func IsECHPublicName(name string) bool {
+	snap := echPublicNames.snap.Load()
+	if snap == nil {
+		return false
+	}
 	name = normalizeECHName(name)
 	if name == "" {
 		return false
 	}
-	echPublicNames.mu.RLock()
-	expiry, ok := echPublicNames.names[name]
-	echPublicNames.mu.RUnlock()
+	expiry, ok := (*snap)[name]
 	if !ok {
 		return false
 	}
@@ -98,6 +112,7 @@ func IsECHPublicName(name string) bool {
 		echPublicNames.mu.Lock()
 		if exp, exists := echPublicNames.names[name]; exists && now.After(exp) {
 			delete(echPublicNames.names, name)
+			echPublicNames.publishSnapLocked()
 		}
 		echPublicNames.mu.Unlock()
 		return false
@@ -109,6 +124,7 @@ func IsECHPublicName(name string) bool {
 func resetECHPublicNames() {
 	echPublicNames.mu.Lock()
 	echPublicNames.names = make(map[string]time.Time)
+	echPublicNames.snap.Store(nil)
 	echPublicNames.mu.Unlock()
 }
 

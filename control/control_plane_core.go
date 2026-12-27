@@ -11,9 +11,11 @@ import (
 	"math/bits"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	ciliumLink "github.com/cilium/ebpf/link"
@@ -52,8 +54,12 @@ type controlPlaneCore struct {
 	// IP -> per-rule match state. Single source of truth for both
 	// domain_bump_map and domain_routing_map in eBPF; pushed verbatim
 	// to the kernel on every change so the two states stay in sync.
-	domainStates  map[netip.Addr]*domainState
-	domainStateMu sync.Mutex
+	// domainStates is guarded by domainStateMu; reuse key/value scratch storage
+	// for zero-alloc cilium/ebpf unsafe.Pointer map operations.
+	domainStates     map[netip.Addr]*domainState
+	domainStateMu    sync.Mutex
+	domainKeyScratch [4]uint32
+	domainValScratch bpfDomainRouting
 
 	// domainBitLength is the number of rule-index slots a domainState.matched
 	// slice needs (max domain rule index + 1). Set from the routing matcher
@@ -817,14 +823,21 @@ func (c *controlPlaneCore) updateDomainBumpMap(key [4]uint32, val bpfDomainRouti
 	if c.domainMapOps != nil {
 		return c.domainMapOps.updateBump(key, val)
 	}
-	return c.bpf.DomainBumpMap.Update(key, val, ebpf.UpdateAny)
+	c.domainKeyScratch = key
+	c.domainValScratch = val
+	err := c.bpf.DomainBumpMap.Update(unsafe.Pointer(&c.domainKeyScratch), unsafe.Pointer(&c.domainValScratch), ebpf.UpdateAny)
+	runtime.KeepAlive(c)
+	return err
 }
 
 func (c *controlPlaneCore) deleteDomainBumpMap(key [4]uint32) error {
 	if c.domainMapOps != nil {
 		return c.domainMapOps.deleteBump(key)
 	}
-	if err := c.bpf.DomainBumpMap.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+	c.domainKeyScratch = key
+	err := c.bpf.DomainBumpMap.Delete(unsafe.Pointer(&c.domainKeyScratch))
+	runtime.KeepAlive(c)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return err
 	}
 	return nil
@@ -834,14 +847,21 @@ func (c *controlPlaneCore) updateDomainRoutingMap(key [4]uint32, val bpfDomainRo
 	if c.domainMapOps != nil {
 		return c.domainMapOps.updateRouting(key, val)
 	}
-	return c.bpf.DomainRoutingMap.Update(key, val, ebpf.UpdateAny)
+	c.domainKeyScratch = key
+	c.domainValScratch = val
+	err := c.bpf.DomainRoutingMap.Update(unsafe.Pointer(&c.domainKeyScratch), unsafe.Pointer(&c.domainValScratch), ebpf.UpdateAny)
+	runtime.KeepAlive(c)
+	return err
 }
 
 func (c *controlPlaneCore) deleteDomainRoutingMap(key [4]uint32) error {
 	if c.domainMapOps != nil {
 		return c.domainMapOps.deleteRouting(key)
 	}
-	if err := c.bpf.DomainRoutingMap.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+	c.domainKeyScratch = key
+	err := c.bpf.DomainRoutingMap.Delete(unsafe.Pointer(&c.domainKeyScratch))
+	runtime.KeepAlive(c)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return err
 	}
 	return nil

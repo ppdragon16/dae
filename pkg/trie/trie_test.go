@@ -267,9 +267,8 @@ func TestSelect64AgainstNaive(t *testing.T) {
 }
 
 // TestRankSelectTables checks the structure of the rank/select tables the
-// lookups index into. selectIthOne tolerates a wrong selectS sample by scanning
-// forward for the bit it wants, so a broken sample costs time instead of
-// returning a wrong answer and a HasPrefix test cannot see it.
+// TestRankSelectTables checks the exact selects sample table that LOUDS
+// lookups index into.
 func TestRankSelectTables(t *testing.T) {
 	r := rand.New(rand.NewSource(0x7ab1e))
 	for _, n := range []int{1, 2, 7, 64, 65, 1000} {
@@ -283,29 +282,6 @@ func TestRankSelectTables(t *testing.T) {
 			t.Fatalf("n=%d: %v", n, err)
 		}
 		wordNum := len(tr.labelBitmap)
-
-		// ranks[i] is the number of set bits before word i, so it is
-		// non-decreasing, starts at 0 and ends at the total popcount.
-		if len(tr.ranks) != wordNum+1 {
-			t.Fatalf("n=%d: len(ranks) = %d, want %d", n, len(tr.ranks), wordNum+1)
-		}
-		if tr.ranks[0] != 0 {
-			t.Fatalf("n=%d: ranks[0] = %d, want 0", n, tr.ranks[0])
-		}
-		total := 0
-		prev := int32(0)
-		for i, v := range tr.ranks {
-			if v < prev {
-				t.Fatalf("n=%d: ranks[%d] = %d decreased from %d", n, i, v, prev)
-			}
-			prev = v
-			if i > 0 {
-				total += bits.OnesCount64(tr.labelBitmap[i-1])
-				if int(v) != total {
-					t.Fatalf("n=%d: ranks[%d] = %d, want popcount prefix %d", n, i, v, total)
-				}
-			}
-		}
 
 		// selects[k] is the offset of the (64k)-th set bit; it must point at a
 		// set bit, and one entry must exist per group of 64 ones.
@@ -327,8 +303,7 @@ func TestRankSelectTables(t *testing.T) {
 			}
 		}
 		// selects[k] must be exactly the offset of the (64k)-th set bit:
-		// selectIthOne locates group k with selects[i>>6] and then adjusts by the
-		// rank recorded at that offset, which only lines up for that exact bit.
+		// selectIthOne starts directly at selects[i>>6] and scans i&63 ones.
 		for k, off := range tr.selects {
 			want, seen := 0, 0
 			for w, word := range tr.labelBitmap {
@@ -345,6 +320,21 @@ func TestRankSelectTables(t *testing.T) {
 			}
 			if k > 0 && tr.selects[k] <= tr.selects[k-1] {
 				t.Fatalf("n=%d: selects[%d] = %d not increasing from %d", n, k, tr.selects[k], tr.selects[k-1])
+			}
+		}
+		for i := range ones {
+			got := selectIthOne(tr.labelBitmap, tr.selects, i)
+			want, seen := 0, 0
+			for w, word := range tr.labelBitmap {
+				c := bits.OnesCount64(word)
+				if seen+c > i {
+					want = w<<6 + select64(word, i-seen)
+					break
+				}
+				seen += c
+			}
+			if got != want {
+				t.Fatalf("n=%d: selectIthOne(%d) = %d, want %d", n, i, got, want)
 			}
 		}
 	}
