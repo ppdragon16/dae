@@ -7,6 +7,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -649,6 +651,7 @@ func waitForNetwork(ctx context.Context, client *http.Client, links []string, pr
 		roundStart := time.Now()
 		roundCtx, roundCancel := context.WithTimeout(ctx, probeTimeout)
 		okCh := make(chan struct{}, 1)
+		var won atomic.Bool
 		var wg sync.WaitGroup
 		for _, link := range links {
 			wg.Add(1)
@@ -660,17 +663,19 @@ func waitForNetwork(ctx context.Context, client *http.Client, links []string, pr
 				}
 				resp, err := client.Do(req)
 				if err != nil {
-					if roundCtx.Err() == nil {
+					// Suppress expected cancellation errors from sibling probes aborted
+					// after another probe already won, while still logging timeouts
+					// and transport errors at debug level.
+					if ctx.Err() == nil && !(won.Load() && errors.Is(roundCtx.Err(), context.Canceled)) {
 						log.Debugf("%+v", common.Wrap(err, "CheckNetwork"))
 					}
 					return
 				}
 				resp.Body.Close()
 				if resp.StatusCode >= 200 && resp.StatusCode < 500 {
-					select {
-					case okCh <- struct{}{}:
+					if won.CompareAndSwap(false, true) {
+						okCh <- struct{}{}
 						roundCancel()
-					default:
 					}
 					return
 				}
