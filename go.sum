@@ -113,12 +113,12 @@ github.com/onsi/gomega v1.47.5/go.mod h1:1AlNjg7LlWHAPZ1sb4dQZajlE80od5Z2gJzxToZ
 github.com/oschwald/maxminddb-golang/v2 v2.10.1 h1:IOrXOceQ5fUWbqqCWz1gV7D/MYLL07njiqOQxwUyBtU=
 github.com/oschwald/maxminddb-golang/v2 v2.10.1/go.mod h1:Pa8lHweGM332JQzr4K6OXe9oYKtW0/3SofTjN5EPi/I=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
-github.com/ppdragon16/outbound v1.0.2 h1:kuFJLsgEQOhZu3f5BgNS4C9LfoH8hzW91siNYNHmOFM=
-github.com/ppdragon16/outbound v1.0.2/go.mod h1:srp2C7p9zJKBAucbo+7oI5YqJL8Q9osQWgLjwOk0Kuo=
+github.com/ppdragon16/outbound v1.0.3 h1:Z4pc5DoxkuDGnhUO+zsXAsAwItuA74Iyfy8xl6U7Nzk=
+github.com/ppdragon16/outbound v1.0.3/go.mod h1:8bn27iGgvZlaCwMk+raH0h43TmmvFV4WlUS06/dL/Po=
 github.com/ppdragon16/quic-go v1.0.2 h1:4frsminwFSUYssRz1/Q8kDscfTcamzfww2XbP2V5NlU=
 github.com/ppdragon16/quic-go v1.0.2/go.mod h1:fqvcJq2yrFqWmK5aZFqgGUqEIYeuzhrHPtU3kEU/wMg=
-github.com/ppdragon16/utls v1.0.1-ppdn h1:pG4dsYNi5v9BW5YGaqDCCQIKxAmAPyXv1aEgIFuBlxw=
-github.com/ppdragon16/utls v1.0.1-ppdn/go.mod h1:CRj84iHX7i0HMWVDNgqfmuqXW9vDXrjCX4BIgb+Km70=
+github.com/ppdragon16/utls v1.0.2-ppdn h1:0jnkNhEwsmIprqWeMYcEsm8qxkZfcfiDQ4K5IsugAGw=
+github.com/ppdragon16/utls v1.0.2-ppdn/go.mod h1:CRj84iHX7i0HMWVDNgqfmuqXW9vDXrjCX4BIgb+Km70=
 github.com/quic-go/qpack v0.6.0 h1:g7W+BMYynC1LbYLSqRt8PBg5Tgwxn214ZZR34VIOjz8=
 github.com/quic-go/qpack v0.6.0/go.mod h1:lUpLKChi8njB4ty2bFLX2x4gzDqXwUpaO1DP9qMDZII=
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
