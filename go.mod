@@ -64,11 +64,11 @@ require (
 
 //replace github.com/daeuniverse/outbound => ../outbound_ppdn
 
-replace github.com/daeuniverse/outbound => github.com/ppdragon16/outbound v1.0.1
+replace github.com/daeuniverse/outbound => github.com/ppdragon16/outbound v1.0.2
 
 //replace github.com/daeuniverse/quic-go => ../quic-go
 
-replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.1
+replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.2
 
 //replace github.com/refraction-networking/utls => ../utls_ppdn
 
