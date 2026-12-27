@@ -322,13 +322,16 @@ func (tc *TrafficLogConn) Read(p []byte) (int, error) {
 			}
 		}
 		n64 := int64(n)
-		if tc.counter != nil {
-			tc.counter.Add(n64)
-		}
 		if tc.connEntry != nil {
+			if tc.counter != nil {
+				tc.counter.AddStripe(n64, tc.connEntry.ID)
+			}
 			recordTrafficStripe(false, n64, tc.connEntry.ID)
 			tc.connEntry.Down.Add(n64)
 		} else {
+			if tc.counter != nil {
+				tc.counter.Add(n64)
+			}
 			recordTraffic(false, n64)
 		}
 		if tc.onTraffic != nil {
@@ -352,13 +355,16 @@ func (tc *TrafficLogConn) Write(p []byte) (int, error) {
 	}
 	if n > 0 {
 		n64 := int64(n)
-		if tc.counter != nil {
-			tc.counter.Add(n64)
-		}
 		if tc.connEntry != nil {
+			if tc.counter != nil {
+				tc.counter.AddStripe(n64, tc.connEntry.ID)
+			}
 			recordTrafficStripe(true, n64, tc.connEntry.ID)
 			tc.connEntry.Up.Add(n64)
 		} else {
+			if tc.counter != nil {
+				tc.counter.Add(n64)
+			}
 			recordTraffic(true, n64)
 		}
 		if tc.onTraffic != nil {

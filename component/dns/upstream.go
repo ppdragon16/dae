@@ -189,6 +189,7 @@ type UpstreamResolver struct {
 	Raw *url.URL
 	// FinishInitCallback may be invoked again if err is not nil
 	FinishInitCallback func(raw *url.URL, upstream *Upstream)
+	raceGroup          *raceGroup
 	mu                 sync.Mutex
 	upstream           *Upstream
 	init               uint32

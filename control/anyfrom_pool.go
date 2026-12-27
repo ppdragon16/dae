@@ -148,24 +148,51 @@ type Anyfrom struct {
 	lastWriteNano    atomic.Int64
 }
 
-// AnyfromPool is a full-cone udp listener pool
-type AnyfromPool struct {
-	pool map[netip.AddrPort]*Anyfrom
+const (
+	anyfromShardCount = 64
+	anyfromShardMask  = anyfromShardCount - 1
+)
+
+type anyfromShard struct {
 	// fastSnap is an immutable CoW mirror of pool: avoids sync.Map.Load's
 	// 24B netip.AddrPort -> any heap boxing on every DNS query.
 	fastSnap atomic.Pointer[map[netip.AddrPort]*Anyfrom]
+	_        [64 - unsafe.Sizeof(atomic.Pointer[byte]{})]byte
 	mu       sync.RWMutex
+	pool     map[netip.AddrPort]*Anyfrom
+	_        [64]byte
+}
+
+func (s *anyfromShard) publishSnapLocked() {
+	if len(s.pool) == 0 {
+		s.fastSnap.Store(nil)
+		return
+	}
+	snap := make(map[netip.AddrPort]*Anyfrom, len(s.pool))
+	for k, v := range s.pool {
+		snap[k] = v
+	}
+	s.fastSnap.Store(&snap)
+}
+
+func anyfromShardIdx(addr netip.AddrPort) uint64 {
+	b := addr.Addr().As16()
+	h := binary.LittleEndian.Uint64(b[0:8]) ^ binary.LittleEndian.Uint64(b[8:16]) ^ uint64(addr.Port())*0x9e3779b97f4a7c15
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	return (h >> 32) & anyfromShardMask
+}
+
+// AnyfromPool is a full-cone udp listener pool
+type AnyfromPool struct {
+	shards   [anyfromShardCount]anyfromShard
 	afReqCh  chan *afRequest
 	done     chan struct{}
 	stopOnce sync.Once
 }
 
-func (p *AnyfromPool) publishSnapLocked() {
-	snap := make(map[netip.AddrPort]*Anyfrom, len(p.pool))
-	for k, v := range p.pool {
-		snap[k] = v
-	}
-	p.fastSnap.Store(&snap)
+func (p *AnyfromPool) shardFor(lAddr netip.AddrPort) *anyfromShard {
+	return &p.shards[anyfromShardIdx(lAddr)]
 }
 
 var defaultAnyfromPool atomic.Pointer[AnyfromPool]
@@ -179,11 +206,14 @@ func setDefaultAnyfromPool(p *AnyfromPool) {
 }
 
 func NewAnyfromPool() *AnyfromPool {
-	return &AnyfromPool{
-		pool:    make(map[netip.AddrPort]*Anyfrom, 64),
+	p := &AnyfromPool{
 		afReqCh: make(chan *afRequest, 128),
 		done:    make(chan struct{}),
 	}
+	for i := range p.shards {
+		p.shards[i].pool = make(map[netip.AddrPort]*Anyfrom, 4)
+	}
+	return p
 }
 
 type afResponse struct {
@@ -219,18 +249,21 @@ func (p *AnyfromPool) Start(ctx context.Context) {
 					close(p.done)
 				}
 			})
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			for _, af := range p.pool {
-				atomic.StoreInt32(&af.refCount, anyfromRefClosed)
-				if af.deadlineTimer != nil {
-					af.deadlineTimer.Stop()
-					af.deadlineTimer = nil
+			for i := range p.shards {
+				s := &p.shards[i]
+				s.mu.Lock()
+				for _, af := range s.pool {
+					atomic.StoreInt32(&af.refCount, anyfromRefClosed)
+					if af.deadlineTimer != nil {
+						af.deadlineTimer.Stop()
+						af.deadlineTimer = nil
+					}
+					af.Close()
 				}
-				af.Close()
+				s.pool = make(map[netip.AddrPort]*Anyfrom)
+				s.fastSnap.Store(nil)
+				s.mu.Unlock()
 			}
-			p.pool = make(map[netip.AddrPort]*Anyfrom)
-			p.fastSnap.Store(nil)
 		}()
 		for {
 			select {
@@ -309,8 +342,9 @@ func (p *AnyfromPool) createAnyfrom(lAddr netip.AddrPort, ttl time.Duration) (*A
 		}
 		af.sawActivity.Store(true)
 
-		p.pool[lAddr] = af
-		p.publishSnapLocked()
+		s := p.shardFor(lAddr)
+		s.pool[lAddr] = af
+		s.publishSnapLocked()
 		return af, nil
 	case <-timer.C:
 		cancelReq()
@@ -331,21 +365,22 @@ func (af *Anyfrom) tryAcquire() bool {
 }
 
 func (p *AnyfromPool) Obtain(lAddr netip.AddrPort, ttl time.Duration) (conn *Anyfrom, err error) {
-	if snap := p.fastSnap.Load(); snap != nil {
+	s := p.shardFor(lAddr)
+	if snap := s.fastSnap.Load(); snap != nil {
 		if af, ok := (*snap)[lAddr]; ok && af.tryAcquire() {
 			return af, nil
 		}
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	if af, ok := p.pool[lAddr]; ok {
+	if af, ok := s.pool[lAddr]; ok {
 		if af.tryAcquire() {
 			return af, nil
 		}
-		delete(p.pool, lAddr)
-		p.publishSnapLocked()
+		delete(s.pool, lAddr)
+		s.publishSnapLocked()
 	}
 
 	return p.createAnyfrom(lAddr, ttl)
@@ -852,8 +887,9 @@ func (p *AnyfromPool) Recycle(lAddr netip.AddrPort, af *Anyfrom) {
 }
 
 func (p *AnyfromPool) armExpiryTimer(lAddr netip.AddrPort, af *Anyfrom) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	s := p.shardFor(lAddr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if af.closed.Load() || af.deadlineTimer != nil {
 		return
 	}
@@ -864,8 +900,9 @@ func (p *AnyfromPool) armExpiryTimer(lAddr netip.AddrPort, af *Anyfrom) {
 }
 
 func (p *AnyfromPool) onAnyfromExpire(lAddr netip.AddrPort, af *Anyfrom) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	s := p.shardFor(lAddr)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if af.closed.Load() || af.deadlineTimer == nil {
 		return
 	}
@@ -879,9 +916,9 @@ func (p *AnyfromPool) onAnyfromExpire(lAddr netip.AddrPort, af *Anyfrom) {
 		}
 		return
 	}
-	if p.pool[lAddr] == af {
-		delete(p.pool, lAddr)
-		p.publishSnapLocked()
+	if s.pool[lAddr] == af {
+		delete(s.pool, lAddr)
+		s.publishSnapLocked()
 	}
 	af.Close()
 }

@@ -127,6 +127,9 @@ func (s *RandomSelector) NotifyStatusChange(dialer *dialer.Dialer) {
 		}
 	}
 
+	if dialer != nil {
+		updateConnRTTMetric(s.dialerGroup, dialer)
+	}
 	for i := range 4 {
 		networkType := common.IndexToNetworkType(i)
 		alive := s.getSortedHighestPriorityAliveDialers(networkType)

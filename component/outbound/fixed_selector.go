@@ -95,6 +95,7 @@ func (s *FixedSelector) NotifyStatusChange(d *dialer.Dialer) {
 		// current/moving 列、实时 RTT 都读它们). 排名列表里只有选中且存活的
 		// target (rank 0), 其余 dialer 记 999: 出口时延折线只画 target.
 		alive := target.Alive()
+		updateConnRTTMetric(s.dialerGroup, d)
 		var one [1]*dialer.Dialer
 		for i := range 4 {
 			networkType := common.IndexToNetworkType(i)

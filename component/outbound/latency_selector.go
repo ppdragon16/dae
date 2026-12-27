@@ -240,6 +240,44 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 			s.dialerToLatency[d] = latency
 		}
 	}
+	type dialerSortKey struct {
+		d        *dialer.Dialer
+		priority int
+		latency  time.Duration
+	}
+	allDialers := s.dialerGroup.dialersSnapshot()
+	var sortKeysBuf [16]dialerSortKey
+	var sortKeys []dialerSortKey
+	if len(allDialers) <= len(sortKeysBuf) {
+		sortKeys = sortKeysBuf[:0]
+	} else {
+		sortKeys = make([]dialerSortKey, 0, len(allDialers))
+	}
+	for _, x := range allDialers {
+		if !x.Alive() {
+			continue
+		}
+		lat := s.getSortingLatency(x)
+		sortKeys = append(sortKeys, dialerSortKey{
+			d:        x,
+			priority: s.dialerGroup.GetPriority(x, lat),
+			latency:  lat,
+		})
+	}
+	slices.SortStableFunc(sortKeys, func(a, b dialerSortKey) int {
+		if a.priority == b.priority {
+			return cmp.Compare(a.latency, b.latency)
+		}
+		return cmp.Compare(b.priority, a.priority)
+	})
+	if d != nil {
+		updateConnRTTMetric(s.dialerGroup, d)
+	}
+	var selectLatency time.Duration
+	if d != nil {
+		selectLatency = s.getSortingLatency(d)
+	}
+
 	var oncePrintLatencies sync.Once
 	bufPtr := dialerSlicePool.Get().(*[]*dialer.Dialer)
 	dialersBuf := *bufPtr
@@ -251,7 +289,12 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 
 	for i := range 4 {
 		networkType := common.IndexToNetworkType(i)
-		aliveDialers := s.getSortedAliveDialers(networkType, dialersBuf)
+		aliveDialers := dialersBuf[:0]
+		for _, k := range sortKeys {
+			if k.d.Supported(i) {
+				aliveDialers = append(aliveDialers, k.d)
+			}
+		}
 		dialersBuf = aliveDialers
 		oldDialer := s.networkIndexToDialer[i].Load()
 		var newDialer *dialer.Dialer
@@ -259,7 +302,7 @@ func (s *LatencyBasedSelector) NotifyStatusChange(d *dialer.Dialer) {
 			newDialer = aliveDialers[0]
 		}
 		if d != nil {
-			logCheckMetrics(s.dialerGroup, d, networkType, s.getSortingLatency(d), aliveDialers)
+			logCheckMetrics(s.dialerGroup, d, networkType, selectLatency, aliveDialers)
 		}
 		if oldDialer != newDialer {
 			shouldSwitch := oldDialer == nil ||

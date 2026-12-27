@@ -432,7 +432,7 @@ func dnsAnswersInto(data []byte, dst []netip.Addr) (ips []netip.Addr, minTTL uin
 
 	minTTL = ^uint32(0)
 	parsedAny := false
-	if cap(dst) >= lenRRs {
+	if dst != nil {
 		ips = dst[:0]
 	} else {
 		ips = make([]netip.Addr, 0, lenRRs)
@@ -528,22 +528,22 @@ func (it *dnsRRIterator) Next() (uint16, bool) {
 	return uint16(rrDataStart), true
 }
 
-func dnsSwitchQtype(data []byte) {
+func dnsSwitchQtype(data []byte) bool {
 	// DNS Header 固定 12 字节
 	if len(data) < 12 {
-		return
+		return false
 	}
 
 	// 1. 定位 QTYPE 的位置
 	// 我们需要跳过 Header(12字节) 和 变长的 QNAME
 	nextOff, err := dnsSkipDomain(data, 12)
 	if err != nil {
-		return
+		return false
 	}
 
 	// 2. 检查长度是否足够读取 QTYPE (2 字节)
 	if len(data) < nextOff+2 {
-		return
+		return false
 	}
 
 	// 3. 读取并切换 QTYPE
@@ -554,8 +554,12 @@ func dnsSwitchQtype(data []byte) {
 	case 1: // dnsmessage.TypeA (1)
 		// 改为 TypeAAAA (28)
 		binary.BigEndian.PutUint16(data[nextOff:nextOff+2], 28)
+		return true
 	case 28: // dnsmessage.TypeAAAA (28)
 		// 改为 TypeA (1)
 		binary.BigEndian.PutUint16(data[nextOff:nextOff+2], 1)
+		return true
+	default:
+		return false
 	}
 }

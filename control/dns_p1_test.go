@@ -215,8 +215,8 @@ func TestUpdateLookupCacheConcurrentNoDoubleAddAndOrderedEvict(t *testing.T) {
 	}
 	// Replace coreIpDomainCache with a fast tick wheel to exercise real eviction ordering.
 	_ = c.coreIpDomainCache.Close()
-	c.coreIpDomainCache = common.NewTimeWheelCache(
-		100*time.Millisecond, 10*time.Millisecond, func(_ HashKey, v coreIpDomainCacheValue, replaced bool) {
+	c.coreIpDomainCache = common.NewShardedTimeWheelCache(
+		100*time.Millisecond, 10*time.Millisecond, hashKeyU64, func(_ HashKey, v coreIpDomainCacheValue, replaced bool) {
 			if !replaced {
 				c.recycleLookupCache(v.ip, v.bitmap)
 			}

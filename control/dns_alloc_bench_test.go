@@ -295,7 +295,9 @@ func BenchmarkAnyfromPoolObtainRecycleParallel(b *testing.B) {
 		refCount: 0,
 	}
 	p := NewAnyfromPool()
-	p.pool[addr] = af
+	s := p.shardFor(addr)
+	s.pool[addr] = af
+	s.publishSnapLocked()
 	defer func() {
 		af.Close()
 	}()

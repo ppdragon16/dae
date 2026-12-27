@@ -26,6 +26,7 @@ type ShardedTimeWheelCache[K comparable, V any] struct {
 	shards             [shardedWheelCount]timeWheelShard[K, V]
 	hash               func(K) uint64
 	meta               timeWheelMeta[K, V]
+	snapshotDisabled   atomic.Bool
 	maxEntriesPerShard atomic.Int32
 
 	ctx    context.Context
@@ -56,6 +57,20 @@ func NewShardedTimeWheelCache[K comparable, V any](
 
 func (c *ShardedTimeWheelCache[K, V]) shardFor(key K) *timeWheelShard[K, V] {
 	return &c.shards[c.hash(key)&shardedWheelMask]
+}
+
+// SetSnapshotEnabled enables or disables per-shard lock-free read snapshots.
+// Disable it for write-heavy / rarely-read caches (e.g. coreIpDomainCache)
+// where cloning shard maps would waste CPU and double memory.
+func (c *ShardedTimeWheelCache[K, V]) SetSnapshotEnabled(enabled bool) {
+	c.snapshotDisabled.Store(!enabled)
+	if !enabled {
+		for i := range c.shards {
+			c.shards[i].mu.Lock()
+			c.shards[i].invalidateReadSnapLocked()
+			c.shards[i].mu.Unlock()
+		}
+	}
 }
 
 // SetMaxEntries sets an approximate total upper bound on cached entries
@@ -99,7 +114,7 @@ func (c *ShardedTimeWheelCache[K, V]) RefreshOrSaveWithTTL(key K, ttl time.Durat
 }
 
 func (c *ShardedTimeWheelCache[K, V]) Get(key K) (V, bool) {
-	return c.shardFor(key).get(key, nil)
+	return c.shardFor(key).get(key, &c.snapshotDisabled)
 }
 
 func (c *ShardedTimeWheelCache[K, V]) Range(fn func(key K, value V, ttl time.Duration) bool) {

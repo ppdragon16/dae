@@ -150,8 +150,8 @@ type DnsController struct {
 	dnsForwardersClosed atomic.Bool
 	dnsForwarderCache   dnsForwarderCache
 	requestSelectCache  *common.ShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex]
-	coreIpDomainCache   *common.TimeWheelCache[HashKey, coreIpDomainCacheValue] // Key: Hash by qname + ip
-	sniffDomainCache    *common.TimeWheelCache[HashKey, struct{}]               // Key: Loose mode hashes by qname; Strict mode hashes by qname+ip. Used by VerifySniff.
+	coreIpDomainCache   *common.ShardedTimeWheelCache[HashKey, coreIpDomainCacheValue] // Key: Hash by qname + ip
+	sniffDomainCache    *common.ShardedTimeWheelCache[HashKey, struct{}]               // Key: Loose mode hashes by qname; Strict mode hashes by qname+ip. Used by VerifySniff.
 	// sniffVerifyMode is hot-updatable (global.sniff_verify_mode); stored as an
 	// atomic.Value so DNS request/response paths read one consistent mode.
 	sniffVerifyMode atomic.Value // consts.SniffVerifyMode
@@ -160,6 +160,7 @@ type DnsController struct {
 	// construction). Per-dialer [ecs: ...] annotations override it;
 	// nil means pass-through.
 	ecsDefaultSpec *dialer.EcsSpec
+	ecsDefaultHash uint64
 
 	// bitmapIntern canonicalizes domain match bitmaps by content: domains with
 	// an identical match result (e.g. every geosite:cn-only domain) share one
@@ -229,19 +230,19 @@ func NewDnsController(routing *dns.Dns, option *DnsControllerOption) (c *DnsCont
 		dnsCache:           NewCommonDnsCache(),
 		dnsCacheHashSeed:   maphash.MakeSeed(),
 		requestSelectCache: common.NewShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](1*time.Hour, 5*time.Second, hashKeyU64, nil),
-		sniffDomainCache:   common.NewTimeWheelCache[HashKey, struct{}](1*time.Hour, 5*time.Second, nil),
+		sniffDomainCache:   common.NewShardedTimeWheelCache[HashKey, struct{}](1*time.Hour, 5*time.Second, hashKeyU64, nil),
 		bitmapIntern:       make(map[[32]uint32]*[32]uint32),
 		lookupOpWake:       make(chan struct{}, 1),
 		lookupOpDone:       make(chan struct{}),
 	}
+	c.syncHashSeed(c.dnsCacheHashSeed)
 	c.dnsCache.SetMaxEntries(32768)
 	c.requestSelectCache.SetMaxEntries(32768)
-	c.sniffDomainCache.SetSnapshotEnabled(false)
 	c.sniffDomainCache.SetMaxEntries(32768)
 	c.sniffVerifyMode.Store(option.SniffVerifyMode)
 	go c.lookupWorkerLoop()
-	c.coreIpDomainCache = common.NewTimeWheelCache(
-		1*time.Hour, 5*time.Second, func(_ HashKey, v coreIpDomainCacheValue, replaced bool) {
+	c.coreIpDomainCache = common.NewShardedTimeWheelCache(
+		1*time.Hour, 5*time.Second, hashKeyU64, func(_ HashKey, v coreIpDomainCacheValue, replaced bool) {
 			if !replaced {
 				c.recycleLookupCache(v.ip, v.bitmap)
 			}
@@ -430,6 +431,7 @@ type dnsForwarderKey struct {
 type queryInfo struct {
 	qname string
 	qtype uint16
+	qhash HashKey
 }
 
 type dnsResponseData struct {
@@ -459,13 +461,20 @@ var dnsResponseDataPool = sync.Pool{
 // policies must not share cached answers, so the canonical ECS key is
 // mixed into both branches. With no annotations and no global default
 // the key stays bit-identical to the legacy scheme.
-func mixDnsAnnotationKey(h1 uint64, seed maphash.Seed, anno *dialer.Annotation, ecsDefault *dialer.EcsSpec) (uint64, bool) {
-	ecs := ecsDefault
-	if anno != nil && anno.Ecs != nil {
-		ecs = anno.Ecs
+func (c *DnsController) syncHashSeed(seed maphash.Seed) {
+	c.dnsCacheHashSeed = seed
+	if c.ecsDefaultSpec != nil {
+		c.ecsDefaultHash = maphash.String(seed, c.ecsDefaultSpec.Key)
+	} else {
+		c.ecsDefaultHash = 0
 	}
-	if ecs != nil {
-		h1 ^= maphash.String(seed, ecs.Key)
+}
+
+func mixDnsAnnotationKey(h1 uint64, seed maphash.Seed, anno *dialer.Annotation, ecsDefaultHash uint64) (uint64, bool) {
+	if anno != nil && anno.Ecs != nil {
+		h1 ^= maphash.String(seed, anno.Ecs.Key)
+	} else {
+		h1 ^= ecsDefaultHash
 	}
 	if anno == nil {
 		return h1, false
@@ -476,12 +485,8 @@ func mixDnsAnnotationKey(h1 uint64, seed maphash.Seed, anno *dialer.Annotation, 
 	return h1, anno.DnsCacheTag != ""
 }
 
-func (c *DnsController) GetHashKey(qname string, qtype uint16, outboundArg *outbound.DialerGroup, dialerArg *dialer.Dialer) HashKey {
-	// 1. 获取字符串的基础哈希（汇编加速）
-	h1 := maphash.String(c.dnsCacheHashSeed, qname)
-
-	// 2. 混入 qtype 和 outbound/dialer/cache-tag
-	h1 ^= uint64(qtype) << 32
+func (c *DnsController) getHashKeyWithQHash(qhash HashKey, qtype uint16, outboundArg *outbound.DialerGroup, dialerArg *dialer.Dialer) HashKey {
+	h1 := uint64(qhash) ^ (uint64(qtype) << 32)
 	if outboundArg != nil {
 		// If the dialer has a dns_cache_tag annotation, use it as the cache domain.
 		// Dialers with the same tag share DNS cache; different tags are isolated.
@@ -490,12 +495,23 @@ func (c *DnsController) GetHashKey(qname string, qtype uint16, outboundArg *outb
 			anno = outboundArg.GetAnnotation(dialerArg)
 		}
 		var isolated bool
-		if h1, isolated = mixDnsAnnotationKey(h1, c.dnsCacheHashSeed, anno, c.ecsDefaultSpec); isolated {
+		if h1, isolated = mixDnsAnnotationKey(h1, c.dnsCacheHashSeed, anno, c.ecsDefaultHash); isolated {
 			return HashKey(h1)
 		}
 		h1 ^= uint64(uintptr(unsafe.Pointer(outboundArg)))
 	}
 	return HashKey(h1)
+}
+
+func (c *DnsController) GetHashKey(qname string, qtype uint16, outboundArg *outbound.DialerGroup, dialerArg *dialer.Dialer) HashKey {
+	return c.getHashKeyWithQHash(c.QnameHash(qname), qtype, outboundArg, dialerArg)
+}
+
+func (c *DnsController) qhashForQuery(qi queryInfo) HashKey {
+	if qi.qhash != 0 {
+		return qi.qhash
+	}
+	return c.QnameHash(qi.qname)
 }
 
 func (c *DnsController) QnameHash(qname string) HashKey {
@@ -696,6 +712,7 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 	if queryInfo.qname == "" {
 		return false
 	}
+	queryInfo.qhash = c.QnameHash(queryInfo.qname)
 
 	id := dnsId(data)
 
@@ -829,19 +846,17 @@ func (c *DnsController) resolveQuery(
 					*dnsResp2 = dnsResponseData{}
 					dnsResponseDataPool.Put(dnsResp2)
 				}()
-				dnsSwitchQtype(data2)
-				// Recompute queryInfo from the switched packet: the cache
-				// key and singleflight key are derived from queryInfo, so
-				// reusing the original qtype here would file the A response
-				// under the AAAA key (and vice versa), poisoning the cache
-				// and collapsing both lookups into one singleflight entry
-				// that can hand the client the wrong-question response.
-				queryInfo2 := dnsQueryInfo(data2)
-				if queryInfo2.qname == "" {
+				if !dnsSwitchQtype(data2) {
 					// Malformed after the switch; treat as no answer.
 					resultCh <- alternateResult{err: common.Errf("alternate query malformed")}
 					return
 				}
+				altQtype := uint16(dnsmessage.TypeAAAA)
+				if queryInfo.qtype == uint16(dnsmessage.TypeAAAA) {
+					altQtype = uint16(dnsmessage.TypeA)
+				}
+				queryInfo2 := queryInfo
+				queryInfo2.qtype = altQtype
 				err := c.handleDNSRequest(data2, req, queryInfo2, dnsResp2)
 				if err != nil {
 					resultCh <- alternateResult{err: err}
@@ -1243,7 +1258,7 @@ func (c *DnsController) forwardDNSSingle(
 	}
 	if c.enableCache {
 		now := time.Now()
-		key := c.GetHashKey(queryInfo.qname, queryInfo.qtype, dialArg.Outbound, dialArg.Dialer)
+		key := c.getHashKeyWithQHash(c.qhashForQuery(queryInfo), queryInfo.qtype, dialArg.Outbound, dialArg.Dialer)
 		if entry, expired, ok := c.dnsCache.PeekEntry(key, now); ok && (!expired || c.allowOptimisticCache(queryInfo.qname)) {
 			countCacheLookup(expired)
 			if expired {
@@ -1379,14 +1394,19 @@ func (c *DnsController) forwardDNSRaceGroup(
 	// entries are still refreshed in the background so sibling caches stay warm.
 	chosenIdx := -1
 	var chosenEntry *dnsCache
+	var chosenKey HashKey
 	chosenFresh := false
 	var chosenNow time.Time
 	if c.enableCache {
 		chosenNow = time.Now()
 		now := chosenNow
+		qhash := c.qhashForQuery(queryInfo)
 		for i := range usable {
 			cand := &usable[i]
-			key := c.GetHashKey(queryInfo.qname, queryInfo.qtype, cand.dialArg.Outbound, cand.dialArg.Dialer)
+			key := c.getHashKeyWithQHash(qhash, queryInfo.qtype, cand.dialArg.Outbound, cand.dialArg.Dialer)
+			if chosenFresh && key == chosenKey {
+				continue
+			}
 			entry, expired, ok := c.dnsCache.PeekEntry(key, now)
 			if !ok {
 				continue
@@ -1414,6 +1434,7 @@ func (c *DnsController) forwardDNSRaceGroup(
 			}
 			chosenIdx = i
 			chosenEntry = entry
+			chosenKey = key
 			chosenFresh = !expired
 		}
 	}
@@ -2103,7 +2124,7 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 // merge - arguably more correct, since merging answers across different
 // destinations was questionable to begin with.
 func (c *DnsController) singleFlightKey(qi queryInfo, upstream *dns.Upstream, dialArgument *dialArgument) HashKey {
-	key := c.GetHashKey(qi.qname, qi.qtype, dialArgument.Outbound, dialArgument.Dialer)
+	key := c.getHashKeyWithQHash(c.qhashForQuery(qi), qi.qtype, dialArgument.Outbound, dialArgument.Dialer)
 	return key ^ HashKey(uintptr(unsafe.Pointer(upstream)))
 }
 
@@ -2249,7 +2270,7 @@ func (c *DnsController) singleFlightForwardDNSWithSaved(
 					"outbound": dialArgument.Outbound,
 				}).Debugf("Update DNS record cache")
 			}
-			key := c.GetHashKey(qname, qtype, dialArgument.Outbound, dialArgument.Dialer)
+			key := c.getHashKeyWithQHash(c.qhashForQuery(p.qi), qtype, dialArgument.Outbound, dialArgument.Dialer)
 			savedEntry, cacheSaved = c.dnsCache.saveEntry(key, r, dnsCacheSaveOptions{
 				FixedTtl:    c.fixedDomainTtl[qname],
 				DirectSave:  isBackground,
@@ -2499,7 +2520,7 @@ func (c *DnsController) TransferDomainState(dst *DnsController) {
 	}
 	dst.bitmapInternMu.Unlock()
 	c.bitmapInternMu.Unlock()
-	dst.dnsCacheHashSeed = c.dnsCacheHashSeed
+	dst.syncHashSeed(c.dnsCacheHashSeed)
 	// Transfer all surviving coreIpDomainCache entries.
 	c.coreIpDomainCache.Range(func(key HashKey, v coreIpDomainCacheValue, ttl time.Duration) bool {
 		dst.coreIpDomainCache.SaveWithTTL(key, v, ttl)
@@ -2545,7 +2566,7 @@ func (c *DnsController) TransferResponseCache(dst *DnsController) {
 		dst.dnsCache.Close()
 	}
 	dst.dnsCache = c.dnsCache
-	dst.dnsCacheHashSeed = c.dnsCacheHashSeed
+	dst.syncHashSeed(c.dnsCacheHashSeed)
 	c.verdictMu.Lock()
 	c.dnsCacheShared.Store(true)
 	c.dnsCache.ClearVerdicts()

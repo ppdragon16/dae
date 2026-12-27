@@ -29,8 +29,8 @@ var ErrBadUpstreamFormat = fmt.Errorf("bad upstream format")
 
 type Dns struct {
 	upstream         []*UpstreamResolver
-	upstream2IndexMu sync.RWMutex
-	upstream2Index   map[*Upstream]int
+	upstream2IndexMu sync.Mutex
+	upstream2Index   atomic.Pointer[map[*Upstream]int]
 	staticEntries    map[string]*config.DnsStaticEntry
 	staticEntriesMu  sync.RWMutex
 	reqMatcher       *RequestMatcher
@@ -99,11 +99,12 @@ type NewOption struct {
 
 func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *Dns, err error) {
 	built := &Dns{
-		upstream2Index: map[*Upstream]int{
-			nil: int(consts.DnsRequestOutboundIndex_AsIs),
-		},
 		staticEntries: make(map[string]*config.DnsStaticEntry, len(dns.Static)),
 	}
+	initUpstreamIdx := map[*Upstream]int{
+		nil: int(consts.DnsRequestOutboundIndex_AsIs),
+	}
+	built.upstream2Index.Store(&initUpstreamIdx)
 	s = built
 	defer func() {
 		if err != nil {
@@ -488,18 +489,20 @@ func (s *Dns) registerRaceGroup(tag string, specs []string, memberIndices []uint
 	if err != nil {
 		dummy = &url.URL{Scheme: "race", Host: tag}
 	}
-	s.upstream = append(s.upstream, &UpstreamResolver{
-		Raw: dummy,
-	})
-	if s.raceGroups == nil {
-		s.raceGroups = map[uint8]*raceGroup{}
-	}
-	s.raceGroups[placeholder] = &raceGroup{
+	rg := &raceGroup{
 		Tag:      tag,
 		Specs:    specs,
 		Indices:  memberIndices,
 		Upstream: &Upstream{Scheme: UpstreamScheme_Race, Hostname: tag, Label: "race:" + tag},
 	}
+	s.upstream = append(s.upstream, &UpstreamResolver{
+		Raw:       dummy,
+		raceGroup: rg,
+	})
+	if s.raceGroups == nil {
+		s.raceGroups = map[uint8]*raceGroup{}
+	}
+	s.raceGroups[placeholder] = rg
 	return placeholder, nil
 }
 
@@ -583,16 +586,17 @@ func (s *Dns) CanSelectAsIs() bool {
 // placeholder resolver itself must never be resolved, its dummy "race://" URL
 // has no scheme any forwarder understands.
 func (s *Dns) upstreamOrRaceGroup(idx uint8) (upstream *Upstream, err error) {
-	if s.raceGroups[idx] != nil {
+	if int(idx) >= len(s.upstream) {
+		return nil, fmt.Errorf("bad upstream index: %v not in [0, %v]", idx, len(s.upstream)-1)
+	}
+	r := s.upstream[idx]
+	if r.raceGroup != nil {
 		if upstream = s.raceGroupUpstream(idx); upstream == nil {
 			return nil, fmt.Errorf("race group at index %d has no usable member", idx)
 		}
 		return upstream, nil
 	}
-	if int(idx) >= len(s.upstream) {
-		return nil, fmt.Errorf("bad upstream index: %v not in [0, %v]", idx, len(s.upstream)-1)
-	}
-	return s.upstream[idx].GetUpstream()
+	return r.GetUpstream()
 }
 
 // raceGroupMembers resolves a race group's members once and caches them.
@@ -725,11 +729,10 @@ func (s *Dns) ResponseSelect(qname string, qtype uint16, ips []netip.Addr, rcode
 	// Prepare routing.
 	from := consts.DnsRequestOutboundIndex_AsIs
 	if fromUpstream != nil && !fromUpstream.IsAsIs {
-		s.upstream2IndexMu.RLock()
-		idx, ok := s.upstream2Index[fromUpstream]
-		s.upstream2IndexMu.RUnlock()
-		if ok {
-			from = consts.DnsRequestOutboundIndex(idx)
+		if m := s.upstream2Index.Load(); m != nil {
+			if idx, ok := (*m)[fromUpstream]; ok {
+				from = consts.DnsRequestOutboundIndex(idx)
+			}
 		}
 	}
 	// Route.
@@ -769,7 +772,19 @@ func (s *Dns) addUpstreamResolver(rawURL *url.URL, outbound uint8, opt *NewOptio
 			upstream.Outbound = consts.OutboundIndex(outbound)
 			opt.UpstreamReadyCallback(upstream)
 			s.upstream2IndexMu.Lock()
-			s.upstream2Index[upstream] = idx
+			cur := s.upstream2Index.Load()
+			n := 1
+			if cur != nil {
+				n = len(*cur) + 1
+			}
+			next := make(map[*Upstream]int, n)
+			if cur != nil {
+				for k, v := range *cur {
+					next[k] = v
+				}
+			}
+			next[upstream] = idx
+			s.upstream2Index.Store(&next)
 			s.upstream2IndexMu.Unlock()
 		},
 	}

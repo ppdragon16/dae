@@ -18,11 +18,11 @@ func newTestDnsController(t *testing.T) *DnsController {
 	t.Helper()
 	c := &DnsController{
 		requestSelectCache: common.NewShardedTimeWheelCache[HashKey, consts.DnsRequestOutboundIndex](time.Hour, 5*time.Second, hashKeyU64, nil),
-		sniffDomainCache:   common.NewTimeWheelCache[HashKey, struct{}](time.Hour, 5*time.Second, nil),
+		sniffDomainCache:   common.NewShardedTimeWheelCache[HashKey, struct{}](time.Hour, 5*time.Second, hashKeyU64, nil),
 		bitmapIntern:       make(map[[32]uint32]*[32]uint32),
 		dnsCacheHashSeed:   maphash.MakeSeed(),
 	}
-	c.coreIpDomainCache = common.NewTimeWheelCache[HashKey, coreIpDomainCacheValue](time.Hour, 5*time.Second, nil)
+	c.coreIpDomainCache = common.NewShardedTimeWheelCache[HashKey, coreIpDomainCacheValue](time.Hour, 5*time.Second, hashKeyU64, nil)
 	return c
 }
 

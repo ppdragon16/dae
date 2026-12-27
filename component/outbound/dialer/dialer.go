@@ -31,7 +31,7 @@ import (
 // name for the dae_dialer_handshake_ms metric.
 var (
 	handshakeDialersMu sync.Mutex
-	handshakeDialers   = map[string][]*Dialer{}
+	handshakeDialers   atomic.Pointer[map[string][]*Dialer]
 	nextMetricID       atomic.Uint64
 )
 
@@ -40,30 +40,53 @@ func init() {
 		if common.Metrics.DialerHandshakeMs == nil {
 			return
 		}
-		ms := d.Milliseconds()
-		if ms < 1 {
-			// A sub-millisecond handshake is still a measurement; 0 in the gauge
-			// reads as "no sample yet" on the dashboard.
-			ms = 1
+		snap := handshakeDialers.Load()
+		if snap == nil {
+			return
 		}
-		handshakeDialersMu.Lock()
-		list := append([]*Dialer(nil), handshakeDialers[addr]...)
-		handshakeDialersMu.Unlock()
-		for _, dialer := range list {
-			common.Metrics.DialerHandshakeMs.With2([2]string{
-				dialer.Name,
-				dialer.metricID,
-			}).Set(ms)
+		list := (*snap)[addr]
+		if len(list) == 0 {
+			return
+		}
+		ms := max(d.Milliseconds(), 1)
+		for _, dl := range list {
+			s := dl.handshakeSeries.Load()
+			if s == nil {
+				s = common.Metrics.DialerHandshakeMs.With2([2]string{dl.Name, dl.metricID})
+				dl.handshakeSeries.Store(s)
+			}
+			s.Set(ms)
 		}
 	})
+}
+
+func cloneHandshakeDialers(cur *map[string][]*Dialer) map[string][]*Dialer {
+	n := 1
+	if cur != nil {
+		n = len(*cur) + 1
+	}
+	next := make(map[string][]*Dialer, n)
+	if cur != nil {
+		for k, v := range *cur {
+			next[k] = v
+		}
+	}
+	return next
 }
 
 func registerHandshakeDialer(d *Dialer) {
 	if d.Property == nil || d.Property.Address == "" {
 		return
 	}
+	addr := d.Property.Address
 	handshakeDialersMu.Lock()
-	handshakeDialers[d.Property.Address] = append(handshakeDialers[d.Property.Address], d)
+	next := cloneHandshakeDialers(handshakeDialers.Load())
+	old := next[addr]
+	cp := make([]*Dialer, len(old)+1)
+	copy(cp, old)
+	cp[len(old)] = d
+	next[addr] = cp
+	handshakeDialers.Store(&next)
 	handshakeDialersMu.Unlock()
 }
 
@@ -71,18 +94,38 @@ func unregisterHandshakeDialer(d *Dialer) {
 	if d.Property == nil || d.Property.Address == "" {
 		return
 	}
+	addr := d.Property.Address
 	handshakeDialersMu.Lock()
-	list := handshakeDialers[d.Property.Address]
-	for i, x := range list {
+	cur := handshakeDialers.Load()
+	if cur == nil {
+		handshakeDialersMu.Unlock()
+		return
+	}
+	old := (*cur)[addr]
+	idx := -1
+	for i, x := range old {
 		if x == d {
-			list = append(list[:i], list[i+1:]...)
+			idx = i
 			break
 		}
 	}
-	if len(list) == 0 {
-		delete(handshakeDialers, d.Property.Address)
+	if idx < 0 {
+		handshakeDialersMu.Unlock()
+		return
+	}
+	next := cloneHandshakeDialers(cur)
+	if len(old) == 1 {
+		delete(next, addr)
 	} else {
-		handshakeDialers[d.Property.Address] = list
+		cp := make([]*Dialer, len(old)-1)
+		copy(cp, old[:idx])
+		copy(cp[idx:], old[idx+1:])
+		next[addr] = cp
+	}
+	if len(next) == 0 {
+		handshakeDialers.Store(nil)
+	} else {
+		handshakeDialers.Store(&next)
 	}
 	handshakeDialersMu.Unlock()
 }
@@ -133,7 +176,8 @@ type Dialer struct {
 	// can reuse a name for a replacement node; keeping the ID in dialer-scoped
 	// metrics prevents the retired wrapper's cumulative traffic/error counters
 	// from being mixed into the replacement.
-	metricID string
+	metricID        string
+	handshakeSeries atomic.Pointer[common.Series]
 
 	needAliveState bool
 	alive          atomic.Bool
@@ -174,6 +218,7 @@ type Dialer struct {
 	// nodes) with no lock-free reader to justify it.
 	activeConns   map[net.Conn]net.Conn
 	activeConnsMu sync.Mutex
+	_             [64]byte // keep activeConnsMu and udpEndpointsMu on separate cache lines
 
 	// udpEndpoints holds every live UDP endpoint (UdpEndpoint) created
 	// through this dialer. AbortConns closes them alongside the TCP pairs:
@@ -182,6 +227,7 @@ type Dialer struct {
 	// blackholing on a dead anytls session until their own NAT timeout.
 	udpEndpoints   map[io.Closer]struct{}
 	udpEndpointsMu sync.Mutex
+	_              [64]byte
 
 	// abortConnsTimer is armed when the dialer transitions alive -> not
 	// alive and fires AbortConns one CheckInterval later unless a recovery
@@ -579,22 +625,37 @@ func (d *Dialer) AbortConns() {
 // endpoint from AbortConns is safe (idempotent), so a stale entry that
 // raced with a natural close is harmless.
 func (d *Dialer) RegisterUdpEndpoint(ue io.Closer) (unregister func()) {
+	if !d.RegisterUdpEndpointDirect(ue) {
+		return func() {}
+	}
+	return func() {
+		d.UnregisterUdpEndpoint(ue)
+	}
+}
+
+// RegisterUdpEndpointDirect registers ue without allocating an unregister
+// closure. Call UnregisterUdpEndpoint(ue) on teardown if this returns true.
+func (d *Dialer) RegisterUdpEndpointDirect(ue io.Closer) bool {
 	d.udpEndpointsMu.Lock()
 	if d.closed.Load() {
 		d.udpEndpointsMu.Unlock()
 		if ue != nil {
 			_ = ue.Close()
 		}
-		return func() {}
+		return false
 	}
 	d.udpEndpoints[ue] = struct{}{}
 	d.udpEndpointsMu.Unlock()
-	return func() {
-		d.udpEndpointsMu.Lock()
-		delete(d.udpEndpoints, ue)
-		d.udpEndpointsMu.Unlock()
-		d.closeRetiredIfIdle()
-	}
+	return true
+}
+
+// UnregisterUdpEndpoint removes a previously registered UDP endpoint and closes
+// the dialer if it was retired and became idle.
+func (d *Dialer) UnregisterUdpEndpoint(ue io.Closer) {
+	d.udpEndpointsMu.Lock()
+	delete(d.udpEndpoints, ue)
+	d.udpEndpointsMu.Unlock()
+	d.closeRetiredIfIdle()
 }
 
 // AbortUdpEndpoints closes every registered UDP endpoint and empties the

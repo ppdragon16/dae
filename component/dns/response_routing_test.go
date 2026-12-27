@@ -113,9 +113,10 @@ func TestResponseSelectPassesClientIdentity(t *testing.T) {
 	}, "accept")
 
 	s := &Dns{
-		respMatcher:    m,
-		upstream2Index: map[*Upstream]int{nil: int(consts.DnsRequestOutboundIndex_AsIs)},
+		respMatcher: m,
 	}
+	upIdx := map[*Upstream]int{nil: int(consts.DnsRequestOutboundIndex_AsIs)}
+	s.upstream2Index.Store(&upIdx)
 
 	macMatch := [6]byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
 	idx, up, err := s.ResponseSelect("example.com", 1, nil, 0, nil, macMatch, netip.MustParseAddr("10.0.0.1"))
@@ -363,12 +364,13 @@ func TestResponseSelectRCodeNxdomainAccept(t *testing.T) {
 			{Raw: mustURL(t, "udp://1.1.1.1:53"), upstream: member, init: 1},
 			{Raw: mustURL(t, "udp://8.8.8.8:53"), upstream: member2, init: 1}, // re-resolve target at index 1
 		},
-		upstream2Index: map[*Upstream]int{
-			nil:     int(consts.DnsRequestOutboundIndex_AsIs),
-			member:  0,
-			member2: 1,
-		},
 	}
+	upIdx := map[*Upstream]int{
+		nil:     int(consts.DnsRequestOutboundIndex_AsIs),
+		member:  0,
+		member2: 1,
+	}
+	s.upstream2Index.Store(&upIdx)
 	rules := []*config_parser.RoutingRule{
 		testResponseRule("accept", testResponseFunction("rcode", "nxdomain")),
 		testResponseRule("g_dns", testResponseFunction("upstream", "cf_dns")),
@@ -438,8 +440,9 @@ func TestResponseMatcherExpandsRaceGroupTag(t *testing.T) {
 				Upstream: &Upstream{Scheme: UpstreamScheme_Race, Hostname: "race_dns"},
 			},
 		},
-		upstream2Index: map[*Upstream]int{memberCf: 0, memberG: 1, other: 3},
 	}
+	upIdx := map[*Upstream]int{memberCf: 0, memberG: 1, other: 3}
+	s.upstream2Index.Store(&upIdx)
 	rules := []*config_parser.RoutingRule{
 		testResponseRule("reject", testResponseFunction("upstream", "race_dns")),
 	}
@@ -658,11 +661,12 @@ func TestResponseSelectAsIsDoesNotMatchUpstreamZero(t *testing.T) {
 	ali := &Upstream{Scheme: UpstreamScheme_UDP, Hostname: "223.5.5.5", Port: 53}
 	s := &Dns{
 		respMatcher: m,
-		upstream2Index: map[*Upstream]int{
-			nil: int(consts.DnsRequestOutboundIndex_AsIs),
-			ali: 0,
-		},
 	}
+	upIdx := map[*Upstream]int{
+		nil: int(consts.DnsRequestOutboundIndex_AsIs),
+		ali: 0,
+	}
+	s.upstream2Index.Store(&upIdx)
 
 	// Dynamic AsIs upstream is not in upstream2Index and must be classified as
 	// AsIs (accept), NOT zero value 0 (alidns -> reject).

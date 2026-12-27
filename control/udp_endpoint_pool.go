@@ -225,11 +225,12 @@ func (ue *UdpEndpoint) run() {
 			readErr = common.Wrap(e, "failed to ReadFromAddrPort")
 			break
 		}
-		ue.counterTraffic.Add(int64(n))
 		if ue.connEntry != nil {
+			ue.counterTraffic.AddStripe(int64(n), ue.connEntry.ID)
 			recordTrafficStripe(false, int64(n), ue.connEntry.ID)
 			ue.connEntry.Down.Add(int64(n))
 		} else {
+			ue.counterTraffic.Add(int64(n))
 			recordTraffic(false, int64(n))
 		}
 		ue.markNatTraffic()
@@ -362,14 +363,16 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 	if n == 0 && stamped != 0 && !ue.rttReported.Load() {
 		ue.firstWriteNano.CompareAndSwap(stamped, 0)
 	}
-	ue.counterTraffic.Add(int64(n))
-	if ue.connEntry != nil {
-		recordTrafficStripe(true, int64(n), ue.connEntry.ID)
-		ue.connEntry.Up.Add(int64(n))
-	} else {
-		recordTraffic(true, int64(n))
-	}
 	if n > 0 {
+		n64 := int64(n)
+		if ue.connEntry != nil {
+			ue.counterTraffic.AddStripe(n64, ue.connEntry.ID)
+			recordTrafficStripe(true, n64, ue.connEntry.ID)
+			ue.connEntry.Up.Add(n64)
+		} else {
+			ue.counterTraffic.Add(n64)
+			recordTraffic(true, n64)
+		}
 		// Client-to-upstream traffic counts toward the NAT window too.
 		ue.markNatTraffic()
 	}

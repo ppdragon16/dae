@@ -57,18 +57,6 @@ func logCheckMetrics(g *DialerGroup, d *dialer.Dialer, networkType *common.Netwo
 		return
 	}
 	common.Metrics.CheckLatency.With5(labels).Set(int64(lastLatency.Milliseconds()))
-	// Keep the dashboard's realtime outbound latency fresh even when the
-	// outbound's selected dialer sees no new TCP connections for a while: the
-	// connectivity check's DNS exchange round trip (the dial excluded, measured
-	// in netutils.DnsCheck) goes into the same per-dialer series as the
-	// connection round trip (no network label).
-	if rtt := d.CheckRTT(); rtt > 0 {
-		ms := rtt.Milliseconds()
-		if ms < 1 {
-			ms = 1
-		}
-		common.Metrics.ConnRTTMs.With4([4]string{labels[0], labels[1], labels[2], d.MetricID()}).Set(ms)
-	}
 
 	if movingLatency := d.MovingAverageLatency(g); movingLatency > 0 {
 		common.Metrics.CheckMovingLatency.With5(labels).Set(int64(movingLatency.Milliseconds()))
@@ -94,9 +82,25 @@ func logCheckMetrics(g *DialerGroup, d *dialer.Dialer, networkType *common.Netwo
 			found = true
 		}
 		lab := [...]string{g.Name, x.Property.SubscriptionTag, x.Name, networkType.String(), x.MetricID()}
-		common.Metrics.DialerSelectIndex.With5(lab).Set(int64(i))
+		s := common.Metrics.DialerSelectIndex.With5(lab)
+		if rank := int64(i); s.Load() != rank {
+			s.Set(rank)
+		}
 	}
 	if !found {
-		common.Metrics.DialerSelectIndex.With5(labels).Set(999)
+		s := common.Metrics.DialerSelectIndex.With5(labels)
+		if s.Load() != 999 {
+			s.Set(999)
+		}
+	}
+}
+
+func updateConnRTTMetric(g *DialerGroup, d *dialer.Dialer) {
+	if d == nil || d.Retired() || d.Closed() {
+		return
+	}
+	if rtt := d.CheckRTT(); rtt > 0 {
+		ms := max(rtt.Milliseconds(), 1)
+		common.Metrics.ConnRTTMs.With4([4]string{g.Name, d.Property.SubscriptionTag, d.Name, d.MetricID()}).Set(ms)
 	}
 }

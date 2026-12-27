@@ -2,7 +2,6 @@ package common
 
 import (
 	"fmt"
-	"hash/maphash"
 	"io"
 	"net/http"
 	"os"
@@ -28,29 +27,37 @@ var (
 	}
 )
 
+const seriesStripeCount = 16
+
+type paddedInt64 struct {
+	v atomic.Int64
+	_ [56]byte
+}
+
 // Series 存储预格式化的标签前缀和原子数值，独立缓存行避免跨指标伪共享
 type Series struct {
 	prefix []byte // 预生成的 "metric_name{label1="v1",...} "
 	// ident is prefix without the trailing space: the column name the metrics
 	// history stores once per file. Computed at creation so a sample (every 30s)
 	// does not copy a string per series.
-	ident  string
-	labels [5]string    // all label values; labels[0] also prunes stale labeled series
-	value  atomic.Int64 // 原子操作，确保高频更新无锁
-	_      [16]byte
+	ident   string
+	labels  [5]string    // all label values; labels[0] also prunes stale labeled series
+	value   atomic.Int64 // 原子操作，确保高频更新无锁
+	stripes *[seriesStripeCount]paddedInt64
+	_       [8]byte
 }
 
 // Gauge 核心结构
 type Gauge struct {
 	name      string
 	labelKeys []string
-	// Immutable copy-on-write snapshot map: zero allocations on With0/1/2/4
-	// lookups (unlike sync.Map.Load(uint64) which boxes uint64 on every call).
+	striped   bool
+	// Immutable copy-on-write snapshot map keyed by exact [5]string label tuple:
+	// zero hashing and zero allocations on lookups.
 	mu     sync.Mutex
-	series atomic.Pointer[map[uint64]*Series]
+	zero   atomic.Pointer[Series]
+	series atomic.Pointer[map[[5]string]*Series]
 }
-
-var metricSeed = maphash.MakeSeed()
 
 // LabelDialerID identifies one dialer wrapper instance. A dialer name can be
 // reused after update-sub; the ID keeps the retired wrapper's cumulative
@@ -60,6 +67,16 @@ const LabelDialerID = "dialer_id"
 
 // NewGauge 构造函数：预锁定定制标签键名
 func NewGauge(name string, labelKeys ...string) *Gauge {
+	return newGauge(name, false, labelKeys...)
+}
+
+// NewStripedGauge creates a Gauge whose Series distribute high-frequency Add
+// updates across 16 cache-line-padded stripes and sum them on read.
+func NewStripedGauge(name string, labelKeys ...string) *Gauge {
+	return newGauge(name, true, labelKeys...)
+}
+
+func newGauge(name string, striped bool, labelKeys ...string) *Gauge {
 	registryMu.Lock()
 	defer registryMu.Unlock()
 
@@ -72,6 +89,7 @@ func NewGauge(name string, labelKeys ...string) *Gauge {
 	g := &Gauge{
 		name:      name,
 		labelKeys: labelKeys,
+		striped:   striped,
 	}
 	globalRegistry = append(globalRegistry, g)
 	return g
@@ -79,7 +97,7 @@ func NewGauge(name string, labelKeys ...string) *Gauge {
 
 // --- 强类型 With 接口：彻底规避 ...string 产生的切片逃逸 ---
 
-func (g *Gauge) lookup(key uint64) (*Series, bool) {
+func (g *Gauge) lookup(key [5]string) (*Series, bool) {
 	if m := g.series.Load(); m != nil {
 		s, ok := (*m)[key]
 		return s, ok
@@ -88,74 +106,50 @@ func (g *Gauge) lookup(key uint64) (*Series, bool) {
 }
 
 func (g *Gauge) With0() *Series {
-	if s, ok := g.lookup(0); ok {
+	if s := g.zero.Load(); s != nil {
 		return s
 	}
-	return g.createSlow(0, [5]string{})
+	var key [5]string
+	return g.createSlow(key)
 }
 
 func (g *Gauge) With1(v1 string) *Series {
-	var h maphash.Hash
-	h.SetSeed(metricSeed)
-	h.WriteString(v1)
-	key := h.Sum64()
-
+	key := [5]string{v1}
 	if s, ok := g.lookup(key); ok {
 		return s
 	}
-	return g.createSlow(key, [5]string{v1})
+	return g.createSlow(key)
 }
 
 func (g *Gauge) With2(v [2]string) *Series {
-	var h maphash.Hash
-	h.SetSeed(metricSeed)
-	h.WriteString(v[0])
-	_ = h.WriteByte(0)
-	h.WriteString(v[1])
-	key := h.Sum64()
-
+	key := [5]string{v[0], v[1]}
 	if s, ok := g.lookup(key); ok {
 		return s
 	}
-	return g.createSlow(key, [5]string{v[0], v[1]})
+	return g.createSlow(key)
 }
 
 func (g *Gauge) With4(v [4]string) *Series {
-	var h maphash.Hash
-	h.SetSeed(metricSeed)
-	h.WriteString(v[0])
-	_ = h.WriteByte(0)
-	h.WriteString(v[1])
-	_ = h.WriteByte(0)
-	h.WriteString(v[2])
-	_ = h.WriteByte(0)
-	h.WriteString(v[3])
-	key := h.Sum64()
-
+	key := [5]string{v[0], v[1], v[2], v[3]}
 	if s, ok := g.lookup(key); ok {
 		return s
 	}
-	return g.createSlow(key, [5]string{v[0], v[1], v[2], v[3]})
+	return g.createSlow(key)
 }
 
 func (g *Gauge) With5(v [5]string) *Series {
-	var h maphash.Hash
-	h.SetSeed(metricSeed)
-	for i, s := range v {
-		if i > 0 {
-			_ = h.WriteByte(0)
-		}
-		h.WriteString(s)
-	}
-	key := h.Sum64()
-
-	if s, ok := g.lookup(key); ok {
+	if s, ok := g.lookup(v); ok {
 		return s
 	}
-	return g.createSlow(key, v)
+	return g.createSlow(v)
 }
 
-func (g *Gauge) deleteKey(key uint64) bool {
+func (g *Gauge) deleteKey(key [5]string) bool {
+	if cur := g.series.Load(); cur == nil {
+		return false
+	} else if _, existed := (*cur)[key]; !existed {
+		return false
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cur := g.series.Load()
@@ -165,37 +159,34 @@ func (g *Gauge) deleteKey(key uint64) bool {
 	if _, existed := (*cur)[key]; !existed {
 		return false
 	}
-	next := make(map[uint64]*Series, len(*cur)-1)
+	if key == ([5]string{}) {
+		g.zero.Store(nil)
+	}
+	next := make(map[[5]string]*Series, len(*cur)-1)
 	for k, s := range *cur {
 		if k != key {
 			next[k] = s
 		}
 	}
-	g.series.Store(&next)
+	if len(next) == 0 {
+		g.series.Store(nil)
+	} else {
+		g.series.Store(&next)
+	}
 	return true
 }
 
 // Delete5 removes the series with the given labels and reports whether it
 // existed.
 func (g *Gauge) Delete5(v [5]string) bool {
-	var h maphash.Hash
-	h.SetSeed(metricSeed)
-	for i, s := range v {
-		if i > 0 {
-			_ = h.WriteByte(0)
-		}
-		h.WriteString(s)
-	}
-	return g.deleteKey(h.Sum64())
+	return g.deleteKey(v)
 }
 
 // Value returns the current value of the label-less (With0) series, or 0 when
 // it has never been set.
 func (g *Gauge) Value() int64 {
-	if m := g.series.Load(); m != nil {
-		if s, ok := (*m)[0]; ok {
-			return s.value.Load()
-		}
+	if s := g.zero.Load(); s != nil {
+		return s.Load()
 	}
 	return 0
 }
@@ -203,6 +194,7 @@ func (g *Gauge) Value() int64 {
 // Reset 清空所有 Series，用于重建前清除残余指标
 func (g *Gauge) Reset() {
 	g.mu.Lock()
+	g.zero.Store(nil)
 	g.series.Store(nil)
 	g.mu.Unlock()
 }
@@ -215,15 +207,19 @@ func (g *Gauge) deleteWhere(match func(*Series) bool) int {
 		return 0
 	}
 	removed := 0
-	for _, s := range *cur {
+	var zeroKey [5]string
+	for k, s := range *cur {
 		if match(s) {
 			removed++
+			if k == zeroKey {
+				g.zero.Store(nil)
+			}
 		}
 	}
 	if removed == 0 {
 		return 0
 	}
-	next := make(map[uint64]*Series, len(*cur)-removed)
+	next := make(map[[5]string]*Series, len(*cur)-removed)
 	for k, s := range *cur {
 		if !match(s) {
 			next[k] = s
@@ -288,19 +284,19 @@ func (g *Gauge) Visit(fn func(labels [5]string, value int64)) {
 		return
 	}
 	for _, s := range *cur {
-		fn(s.labels, s.value.Load())
+		fn(s.labels, s.Load())
 	}
 }
 
-// getOrCreate 核心逻辑：显式参数传递，彻底规避切片逃逸
-func (g *Gauge) createSlow(key uint64, vals [5]string) *Series {
+// createSlow 核心逻辑：显式参数传递，彻底规避切片逃逸
+func (g *Gauge) createSlow(vals [5]string) *Series {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	var cur map[uint64]*Series
+	var cur map[[5]string]*Series
 	if p := g.series.Load(); p != nil {
 		cur = *p
-		if s, ok := cur[key]; ok {
+		if s, ok := cur[vals]; ok {
 			return s
 		}
 	}
@@ -345,28 +341,56 @@ func (g *Gauge) createSlow(key uint64, vals [5]string) *Series {
 		ident:  strings.TrimSuffix(string(buf), " "),
 		labels: vals,
 	}
+	if g.striped {
+		newS.stripes = new([seriesStripeCount]paddedInt64)
+	}
 
-	next := make(map[uint64]*Series, len(cur)+1)
+	next := make(map[[5]string]*Series, len(cur)+1)
 	for k, s := range cur {
 		next[k] = s
 	}
-	next[key] = newS
+	next[vals] = newS
 	g.series.Store(&next)
+	if vals == ([5]string{}) {
+		g.zero.Store(newS)
+	}
 	return newS
 }
 
 // --- Series 数值操作：绝对无锁 ---
 
-func (s *Series) Set(val int64) { s.value.Store(val) }
+func (s *Series) Set(val int64) {
+	if s.stripes != nil {
+		for i := range s.stripes {
+			s.stripes[i].v.Store(0)
+		}
+	}
+	s.value.Store(val)
+}
 func (s *Series) Add(val int64) { s.value.Add(val) }
+func (s *Series) AddStripe(val int64, stripe uint64) {
+	if s.stripes != nil {
+		s.stripes[stripe&(seriesStripeCount-1)].v.Add(val)
+		return
+	}
+	s.value.Add(val)
+}
 
 // Load reports the series' current value. The control API reads the runtime
 // gauges (heap/stack) through it instead of calling runtime.ReadMemStats per
 // request: those gauges are refreshed by the daemon's 10s sampler, and
 // ReadMemStats stops the world.
-func (s *Series) Load() int64 { return s.value.Load() }
-func (s *Series) Inc()        { s.value.Add(1) }
-func (s *Series) Dec()        { s.value.Add(-1) }
+func (s *Series) Load() int64 {
+	total := s.value.Load()
+	if s.stripes != nil {
+		for i := range s.stripes {
+			total += s.stripes[i].v.Load()
+		}
+	}
+	return total
+}
+func (s *Series) Inc() { s.value.Add(1) }
+func (s *Series) Dec() { s.value.Add(-1) }
 
 // SeriesSlot lazily caches a single-label *Series for a Gauge so high-QPS hot
 // paths pay a single atomic pointer load instead of maphash + sync.Map lookup,
@@ -408,7 +432,7 @@ func (g *Gauge) GatherTo(w io.Writer, lineBuf []byte) error {
 			// 复用传入的 lineBuf
 			l := lineBuf[:0]
 			l = append(l, s.prefix...)
-			l = strconv.AppendInt(l, s.value.Load(), 10)
+			l = strconv.AppendInt(l, s.Load(), 10)
 			l = append(l, '\n')
 
 			if _, err := w.Write(l); err != nil {
@@ -457,7 +481,7 @@ func Snapshot() (idents []string, values []int64) {
 	for _, g := range globalRegistry {
 		if m := g.series.Load(); m != nil {
 			for _, s := range *m {
-				pairs = append(pairs, snapshotPair{id: s.ident, v: s.value.Load()})
+				pairs = append(pairs, snapshotPair{id: s.ident, v: s.Load()})
 			}
 		}
 	}
@@ -605,7 +629,7 @@ func GatherColumns(w io.Writer, only map[string]struct{}, schemaHint string) err
 		}
 		if m := g.series.Load(); m != nil {
 			for _, s := range *m {
-				pairs = append(pairs, snapshotPair{id: s.ident, v: s.value.Load()})
+				pairs = append(pairs, snapshotPair{id: s.ident, v: s.Load()})
 			}
 		}
 	}
@@ -759,7 +783,7 @@ func InitMetrics() {
 		// a sibling answered, so the client never saw it (the drop point in
 		// control/dns_control.go mirrors it at debug level instead).
 		Metrics.ErrorCount = NewGauge("dae_error_count", "outbound", "subtag", "dialer", "network", LabelDialerID)
-		Metrics.TrafficBytes = NewGauge("dae_traffic_bytes", "outbound", "subtag", "dialer", "network", LabelDialerID)
+		Metrics.TrafficBytes = NewStripedGauge("dae_traffic_bytes", "outbound", "subtag", "dialer", "network", LabelDialerID)
 		Metrics.StackInuse = NewGauge("dae_stack_inuse_kb")
 		Metrics.HeapInuse = NewGauge("dae_heap_inuse_kb")
 		Metrics.HeapIdle = NewGauge("dae_heap_idle_kb")

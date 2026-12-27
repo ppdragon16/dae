@@ -458,10 +458,10 @@ func TestMixDnsAnnotationKey(t *testing.T) {
 	seed := maphash.MakeSeed()
 	base := uint64(0x1234)
 	legacy := uint64(0x1234)
-	stripDef := &dialer.EcsSpec{Strip: true, Key: "strip"}
+	stripDef := maphash.String(seed, "strip")
 
 	// No annotation, no global default: legacy key untouched.
-	if got, isolated := mixDnsAnnotationKey(base, seed, nil, nil); got != legacy || isolated {
+	if got, isolated := mixDnsAnnotationKey(base, seed, nil, 0); got != legacy || isolated {
 		t.Fatal("nil annotation and nil default must not mix or isolate")
 	}
 
@@ -472,7 +472,7 @@ func TestMixDnsAnnotationKey(t *testing.T) {
 	}
 
 	tagOnly := &dialer.Annotation{DnsCacheTag: "sg"}
-	hTag, isolated := mixDnsAnnotationKey(base, seed, tagOnly, nil)
+	hTag, isolated := mixDnsAnnotationKey(base, seed, tagOnly, 0)
 	if !isolated || hTag == base {
 		t.Fatal("tag should mix and isolate")
 	}

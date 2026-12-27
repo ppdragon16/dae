@@ -471,9 +471,11 @@ func (s *Dns) upstreamTag(up *Upstream, snap *explainSnapshot) string {
 	if snap == nil || up == nil {
 		return ""
 	}
-	s.upstream2IndexMu.RLock()
-	idx, ok := s.upstream2Index[up]
-	s.upstream2IndexMu.RUnlock()
+	m := s.upstream2Index.Load()
+	if m == nil {
+		return ""
+	}
+	idx, ok := (*m)[up]
 	if !ok || idx < 0 || idx >= len(snap.names) {
 		return ""
 	}

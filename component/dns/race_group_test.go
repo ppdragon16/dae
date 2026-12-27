@@ -264,8 +264,14 @@ func TestResponseSelectRaceTargetYieldsGroupUpstream(t *testing.T) {
 				Upstream: &Upstream{Scheme: UpstreamScheme_Race, Hostname: "race_dns"},
 			},
 		},
-		upstream2Index: map[*Upstream]int{memberCf: 0, memberG: 1},
 	}
+	s.upstream = []*UpstreamResolver{
+		{upstream: memberCf, init: 1},
+		{upstream: memberG, init: 1},
+		{raceGroup: s.raceGroups[2]},
+	}
+	upIdx := map[*Upstream]int{memberCf: 0, memberG: 1}
+	s.upstream2Index.Store(&upIdx)
 	rules := []*config_parser.RoutingRule{
 		testResponseRule("race_dns", testResponseFunction("upstream", "cf_dns")),
 	}

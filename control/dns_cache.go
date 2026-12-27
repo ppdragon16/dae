@@ -99,11 +99,12 @@ type respVerdictClientKey struct {
 const maxClientVerdicts = 16
 
 type dnsCache struct {
-	Data       []byte
-	TTLOffsets []uint16
-	FetchedAt  time.Time
-	MinRawTTL  uint32 // minimum raw TTL across TTLOffsets for O(1) isExpired
-	IsNew      int32
+	Data          []byte
+	TTLOffsets    []uint16
+	ttlOffsetsBuf [4]uint16
+	FetchedAt     time.Time
+	MinRawTTL     uint32 // minimum raw TTL across TTLOffsets for O(1) isExpired
+	IsNew         int32
 
 	// respVerdict caches the last client-independent ResponseSelect decision
 	// for this immutable cached answer.
@@ -189,7 +190,25 @@ func (e *dnsCache) loadClientVerdict(key respVerdictClientKey) *cachedRespVerdic
 func (e *dnsCache) storeClientVerdict(key respVerdictClientKey, verdict *cachedRespVerdict) {
 	for {
 		old := e.clientVerdicts.Load()
-		next := make(map[respVerdictClientKey]*cachedRespVerdict, 1)
+		if old != nil && len(*old) >= maxClientVerdicts {
+			if _, exists := (*old)[key]; !exists {
+				hasStale := false
+				for _, v := range *old {
+					if v.routing != verdict.routing {
+						hasStale = true
+						break
+					}
+				}
+				if !hasStale {
+					return
+				}
+			}
+		}
+		capHint := 1
+		if old != nil {
+			capHint = min(len(*old)+1, maxClientVerdicts)
+		}
+		next := make(map[respVerdictClientKey]*cachedRespVerdict, capHint)
 		if old != nil {
 			// Entries from an older routing generation must not pin old
 			// *dns.Dns/*dns.Upstream objects or consume the client-slot cap.
@@ -456,7 +475,8 @@ func (c *commonDnsCache) saveEntry(key HashKey, data []byte, opt dnsCacheSaveOpt
 		return nil, false
 	}
 
-	ttlOffsets := make([]uint16, 0, min(lenRRs, 16))
+	var ttlBuf [8]uint16
+	ttlOffsets := ttlBuf[:0]
 	var maxTTL uint32
 	minTTL := ^uint32(0)
 	if opt.FixedTtl > 0 {
@@ -500,7 +520,14 @@ func (c *commonDnsCache) saveEntry(key HashKey, data []byte, opt dnsCacheSaveOpt
 	}
 
 	newCache := &dnsCache{}
-	newCache.TTLOffsets = ttlOffsets
+	if len(ttlOffsets) <= len(newCache.ttlOffsetsBuf) {
+		copy(newCache.ttlOffsetsBuf[:], ttlOffsets)
+		newCache.TTLOffsets = newCache.ttlOffsetsBuf[:len(ttlOffsets)]
+	} else {
+		heapOffsets := make([]uint16, len(ttlOffsets))
+		copy(heapOffsets, ttlOffsets)
+		newCache.TTLOffsets = heapOffsets
+	}
 	newCache.MinRawTTL = minTTL
 	newCache.FetchedAt = time.Now()
 	atomic.StoreInt32(&newCache.IsNew, 1)
