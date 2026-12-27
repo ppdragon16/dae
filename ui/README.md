@@ -3,7 +3,7 @@
 # Dashboard
 
 Static dashboard for the JSON control API. Plain HTML/CSS/JS: no build step, no
-package manager, no vendor bundle. Serve the directory with `api_ui_dir` and it is
+package manager, no vendor bundle. Serve the directory with `api.ui_dir` and it is
 readable without a token under `/ui/` (the scripts then call `/api/*`, which needs
 the token/cookie).
 
@@ -21,7 +21,7 @@ api {
 |---|---|
 | `index.html` | overview: live counters, per-outbound latency, 5m-48h trends (memory, connections, outbound latency, traffic), connections & traffic pies |
 | `dae_log.html` | parsed log table and raw log viewer (`[table \| raw]` switch, regex find/filter, pagination, streamed follow) |
-| `dae_conn.html` | live connections (streamed deltas) + per-group connection trend; click the outbound cell for a routing explanation (`/api/explain`: the matched rule, the trace, and where each input came from); a cell whose dialer wrapper is draining is marked retired; the rightmost action column has a ✕ to close that one connection (`DELETE /api/connections/<id>`, click twice within 3s) |
+| `dae_conn.html` | live connections (streamed deltas, per-connection `RTT` column, space-separated AND keyword filter) + per-group connection trend; click the outbound cell for a routing explanation (`/api/explain`: the matched rule, the trace, and where each input came from); a cell whose dialer wrapper is draining is marked retired; the rightmost action column has a ✕ to close that one connection (`DELETE /api/connections/<id>`, click twice within 3s) |
 | `dae_traffic.html` | live rate canvas, per-outbound rate trend, traffic pie, dialer ranking |
 | `dae_dns.html` | DNS: query rate by cache outcome, hit rate, qtype mix, rejects, upstream share and latency, cache size, top domains table (from `/api/dns`, 1h/6h/24h), and the foldable static-DNS editor |
 | `dae_dialer.html` | dialers per group with priority/latency, latency trend of selected rows, foldable outbound-redirects editor, per-line priority editor (popup writes back to the config), plus a read-only retired-dialers card from `/api/dialers/retired` |
@@ -57,8 +57,8 @@ Conventions worth keeping:
 - Text goes through `data-i18n*` attributes or `t()`. Markup that a script inserts
   needs its own `I18N.apply(root)`.
 - Pages with a time range call `RANGE.init(containerId, onChange)` on an empty
-  element and get the shared dropdown back (Grafana-style quick ranges, 5m to 24h --
-  the server caps `?window=` at 24h). One control drives every chart on the page, the
+  element and get the shared dropdown back (Grafana-style quick ranges, 5m to 48h --
+  the server caps `?window=` at 48h). One control drives every chart on the page, the
   choice is remembered in `dae.rangeWindow`, and `RANGE.label()` renders the text.
 - Every page ends its `<style>` with an `@media (max-width: 620px)` block (the same
   threshold nav.js uses for its two-row bar): toolbars wrap, form rows stack, and

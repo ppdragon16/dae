@@ -326,15 +326,16 @@ api {
 cp -r ui /etc/dae/ui
 ```
 
-`总览` 是实时数字 + 每个出口选中拨号器的延迟 + 5m–48h 的趋势（内存、连接、出口延迟、
-以及对数纵轴流量）+ 连接/流量饼图；总览、流量、连接、拨号器与缓冲池页的卡片支持
-拖拽排序与调整尺寸（含一键重置布局）；日志页支持解析视图与原始日志切换及流式跟随；
-连接与拨号器页有按组的趋势图，拨号器页内嵌可折叠的出口映射卡片与就地优先级编辑；
-DNS 页给出查询速率、缓存命中率、拒绝、上游份额与延迟、近 1/6/24 小时域名排行以及
-可折叠的静态 DNS 编辑器；缓冲池页展示含半档位的精确 class、`L1`/`L2` 缓存占用与
-命中率拆分；配置页支持主配置与 include 分片编辑及保格式写回。文件清单与约定见
-`ui/README.md`；`make check-ui` 会跑一致性审计（词典、主题 token、CSS 变量、动态
-i18n）与行为测试，只需要 Node 与 Python 3，无依赖。
+`总览` 是实时数字（通过 `/api/realtime` 获取）+ 每个出口选中拨号器的实时延迟 + 5m–48h
+的趋势（内存、连接、出口延迟、以及对数纵轴流量，按 schema 复用增量拉取）+ 连接/流量饼图；
+总览、流量、连接、拨号器与缓冲池页的卡片支持拖拽排序与调整尺寸（含一键重置布局）；
+日志页支持解析视图与原始日志切换及流式跟随；连接页支持每条连接的 RTT、空格分隔 AND
+关键词过滤与单条连接关闭，连接与拨号器页均有按组趋势图（拨号器页还内嵌可折叠的出口映射
+卡片与就地优先级编辑）；DNS 页给出查询速率、缓存命中率、拒绝、上游份额与延迟、近 1/6/24
+小时域名排行以及可折叠的静态 DNS 编辑器；缓冲池页展示含半档位的精确 class、`L1`/`L2`
+缓存占用、命中率拆分与 QUIC 缓冲池；配置页支持主配置与 include 分片编辑及保格式写回。
+文件清单与约定见 `ui/README.md`；`make check-ui` 会跑一致性审计（词典、主题 token、CSS
+变量、动态 i18n）与行为测试，只需要 Node 与 Python 3，无依赖。
 
 ### 认证
 
@@ -359,6 +360,16 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/status
 与 `uptime_s`。另外还有 `log_level` 和 `log_events_blocked`：解析日志只记录 info
 级别的连接记录，级别高于 info 时 `/api/log/events` 返回 409，面板据此把日志入口
 标灰，而不是让它点进去报错。
+
+### 实时总览
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/realtime
+```
+
+面向总览页每秒实时卡片的单次紧凑 JSON 快照（稳态零分配）：包含按出口与 subtag 聚合的
+活动连接数、选中拨号器的实时 RTT（取自实际 TCP/UDP 连接的往返时延，无样本时回退至
+连通性探测时延）、存活/故障状态、协议覆盖（`t64u64` 等）以及实时上下行速率与累计字节。
 
 ### 指标（Prometheus）
 
@@ -386,6 +397,7 @@ scrape_configs:
 | `rss_kb` / `heap_inuse_kb` / `heap_idle_kb` / `heap_released_kb` / `stack_inuse_kb` | 进程内存（10s 无 STW 采样） |
 | `mem_limit_bytes` | Go 软内存上限（GOMEMLIMIT） |
 | `check_latency` / `check_moving_latency` / `check_select_latency` / `dialer_select_index` | 连通性检查与选中状态 |
+| `conn_rtt_ms{outbound,subtag,dialer,dialer_id}` | 活动代理 TCP/UDP 连接的最近一次建连后往返时延（毫秒） |
 | `dns_cache_size` | 当前缓存的 DNS 条目数 |
 | `dns_queries_total{qtype}` / `dns_cache_lookups_total{result}` | DNS 查询数与缓存命中分布（`hit`/`stale`/`miss`）；`qtype` 收敛至常见类型加 `OTHER` |
 | `dns_rejects_total{reason}` | 本地拒绝的 DNS 查询（`routing` 规则或无 IPv6 出口时的 `aaaa`） |
@@ -394,6 +406,8 @@ scrape_configs:
 | `error_count` / `datapath_events` / `routing_tuples_entries` | 转发错误与数据面事件 |
 
 > 速率由 Prometheus 侧用 `rate()` 计算；dae 只 expose 累计值（见下文流量 API 的说明）。
+> 后台 metrics janitor 会自动清理已失效的 DNS 上游、退休拨号器及已删除出口的指标序列，
+> 防止热更新后标签基数无限增长。
 
 #### 指标时序（面板趋势图）
 
@@ -403,6 +417,7 @@ scrape_configs:
 
 ```text
 #dae-metrics-history v1
+#schema-hash <hash>
 #schema 2
 dae_active_connections{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}
 dae_rss_kb
@@ -414,8 +429,10 @@ dae_rss_kb
 - `window` 支持 `30m`、`1h`、`6h`、`24h`、`48h`（默认 `1h`，上限 `48h`）
 - `names` 按指标名筛选列；一个名字覆盖它的所有标签组合。不传则返回全部
   （全量注册表下每样本约 1 KiB）
-- 输出里可能出现多个 `#schema` 块：每个文件只有一个 schema，series 集合变化时
-  会开始新文件。读取端以最近一次见到的块为准，之前的行保持原样
+- 磁盘上每个文件仍保持单一 schema（series 集合变化时开启新文件），而 HTTP 响应会合并
+  输出**单个排序并集 `#schema` 块**（某文件缺失的列留空）。请求带上上次响应的
+  `?schema=<hash>`（来自 `#schema-hash`），schema 未变化时服务端仅返回 `#schema-reuse`
+  并省略重复的列名行
 - 文件写在 `api.metrics_history_dir` 下，每 `metrics_history_step` 采一次，
   单文件上限 1 MiB，目录总量受 `metrics_history_max_size_mb` 约束（先删最旧）
 - 只有 API 启用时才会采集
@@ -474,22 +491,23 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/connections
 ```
 
 每行字段：`id, network(tcp|udp), src, mac, dst, outbound, dialer, dialer_retired, domain, up, down,
-start_unix_ms`。`dialer_retired` 在该连接的 dialer wrapper 已退休（被替换的 wrapper，
+rtt_ms, start_unix_ms`。`rtt_ms` 为建连后往返时延（客户端首写到上游首回，TCP/UDP 均支持，
+未测得前为 `0`）。`dialer_retired` 在该连接的 dialer wrapper 已退休（被替换的 wrapper，
 或已删除 outbound 的 wrapper）且连接仍在排空时出现。`mac` 是数据面看到的客户端网卡，和日志行里的是同一个值——面板正是
 靠它给「地址本身说明不了什么」的设备起名。`domain` 来自嗅探：blocking-sniff 连接在
 注册时就有，其余在 relay 期间嗅到后回填。
 
 **增量流**：`?stream=1` 返回 NDJSON —— 首行是完整快照，之后每秒一行只带计数
-变化的行、新出现的连接以及 retired 标记翻转（稳态几十字节）：
+变化的行、新出现的连接、新测得的 `rtt_ms` 以及 retired 标记翻转（稳态几十字节）：
 
 ```bash
 curl -N -H "Authorization: Bearer $TOKEN" \
   'http://192.168.1.1:1112/api/connections?stream=1'
 # {"type":"snapshot","connections":[...]}
-# {"type":"delta","added":[{...}],"changes":[{"id":12,"up":..,"down":..,"dialer_retired":true}],"removed":[7]}
+# {"type":"delta","added":[{...}],"changes":[{"id":12,"up":..,"down":..,"rtt_ms":42,"dialer_retired":true}],"removed":[7]}
 ```
 
-`added` 携带上一拍之后新出现连接的完整行；`changes` 携带计数变化，且仅在
+`added` 携带上一拍之后新出现连接的完整行；`changes` 携带计数变化、测得时的 `rtt_ms`，且仅在
 `dialer_retired` 翻转时附带该字段；`removed` 只给 id，客户端保留自己已有的行。
 
 **关闭连接**：
@@ -641,6 +659,18 @@ retired outbound id 只是内部保留状态，不在这里暴露——后续 `d
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/lookup/1.2.3.4
 ```
+
+### 路由解释
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"kind":"traffic","flow":{"protocol":"tcp","destination":{"ip":"1.1.1.1","port":443},"domain":"example.com"}}' \
+  http://192.168.1.1:1112/api/explain
+```
+
+解释某条流量（`kind: "traffic"`）或 DNS 查询（`"dns-request"`、`"dns-response"`、
+`"dns-lookup"`）命中规则的完整原因——返回命中的规则、匹配步骤与输入来源，不会实际
+发起 DNS 查询。连接页与日志页点击出口/拨号器单元格弹出的路由解释即调用该接口。
 
 ### 静态 DNS 管理
 

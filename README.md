@@ -351,21 +351,23 @@ Install it by copying the directory to wherever `ui_dir` points:
 cp -r ui /etc/dae/ui
 ```
 
-`index` shows live counters, the selected dialer's latency per outbound, trends
-over 5m-48h (memory, connections, outbound latency, and traffic on a logarithmic
-axis), and connections/traffic pies; cards on the overview, traffic, connections,
-dialers and buffer pages can be dragged to reorder and resized (with a reset-layout
-button); the log page switches between parsed events and raw log with streamed
-follow; the connections and dialers pages plot per-group trends, and dialers also
-hosts the foldable redirects card and in-place priority editor; the DNS page
-reports query rate, cache hit rate, rejects, upstream share and latency, top
-domains over the last hour, 6 or 24 hours, and the foldable static-DNS editor;
-the buffer page reports exact half-step classes with `L1`/`L2` cache occupancy
-and hit-rate breakdown; the config page edits the entry file and included
-fragments with format-preserving patching. See `ui/README.md` for the file list
-and the conventions, and `make check-ui` to run the audits (dictionary, theme
-tokens, CSS variables, dynamic i18n) and the behaviour tests -- Node and Python 3
-only, no packages.
+`index` shows live counters (via `/api/realtime`), the selected dialer's realtime
+latency per outbound, trends over 5m-48h (memory, connections, outbound latency,
+and traffic on a logarithmic axis, fetched incrementally with schema reuse), and
+connections/traffic pies; cards on the overview, traffic, connections, dialers and
+buffer pages can be dragged to reorder and resized (with a reset-layout button);
+the log page switches between parsed events and raw log with streamed follow; the
+connections page adds per-connection RTT, space-separated AND keyword filtering,
+and single-connection close, and both connections and dialers plot per-group trends
+(dialers also hosts the foldable redirects card and in-place priority editor); the
+DNS page reports query rate, cache hit rate, rejects, upstream share and latency,
+top domains over the last hour, 6 or 24 hours, and the foldable static-DNS editor;
+the buffer page reports exact half-step classes with `L1`/`L2` cache occupancy,
+hit-rate breakdown, and QUIC pools; the config page edits the entry file and
+included fragments with format-preserving patching. See `ui/README.md` for the
+file list and the conventions, and `make check-ui` to run the audits (dictionary,
+theme tokens, CSS variables, dynamic i18n) and the behaviour tests -- Node and
+Python 3 only, no packages.
 
 ### Authentication
 
@@ -391,6 +393,18 @@ cumulative numbers -- `started_at` (unix seconds) and `uptime_s`. It also carrie
 `log_level` and `log_events_blocked`: the parsed log is written at info, so above it
 `/api/log/events` answers 409 and the dashboard marks its log entry instead of letting
 it fail.
+
+### Realtime
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/realtime
+```
+
+Returns a single compact JSON snapshot built for the overview's per-second live
+card (allocation-free in steady state): per-outbound connection counts by subtag,
+the selected dialer's realtime RTT (measured from live TCP/UDP connection round
+trips, falling back to check latency), alive/broken state, network coverage
+(`t64u64`, etc.), and current up/down rates and cumulative byte totals.
 
 ### Metrics (Prometheus)
 
@@ -418,6 +432,7 @@ Key series (all prefixed `dae_`):
 | `rss_kb` / `heap_inuse_kb` / `heap_idle_kb` / `heap_released_kb` / `stack_inuse_kb` | process memory (10s zero-STW sampler) |
 | `mem_limit_bytes` | Go soft memory limit (GOMEMLIMIT) |
 | `check_latency` / `check_moving_latency` / `check_select_latency` / `dialer_select_index` | connectivity checks and selection |
+| `conn_rtt_ms{outbound,subtag,dialer,dialer_id}` | latest post-dial round trip (ms) of live proxied TCP/UDP connections |
 | `dns_cache_size` | DNS entries currently cached |
 | `dns_queries_total{qtype}` / `dns_cache_lookups_total{result}` | DNS queries handled, split by answer (`hit`, `stale`, `miss`); `qtype` is bounded to the common types plus `OTHER` |
 | `dns_rejects_total{reason}` | DNS queries answered locally (`routing` verdict, or `aaaa` when no dialer can proxy IPv6) |
@@ -426,7 +441,9 @@ Key series (all prefixed `dae_`):
 | `error_count` / `datapath_events` / `routing_tuples_entries` | forwarding errors and datapath events |
 
 > Rates belong to Prometheus (`rate()`): dae exposes cumulative totals only, for
-> the reason the traffic endpoint explains below.
+> the reason the traffic endpoint explains below. A background metrics janitor
+> prunes stale DNS upstream, retired dialer, and removed outbound series so label
+> cardinality stays bounded across hot updates.
 
 #### Metrics history (dashboard trends)
 
@@ -437,6 +454,7 @@ file, and each sample is one line of values.
 
 ```text
 #dae-metrics-history v1
+#schema-hash <hash>
 #schema 2
 dae_active_connections{outbound="us",subtag="ddo",dialer="ddo_us_any_v6",network="tcp4"}
 dae_rss_kb
@@ -449,9 +467,11 @@ dae_rss_kb
 - `names` filters columns by metric name; a name covers all of its label
   combinations. Omit it to get everything (about 1 KiB per sample with the full
   registry).
-- The output may contain several `#schema` blocks: each file holds exactly one
-  schema, and a new file starts when the set of series changes. A reader applies
-  the latest block it has seen and keeps the previous rows as they are.
+- Each on-disk file holds one schema (a new file starts when the set of series
+  changes), while the HTTP response emits a **single sorted union `#schema` block**
+  with empty fields where a file lacked a column. Passing `?schema=<hash>` from
+  the previous `#schema-hash` lets the server reply with `#schema-reuse` and skip
+  re-sending the schema lines when unchanged.
 - Files are created under `api.metrics_history_dir` every
   `metrics_history_step`, each capped at 1 MiB, with the directory kept under
   `metrics_history_max_size_mb` (oldest files dropped first). Samples are only
@@ -519,7 +539,9 @@ curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/connections
 ```
 
 Each row: `id, network(tcp|udp), src, mac, dst, outbound, dialer, dialer_retired, domain, up, down,
-start_unix_ms`. `dialer_retired` is present when the connection's dialer wrapper has
+rtt_ms, start_unix_ms`. `rtt_ms` is the post-dial round trip in milliseconds (first
+client write to first upstream reply, for both TCP and UDP; `0` until measured).
+`dialer_retired` is present when the connection's dialer wrapper has
 been retired (a replaced wrapper, or a removed outbound's wrapper) and the connection
 is still draining. `mac` is the client's NIC as the datapath saw it -- the same value the
 log line carries, and what the dashboard uses to name a device when its address alone
@@ -529,18 +551,18 @@ relay.
 
 **Delta stream**: `?stream=1` returns NDJSON -- a full snapshot line first, then
 one line per second carrying only the rows whose counters moved, newly added
-connections, and any retired-dialer flag flips (a few dozen bytes in steady state):
+connections, newly measured `rtt_ms`, and any retired-dialer flag flips (a few dozen bytes in steady state):
 
 ```bash
 curl -N -H "Authorization: Bearer $TOKEN" \
   'http://192.168.1.1:1112/api/connections?stream=1'
 # {"type":"snapshot","connections":[...]}
-# {"type":"delta","added":[{...}],"changes":[{"id":12,"up":..,"down":..,"dialer_retired":true}],"removed":[7]}
+# {"type":"delta","added":[{...}],"changes":[{"id":12,"up":..,"down":..,"rtt_ms":42,"dialer_retired":true}],"removed":[7]}
 ```
 
 `added` carries full rows for connections first seen since the previous tick;
-`changes` carries the counters that moved, plus `dialer_retired` only when that
-flag flips; `removed` lists ids only, so a client keeps the last row it held.
+`changes` carries the counters that moved, `rtt_ms` when measured, and
+`dialer_retired` only when that flag flips; `removed` lists ids only, so a client keeps the last row it held.
 
 **Closing**:
 
@@ -702,6 +724,19 @@ dialers panel shows this list read-only at the bottom.
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/lookup/1.2.3.4
 ```
+
+### Routing Explain
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"kind":"traffic","flow":{"protocol":"tcp","destination":{"ip":"1.1.1.1","port":443},"domain":"example.com"}}' \
+  http://192.168.1.1:1112/api/explain
+```
+
+Explains why a traffic flow (`kind: "traffic"`) or DNS lookup (`"dns-request"`,
+`"dns-response"`, `"dns-lookup"`) took its path — returning the matched rule,
+trace steps, and input provenance without sending any DNS queries. Both the
+connections and log panels use this endpoint behind their routing-explanation popup.
 
 ### Static DNS Entries
 
