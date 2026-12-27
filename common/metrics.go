@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 var (
@@ -844,22 +845,96 @@ func DeleteDialerCheckMetrics(dialerID string) {
 }
 
 // ReadRSSKb reports the process' resident set size in KB, read from
-// /proc/self/status. One small file read costs far less than runtime.ReadMemStats
-// and yields the number operators compare against a memory budget.
+// /proc/self/statm into a stack buffer. One small syscall read avoids both
+// runtime.ReadMemStats and the heap allocations of os.ReadFile("/proc/self/status").
 func ReadRSSKb() (int64, error) {
-	b, err := os.ReadFile("/proc/self/status")
+	var fd int
+	var err error
+	for {
+		fd, err = syscall.Open("/proc/self/statm", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != syscall.EINTR {
+			break
+		}
+	}
 	if err != nil {
 		return 0, err
 	}
-	for line := range strings.SplitSeq(string(b), "\n") {
-		if !strings.HasPrefix(line, "VmRSS:") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+	defer syscall.Close(fd)
+
+	var buf [128]byte
+	var n int
+	for {
+		n, err = syscall.Read(fd, buf[:])
+		if err != syscall.EINTR {
 			break
 		}
-		return strconv.ParseInt(fields[1], 10, 64)
 	}
-	return 0, fmt.Errorf("VmRSS not found in /proc/self/status")
+	if err != nil {
+		return 0, err
+	}
+	return parseStatmRSSKb(buf[:n], os.Getpagesize())
+}
+
+// parseStatmRSSKb parses field 2 (resident pages) from /proc/self/statm and
+// converts it to KiB using pageSize.
+func parseStatmRSSKb(b []byte, pageSize int) (int64, error) {
+	if pageSize <= 0 {
+		return 0, fmt.Errorf("invalid page size: %d", pageSize)
+	}
+	i := 0
+	// Skip leading horizontal whitespace.
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	// Skip field 1 (total program size).
+	start := i
+	for i < len(b) && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+		i++
+	}
+	if i == start {
+		return 0, fmt.Errorf("invalid /proc/self/statm: missing first field")
+	}
+	// Skip separator whitespace before field 2.
+	sepStart := i
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t') {
+		i++
+	}
+	if i == sepStart || i >= len(b) {
+		return 0, fmt.Errorf("invalid /proc/self/statm: missing resident field")
+	}
+	// Parse field 2 (resident set size in pages) as a non-negative int64.
+	const maxInt64 = 1<<63 - 1
+	var pages int64
+	digits := 0
+	for i < len(b) {
+		c := b[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			break
+		}
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("invalid /proc/self/statm: non-digit in resident field")
+		}
+		d := int64(c - '0')
+		if pages > (maxInt64-d)/10 {
+			return 0, fmt.Errorf("invalid /proc/self/statm: resident field overflow")
+		}
+		pages = pages*10 + d
+		digits++
+		i++
+	}
+	if digits == 0 {
+		return 0, fmt.Errorf("invalid /proc/self/statm: empty resident field")
+	}
+	if pageSize >= 1024 && pageSize%1024 == 0 {
+		factor := int64(pageSize / 1024)
+		if pages > maxInt64/factor {
+			return 0, fmt.Errorf("invalid /proc/self/statm: resident KiB overflow")
+		}
+		return pages * factor, nil
+	}
+	ps := int64(pageSize)
+	if pages > maxInt64/ps {
+		return 0, fmt.Errorf("invalid /proc/self/statm: resident bytes overflow")
+	}
+	return (pages * ps) / 1024, nil
 }
