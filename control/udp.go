@@ -266,24 +266,17 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	ue.connEntry.dialer.Store(dialOption.Dialer)
 	ue.connEntry.setDomain(sniffingResult.domain)
 	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
-	connID := registerConnection(ue.connEntry)
+	ue.connID = registerConnection(ue.connEntry)
 
 	LogDial(src, dst, ue.sniffedDomain, dialOption, networkType, routingResult)
 
 	// Track the endpoint on its dialer so an alive -> not-alive transition
 	// aborts it together with the TCP relays (Dialer.AbortConns). Without
 	// this, QUIC/HTTP-3 flows kept blackholing on a dead upstream session
-	// until their own NAT timeout. The watcher unregisters when the
-	// endpoint closes for any other reason (NAT timeout, pool removal).
-	registeredUe := dialOption.Dialer.RegisterUdpEndpointDirect(ue)
-	ue.onClose = func() {
-		if registeredUe {
-			dialOption.Dialer.UnregisterUdpEndpoint(ue)
-		}
-		// Drop the API row with the endpoint, whichever path closed it: NAT
-		// timeout, pool removal, dialer abort or the connection API.
-		unregisterConnection(connID)
-	}
+	// until their own NAT timeout. runOnClose unregisters both the dialer
+	// entry and the API connection-table row when the endpoint closes for any
+	// reason (NAT timeout, pool removal, dialer abort, or connection API).
+	ue.registeredOnDialer = ue.dialer.RegisterUdpEndpointDirect(ue)
 
 	if !ue.IsClosed() && !sniffingResult.ignored {
 		for _, d := range sniffingResult.pending {
@@ -296,7 +289,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// If the endpoint was already aborted during registration or while
 	// flushing pending datagrams (e.g. dialer closed, went dead after AbortConns,
 	// or connection API close), clean up without publishing a dead endpoint.
-	if ue.IsClosed() || dialOption.Dialer.Closed() || (dialOption.Dialer.NeedAliveState() && !dialOption.Dialer.Alive()) {
+	if ue.IsClosed() || ue.dialer.Closed() || (ue.dialer.NeedAliveState() && !ue.dialer.Alive()) {
 		_ = ue.Close()
 		if ue.afPool != nil {
 			ue.afPool.Recycle(ue.Dst, ue.af)

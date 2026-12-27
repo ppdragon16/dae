@@ -61,16 +61,21 @@ type UdpEndpoint struct {
 	firstWriteNano atomic.Int64
 	rttReported    atomic.Bool
 
-	// onClose cleans up dialer + connection-registry registrations when the
-	// endpoint terminates, avoiding a dedicated per-endpoint watcher goroutine.
-	onCloseOnce sync.Once
-	onClose     func()
+	// Teardown state: cleans up dialer + connection-registry registrations
+	// when the endpoint terminates, avoiding both a dedicated per-endpoint
+	// watcher goroutine and a per-endpoint closure allocation.
+	onCloseOnce        sync.Once
+	connID             uint64
+	registeredOnDialer bool
 }
 
 func (ue *UdpEndpoint) runOnClose() {
 	ue.onCloseOnce.Do(func() {
-		if ue.onClose != nil {
-			ue.onClose()
+		if ue.registeredOnDialer && ue.dialer != nil {
+			ue.dialer.UnregisterUdpEndpoint(ue)
+		}
+		if ue.connID != 0 {
+			unregisterConnection(ue.connID)
 		}
 	})
 }
