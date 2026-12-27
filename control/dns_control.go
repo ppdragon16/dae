@@ -1300,9 +1300,10 @@ func (c *DnsController) forwardOne(
 		return err
 	}
 	if dnsResp.isNew && dnsResp.cacheEntry != nil {
-		// Consume IsNew for the leader while keeping dnsResp.isNew = true for
-		// this query, so the next cache hit does not repeat first-seen work.
-		dnsResp.cacheEntry.takeIsNew()
+		// Consume IsNew exactly once; if a concurrent cache reader already
+		// observed and consumed this entry right after SaveWithTTL, skip
+		// repeating first-seen work here.
+		dnsResp.isNew = dnsResp.cacheEntry.takeIsNew()
 	}
 	return nil
 }
@@ -1482,7 +1483,7 @@ func (c *DnsController) forwardDNSRaceGroup(
 			win := err == nil && winnerFlag.CompareAndSwap(false, true)
 			if win {
 				if localResp.isNew && localResp.cacheEntry != nil {
-					localResp.cacheEntry.takeIsNew()
+					localResp.isNew = localResp.cacheEntry.takeIsNew()
 				}
 				*out = cand.dialArg
 				*dnsResp = *localResp
