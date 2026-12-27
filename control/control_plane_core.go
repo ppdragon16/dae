@@ -1131,3 +1131,13 @@ func (c *controlPlaneCore) InjectBpf(bpf *bpfState) {
 		c.deferFuncs = append([]func() error{bpf.Close}, c.deferFuncs...)
 	}
 }
+
+func (c *controlPlaneCore) isBpfEjected() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	ejected := c.bpfEjected
+	c.mu.Unlock()
+	return ejected
+}

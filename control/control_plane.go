@@ -138,7 +138,22 @@ func (s *inConnSet) remove(idx uint64, conn net.Conn) {
 	sh.mu.Unlock()
 }
 
-func (s *inConnSet) abortAll() error {
+// tcpResetDrainDelay gives the kernel a brief window to flush TCP RST frames
+// sent by SO_LINGER(0) closes through dae0_ingress/redirect_track before
+// detaching TC hooks and tearing down daens.
+var tcpResetDrainDelay = 50 * time.Millisecond
+
+func closeConnWithRST(c net.Conn) (lingerSet bool, err error) {
+	if c == nil {
+		return false, nil
+	}
+	if tc, ok := c.(interface{ SetLinger(int) error }); ok {
+		lingerSet = tc.SetLinger(0) == nil
+	}
+	return lingerSet, c.Close()
+}
+
+func (s *inConnSet) abortAllWithRST() (int, error) {
 	var conns []net.Conn
 	for i := range inConnShards {
 		sh := &s.shards[i]
@@ -146,15 +161,23 @@ func (s *inConnSet) abortAll() error {
 		for c := range sh.m {
 			conns = append(conns, c)
 		}
+		clear(sh.m)
 		sh.mu.Unlock()
 	}
+	aborted := 0
 	var errs []error
 	for _, c := range conns {
-		if err := c.Close(); err != nil {
-			errs = append(errs, err)
+		lingerSet, err := closeConnWithRST(c)
+		if err == nil || (lingerSet && errors.Is(err, net.ErrClosed)) {
+			aborted++
+			continue
 		}
+		if errors.Is(err, net.ErrClosed) {
+			continue
+		}
+		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return aborted, errors.Join(errs...)
 }
 
 type ControlPlane struct {
@@ -223,6 +246,7 @@ type ControlPlane struct {
 	// in close() so a concurrent Close() can never race WaitGroup.Add/Wait.
 	loopMu      sync.Mutex
 	loopsClosed bool
+	listener    *Listener
 	// loopWg tracks loopTcp and loopUdp goroutines so Close() waits for all
 	// accept/read loops to exit before returning (essential on SIGUSR1 hot
 	// reload where listeners are reused by the successor plane).
@@ -1363,29 +1387,45 @@ type Listener struct {
 	tcpUserTimeoutInherited bool
 }
 
-func (l *Listener) Close() error {
-	var (
-		err  error
-		err2 error
-	)
-	if err, err2 = l.tcpListener.Close(), l.packetConn.Close(); err2 != nil {
-		if err == nil {
-			err = err2
-		} else {
-			err = common.Errf("%w: %v", err, err2)
+func (l *Listener) closeAll(ignoreErrClosed bool) error {
+	if l == nil {
+		return nil
+	}
+	var errs []error
+	record := func(e error) {
+		if e == nil {
+			return
 		}
+		if ignoreErrClosed && errors.Is(e, net.ErrClosed) {
+			return
+		}
+		errs = append(errs, e)
+	}
+	if l.tcpListener != nil {
+		record(l.tcpListener.Close())
+	}
+	if l.packetConn != nil {
+		record(l.packetConn.Close())
 	}
 	for _, tl := range l.extraTcpListeners {
-		if e := tl.Close(); e != nil && err == nil {
-			err = e
+		if tl != nil {
+			record(tl.Close())
 		}
 	}
 	for _, pc := range l.extraPacketConns {
-		if e := pc.Close(); e != nil && err == nil {
-			err = e
+		if pc != nil {
+			record(pc.Close())
 		}
 	}
-	return err
+	return errors.Join(errs...)
+}
+
+func (l *Listener) Close() error {
+	return l.closeAll(false)
+}
+
+func (l *Listener) closeIgnoreErrClosed() error {
+	return l.closeAll(true)
 }
 
 func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err error) {
@@ -1396,6 +1436,25 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		}
 	}()
 	c.tcpUserTimeoutInherited.Store(listener.tcpUserTimeoutInherited)
+	c.loopMu.Lock()
+	if c.loopsClosed {
+		c.loopMu.Unlock()
+		return nil
+	}
+	c.listener = listener
+	// Keep close()'s loopWg.Wait() behind Serve's socket setup so tl.File()/
+	// uc.File() dup fds are registered or closed before close() tears down the
+	// listener and detaches TC hooks.
+	c.loopWg.Add(1)
+	c.loopMu.Unlock()
+	setupDone := false
+	finishSetup := func() {
+		if !setupDone {
+			setupDone = true
+			c.loopWg.Done()
+		}
+	}
+	defer finishSetup()
 	/// Serve.
 	// TCP listener pool: even keys 2*i are TCP slots, odd keys 2*i+1 are UDP
 	// slots (see listen_socket_map). Slot 0 keeps the legacy ZeroKey/OneKey.
@@ -1492,6 +1551,7 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	udpTaskChan := c.startUdpWorkers(udpWorkerCount, udpTaskQueueLength)
 	dnsTaskChan := c.startUdpWorkers(dnsWorkerCount, dnsTaskQueueLength)
 	c.startAcceptLoops(tcpListeners, udpConns, udpTaskChan, dnsTaskChan)
+	finishSetup()
 
 	c.bpfMapJanitor.Start(c.ctx)
 	c.startMetricsJanitor()
@@ -1569,11 +1629,11 @@ func (c *ControlPlane) loopTcp(tcpListener net.Listener) {
 			break
 		}
 		if c.ctx.Err() != nil {
-			_ = lconn.Close()
+			_, _ = closeConnWithRST(lconn)
 			return
 		}
-		go func(lconn net.Conn) {
-			inConnIdx := c.inConnections.add(lconn)
+		inConnIdx := c.inConnections.add(lconn)
+		go func(lconn net.Conn, inConnIdx uint64) {
 			// Unconditional close on the way out: handleConn itself only
 			// closes lconn via the deferred sniffer, which is registered
 			// when sniffing is enabled. On every early-error path (dial
@@ -1588,7 +1648,7 @@ func (c *ControlPlane) loopTcp(tcpListener net.Listener) {
 					log.Errorf("%+v", common.Wrap(err, "handleConn"))
 				}
 			}
-		}(lconn)
+		}(lconn, inConnIdx)
 	}
 }
 
@@ -3617,7 +3677,8 @@ func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error
 }
 
 func (c *ControlPlane) AbortConnections() (err error) {
-	return c.inConnections.abortAll()
+	_, err = c.inConnections.abortAllWithRST()
+	return err
 }
 
 // Close tears the planedown. It is idempotent: a plane is closed either by a
@@ -3686,6 +3747,8 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 	c.loopMu.Lock()
 	c.loopsClosed = true
 	clearDatapathEventSink(c)
+	listener := c.listener
+	c.listener = nil
 	deferFuncs := c.deferFuncs
 	c.deferFuncs = nil
 	c.loopMu.Unlock()
@@ -3706,6 +3769,39 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 	// zombie loops or a janitor holding the old DNS controller.
 	c.loopWg.Wait()
 	c.metricsJanitorWg.Wait()
+	// On real shutdown / binary restart / dae die (!reloading), close the
+	// listener (so backlog connections receive RST) and reset every accepted
+	// inbound TCP connection with SO_LINGER(0) while TC hooks / redirect_track
+	// are still active and before dialer teardown closes lConn with a plain FIN.
+	// On SIGUSR1/SIGUSR2 reload (reloading == true), preserve the listener and
+	// leave pre-relay connections alone unless the caller explicitly passed
+	// --abort (which calls AbortConnections() beforehand).
+	reloading := c.core != nil && c.core.isBpfEjected()
+	listenerClosed := false
+	abortedConns := 0
+	var abortedAt time.Time
+	if !reloading {
+		if listener != nil {
+			if e := listener.closeIgnoreErrClosed(); e != nil {
+				if err != nil {
+					err = common.Errf("%w; %v", err, e)
+				} else {
+					err = e
+				}
+			}
+			listenerClosed = true
+		}
+		var abortErr error
+		abortedConns, abortErr = c.inConnections.abortAllWithRST()
+		if abortErr != nil {
+			if err != nil {
+				err = common.Errf("%w; %v", err, abortErr)
+			} else {
+				err = abortErr
+			}
+		}
+		abortedAt = time.Now()
+	}
 	table := c.outboundTable()
 	for _, g := range table.groups {
 		if g == nil {
@@ -3740,7 +3836,12 @@ func (c *ControlPlane) close(keepDatapath bool) (err error) {
 		}
 		return true
 	})
-	if !keepDatapath {
+	if !keepDatapath && c.core != nil {
+		if !reloading && (abortedConns > 0 || listenerClosed) {
+			if remain := tcpResetDrainDelay - time.Since(abortedAt); remain > 0 {
+				time.Sleep(remain)
+			}
+		}
 		if e := c.core.Close(); e != nil {
 			if err != nil {
 				err = common.Errf("%w; %v", err, e)

@@ -334,6 +334,9 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		}
 	}
 	// Route
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return nil
+	}
 	if err := c.RouteDialOption(src, dst, sniffedDomain, networkType, routingResult, dialOption); err != nil {
 		return err
 	}
@@ -381,10 +384,17 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	RecycleBpfRoutingResult(routingResult)
 	routingResult = nil
 
-	ctx, cancel := context.WithTimeout(context.TODO(), consts.DefaultDialTimeout)
+	dialParent := c.ctx
+	if dialParent == nil {
+		dialParent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(dialParent, consts.DefaultDialTimeout)
 	defer cancel()
 	rConn, err := dialOption.Dialer.DialContext(ctx, "tcp", dialOption.DialTarget)
 	if err != nil {
+		if c.ctx != nil && c.ctx.Err() != nil {
+			return nil
+		}
 		// TODO: UDP 是不是也有Direct Outbound出问题的情况?
 		// TODO: Control Plane Routing?
 		// TODO: 哪些错误说明节点不工作或GFW在工作?
