@@ -22,7 +22,7 @@ import (
 // block/respect_routing to keep enforcing the crash policy after exit.
 func dieDaemon(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cancelPlaneCtx context.CancelFunc, asyncUpdateWg *sync.WaitGroup) {
 	log.Warnln("[Die] Received die request; shutting down gracefully")
-	_ = os.WriteFile(SignalProgressFilePath, []byte{consts.DieProcessing}, 0644)
+	_ = writeSignalProgressFile([]byte{consts.DieProcessing})
 
 	confMu.RLock()
 	behavior := conf.Global.UnexpectedExitBehavior
@@ -30,7 +30,7 @@ func dieDaemon(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMute
 	mode, err := consts.ParseCrashBehavior(behavior)
 	if err != nil {
 		log.WithError(err).Errorln("[Die] Invalid unexpected_exit_behavior")
-		_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.DieError}, []byte("\n"+err.Error())...), 0644)
+		_ = writeSignalProgressFile(append([]byte{consts.DieError}, []byte("\n"+err.Error())...))
 		return
 	}
 	if cancelPlaneCtx != nil {
@@ -48,7 +48,7 @@ func dieDaemon(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMute
 	stopControlAPIServer()
 	cleanupDaemon(c, keepDatapath)
 
-	_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.DieDone}, []byte("\nOK")...), 0644)
+	_ = writeSignalProgressFile(append([]byte{consts.DieDone}, []byte("\nOK")...))
 	log.Warnln("[Die] Finished")
 	os.Exit(0)
 }

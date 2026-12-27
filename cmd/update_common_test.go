@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,4 +123,115 @@ func TestWaitForProcessExit(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("subprocess was not exited when waitForProcessExit returned")
 	}
+}
+
+func TestWriteSignalProgressFileAtomic(t *testing.T) {
+	progress := redirectSignalProgress(t)
+	if err := writeSignalProgressFile([]byte{consts.DieProcessing}); err != nil {
+		t.Fatalf("initial writeSignalProgressFile: %v", err)
+	}
+	fi, err := os.Stat(progress)
+	if err != nil {
+		t.Fatalf("stat progress file: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0644 {
+		t.Fatalf("progress file perm = %04o, want 0644", perm)
+	}
+
+	var stop atomic.Bool
+	readErrCh := make(chan error, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for !stop.Load() {
+			code, content, err := readSignalProgressFile()
+			if err != nil {
+				readErrCh <- err
+				return
+			}
+			if code != consts.DieProcessing && (code != consts.DieDone || content != "OK") {
+				readErrCh <- os.ErrInvalid
+				return
+			}
+		}
+	}()
+
+	payloads := [][]byte{
+		{consts.DieProcessing},
+		append([]byte{consts.DieDone}, []byte("\nOK")...),
+	}
+	for i := range 200 {
+		if err := writeSignalProgressFile(payloads[i%len(payloads)]); err != nil {
+			stop.Store(true)
+			<-readerDone
+			t.Fatalf("writeSignalProgressFile(%d): %v", i, err)
+		}
+	}
+	stop.Store(true)
+	<-readerDone
+
+	select {
+	case err := <-readErrCh:
+		t.Fatalf("concurrent readSignalProgressFile saw torn/invalid state: %v", err)
+	default:
+	}
+}
+
+func TestWaitForSignalResultRetriesTransientTruncatedFile(t *testing.T) {
+	t.Run("ack_phase_recovers_from_empty_file", func(t *testing.T) {
+		progress := redirectSignalProgress(t)
+		if err := os.WriteFile(progress, nil, 0644); err != nil {
+			t.Fatalf("write empty file: %v", err)
+		}
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			_ = writeSignalProgressFile(append([]byte{consts.DieDone}, []byte("\nOK")...))
+		}()
+
+		code := waitForSignalResult(consts.DieSend, consts.DieDone, consts.DieError)
+		if code != consts.DieDone {
+			t.Fatalf("code = %q, want DieDone (%q)", code, consts.DieDone)
+		}
+	})
+
+	t.Run("processing_phase_recovers_from_truncated_transition", func(t *testing.T) {
+		progress := redirectSignalProgress(t)
+		if err := writeSignalProgressFile([]byte{consts.UpdateDnsProcessing}); err != nil {
+			t.Fatalf("write UpdateDnsProcessing: %v", err)
+		}
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			_ = os.WriteFile(progress, nil, 0644)
+			time.Sleep(40 * time.Millisecond)
+			_ = writeSignalProgressFile(append([]byte{consts.UpdateDnsError}, []byte("\nboom")...))
+		}()
+
+		code := waitForSignalResult(consts.UpdateDnsSend, consts.UpdateDnsDone, consts.UpdateDnsError)
+		if code != consts.UpdateDnsError {
+			t.Fatalf("code = %q, want UpdateDnsError (%q)", code, consts.UpdateDnsError)
+		}
+	})
+
+	t.Run("permanently_empty_file_falls_back", func(t *testing.T) {
+		progress := redirectSignalProgress(t)
+		origAck := updateSignalAckWait
+		updateSignalAckWait = 120 * time.Millisecond
+		t.Cleanup(func() { updateSignalAckWait = origAck })
+
+		if err := os.WriteFile(progress, nil, 0644); err != nil {
+			t.Fatalf("write empty file: %v", err)
+		}
+
+		code := waitForSignalResult(consts.ReloadSend, consts.ReloadDone, consts.ReloadError)
+		if code != 0 {
+			t.Fatalf("code = %q, want 0 on permanently empty fallback", code)
+		}
+		got, _, err := readSignalProgressFile()
+		if err != nil {
+			t.Fatalf("readSignalProgressFile: %v", err)
+		}
+		if got != consts.ReloadDone {
+			t.Fatalf("progress reset to %q, want ReloadDone (%q)", got, consts.ReloadDone)
+		}
+	})
 }

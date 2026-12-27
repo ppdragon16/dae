@@ -67,6 +67,12 @@ func waitForSignalResult(send, done, failed byte, also ...byte) byte {
 	for {
 		code, content, err := readSignalProgressFile()
 		if err != nil {
+			if errors.Is(err, errSignalProgressFormat) {
+				if remain := time.Until(ackDeadline); remain > 0 {
+					time.Sleep(min(updateSignalFastPoll, remain))
+					continue
+				}
+			}
 			resetSignalProgressFile()
 			fmt.Println("OK")
 			return 0
@@ -86,14 +92,21 @@ func waitForSignalResult(send, done, failed byte, also ...byte) byte {
 		}
 		time.Sleep(min(updateSignalFastPoll, remain))
 	}
+	const maxTransientFormatErrors = 5
+	formatErrors := 0
 	for {
 		time.Sleep(updateSignalPoll)
 		code, content, err := readSignalProgressFile()
 		if err != nil {
+			if errors.Is(err, errSignalProgressFormat) && formatErrors < maxTransientFormatErrors {
+				formatErrors++
+				continue
+			}
 			resetSignalProgressFile()
 			fmt.Println("OK")
 			return 0
 		}
+		formatErrors = 0
 		if matchesSignalCode(code, done, failed, also) {
 			fmt.Println(content)
 			return code
@@ -107,7 +120,7 @@ func waitForProcessExit(pid int, timeout time.Duration) {
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
 			return
 		}
 		remain := time.Until(deadline)
@@ -125,7 +138,7 @@ func runUpdateCommand(cmd *cobra.Command, args []string, send, done, failed byte
 		fmt.Printf("%v shows another operation is in progress.\n", SignalProgressFilePath)
 		return pid, 0
 	}
-	_ = os.WriteFile(SignalProgressFilePath, []byte{send}, 0644)
+	_ = writeSignalProgressFile([]byte{send})
 	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
 		_ = os.Remove(SignalProgressFilePath)
 		fmt.Println(err)

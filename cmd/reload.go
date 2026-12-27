@@ -9,6 +9,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/spf13/cobra"
 )
+
+var errSignalProgressFormat = stderrors.New("unexpected signal progress format")
 
 func readSignalProgressFile() (code byte, content string, err error) {
 	b, err := os.ReadFile(SignalProgressFilePath)
@@ -25,10 +28,45 @@ func readSignalProgressFile() (code byte, content string, err error) {
 	var firstLine string
 	firstLine, content, _ = strings.Cut(string(b), "\n")
 	if len(firstLine) != 1 {
-		return 0, "", fmt.Errorf("unexpected format: %v", string(b))
+		return 0, "", fmt.Errorf("%w: %q", errSignalProgressFormat, string(b))
 	}
 	code = firstLine[0]
 	return code, content, nil
+}
+
+// writeSignalProgressFile atomically updates SignalProgressFilePath via a
+// sibling temp file and rename so concurrent pollers never observe a 0-byte
+// truncated file during os.WriteFile. Falls back to os.WriteFile if temp file
+// creation fails (e.g. restrictive directory permissions).
+func writeSignalProgressFile(data []byte) error {
+	path := SignalProgressFilePath
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".dae.progress-*.tmp")
+	if err != nil {
+		return os.WriteFile(path, data, 0644)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // resetSignalProgressFile clears any stale in-progress marker left in the
@@ -39,7 +77,7 @@ func readSignalProgressFile() (code byte, content string, err error) {
 // operation is in progress". Reset to ReloadDone (the idle state the daemon
 // itself writes on startup) so the marker does not block future operations.
 func resetSignalProgressFile() {
-	_ = os.WriteFile(SignalProgressFilePath, []byte{consts.ReloadDone}, 0644)
+	_ = writeSignalProgressFile([]byte{consts.ReloadDone})
 }
 
 // createReloadAbortMarker creates the marker the daemon consumes to abort
@@ -103,7 +141,7 @@ var (
 				abortMarkerCreated = true
 			}
 			// Set the progress as ReloadSend.
-			os.WriteFile(SignalProgressFilePath, []byte{consts.ReloadSend}, 0644)
+			_ = writeSignalProgressFile([]byte{consts.ReloadSend})
 			// Send signal.
 			if err := syscall.Kill(pid, syscall.SIGUSR1); err != nil {
 				_ = os.Remove(SignalProgressFilePath)

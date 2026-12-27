@@ -231,7 +231,7 @@ func signalDaemon(marker byte, sig syscall.Signal) error {
 		// that we know no CLI reload/update is in flight.
 		_ = os.Remove(AbortFile)
 	}
-	if err := os.WriteFile(SignalProgressFilePath, []byte{marker}, 0644); err != nil {
+	if err := writeSignalProgressFile([]byte{marker}); err != nil {
 		return err
 	}
 	pid, err := daemonPid()

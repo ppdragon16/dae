@@ -38,15 +38,15 @@ func runUpdateSignal(
 		std.Warnf("[%s] %s update already in progress; skipping duplicate signal", name, action)
 		return
 	}
-	_ = os.WriteFile(SignalProgressFilePath, []byte{processing}, 0644)
+	_ = writeSignalProgressFile([]byte{processing})
 	finish := func(err error) {
 		if err != nil {
 			std.WithFields(log.Fields{
 				"err": err,
 			}).Errorf("[%s] Failed to update %s", name, action)
-			_ = os.WriteFile(SignalProgressFilePath, append([]byte{failed}, []byte("\n"+err.Error())...), 0644)
+			_ = writeSignalProgressFile(append([]byte{failed}, []byte("\n"+err.Error())...))
 		} else {
-			_ = os.WriteFile(SignalProgressFilePath, append([]byte{done}, []byte("\nOK")...), 0644)
+			_ = writeSignalProgressFile(append([]byte{done}, []byte("\nOK")...))
 		}
 		guard.Store(false)
 		go runtime.GC()

@@ -174,7 +174,7 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 			if !disablePidFile {
 				_ = os.WriteFile(PidFilePath, []byte(strconv.Itoa(os.Getpid())), 0644)
 			}
-			_ = os.WriteFile(SignalProgressFilePath, []byte{consts.ReloadDone}, 0644)
+			_ = writeSignalProgressFile([]byte{consts.ReloadDone})
 		}()
 		err := control.GetDaeNetns().With(func() error {
 			if listener, err = c.ListenAndServe(readyChan, conf.Global.TproxyPort, conf.Global.TproxyReuseport); err != nil {
@@ -248,9 +248,9 @@ loop:
 				<-readyChan
 				sdnotify.Ready()
 				if reloadingErr == nil {
-					_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadDone}, []byte("\nOK")...), 0644)
+					_ = writeSignalProgressFile(append([]byte{consts.ReloadDone}, []byte("\nOK")...))
 				} else {
-					_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+reloadingErr.Error())...), 0644)
+					_ = writeSignalProgressFile(append([]byte{consts.ReloadError}, []byte("\n"+reloadingErr.Error())...))
 				}
 				if pendingReloadAPIRestart != nil {
 					fn := pendingReloadAPIRestart
@@ -269,7 +269,7 @@ loop:
 					std.Warnln("[Reload] Received reload signal; prepare to reload")
 				}
 				sdnotify.Reloading()
-				_ = os.WriteFile(SignalProgressFilePath, []byte{consts.ReloadProcessing}, 0644)
+				_ = writeSignalProgressFile([]byte{consts.ReloadProcessing})
 				reloadingErr = nil
 
 				// Load new config.
@@ -289,7 +289,7 @@ loop:
 							"err": err,
 						}).Errorln("[Reload] Failed to reload")
 						sdnotify.Ready()
-						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
+						_ = writeSignalProgressFile(append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...))
 						continue
 					}
 					newConf.Global = deepcopy.Copy(oldConf.Global).(config.Global)
@@ -302,7 +302,7 @@ loop:
 					if err != nil {
 						std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to reload"))
 						sdnotify.Ready()
-						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
+						_ = writeSignalProgressFile(append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...))
 						continue
 					}
 					std.Infof("Include config files: [%v]", strings.Join(newIncludes, ", "))
@@ -351,7 +351,7 @@ loop:
 						logger.SetLogger(oldConf.Global.LogLevel, disableTimestamp, nil)
 						sdnotify.Ready()
 						std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to roll back configuration; keeping the running control plane"))
-						_ = os.WriteFile(SignalProgressFilePath, append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...), 0644)
+						_ = writeSignalProgressFile(append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...))
 						continue
 					}
 					newConf = &oldConf
