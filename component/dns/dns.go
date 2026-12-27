@@ -161,8 +161,12 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		}
 		predefinedUpstreamNames[name] = u
 	}
+	var onReady func(*Upstream)
+	if opt != nil {
+		onReady = opt.UpstreamReadyCallback
+	}
 	for _, group := range raceGroups {
-		if err := s.addRaceGroup(group.tag, group.link, predefinedUpstreamNames, upstreamName2Id, opt); err != nil {
+		if err := s.addRaceGroup(group.tag, group.link, predefinedUpstreamNames, upstreamName2Id, onReady); err != nil {
 			return nil, err
 		}
 	}
@@ -183,7 +187,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 	}
 	sort.Strings(declared)
 	for _, name := range declared {
-		index, err := s.addUpstreamResolver(predefinedUpstreamNames[name], 0xFF, opt)
+		index, err := s.addUpstreamResolver(predefinedUpstreamNames[name], 0xFF, onReady)
 		if err != nil {
 			return nil, err
 		}
@@ -233,7 +237,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 				upstreamName2Id[upstreamName] = baseIdx
 				return nil
 			}
-			shadowIdx, err := s.shadowRaceGroup(baseIdx, upstreamName, viaOutboundName, outboundIdx, predefinedUpstreamNames, upstreamName2Id, opt)
+			shadowIdx, err := s.shadowRaceGroup(baseIdx, upstreamName, viaOutboundName, outboundIdx, predefinedUpstreamNames, upstreamName2Id, onReady)
 			if err != nil {
 				return err
 			}
@@ -248,7 +252,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 		if _, exists := upstreamName2Id[upstreamName]; exists {
 			return nil
 		}
-		index, err := s.addUpstreamResolver(rawURL, outboundIdx, opt)
+		index, err := s.addUpstreamResolver(rawURL, outboundIdx, onReady)
 		if err != nil {
 			return err
 		}
@@ -369,7 +373,7 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 // links or the tags of other plain upstreams; nested race groups are
 // rejected. The group placeholder is registered under tag so dns routing
 // rules can reference the whole group by name.
-func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, upstreamName2Id map[string]uint8, opt *NewOption) error {
+func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, upstreamName2Id map[string]uint8, onReady func(*Upstream)) error {
 	if _, dup := predefined[tag]; dup {
 		return fmt.Errorf("%w: duplicate upstream tag %q", ErrBadUpstreamFormat, tag)
 	}
@@ -409,7 +413,7 @@ func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, ups
 		} else {
 			raw = predefined[spec]
 		}
-		idx, err := s.addUpstreamResolver(raw, 0xFF, opt)
+		idx, err := s.addUpstreamResolver(raw, 0xFF, onReady)
 		if err != nil {
 			return err
 		}
@@ -441,7 +445,7 @@ func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, ups
 // same members, each resolved through the given outbound. The shadow is
 // registered under shadowName (e.g. race_dns(ai)) so repeated references
 // reuse it.
-func (s *Dns) shadowRaceGroup(baseIdx uint8, shadowName, outboundName string, viaOutbound uint8, predefined map[string]*url.URL, upstreamName2Id map[string]uint8, opt *NewOption) (uint8, error) {
+func (s *Dns) shadowRaceGroup(baseIdx uint8, shadowName, outboundName string, viaOutbound uint8, predefined map[string]*url.URL, upstreamName2Id map[string]uint8, onReady func(*Upstream)) (uint8, error) {
 	if idx, ok := upstreamName2Id[shadowName]; ok && s.raceGroups[idx] != nil {
 		return idx, nil
 	}
@@ -466,7 +470,7 @@ func (s *Dns) shadowRaceGroup(baseIdx uint8, shadowName, outboundName string, vi
 					return 0, fmt.Errorf("undefined upstream %q in race group %q", spec, base.Tag)
 				}
 			}
-			idx, err := s.addUpstreamResolver(raw, viaOutbound, opt)
+			idx, err := s.addUpstreamResolver(raw, viaOutbound, onReady)
 			if err != nil {
 				return 0, err
 			}
@@ -760,7 +764,7 @@ func (s *Dns) ResponseSelect(qname string, qtype uint16, ips []netip.Addr, rcode
 
 // addUpstreamResolver appends one upstream resolver and returns the index the
 // name-to-id map should record. outbound is the via binding (0xFF for none).
-func (s *Dns) addUpstreamResolver(rawURL *url.URL, outbound uint8, opt *NewOption) (uint8, error) {
+func (s *Dns) addUpstreamResolver(rawURL *url.URL, outbound uint8, onReady func(*Upstream)) (uint8, error) {
 	if len(s.upstream) >= int(consts.OutboundUserDefinedMax) {
 		return 0, fmt.Errorf("too many upstreams")
 	}
@@ -770,7 +774,9 @@ func (s *Dns) addUpstreamResolver(rawURL *url.URL, outbound uint8, opt *NewOptio
 		Raw: rawURL,
 		FinishInitCallback: func(raw *url.URL, upstream *Upstream) {
 			upstream.Outbound = consts.OutboundIndex(outbound)
-			opt.UpstreamReadyCallback(upstream)
+			if onReady != nil {
+				onReady(upstream)
+			}
 			s.upstream2IndexMu.Lock()
 			cur := s.upstream2Index.Load()
 			n := 1
