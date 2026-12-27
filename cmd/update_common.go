@@ -6,8 +6,10 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,9 +20,12 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const (
-	updateSignalAckWait = 500 * time.Millisecond
-	updateSignalPoll    = 200 * time.Millisecond
+var (
+	updateSignalAckWait  = 500 * time.Millisecond
+	updateSignalFastPoll = 20 * time.Millisecond
+	updateSignalPoll     = 50 * time.Millisecond
+	dieExitWait          = 500 * time.Millisecond
+	dieExitPoll          = 10 * time.Millisecond
 )
 
 // signalProgressInProgress reports whether the progress file contains a
@@ -50,16 +55,36 @@ func resolveDaemonPID(cmd *cobra.Command, args []string) int {
 	return pid
 }
 
+func matchesSignalCode(code, done, failed byte, also []byte) bool {
+	return code == done || code == failed || slices.Contains(also, code)
+}
+
 // waitForSignalResult mirrors the progress-file handshake after a signal. If
 // the daemon did not consume the *Send marker (an older daemon), reset it and
 // preserve the historical "OK" fallback.
-func waitForSignalResult(send, done, failed byte, also ...byte) {
-	time.Sleep(updateSignalAckWait)
-	code, _, _ := readSignalProgressFile()
-	if code == send {
-		resetSignalProgressFile()
-		fmt.Println("OK")
-		return
+func waitForSignalResult(send, done, failed byte, also ...byte) byte {
+	ackDeadline := time.Now().Add(updateSignalAckWait)
+	for {
+		code, content, err := readSignalProgressFile()
+		if err != nil {
+			resetSignalProgressFile()
+			fmt.Println("OK")
+			return 0
+		}
+		if matchesSignalCode(code, done, failed, also) {
+			fmt.Println(content)
+			return code
+		}
+		if code != send {
+			break
+		}
+		remain := time.Until(ackDeadline)
+		if remain <= 0 {
+			resetSignalProgressFile()
+			fmt.Println("OK")
+			return 0
+		}
+		time.Sleep(min(updateSignalFastPoll, remain))
 	}
 	for {
 		time.Sleep(updateSignalPoll)
@@ -67,27 +92,38 @@ func waitForSignalResult(send, done, failed byte, also ...byte) {
 		if err != nil {
 			resetSignalProgressFile()
 			fmt.Println("OK")
-			return
+			return 0
 		}
-		if code == done || code == failed {
+		if matchesSignalCode(code, done, failed, also) {
 			fmt.Println(content)
-			return
-		}
-		for _, codeAlt := range also {
-			if code == codeAlt {
-				fmt.Println(content)
-				return
-			}
+			return code
 		}
 	}
 }
 
-func runUpdateCommand(cmd *cobra.Command, args []string, send, done, failed byte, also ...byte) {
+func waitForProcessExit(pid int, timeout time.Duration) {
+	if pid <= 0 || timeout <= 0 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return
+		}
+		time.Sleep(min(dieExitPoll, remain))
+	}
+}
+
+func runUpdateCommand(cmd *cobra.Command, args []string, send, done, failed byte, also ...byte) (int, byte) {
 	internal.AutoSu()
 	pid := resolveDaemonPID(cmd, args)
 	if signalProgressInProgress() {
 		fmt.Printf("%v shows another operation is in progress.\n", SignalProgressFilePath)
-		return
+		return pid, 0
 	}
 	_ = os.WriteFile(SignalProgressFilePath, []byte{send}, 0644)
 	if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
@@ -95,5 +131,5 @@ func runUpdateCommand(cmd *cobra.Command, args []string, send, done, failed byte
 		fmt.Println(err)
 		os.Exit(1)
 	}
-	waitForSignalResult(send, done, failed, also...)
+	return pid, waitForSignalResult(send, done, failed, also...)
 }

@@ -14,8 +14,11 @@ var dieCmd = &cobra.Command{
 	Use:   "die [pid]",
 	Short: "Gracefully stop dae; eBPF hooks follow unexpected_exit_behavior.",
 	Run: func(cmd *cobra.Command, args []string) {
-		runUpdateCommand(cmd, args,
+		pid, code := runUpdateCommand(cmd, args,
 			consts.DieSend, consts.DieDone, consts.DieError)
+		if code == consts.DieDone {
+			waitForProcessExit(pid, dieExitWait)
+		}
 	},
 }
 

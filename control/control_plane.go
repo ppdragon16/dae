@@ -1428,6 +1428,25 @@ func (l *Listener) closeIgnoreErrClosed() error {
 	return l.closeAll(true)
 }
 
+// withListenSocketFd invokes fn with sc's underlying socket fd via
+// SyscallConn().Control instead of File() + (*os.File).Fd().
+// Calling (*os.File).Fd() clears O_NONBLOCK on the shared kernel open file
+// description, putting the listener in blocking mode and pinning loopTcp in
+// kernel accept4 syscalls that SetDeadline cannot wake on shutdown or reload.
+func withListenSocketFd(sc syscall.Conn, fn func(fd uint64) error) error {
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return common.Errf("failed to access listener raw socket: %w", err)
+	}
+	var cbErr error
+	if err := raw.Control(func(fd uintptr) {
+		cbErr = fn(uint64(fd))
+	}); err != nil {
+		return common.Errf("failed to inspect listener socket fd: %w", err)
+	}
+	return cbErr
+}
+
 func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err error) {
 	sentReady := false
 	defer func() {
@@ -1442,9 +1461,9 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 		return nil
 	}
 	c.listener = listener
-	// Keep close()'s loopWg.Wait() behind Serve's socket setup so tl.File()/
-	// uc.File() dup fds are registered or closed before close() tears down the
-	// listener and detaches TC hooks.
+	// Keep close()'s loopWg.Wait() behind Serve's socket setup so
+	// listen_socket_map registration and deadline deferFuncs complete before
+	// close() tears down the listener and detaches TC hooks.
 	c.loopWg.Add(1)
 	c.loopMu.Unlock()
 	setupDone := false
@@ -1462,17 +1481,15 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	for i, l := range tcpListeners {
 		tl := l.(*net.TCPListener)
 		_ = tl.SetDeadline(time.Time{})
-		f, err := tl.File()
-		if err != nil {
-			return common.Errf("failed to retrieve copy of the underlying TCP connection file")
-		}
 		if !c.addDeferFunc(func() error {
 			_ = tl.SetDeadline(time.Unix(0, 1)) // unblock Accept on reload/close
-			return f.Close()
+			return nil
 		}) {
 			return nil
 		}
-		if err := c.core.bpf.ListenSocketMap.Update(consts.ParamKey(2*i), uint64(f.Fd()), ebpf.UpdateAny); err != nil {
+		if err := withListenSocketFd(tl, func(fd uint64) error {
+			return c.core.bpf.ListenSocketMap.Update(consts.ParamKey(2*i), fd, ebpf.UpdateAny)
+		}); err != nil {
 			return err
 		}
 	}
@@ -1480,18 +1497,16 @@ func (c *ControlPlane) Serve(readyChan chan<- bool, listener *Listener) (err err
 	udpConns := make([]*net.UDPConn, 0, len(listener.extraPacketConns)+1)
 	for i, pc := range append([]net.PacketConn{listener.packetConn}, listener.extraPacketConns...) {
 		uc := pc.(*net.UDPConn)
-		uc.SetDeadline(time.Time{})
-		f, err := uc.File()
-		if err != nil {
-			return common.Errf("failed to retrieve copy of the underlying UDP connection file")
-		}
+		_ = uc.SetDeadline(time.Time{})
 		if !c.addDeferFunc(func() error {
-			uc.SetDeadline(time.Unix(0, 1)) // unblock recvmmsg / ReadMsgUDPAddrPort
-			return f.Close()
+			_ = uc.SetDeadline(time.Unix(0, 1)) // unblock recvmmsg / ReadMsgUDPAddrPort
+			return nil
 		}) {
 			return nil
 		}
-		if err := c.core.bpf.ListenSocketMap.Update(consts.ParamKey(2*i+1), uint64(f.Fd()), ebpf.UpdateAny); err != nil {
+		if err := withListenSocketFd(uc, func(fd uint64) error {
+			return c.core.bpf.ListenSocketMap.Update(consts.ParamKey(2*i+1), fd, ebpf.UpdateAny)
+		}); err != nil {
 			return err
 		}
 		udpConns = append(udpConns, uc)
