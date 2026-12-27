@@ -363,13 +363,14 @@ func filterStaleKeys[K, V any](
 	isStale func(K, V) bool,
 ) []K {
 	kept := candidates[:0]
-	for _, key := range candidates {
-		var cur V
-		if err := lookup(&key, &cur); err != nil {
+	var cur, zeroV V
+	for i := range candidates {
+		cur = zeroV
+		if err := lookup(&candidates[i], &cur); err != nil {
 			continue
 		}
-		if isStale(key, cur) {
-			kept = append(kept, key)
+		if isStale(candidates[i], cur) {
+			kept = append(kept, candidates[i])
 		}
 	}
 	return kept

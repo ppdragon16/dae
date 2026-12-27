@@ -144,3 +144,49 @@ func TestTimeWheelCacheExactRevolutionTTLDoesNotDouble(t *testing.T) {
 		t.Fatal("65ticks evicted early at step 64")
 	}
 }
+
+func TestTimeWheelCacheInitialMapCapBounded(t *testing.T) {
+	c := NewTimeWheelCache[[96]byte, uint8](time.Hour, 5*time.Second, nil)
+	defer c.Close()
+
+	// Verify map still handles growth past maxInitialTimeWheelMapCap across New and Clear.
+	const n = maxInitialTimeWheelMapCap * 3
+	for i := range n {
+		var k [96]byte
+		k[0] = byte(i)
+		k[1] = byte(i >> 8)
+		c.Save(k, uint8(i))
+	}
+	if got := c.Len(); got != n {
+		t.Fatalf("Len = %d, want %d", got, n)
+	}
+	for i := range n {
+		var k [96]byte
+		k[0] = byte(i)
+		k[1] = byte(i >> 8)
+		v, ok := c.Get(k)
+		if !ok || v != uint8(i) {
+			t.Fatalf("Get(%d) = (%d, %v), want (%d, true)", i, v, ok, uint8(i))
+		}
+	}
+
+	c.Clear()
+	if got := c.Len(); got != 0 {
+		t.Fatalf("Len after Clear = %d, want 0", got)
+	}
+	for i := range n {
+		var k [96]byte
+		k[0] = byte(i)
+		k[1] = byte(i >> 8)
+		c.Save(k, uint8(i+1))
+	}
+	for i := range n {
+		var k [96]byte
+		k[0] = byte(i)
+		k[1] = byte(i >> 8)
+		v, ok := c.Get(k)
+		if !ok || v != uint8(i+1) {
+			t.Fatalf("after Clear, Get(%d) = (%d, %v), want (%d, true)", i, v, ok, uint8(i+1))
+		}
+	}
+}

@@ -100,3 +100,57 @@ func TestRoutingTuplesFilterStale(t *testing.T) {
 		t.Fatalf("kept keys = %v, want only the still-stale key", got)
 	}
 }
+
+//go:noinline
+func sinkAnyLookup(k, v any) {
+	_ = k
+	_ = v
+}
+
+func TestFilterStaleKeysZeroPerItemAlloc(t *testing.T) {
+	const n = 64
+	src := make([]bpfTuplesKey, n)
+	for i := range src {
+		src[i].Sport = uint16(i)
+		src[i].L4proto = unix.IPPROTO_UDP
+	}
+	candidates := make([]bpfTuplesKey, n)
+	now := int64(10 * time.Hour)
+	staleNs := uint64(now - int64(routingTuplesTimeoutUdp+time.Second))
+	freshNs := uint64(now - int64(time.Second))
+
+	lookup := func(k *bpfTuplesKey, v *bpfRoutingResult) error {
+		sinkAnyLookup(k, v)
+		// Leave v partially untouched on even indices to confirm cur = zeroV
+		// clears stale fields between iterations.
+		if k.Sport%2 == 0 {
+			v.LastSeenNs = staleNs
+			if v.State != 0 {
+				t.Fatalf("cur.State leaked across iterations: %d", v.State)
+			}
+			return nil
+		}
+		v.State = 1
+		v.LastSeenNs = freshNs
+		return nil
+	}
+
+	copy(candidates, src)
+	kept := routingTuplesFilterStale(candidates, lookup, now)
+	if len(kept) != n/2 {
+		t.Fatalf("kept len = %d, want %d", len(kept), n/2)
+	}
+	for i, k := range kept {
+		if want := uint16(i * 2); k.Sport != want {
+			t.Fatalf("kept[%d].Sport = %d, want %d", i, k.Sport, want)
+		}
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		copy(candidates, src)
+		_ = routingTuplesFilterStale(candidates, lookup, now)
+	})
+	if allocs > 2 {
+		t.Fatalf("filterStaleKeys allocs = %.1f per run for %d keys, want <= 2", allocs, n)
+	}
+}

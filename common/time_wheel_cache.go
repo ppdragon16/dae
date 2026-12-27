@@ -11,6 +11,10 @@ import (
 const (
 	minSlotSize = 64
 	maxSlotSize = 1024
+	// maxInitialTimeWheelMapCap caps the pre-allocated map size of an unsharded
+	// TimeWheelCache so large-key caches (e.g. dnsRouteCache) grow on demand
+	// instead of pinning hundreds of KiB of empty buckets.
+	maxInitialTimeWheelMapCap = 64
 
 	// twcPromoteReads is how many lock-backed reads without an intervening
 	// mutation trigger publishing a lock-free read snapshot. Keeping it > 1
@@ -361,7 +365,7 @@ func NewTimeWheelCache[K comparable, V any](
 		done:   make(chan struct{}),
 	}
 	c.meta.init(ttl, tick, maxSlotSize, onRecycle)
-	c.timeWheelShard.init(c.meta.slotSize, int(c.meta.slotSize*2))
+	c.timeWheelShard.init(c.meta.slotSize, min(int(c.meta.slotSize*2), maxInitialTimeWheelMapCap))
 	go c.wheelLoop()
 	return c
 }
@@ -437,7 +441,7 @@ func (c *TimeWheelCache[K, V]) Len() int {
 // NOT invoked; callers that need per-entry side effects must handle them
 // separately.
 func (c *TimeWheelCache[K, V]) Clear() {
-	c.timeWheelShard.clear(&c.meta, int(c.meta.slotSize*2))
+	c.timeWheelShard.clear(&c.meta, min(int(c.meta.slotSize*2), maxInitialTimeWheelMapCap))
 }
 
 // Close stops the time-wheel goroutine and waits for it to exit. The
