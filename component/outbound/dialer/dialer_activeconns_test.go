@@ -151,8 +151,3 @@ func TestAbortConnsDoesNotDeadlockOnReentrantUnregister(t *testing.T) {
 	// Must not deadlock when Close() re-enters UnregisterConn / unregister.
 	d.AbortConns()
 }
-
-func TestUnregisterUdpEndpointNilReceiver(t *testing.T) {
-	var d *Dialer
-	d.UnregisterUdpEndpoint(nil)
-}

@@ -652,9 +652,6 @@ func (d *Dialer) RegisterUdpEndpointDirect(ue io.Closer) bool {
 // UnregisterUdpEndpoint removes a previously registered UDP endpoint and closes
 // the dialer if it was retired and became idle.
 func (d *Dialer) UnregisterUdpEndpoint(ue io.Closer) {
-	if d == nil {
-		return
-	}
 	d.udpEndpointsMu.Lock()
 	delete(d.udpEndpoints, ue)
 	d.udpEndpointsMu.Unlock()
