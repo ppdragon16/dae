@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -232,14 +233,16 @@ func TestDoTcpAndUdpDoesNotRaceCallerData(t *testing.T) {
 				network:    "tcp",
 				ttl:        time.Minute,
 				mu:         make([]sync.Mutex, 1),
-				dnsManager: []*DnsManager{NewDnsManager(tcpC, true, "tcp")},
+				dnsManager: make([]atomic.Pointer[DnsManager], 1),
 			}
+			doTcp.dnsManager[0].Store(NewDnsManager(tcpC, true, "tcp"))
 			doUdp := &DoTcpOrUdp{
 				network:    "udp",
 				ttl:        time.Minute,
 				mu:         make([]sync.Mutex, 1),
-				dnsManager: []*DnsManager{NewDnsManager(udpC, false, "udp")},
+				dnsManager: make([]atomic.Pointer[DnsManager], 1),
 			}
+			doUdp.dnsManager[0].Store(NewDnsManager(udpC, false, "udp"))
 			defer doTcp.Close()
 			defer doUdp.Close()
 

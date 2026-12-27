@@ -214,12 +214,20 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	}
 
 	// Dial
-	ctx, cancel := context.WithTimeout(context.TODO(), consts.DefaultDialTimeout)
+	dialParent := c.ctx
+	if dialParent == nil {
+		dialParent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(dialParent, consts.DefaultDialTimeout)
 	defer cancel()
 	udpConn, err := dialOption.Dialer.ListenPacket(ctx, dialOption.DialTarget)
 	if err != nil {
 		return nil, reportRelayOrDialError("ListenPacket", "failed to ListenPacket", err,
 			dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffingResult.domain, labels)
+	}
+	if c.ctx != nil && c.ctx.Err() != nil {
+		_ = udpConn.Close()
+		return nil, nil
 	}
 	// Create & init ue. The first datagram and the sniffed domain classify the
 	// flow for its NAT window; see udpNatTimeoutFor.

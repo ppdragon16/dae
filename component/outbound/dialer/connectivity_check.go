@@ -943,7 +943,20 @@ func (d *Dialer) scheduleAbortConns() {
 		d.AbortConns()
 		return
 	}
-	d.abortConnsTimer = time.AfterFunc(interval, d.abortConnsTimerFired)
+	var t *time.Timer
+	t = time.AfterFunc(interval, func() {
+		// Acquire d.mu before reading t so the write to t below happens-before
+		// this read even if the timer fires immediately.
+		d.mu.Lock()
+		if d.abortConnsTimer != t {
+			d.mu.Unlock()
+			return
+		}
+		d.abortConnsTimer = nil
+		d.mu.Unlock()
+		d.abortConnsTimerFired()
+	})
+	d.abortConnsTimer = t
 	d.mu.Unlock()
 }
 
@@ -951,9 +964,6 @@ func (d *Dialer) scheduleAbortConns() {
 // The alive re-check guards the race where recovery landed between the last
 // check tick and the fire.
 func (d *Dialer) abortConnsTimerFired() {
-	d.mu.Lock()
-	d.abortConnsTimer = nil
-	d.mu.Unlock()
 	if d.closed.Load() || d.retired.Load() || d.alive.Load() {
 		return
 	}

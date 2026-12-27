@@ -185,6 +185,9 @@ func reassembleTlsClientHello(data []byte, recordStart int, firstPayload []byte,
 		}
 		length := int(binary.BigEndian.Uint16(record[3:5]))
 		if len(record)-5 < length {
+			if !stream {
+				return parseTlsClientHello(handshake)
+			}
 			if len(data) >= tlsMaxBufferedSize {
 				return "", ErrNotApplicable
 			}

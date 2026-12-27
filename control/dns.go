@@ -602,10 +602,10 @@ func (d *DoTLS) Close() error {
 
 type DoTcpOrUdp struct {
 	dialArgument dialArgument
-	dnsManager   []*DnsManager
+	dnsManager   []atomic.Pointer[DnsManager]
 	network      string // "tcp" or "udp"
 	mu           []sync.Mutex
-	next         int32
+	next         atomic.Uint32
 	active       int32
 	closed       atomic.Bool
 	timer        *time.Timer
@@ -618,7 +618,7 @@ func NewTcpForwarder(dialArg dialArgument) *DoTcpOrUdp {
 	return &DoTcpOrUdp{
 		dialArgument: dialArg,
 		network:      "tcp",
-		dnsManager:   make([]*DnsManager, tcpSize),
+		dnsManager:   make([]atomic.Pointer[DnsManager], tcpSize),
 		mu:           make([]sync.Mutex, tcpSize),
 		ttl:          getTcpPoolTtl(),
 	}
@@ -629,7 +629,7 @@ func NewUdpForwarder(dialArg dialArgument) *DoTcpOrUdp {
 	return &DoTcpOrUdp{
 		dialArgument: dialArg,
 		network:      "udp",
-		dnsManager:   make([]*DnsManager, udpSize),
+		dnsManager:   make([]atomic.Pointer[DnsManager], udpSize),
 		mu:           make([]sync.Mutex, udpSize),
 		ttl:          getUdpPoolTtl(),
 	}
@@ -658,7 +658,7 @@ func (d *DoTcpOrUdp) forwardWithRetry(ctx context.Context, data []byte) (resp []
 }
 
 func (d *DoTcpOrUdp) ensureIdleTimer() {
-	if atomic.SwapInt32(&d.active, 1) == 0 {
+	if atomic.LoadInt32(&d.active) == 0 && atomic.SwapInt32(&d.active, 1) == 0 {
 		d.timerMu.Lock()
 		if !d.closed.Load() && d.timer == nil {
 			var t *time.Timer
@@ -692,35 +692,38 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 		return nil, outbound.ErrNoAliveDialer
 	}
 	d.ensureIdleTimer()
-	index := atomic.LoadInt32(&d.next)
-	atomic.CompareAndSwapInt32(&d.next, index, (index+1)%int32(len(d.mu)))
-	d.mu[index].Lock()
-	if d.closed.Load() {
-		d.mu[index].Unlock()
-		return nil, net.ErrClosed
-	}
-	created := false
-	if d.dnsManager[index] == nil || d.dnsManager[index].IsClosed() {
-		conn, err := d.dialArgument.Dialer.DialContext(ctx, d.network, d.dialArgument.Target.String())
-		if err != nil {
-			d.mu[index].Unlock()
-			return nil, err
-		}
+	index := int((d.next.Add(1) - 1) % uint32(len(d.dnsManager)))
+	mgr := d.dnsManager[index].Load()
+	if mgr == nil || mgr.IsClosed() {
+		d.mu[index].Lock()
 		if d.closed.Load() {
 			d.mu[index].Unlock()
-			_ = conn.Close()
 			return nil, net.ErrClosed
 		}
-		d.dnsManager[index] = NewDnsManager(conn, d.network == "tcp", d.dialArgument.Dialer.Name)
-		created = true
-	}
-	mgr := d.dnsManager[index]
-	d.mu[index].Unlock()
-	if created {
-		// Re-ensure the idle timer after releasing d.mu[index] (preserving the
-		// timerMu -> d.mu[i] lock order) so a concurrent reset() that cleared
-		// d.timer before we acquired d.mu[index] cannot orphan this manager.
-		d.ensureIdleTimer()
+		created := false
+		mgr = d.dnsManager[index].Load()
+		if mgr == nil || mgr.IsClosed() {
+			conn, err := d.dialArgument.Dialer.DialContext(ctx, d.network, d.dialArgument.Target.String())
+			if err != nil {
+				d.mu[index].Unlock()
+				return nil, err
+			}
+			if d.closed.Load() {
+				d.mu[index].Unlock()
+				_ = conn.Close()
+				return nil, net.ErrClosed
+			}
+			mgr = NewDnsManager(conn, d.network == "tcp", d.dialArgument.Dialer.Name)
+			d.dnsManager[index].Store(mgr)
+			created = true
+		}
+		d.mu[index].Unlock()
+		if created {
+			// Re-ensure the idle timer after releasing d.mu[index] (preserving the
+			// timerMu -> d.mu[i] lock order) so a concurrent reset() that cleared
+			// d.timer before we acquired d.mu[index] cannot orphan this manager.
+			d.ensureIdleTimer()
+		}
 	}
 
 	resp, err := mgr.Resolve(ctx, data)
@@ -739,12 +742,11 @@ func (d *DoTcpOrUdp) closeDnsManagers() (err error) {
 	count := 0
 	for i := range d.mu {
 		d.mu[i].Lock()
-		if d.dnsManager[i] != nil {
-			if !d.dnsManager[i].IsClosed() {
-				err = d.dnsManager[i].Close()
+		if mgr := d.dnsManager[i].Swap(nil); mgr != nil {
+			if !mgr.IsClosed() {
+				err = mgr.Close()
 				count++
 			}
-			d.dnsManager[i] = nil
 		}
 		d.mu[i].Unlock()
 	}
@@ -802,18 +804,17 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 		}
 	}
 
-	n := 1
-	if canUseUdp {
-		n = 2
+	if !canUseUdp {
+		return d.doTcp.ForwardDNS(data)
 	}
-	resCh := make(chan dnsResult, n)
 
-	// Both exchanges share one end-to-end budget. TCP gets a cancelable child
-	// so a UDP win aborts it, while UDP only sees the deadline: cancelling it
-	// on a TCP win would be misread as a UDP failure.
-	deadlineCtx, deadlineCancel := context.WithTimeout(context.Background(), dnsForwardTimeout)
-	defer deadlineCancel()
-	tcpCtx, tcpCancel := context.WithCancel(deadlineCtx)
+	resCh := make(chan dnsResult, 2)
+
+	// TCP gets its own cancelable timeout so a UDP win aborts it, while UDP
+	// runs with its own independent timeout via ForwardDNS: a TCP win must not
+	// cancel UDP, otherwise a blackholed UDP upstream would never trip
+	// maybeSuspendUdp().
+	tcpCtx, tcpCancel := context.WithTimeout(context.Background(), dnsForwardTimeout)
 	defer tcpCancel()
 
 	// Copy data synchronously before spawning either goroutine: whichever leg
@@ -827,28 +828,25 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 		resCh <- dnsResult{true, r, err}
 	}()
 
-	if canUseUdp {
-		udpData := pool.GetBuffer(len(data))
-		copy(udpData, data)
-		go func() {
-			defer pool.PutBuffer(udpData)
-			var r []byte
-			var e error
-			if r, e = d.doUdp.forwardWithRetry(deadlineCtx, udpData); e != nil {
-				// The TCP-success cancel is not a UDP failure.
-				if !errors.Is(e, context.Canceled) {
-					d.maybeSuspendUdp()
-				}
-			} else {
-				d.maybeReviveUdp()
+	udpData := pool.GetBuffer(len(data))
+	copy(udpData, data)
+	go func() {
+		defer pool.PutBuffer(udpData)
+		var r []byte
+		var e error
+		if r, e = d.doUdp.ForwardDNS(udpData); e != nil {
+			if !errors.Is(e, context.Canceled) {
+				d.maybeSuspendUdp()
 			}
-			resCh <- dnsResult{false, r, e}
-		}()
-	}
+		} else {
+			d.maybeReviveUdp()
+		}
+		resCh <- dnsResult{false, r, e}
+	}()
 
 	var respData []byte
 	var firstErr error
-	for i := 0; i < n; i++ {
+	for i := 0; i < 2; i++ {
 		res := <-resCh
 		if res.err == nil {
 			// Cancel only the TCP goroutine (see above).

@@ -435,7 +435,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// already did both when the dialer transitioned alive -> not-alive.
 	if dialOption.Dialer.Closed() || (dialOption.Dialer.NeedAliveState() && !dialOption.Dialer.Alive()) {
 		rConn.Close()
-		lConnRelay.Close()
+		lConn.Close()
 		return common.Errf("conn discarded due to dialer %q (outbound=%q) became not-alive",
 			dialOption.Dialer.Name, dialOption.Outbound.Name)
 	}

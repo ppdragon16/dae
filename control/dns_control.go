@@ -113,8 +113,9 @@ type coreIpDomainCacheValue struct {
 }
 
 type singleFlightResult struct {
-	data  []byte
-	saved bool
+	data       []byte
+	saved      bool
+	cacheEntry *dnsCache
 }
 
 type DnsController struct {
@@ -1283,6 +1284,11 @@ func (c *DnsController) forwardOne(
 		common.Metrics.ErrorCount.With5(dnsDialErrorLabels(dialArg)).Inc()
 		return err
 	}
+	if dnsResp.isNew && dnsResp.cacheEntry != nil {
+		// Consume IsNew for the leader while keeping dnsResp.isNew = true for
+		// this query, so the next cache hit does not repeat first-seen work.
+		dnsResp.cacheEntry.takeIsNew()
+	}
 	return nil
 }
 
@@ -1454,6 +1460,9 @@ func (c *DnsController) forwardDNSRaceGroup(
 			}
 			win := err == nil && winnerFlag.CompareAndSwap(false, true)
 			if win {
+				if localResp.isNew && localResp.cacheEntry != nil {
+					localResp.cacheEntry.takeIsNew()
+				}
 				*out = cand.dialArg
 				*dnsResp = *localResp
 			} else if localResp.respData != nil && localResp.fromPool {
@@ -1554,7 +1563,7 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 			entry.postponeRefresh(upstream, token, time.Now())
 			return
 		}
-		_, saved, leader, _, err := c.singleFlightForwardDNSWithSaved(p.qi, p.data, p.upstream, &p.dialArg, true)
+		_, saved, _, leader, _, err := c.singleFlightForwardDNSWithSaved(p.qi, p.data, p.upstream, &p.dialArg, true)
 		if err != nil || !saved {
 			// Only the singleflight leader postpones: shared callers observed
 			// the same failure/uncacheable reply and would double-count the attempt.
@@ -2042,7 +2051,7 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 	}
 	// Pending for the same lookup.
 	start := time.Now()
-	respData, leader, shared, err := c.singleFlightForwardDNS(queryInfo, data, upstream, dialArg, false)
+	respData, cacheEntry, leader, shared, err := c.singleFlightForwardDNS(queryInfo, data, upstream, dialArg, false)
 	// Only the flight's leader performed the exchange: shared callers waited on
 	// someone else's round trip, so timing (or counting an error) there would
 	// double-count one upstream attempt.
@@ -2063,7 +2072,7 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 	}
 	dnsResp.isNew = leader
 	dnsResp.upstreamFrom = upstream
-	dnsResp.cacheEntry = nil
+	dnsResp.cacheEntry = cacheEntry
 	dnsResp.respData = nil
 	dnsResp.fromPool = false
 	if respData != nil {
@@ -2099,13 +2108,13 @@ func (c *DnsController) singleFlightKey(qi queryInfo, upstream *dns.Upstream, di
 }
 
 func (c *DnsController) singleFlightForwardDNS(
-	qi queryInfo, data []byte, upstream *dns.Upstream, dialArgument *dialArgument, isBackground bool) (r []byte, leader bool, shared bool, err error) {
-	r, _, leader, shared, err = c.singleFlightForwardDNSWithSaved(qi, data, upstream, dialArgument, isBackground)
-	return r, leader, shared, err
+	qi queryInfo, data []byte, upstream *dns.Upstream, dialArgument *dialArgument, isBackground bool) (r []byte, cacheEntry *dnsCache, leader bool, shared bool, err error) {
+	r, _, cacheEntry, leader, shared, err = c.singleFlightForwardDNSWithSaved(qi, data, upstream, dialArgument, isBackground)
+	return r, cacheEntry, leader, shared, err
 }
 
 func (c *DnsController) singleFlightForwardDNSWithSaved(
-	qi queryInfo, data []byte, upstream *dns.Upstream, dialArgument *dialArgument, isBackground bool) (r []byte, saved bool, leader bool, shared bool, err error) {
+	qi queryInfo, data []byte, upstream *dns.Upstream, dialArgument *dialArgument, isBackground bool) (r []byte, saved bool, cacheEntry *dnsCache, leader bool, shared bool, err error) {
 	hashKey := c.singleFlightKey(qi, upstream, dialArgument)
 	param := singleFlightParam{
 		dnsForwarderKey: dnsForwarderKey{upstream: *upstream, dialArgument: *dialArgument},
@@ -2218,6 +2227,7 @@ func (c *DnsController) singleFlightForwardDNSWithSaved(
 			}).Debugf("Got DNS response")
 		}
 		cacheSaved := false
+		var savedEntry *dnsCache
 		if !isDnsResponseValid(r) {
 			if log.IsLevelEnabled(log.DebugLevel) {
 				log.WithFields(log.Fields{
@@ -2240,22 +2250,22 @@ func (c *DnsController) singleFlightForwardDNSWithSaved(
 				}).Debugf("Update DNS record cache")
 			}
 			key := c.GetHashKey(qname, qtype, dialArgument.Outbound, dialArgument.Dialer)
-			cacheSaved = c.dnsCache.Save(key, r, dnsCacheSaveOptions{
+			savedEntry, cacheSaved = c.dnsCache.saveEntry(key, r, dnsCacheSaveOptions{
 				FixedTtl:    c.fixedDomainTtl[qname],
 				DirectSave:  isBackground,
 				StaleWindow: c.staleWindowFor(qname),
 				MinSaveTtl:  c.minSaveTtl,
 			})
 		}
-		return singleFlightResult{data: r, saved: cacheSaved}, nil
+		return singleFlightResult{data: r, saved: cacheSaved, cacheEntry: savedEntry}, nil
 	})
 	if err != nil {
-		return nil, false, leader, shared, err
+		return nil, false, nil, leader, shared, err
 	}
 	if !dnsResponse(res.data) {
-		return nil, false, leader, shared, common.Errf("DNS message response flag is unset")
+		return nil, false, nil, leader, shared, common.Errf("DNS message response flag is unset")
 	}
-	return res.data, res.saved, leader, shared, err
+	return res.data, res.saved, res.cacheEntry, leader, shared, err
 }
 
 func shouldSaveToCache(upstream *dns.Upstream, qname string) bool {

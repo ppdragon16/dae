@@ -442,13 +442,18 @@ type dnsCacheSaveOptions struct {
 }
 
 func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions) bool {
+	_, ok := c.saveEntry(key, data, opt)
+	return ok
+}
+
+func (c *commonDnsCache) saveEntry(key HashKey, data []byte, opt dnsCacheSaveOptions) (*dnsCache, bool) {
 	it, ok := newDNSRRIterator(data)
 	if !ok {
-		return false
+		return nil, false
 	}
 	lenRRs := it.remain
 	if lenRRs == 0 {
-		return false
+		return nil, false
 	}
 
 	ttlOffsets := make([]uint16, 0, min(lenRRs, 16))
@@ -482,7 +487,7 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions)
 		// Without answer RR TTL offsets, copyResponseFromCache cannot age the
 		// entry; refusing to cache avoids pinning empty/malformed answers forever
 		// when FixedTtl > 0.
-		return false
+		return nil, false
 	}
 	// A TTL of zero means "do not cache" (RFC 2181), and min_save_ttl is the
 	// operator's larger floor.
@@ -491,7 +496,7 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions)
 		minSave = defaultMinSaveTtl
 	}
 	if maxTTL == 0 || maxTTL < uint32(minSave/time.Second) {
-		return false
+		return nil, false
 	}
 
 	newCache := &dnsCache{}
@@ -517,7 +522,7 @@ func (c *commonDnsCache) Save(key HashKey, data []byte, opt dnsCacheSaveOptions)
 	retention := time.Duration(maxTTL)*time.Second + opt.StaleWindow
 	c.cache.SaveWithTTL(key, newCache, retention)
 	common.Metrics.DnsCacheSize.With0().Inc()
-	return true
+	return newCache, true
 }
 
 func (c *commonDnsCache) Len() int {
