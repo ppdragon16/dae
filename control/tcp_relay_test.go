@@ -346,3 +346,233 @@ func TestConnRTT(t *testing.T) {
 		t.Fatalf("server-first round trip: n=%d rtt=%v, want one sample of ~30ms", n2, got2)
 	}
 }
+
+type closeWriteSpyConn struct {
+	mu           sync.Mutex
+	readCh       chan readEvent
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+	closed       bool
+	closeWrites  int
+	readDeadline time.Time
+	deadlines    []time.Time
+	deadlineSet  chan time.Time
+	inRead       chan struct{}
+	inReadOnce   sync.Once
+}
+
+type readEvent struct {
+	data []byte
+	err  error
+}
+
+func newCloseWriteSpyConn() *closeWriteSpyConn {
+	return &closeWriteSpyConn{
+		readCh:      make(chan readEvent, 4),
+		closedCh:    make(chan struct{}),
+		deadlineSet: make(chan time.Time, 8),
+		inRead:      make(chan struct{}),
+	}
+}
+
+func (c *closeWriteSpyConn) Read(p []byte) (int, error) {
+	c.inReadOnce.Do(func() { close(c.inRead) })
+	select {
+	case ev := <-c.readCh:
+		if len(ev.data) > 0 {
+			return copy(p, ev.data), ev.err
+		}
+		return 0, ev.err
+	case <-c.closedCh:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *closeWriteSpyConn) Write(p []byte) (int, error) { return len(p), nil }
+
+func (c *closeWriteSpyConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return nil
+}
+
+func (c *closeWriteSpyConn) CloseWrite() error {
+	c.mu.Lock()
+	c.closeWrites++
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *closeWriteSpyConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDeadline = t
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	select {
+	case c.deadlineSet <- t:
+	default:
+	}
+	return nil
+}
+
+func (c *closeWriteSpyConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *closeWriteSpyConn) SetDeadline(t time.Time) error    { return c.SetReadDeadline(t) }
+func (c *closeWriteSpyConn) LocalAddr() net.Addr              { return nil }
+func (c *closeWriteSpyConn) RemoteAddr() net.Addr             { return nil }
+
+func (c *closeWriteSpyConn) snapshot() (closed bool, closeWrites int, readDeadline time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed, c.closeWrites, c.readDeadline
+}
+
+func TestRelayDirectionHalfCloseArmsDeadlineWithCloseWriter(t *testing.T) {
+	dst := newCloseWriteSpyConn()
+	src := &errConn{Conn: &noHalfCloseConn{}, readErr: io.EOF}
+	var readIdle atomic.Int64
+	readIdle.Store(int64(DefaultTCPIdleTimeout))
+
+	if err := relayDirection(dst, src, &readIdle); err != nil {
+		t.Fatalf("relayDirection(EOF) = %v, want nil", err)
+	}
+	closed, closeWrites, dl := dst.snapshot()
+	if closed {
+		t.Fatal("expected clean EOF half-close not to call dst.Close()")
+	}
+	if closeWrites != 1 {
+		t.Fatalf("CloseWrite calls = %d, want 1", closeWrites)
+	}
+	if got := time.Duration(readIdle.Load()); got != DefaultHalfCloseIdleTimeout {
+		t.Fatalf("readIdle = %v, want %v", got, DefaultHalfCloseIdleTimeout)
+	}
+	if dl.IsZero() {
+		t.Fatal("expected SetReadDeadline to be armed after CloseWrite")
+	}
+	if rem := time.Until(dl); rem < DefaultHalfCloseIdleTimeout-3*time.Second || rem > DefaultHalfCloseIdleTimeout+3*time.Second {
+		t.Fatalf("half-close read deadline remaining = %v, want ~%v", rem, DefaultHalfCloseIdleTimeout)
+	}
+}
+
+func TestRelayDirectionAbnormalTerminationClosesDst(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"ErrClosedPipe", io.ErrClosedPipe},
+		{"NetErrClosed", net.ErrClosed},
+		{"DeadlineExceeded", os.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := newCloseWriteSpyConn()
+			src := &errConn{Conn: &noHalfCloseConn{}, readErr: tc.err}
+			var readIdle atomic.Int64
+			readIdle.Store(int64(DefaultTCPIdleTimeout))
+
+			if err := relayDirection(dst, src, &readIdle); err != nil {
+				t.Fatalf("relayDirection(%v) = %v, want nil (suppressed)", tc.err, err)
+			}
+			closed, closeWrites, _ := dst.snapshot()
+			if !closed {
+				t.Fatalf("expected dst.Close() on %s", tc.name)
+			}
+			if closeWrites != 0 {
+				t.Fatalf("CloseWrite calls on %s = %d, want 0", tc.name, closeWrites)
+			}
+		})
+	}
+
+	t.Run("RelayTCP wakes silent client when remote returns ErrClosedPipe", func(t *testing.T) {
+		client := newCloseWriteSpyConn()
+		remote := newCloseWriteSpyConn()
+
+		done := make(chan error, 1)
+		go func() { done <- RelayTCP(client, remote) }()
+
+		<-client.inRead
+		<-remote.inRead
+		remote.readCh <- readEvent{err: io.ErrClosedPipe}
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("RelayTCP = %v, want nil", err)
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("RelayTCP hung after remote returned io.ErrClosedPipe")
+		}
+		closed, closeWrites, _ := client.snapshot()
+		if !closed || closeWrites != 0 {
+			t.Fatalf("client closed=%v closeWrites=%d, want closed=true closeWrites=0", closed, closeWrites)
+		}
+	})
+}
+
+func TestRelayTCPBothDirectionsHalfCloseArmsDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		eofOnRight bool
+	}{
+		{"r2l EOF bounds silent client", true},
+		{"l2r EOF bounds silent remote", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newCloseWriteSpyConn()
+			remote := newCloseWriteSpyConn()
+
+			done := make(chan error, 1)
+			go func() { done <- RelayTCP(client, remote) }()
+
+			<-client.inRead
+			<-remote.inRead
+			// Drain initial idle-timeout deadlines armed before Read.
+			waitDeadline := func(c *closeWriteSpyConn) time.Time {
+				t.Helper()
+				deadline := time.After(2 * time.Second)
+				for {
+					select {
+					case dt := <-c.deadlineSet:
+						if time.Until(dt) <= DefaultHalfCloseIdleTimeout+3*time.Second {
+							return dt
+						}
+					case <-deadline:
+						t.Fatal("timed out waiting for half-close read deadline")
+					}
+				}
+			}
+
+			var peer *closeWriteSpyConn
+			if tc.eofOnRight {
+				peer = client
+				remote.readCh <- readEvent{err: io.EOF}
+			} else {
+				peer = remote
+				client.readCh <- readEvent{err: io.EOF}
+			}
+
+			dt := waitDeadline(peer)
+			if rem := time.Until(dt); rem > DefaultHalfCloseIdleTimeout+3*time.Second {
+				t.Fatalf("peer half-close deadline remaining = %v, want <= ~%v", rem, DefaultHalfCloseIdleTimeout)
+			}
+			closed, closeWrites, _ := peer.snapshot()
+			if closed {
+				t.Fatal("clean EOF half-close must not Close peer")
+			}
+			if closeWrites != 1 {
+				t.Fatalf("peer CloseWrite calls = %d, want 1", closeWrites)
+			}
+
+			// Finish the peer side cleanly so RelayTCP exits.
+			peer.readCh <- readEvent{err: io.EOF}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("RelayTCP = %v, want nil", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("RelayTCP did not exit after both sides sent EOF")
+			}
+		})
+	}
+}

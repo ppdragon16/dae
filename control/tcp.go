@@ -524,18 +524,86 @@ func relayDirection(dst, src net.Conn, readIdle *atomic.Int64) error {
 
 // relayDirectionWithBuf relays src -> dst. readIdle is the caller-shared read
 // bound for this relay session: every re-arm takes time.Now().Add(its
-// current value). RelayTCP initializes it before starting any goroutine
-// and drops it to DefaultHalfCloseIdleTimeout after a clean l2r end —
-// without that drop, data still in flight when the client disconnects
-// keeps resurrecting the idle timeout, and a peer that then goes silent
-// without FIN parks this relay for the whole hour. Callers must store a
-// positive value before arming a relay: a zero or negative bound expires
-// immediately.
+// current value). RelayTCP initializes it before starting any goroutine; when
+// either direction ends with a clean io.EOF, it clamps readIdle down to
+// DefaultHalfCloseIdleTimeout and immediately arms dst's read deadline (even
+// when dst implements CloseWriter) so a silent peer cannot park the opposite
+// goroutine on the 60-minute idle timeout. Non-EOF teardowns (write errors,
+// timeouts, io.ErrClosedPipe, net.ErrClosed) close dst immediately.
+// Callers must store a positive value before arming a relay: a zero or
+// negative bound expires immediately.
 var (
 	relayClockBase     = time.Now()
 	relayClockOnce     sync.Once
 	relayClockCoarseNs atomic.Int64
 )
+
+func clampRelayReadIdle(readIdle *atomic.Int64, bound time.Duration) {
+	b := int64(bound)
+	for {
+		cur := readIdle.Load()
+		if cur <= b {
+			return
+		}
+		if readIdle.CompareAndSwap(cur, b) {
+			return
+		}
+	}
+}
+
+func relayDeadlineWithSlack(d time.Duration) time.Duration {
+	if d >= 5*relayDeadlineArmInterval {
+		return d + relayDeadlineArmInterval
+	}
+	return d
+}
+
+type relayReadDeadline struct {
+	lastArmNs int64
+	lastIdle  time.Duration
+}
+
+// arm refreshes src's read deadline at most once per relayDeadlineArmInterval
+// (or immediately when readIdle shrinks, or on every read for sub-interval
+// timeouts). A single post-set re-check prevents overwriting a concurrent
+// half-close clamp that landed between reading readIdle and calling
+// SetReadDeadline.
+func (d *relayReadDeadline) arm(src net.Conn, readIdle *atomic.Int64) {
+	idle := time.Duration(readIdle.Load())
+	var coarse int64
+	if idle >= relayDeadlineArmInterval {
+		coarse = relayCoarseNowNs()
+		if d.lastArmNs != 0 && idle >= d.lastIdle && coarse-d.lastArmNs < int64(relayDeadlineArmInterval) {
+			return
+		}
+	}
+	src.SetReadDeadline(time.Now().Add(relayDeadlineWithSlack(idle)))
+	d.lastArmNs = coarse // 0 for sub-interval timeouts so the next read re-arms
+	d.lastIdle = idle
+	// Dekker check with the peer's clamp->SetReadDeadline(10s): if the peer
+	// clamped before this Load, we re-set 10s; if after, its SetReadDeadline
+	// runs strictly after ours above. Either way, 10s wins.
+	if cur := time.Duration(readIdle.Load()); cur < idle {
+		src.SetReadDeadline(time.Now().Add(relayDeadlineWithSlack(cur)))
+		d.lastIdle = cur
+		if cur < relayDeadlineArmInterval {
+			d.lastArmNs = 0
+		}
+	}
+}
+
+type relayWriteDeadline struct {
+	lastArmNs int64
+}
+
+func (d *relayWriteDeadline) arm(dst net.Conn, timeout time.Duration) {
+	coarse := relayCoarseNowNs()
+	if d.lastArmNs != 0 && coarse-d.lastArmNs < int64(relayDeadlineArmInterval) {
+		return
+	}
+	dst.SetWriteDeadline(time.Now().Add(relayDeadlineWithSlack(timeout)))
+	d.lastArmNs = coarse
+}
 
 // relayCoarseNowNs returns a monotonic nanosecond timestamp (offset from
 // relayClockBase, always >= 1) refreshed every 250ms by a single shared ticker,
@@ -558,55 +626,26 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 	// As `io.Copy` uses a 32KB buffer.
 	// See https://cs.opensource.google/go/go/+/refs/tags/go1.21.5:src/io/io.go;l=419
 	// Uses a smaller buffer for less memory blooming. And 2K is enough for tcp dns.
-	var err error
 	curSize := initBufSize
 	smallReads := 0
 	buf := pool.GetBuffer(curSize)
-	var lastReadArmNs int64
-	var lastReadIdle time.Duration
-	var lastWriteArmNs int64
+	defer func() { pool.PutBuffer(buf) }()
+	var (
+		readDL  relayReadDeadline
+		writeDL relayWriteDeadline
+	)
 	for {
-		idle := time.Duration(readIdle.Load())
-		if idle < relayDeadlineArmInterval {
-			// Short-timeout path (e.g. unit tests): re-arm on every read so
-			// active flows with idle < 1s never hit a stale deadline early while
-			// genuinely idle flows still time out accurately at idle.
-			src.SetReadDeadline(time.Now().Add(idle))
-			lastReadArmNs = 0
-			lastReadIdle = idle
-		} else {
-			coarse := relayCoarseNowNs()
-			if lastReadArmNs == 0 || idle < lastReadIdle || coarse-lastReadArmNs >= int64(relayDeadlineArmInterval) {
-				now := time.Now()
-				slack := time.Duration(0)
-				if idle >= 5*relayDeadlineArmInterval {
-					slack = relayDeadlineArmInterval
-				}
-				src.SetReadDeadline(now.Add(idle + slack))
-				lastReadArmNs = coarse
-				lastReadIdle = idle
-			}
-		}
+		readDL.arm(src, readIdle)
 		n, rerr := src.Read(buf)
 		if n > 0 {
-			coarse := relayCoarseNowNs()
-			if lastWriteArmNs == 0 || coarse-lastWriteArmNs >= int64(relayDeadlineArmInterval) {
-				wNow := time.Now()
-				slack := time.Duration(0)
-				if DefaultTCPWriteTimeout >= 5*relayDeadlineArmInterval {
-					slack = relayDeadlineArmInterval
-				}
-				dst.SetWriteDeadline(wNow.Add(DefaultTCPWriteTimeout + slack))
-				lastWriteArmNs = coarse
-			}
+			writeDL.arm(dst, DefaultTCPWriteTimeout)
 			_, werr := dst.Write(buf[:n])
 			if werr != nil {
+				_ = dst.Close()
 				if errors.Is(werr, net.ErrClosed) || errors.Is(werr, io.ErrClosedPipe) {
-					err = nil
-				} else {
-					err = werr
+					return nil
 				}
-				break
+				return werr
 			}
 			if n == curSize && curSize < relayMaxBufSize {
 				smallReads = 0
@@ -630,31 +669,30 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 			}
 		}
 		if rerr != nil {
-			// Timeout / EOF / Closed is normal.
-			// io.ErrClosedPipe is the canonical smux stream/session-closed
-			// signal (multiplexed streams die in bulk when a session or a
-			// dialer abort tears them down) — same normal-termination class
-			// as a plain conn's EOF/net.ErrClosed.
-			var netErr net.Error
-			if errors.As(rerr, &netErr) && netErr.Timeout() {
-				err = nil
-			} else if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrClosedPipe) || errors.Is(rerr, net.ErrClosed) {
-				err = nil
-			} else {
-				err = rerr
+			// Only a clean io.EOF is a true half-close. Timeout, net.ErrClosed,
+			// and io.ErrClosedPipe (smux stream/session teardown) mean the
+			// tunnel is dead: suppress error logging but close dst immediately
+			// so the opposite goroutine cannot remain parked on a silent peer.
+			if !errors.Is(rerr, io.EOF) {
+				_ = dst.Close()
+				var netErr net.Error
+				if (errors.As(rerr, &netErr) && netErr.Timeout()) || errors.Is(rerr, io.ErrClosedPipe) || errors.Is(rerr, net.ErrClosed) {
+					return nil
+				}
+				return rerr
 			}
 			break
 		}
 	}
-	pool.PutBuffer(buf)
-	if err != nil {
-		dst.Close()
-	} else if writeCloser, ok := dst.(netproxy.CloseWriter); ok {
-		writeCloser.CloseWrite()
-	} else {
-		dst.SetReadDeadline(time.Now().Add(DefaultHalfCloseIdleTimeout))
+	clampRelayReadIdle(readIdle, DefaultHalfCloseIdleTimeout)
+	// Arm the peer's half-close read deadline before CloseWrite: on a
+	// stalled smux session, CloseWrite can block up to openCloseTimeout
+	// (30s) sending cmdFIN.
+	dst.SetReadDeadline(time.Now().Add(time.Duration(readIdle.Load())))
+	if writeCloser, ok := dst.(netproxy.CloseWriter); ok {
+		_ = writeCloser.CloseWrite()
 	}
-	return err
+	return nil
 }
 
 // Error1 is the error from lConn to rConn
@@ -738,11 +776,6 @@ func RelayTCP(lConn, rConn net.Conn) error {
 		if errState.CompareAndSwap(0, 2) {
 			l2rErr = e
 		}
-	} else {
-		// The l2r direction ended without error: the relay half-closed
-		// the peer (CloseWriter) or armed the fallback bound. From now on
-		// the r2l re-arms are clamped to the half-close bound.
-		readIdle.Store(int64(DefaultHalfCloseIdleTimeout))
 	}
 	wg.Wait()
 
