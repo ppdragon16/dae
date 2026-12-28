@@ -10,6 +10,9 @@ let sessionPending = null;
 // (traffic/index 都是每秒 2 个请求而不是 1 个)。会话失效时由 api() 的 401 分支
 // 把这里清回未知, 下一次调用再走探测/登录流程。
 let sessionOk = false;
+// 用户把 token 输入框取消了: 本页不再自动弹 (面板每秒轮询会把框弹成连环),
+// 刷新页面后才会再弹。顶栏仍会显示"需要 Token"。
+let promptSuppressed = false;
 
 async function apiErrorMessage(resp) {
   let msg = `HTTP ${resp.status}`;
@@ -25,14 +28,25 @@ async function apiErrorMessage(resp) {
 async function ensureSession(force = false) {
   if (sessionOk && !force) return;
   if (sessionPending) return sessionPending;
+  if (promptSuppressed) throw new Error('需要 API Token（刷新页面后重新输入）');
   sessionPending = (async () => {
     const probe = await fetch('/api/status');
     if (probe.ok) { // 已有有效会话
       sessionOk = true;
       return;
     }
+    // 只有 401 才是"没有会话 / 会话失效". 403 / 429 / 5xx (api_token 未配置、
+    // 认证限流、反代在服务重启期间回的 502/503) 都是暂时性的: 不能当成没登录去
+    // 弹 token 框 (cookie 其实是好的), 抛错让调用方/顶栏显示 API 不可用,
+    // 下一轮再探 — 会话状态保持未知, 服务恢复后自动继续.
+    if (probe.status !== 401) {
+      throw new Error('API 暂时不可用: HTTP ' + probe.status);
+    }
     const token = prompt('请输入 API Token（api_token，将与服务端换取 HttpOnly 会话 cookie）:');
-    if (!token) throw new Error('需要 API Token');
+    if (!token) {
+      promptSuppressed = true;
+      throw new Error('需要 API Token（刷新页面后重新输入）');
+    }
     const resp = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -62,9 +76,11 @@ async function api(path, opts = {}) {
   await ensureSession();
   const resp = await fetch(path, opts);
   if (resp.status === 401) {
-    // 会话失效（如服务端换了 api_token）: 清掉本地状态让下次重新登录。
+    // 会话失效（如服务端换了 api_token）: 清掉本地状态让下次重新探测/登录。
+    // 不在这里主动 logout: 那会删掉 dae_token cookie, 而单次 401 可能只是瞬时
+    // 的 (服务重启/代理抖动), 删了之后连本来有效的会话也回不来了; 下次探测若
+    // 仍是 401, 登录流程会用新 cookie 覆盖旧的.
     sessionOk = false;
-    await fetch('/api/auth/logout', { method: 'POST' });
     throw new Error('会话已失效，刷新页面重新登录');
   }
   notifyApiOk();
