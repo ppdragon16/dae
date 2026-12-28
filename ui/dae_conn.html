@@ -187,6 +187,7 @@
       font-size: 13px;
     }
     button.danger:disabled { opacity: 0.5; }
+    button.danger.armed { outline: 2px solid var(--red); outline-offset: 2px; }
 
     .meta { font-size: 12px; color: var(--grey); }
 
@@ -354,8 +355,10 @@
     // 整表拉一次: 拿上一秒的 id 集合和新的一份做差, 消失的就是刚关闭的。
     // 关闭后字节数是终值, 留住 60 秒没有一致性问题。
     const CLOSED_TTL = 60000;
-    const CLOSE_ARM_MS = 3000;   // 单条关闭的"再点一次确认"窗口
+    const CLOSE_ARM_MS = 3000;   // 单条/批量关闭的"再点一次确认"窗口
     const CLOSED_KEY = 'dae.connShowClosed';
+    let bulkArmUntil = 0;            // "关闭全部/关闭筛选"按钮的确认窗口
+    let bulkArmTimer = 0;
     let closedConns = new Map();     // id -> { c, at }  (c 是关闭前最后一份数据)
     let prevConns = new Map();       // 上一秒的 id -> 连接
     let showClosed = true;
@@ -468,12 +471,20 @@
       search.type = 'search';
       search.placeholder = t('conn.searchPlaceholder');
       search.value = searchTerm;
-      search.oninput = () => { setSearch(search.value); render(); };
+      search.oninput = () => {
+        // 筛选变了: 之前的"确认?"作废 (避免下一次点击误关另一批)
+        if (bulkArmUntil) {
+          bulkArmUntil = 0;
+          if (bulkArmTimer) { clearTimeout(bulkArmTimer); bulkArmTimer = 0; }
+        }
+        setSearch(search.value);
+        render();
+      };
       bar.appendChild(search);
 
       const btn = document.createElement('button');
       btn.className = 'danger';
-      btn.onclick = closeVisible;
+      btn.onclick = onBulkCloseClick;
 
       // "显示已关闭" 开关: 默认开, 记住选择 (关掉后表里只剩活着的连接)
       const showBox = document.createElement('label');
@@ -909,19 +920,49 @@
       }
     }
 
-    async function closeVisible() {
+    // "关闭全部 / 关闭筛选"按钮: 和单条关闭同样的二次确认 —— 第一次点变成"确认?"
+    // (3 秒内再点才真的关), 不弹 confirm 对话框.
+    function paintBulkClose() {
+      const btn = connEls && connEls.btn;
+      if (!btn) return;
+      const n = allConnections.filter(matches).length;
+      const armed = !!bulkArmUntil && Date.now() < bulkArmUntil;
+      if (btn.classList) btn.classList.toggle('armed', armed);
+      btn.textContent = armed
+        ? t('conn.closeConfirm')
+        : (searchTerm ? t('conn.closeFiltered', {n: n}) : t('conn.closeAll'));
+    }
+
+    function onBulkCloseClick() {
       const visible = allConnections.filter(matches);
-      const scope = searchTerm
-        ? t('conn.scopeFiltered', {n: visible.length, q: searchTerm})
-        : t('conn.scopeAll', {n: allConnections.length});
-      if (!confirm(t('conn.confirmClose', {scope: scope}))) return;
+      if (!visible.length) return;
+      const now = Date.now();
+      if (bulkArmUntil && now < bulkArmUntil) {
+        bulkArmUntil = 0;
+        if (bulkArmTimer) { clearTimeout(bulkArmTimer); bulkArmTimer = 0; }
+        paintBulkClose();
+        closeVisible(visible);
+        return;
+      }
+      bulkArmUntil = now + CLOSE_ARM_MS;
+      paintBulkClose();
+      if (bulkArmTimer) clearTimeout(bulkArmTimer);
+      bulkArmTimer = setTimeout(() => {
+        bulkArmTimer = 0;
+        bulkArmUntil = 0;
+        paintBulkClose();
+      }, CLOSE_ARM_MS);
+    }
+
+    async function closeVisible(visible) {
       try {
         // 带 ids= 时服务端只关这些 id, 与 all=true 互斥。
         const url = searchTerm
           ? '/api/connections?ids=' + visible.map(c => c.id).join(',')
           : '/api/connections?all=true';
         const res = await apiJSON(url, { method: 'DELETE' });
-        alert(t('conn.closed', {n: res.closed}) + (res.failed ? t('conn.closedFailed', {n: res.failed}) : ''));
+        // 成功不弹 alert (列表自己会更新); 只有真有失败的才提示
+        if (res.failed) alert(t('conn.closed', {n: res.closed}) + t('conn.closedFailed', {n: res.failed}));
       } catch (e) { alert('❌ ' + e.message); }
     }
 
@@ -1120,10 +1161,8 @@
         ? ' · ' + t('conn.closedCount', {n: closedConns.size})
         : '';
       els.meta.textContent = t('conn.showing', {shown: visible.length, total: allConnections.length}) + closedNote;
-      // 有过滤词时只关闭筛选出来的那些, 否则就是全部
-      els.btn.textContent = searchTerm
-        ? t('conn.closeFiltered', {n: visible.length})
-        : t('conn.closeAll');
+      // 有过滤词时只关闭筛选出来的那些, 否则就是全部 (确认态显示"确认?")
+      paintBulkClose();
       syncRows(visible, closed);
       fitScroll();
       // 趋势图不跟列表一起刷新: 它只在 refreshTrend (15s) / 图例点击 / 换时间范围

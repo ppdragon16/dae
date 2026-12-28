@@ -101,12 +101,18 @@ const EXPLAIN_FIXTURE = {
   ],
   notes: ['a runtime redirect (outbound mix -> us) applies on top of the matched rule'],
 };
+let bulkReply = null;             // 批量关闭 (DELETE /api/connections...) 的应答
+const delCalls = [];
 const apiJSON = async (url, opts) => {
   if (String(url) === '/api/explain') {
     explainCalls.push(JSON.parse(opts.body));
     return EXPLAIN_FIXTURE;
   }
-  if (String(url).includes('/api/connections') && !String(url).includes('DELETE')) {
+  if (opts && opts.method === 'DELETE') {
+    delCalls.push(String(url));
+    return bulkReply || { closed: 0, failed: 0 };
+  }
+  if (String(url).includes('/api/connections')) {
     connCalls.push(String(url));
     return { connections: [] };
   }
@@ -805,8 +811,64 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
   mod.render();
   apiStub = async () => ({ ok: true, status: 200, json: async () => ({}) });
 
+  // ---- 批量关闭 ("关闭全部/关闭筛选"): 不弹 confirm, 改用按钮上的两次点击"确认?" ----
+  {
+    mod.setConns([
+      { id: 61, network: 'tcp4', src: '192.168.16.10:1001', dst: 'a.example:443', domain: 'a.example',
+        outbound: 'us', dialer: 'd1', up: 0, down: 0, start_unix_ms: 0, mac: '' },
+      { id: 62, network: 'tcp4', src: '192.168.16.10:1002', dst: 'b.example:443', domain: 'b.example',
+        outbound: 'us', dialer: 'd1', up: 0, down: 0, start_unix_ms: 0, mac: '' },
+    ]);
+    mod.render();
+    const btn = mod.els().btn;
+    eq('关闭全部按钮初始文案', btn.textContent, win.I18N.t('conn.closeAll'));
+    alerts.length = 0;
+    const n0 = delCalls.length;
+    btn.onclick();                 // 第一次: 进入确认态
+    eq('第一次点: 按钮变"确认?" + armed',
+       [btn.textContent, btn.classList.contains('armed')], [win.I18N.t('conn.closeConfirm'), true]);
+    eq('第一次点不发请求', delCalls.length, n0);
+    mod.render();                  // 每秒的 render 不能把"确认?"刷回原样
+    eq('render 保留确认态', btn.textContent, win.I18N.t('conn.closeConfirm'));
+    btn.onclick();                 // 第二次: 真的关闭
+    await new Promise(r => setTimeout(r, 0));
+    eq('第二次点: DELETE /api/connections?all=true', delCalls.slice(n0), ['/api/connections?all=true']);
+    eq('成功关闭不弹 alert', alerts, []);
+
+    // 有失败才弹 (成功条数 + 失败条数)
+    bulkReply = { closed: 1, failed: 1 };
+    alerts.length = 0;
+    btn.onclick(); btn.onclick();
+    await new Promise(r => setTimeout(r, 0));
+    eq('有失败才弹 alert', alerts,
+       [win.I18N.t('conn.closed', { n: 1 }) + win.I18N.t('conn.closedFailed', { n: 1 })]);
+    bulkReply = null;
+
+    // 过滤: 按钮变"关闭筛选 (n)", 只关筛选出来的; 改筛选会作废已进入的确认态
+    const search = mod.els().search;
+    search.value = 'a.example';
+    search.oninput();
+    eq('过滤后按钮文案', btn.textContent, win.I18N.t('conn.closeFiltered', { n: 1 }));
+    btn.onclick();
+    eq('过滤后进入确认态', btn.textContent, win.I18N.t('conn.closeConfirm'));
+    search.value = 'b.example';    // 改筛选 -> 确认态作废
+    search.oninput();
+    eq('改筛选后确认态作废', [btn.textContent, btn.classList.contains('armed')],
+       [win.I18N.t('conn.closeFiltered', { n: 1 }), false]);
+    const n1 = delCalls.length;
+    btn.onclick(); btn.onclick();
+    await new Promise(r => setTimeout(r, 0));
+    eq('过滤后只关筛选出来的 (ids=)', delCalls.slice(n1), ['/api/connections?ids=62']);
+    search.value = '';
+    search.oninput();
+  }
+
   const html = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
   eq('单条关闭用 DELETE /api/connections/<id>', /api\('\/api\/connections\/' \+ encodeURIComponent\(c\.id\), \{ method: 'DELETE' \}\)/.test(html), true);
+  eq('批量关闭不再用 confirm 对话框', /confirm\(/.test(html), false);
+  eq('关闭全部按钮也走"确认?" (3 秒) + armed 样式',
+     /btn\.onclick = onBulkCloseClick/.test(html) && /paintBulkClose\(\)/.test(html) &&
+     /button\.danger\.armed/.test(html), true);
   eq('关闭按钮在操作列 + 窄屏 sticky 右侧 + 二次确认 3 秒', /\.close-one \{[^}]*cursor: pointer/.test(html) &&
      /th\.act, td\.act \{[^}]*position: sticky[^}]*right: 0/.test(html) &&
      /CLOSE_ARM_MS = 3000/.test(html) && /row\.armUntil/.test(html), true);
