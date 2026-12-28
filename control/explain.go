@@ -12,11 +12,11 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/internal/controlapi"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	dnsmessage "github.com/miekg/dns"
 )
 
 // routingTexts renders the routing rules and the fallback into the form the
@@ -559,7 +559,7 @@ func (c *ControlPlane) parseDNSInput(req controlapi.ExplainRequest, routing *dns
 	if qname == "" {
 		return nil, fmt.Errorf("dns.qname is required")
 	}
-	in := &dnsExplainInput{qname: qname, qtype: uint16(dnsmessage.TypeA), dnsProto: consts.L4ProtoType_UDP}
+	in := &dnsExplainInput{qname: qname, qtype: dnswire.TypeA, dnsProto: consts.L4ProtoType_UDP}
 	in.fields = make([]controlapi.ExplainField, 0, 16)
 	switch proto := strings.ToLower(strings.TrimSpace(req.DNS.Protocol)); proto {
 	case "", "udp", "udp4", "udp6":
@@ -720,14 +720,14 @@ func parseObservedServer(raw string) (netip.AddrPort, error) {
 
 // dnsQTypeText renders a qtype for the context table.
 func dnsQTypeText(qtype uint16) string {
-	if name, ok := dnsmessage.TypeToString[qtype]; ok {
+	if name, ok := dnswire.TypeToString[qtype]; ok {
 		return strings.ToLower(name)
 	}
 	return strconv.Itoa(int(qtype))
 }
 
 func parseDNSQType(raw string) (uint16, error) {
-	if t, ok := dnsmessage.StringToType[strings.ToUpper(raw)]; ok {
+	if t, ok := dnswire.StringToType[strings.ToUpper(raw)]; ok {
 		return t, nil
 	}
 	if v, err := strconv.ParseUint(raw, 0, 16); err == nil {
@@ -752,7 +752,7 @@ func parseDNSRCode(raw json.RawMessage) (rcode uint16, defaulted bool, err error
 	}
 	if len(text) >= 2 && text[0] == '"' && text[len(text)-1] == '"' {
 		name := text[1 : len(text)-1]
-		for n, r := range dnsmessage.StringToRcode {
+		for n, r := range dnswire.StringToRcode {
 			if strings.EqualFold(n, name) {
 				return uint16(r), false, nil
 			}
@@ -766,7 +766,7 @@ func parseDNSRCode(raw json.RawMessage) (rcode uint16, defaulted bool, err error
 }
 
 func dnsRcodeText(rcode uint16) string {
-	if name, ok := dnsmessage.RcodeToString[int(rcode)]; ok {
+	if name, ok := dnswire.RcodeToString[int(rcode)]; ok {
 		return strings.ToLower(name) + " (" + strconv.Itoa(int(rcode)) + ")"
 	}
 	return strconv.Itoa(int(rcode))

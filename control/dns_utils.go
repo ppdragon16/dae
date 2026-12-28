@@ -11,10 +11,8 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
-	"strconv"
-	"strings"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 )
 
 const (
@@ -45,7 +43,7 @@ func dnsUDPPayloadSize(data []byte) int {
 // resp unchanged if no truncation is needed. The TC bit is set on oversized
 // responses so the client retries over TCP (RFC 1035 section 4.2.1).
 // Only complete answer RRs are kept; authority and additional sections are
-// dropped. All operations are raw-byte to avoid dnsmessage.Msg allocations.
+// dropped. All operations are raw-byte to avoid DNS message allocations.
 func truncateDNSResponse(req []byte, resp []byte) []byte {
 	// Fast path: most responses fit within the classic 512-byte limit.
 	if len(resp) <= dnsDefaultUDPSize {
@@ -97,43 +95,12 @@ func truncateDNSResponse(req []byte, resp []byte) []byte {
 	return resp[:off]
 }
 
-type RscWrapper struct {
-	Rsc dnsmessage.RR
-}
-
-func (w RscWrapper) String() string {
-	var strBody string
-	switch body := w.Rsc.(type) {
-	case *dnsmessage.A:
-		strBody = body.A.String()
-	case *dnsmessage.AAAA:
-		strBody = body.AAAA.String()
-	case *dnsmessage.CNAME:
-		strBody = body.Target
-	default:
-		strBody = body.String()
-	}
-	return fmt.Sprintf("%v(%v): %v", w.Rsc.Header().Name, QtypeToString(w.Rsc.Header().Rrtype), strBody)
-}
-
 func FormatDnsRsc(data []byte) string {
-	msg := &dnsmessage.Msg{}
-	if err := msg.Unpack(data); err != nil {
-		return fmt.Sprintf("FormatDnsRsc: unpack failed: %v", err)
-	}
-	var w []string
-	for _, a := range msg.Answer {
-		w = append(w, RscWrapper{Rsc: a}.String())
-	}
-	return strings.Join(w, "; ")
+	return dnswire.FormatAnswers(data)
 }
 
 func QtypeToString(qtype uint16) string {
-	str, ok := dnsmessage.TypeToString[qtype]
-	if !ok {
-		str = strconv.Itoa(int(qtype))
-	}
-	return str
+	return dnswire.TypeName(qtype)
 }
 
 // dnsDomain 解析 DNS 域名，转为小写并写入 stringBuf，返回写入后的切片和下一个字段的偏移量
@@ -264,7 +231,7 @@ func dnsQuestion(data []byte) (qname string, qtype uint16, ok bool) {
 	if len(data) < off+4 {
 		return "", 0, false
 	}
-	if binary.BigEndian.Uint16(data[off+2:off+4]) != uint16(dnsmessage.ClassINET) {
+	if binary.BigEndian.Uint16(data[off+2:off+4]) != dnswire.ClassINET {
 		return "", 0, false
 	}
 	return name, binary.BigEndian.Uint16(data[off : off+2]), true
@@ -551,11 +518,11 @@ func dnsSwitchQtype(data []byte) bool {
 	qtype := binary.BigEndian.Uint16(data[nextOff : nextOff+2])
 
 	switch qtype {
-	case 1: // dnsmessage.TypeA (1)
+	case 1: // dnswire.TypeA (1)
 		// 改为 TypeAAAA (28)
 		binary.BigEndian.PutUint16(data[nextOff:nextOff+2], 28)
 		return true
-	case 28: // dnsmessage.TypeAAAA (28)
+	case 28: // dnswire.TypeAAAA (28)
 		// 改为 TypeA (1)
 		binary.BigEndian.PutUint16(data[nextOff:nextOff+2], 1)
 		return true

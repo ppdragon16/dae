@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/common/netutils"
 
 	"github.com/daeuniverse/dae/common/consts"
@@ -32,7 +33,6 @@ import (
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
-	dnsmessage "github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -190,9 +190,9 @@ func parseIpVersionPreference(prefer int) (uint16, error) {
 	case IpVersionPrefer_No:
 		return 0, nil
 	case IpVersionPrefer_4:
-		return dnsmessage.TypeA, nil
+		return dnswire.TypeA, nil
 	case IpVersionPrefer_6:
-		return dnsmessage.TypeAAAA, nil
+		return dnswire.TypeAAAA, nil
 	default:
 		return 0, fmt.Errorf("unknown preference: %v", prefer)
 	}
@@ -580,25 +580,25 @@ var (
 // from a spray of random qtypes must not add more.
 func dnsQtypeLabel(qtype uint16) string {
 	switch qtype {
-	case dnsmessage.TypeA:
+	case dnswire.TypeA:
 		return "A"
-	case dnsmessage.TypeAAAA:
+	case dnswire.TypeAAAA:
 		return "AAAA"
-	case dnsmessage.TypeHTTPS:
+	case dnswire.TypeHTTPS:
 		return "HTTPS"
-	case dnsmessage.TypePTR:
+	case dnswire.TypePTR:
 		return "PTR"
-	case dnsmessage.TypeTXT:
+	case dnswire.TypeTXT:
 		return "TXT"
-	case dnsmessage.TypeSRV:
+	case dnswire.TypeSRV:
 		return "SRV"
-	case dnsmessage.TypeCAA:
+	case dnswire.TypeCAA:
 		return "CAA"
-	case dnsmessage.TypeMX:
+	case dnswire.TypeMX:
 		return "MX"
-	case dnsmessage.TypeNS:
+	case dnswire.TypeNS:
 		return "NS"
-	case dnsmessage.TypeSOA:
+	case dnswire.TypeSOA:
 		return "SOA"
 	default:
 		return "OTHER"
@@ -608,25 +608,25 @@ func dnsQtypeLabel(qtype uint16) string {
 func incDnsQueryMetric(qtype uint16) {
 	g := common.Metrics.DnsQueries
 	switch qtype {
-	case dnsmessage.TypeA:
+	case dnswire.TypeA:
 		dnsQuerySeriesA.Inc(g, "A")
-	case dnsmessage.TypeAAAA:
+	case dnswire.TypeAAAA:
 		dnsQuerySeriesAAAA.Inc(g, "AAAA")
-	case dnsmessage.TypeHTTPS:
+	case dnswire.TypeHTTPS:
 		dnsQuerySeriesHTTPS.Inc(g, "HTTPS")
-	case dnsmessage.TypePTR:
+	case dnswire.TypePTR:
 		dnsQuerySeriesPTR.Inc(g, "PTR")
-	case dnsmessage.TypeTXT:
+	case dnswire.TypeTXT:
 		dnsQuerySeriesTXT.Inc(g, "TXT")
-	case dnsmessage.TypeSRV:
+	case dnswire.TypeSRV:
 		dnsQuerySeriesSRV.Inc(g, "SRV")
-	case dnsmessage.TypeCAA:
+	case dnswire.TypeCAA:
 		dnsQuerySeriesCAA.Inc(g, "CAA")
-	case dnsmessage.TypeMX:
+	case dnswire.TypeMX:
 		dnsQuerySeriesMX.Inc(g, "MX")
-	case dnsmessage.TypeNS:
+	case dnswire.TypeNS:
 		dnsQuerySeriesNS.Inc(g, "NS")
-	case dnsmessage.TypeSOA:
+	case dnswire.TypeSOA:
 		dnsQuerySeriesSOA.Inc(g, "SOA")
 	default:
 		dnsQuerySeriesOther.Inc(g, "OTHER")
@@ -753,7 +753,7 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 		}
 		dataToWrite = data
 		fromResp = false
-		dnsRcodeSet(dataToWrite, dnsmessage.RcodeServerFailure)
+		dnsRcodeSet(dataToWrite, dnswire.RcodeServerFailure)
 	}
 	// Keep the id the same with request.
 	dnsIdSet(dataToWrite, id)
@@ -822,7 +822,7 @@ func (c *DnsController) resolveQuery(
 	// Skip the alternate lookup completely when the query is already for the
 	// preferred qtype (the preferred type is never rejected).
 	switch queryInfo.qtype {
-	case dnsmessage.TypeA, dnsmessage.TypeAAAA:
+	case dnswire.TypeA, dnswire.TypeAAAA:
 		if c.qtypePrefer == 0 || c.qtypePrefer == queryInfo.qtype {
 			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
 		} else {
@@ -851,9 +851,9 @@ func (c *DnsController) resolveQuery(
 					resultCh <- alternateResult{err: common.Errf("alternate query malformed")}
 					return
 				}
-				altQtype := uint16(dnsmessage.TypeAAAA)
-				if queryInfo.qtype == uint16(dnsmessage.TypeAAAA) {
-					altQtype = uint16(dnsmessage.TypeA)
+				altQtype := dnswire.TypeAAAA
+				if queryInfo.qtype == dnswire.TypeAAAA {
+					altQtype = dnswire.TypeA
 				}
 				queryInfo2 := queryInfo
 				queryInfo2.qtype = altQtype
@@ -955,7 +955,7 @@ func (c *DnsController) handleDNSRequest(
 // true and silently refused every static AAAA answer while all upstream names
 // kept resolving.
 func rejectAAAAQuery(upstream *dns.Upstream, dialer *dialer.Dialer, qtype uint16) bool {
-	if qtype != uint16(dnsmessage.TypeAAAA) || dialer == nil {
+	if qtype != dnswire.TypeAAAA || dialer == nil {
 		return false
 	}
 	if upstream.Scheme == dns.UpstreamScheme_Static {
@@ -1022,7 +1022,7 @@ Dial:
 		// On fresh answers register immediately; on cached hits (> 30m since
 		// last registration) refresh via a single atomic load/CAS so ECH names
 		// never expire while an HTTPS/SVCB entry remains cached past 1h.
-		if qtype := queryInfo.qtype; qtype == uint16(dnsmessage.TypeSVCB) || qtype == uint16(dnsmessage.TypeHTTPS) || qtype == uint16(dnsmessage.TypeANY) {
+		if qtype := queryInfo.qtype; qtype == dnswire.TypeSVCB || qtype == dnswire.TypeHTTPS || qtype == dnswire.TypeANY {
 			needRegister := dnsResp.isNew
 			if !needRegister && dnsResp.cacheEntry != nil {
 				nowUnix := time.Now().Unix()
@@ -1676,11 +1676,8 @@ func (c *DnsController) ResolveForVerification(fqdn string, src netip.AddrPort, 
 	defer pool.PutBuffer(dataBuf)
 	// Try A first; if it resolves, skip AAAA. Verification only needs to
 	// confirm the domain has DNS records — one record type is sufficient.
-	for _, qtype := range []uint16{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
-		msg := new(dnsmessage.Msg)
-		msg.SetQuestion(dnsmessage.Fqdn(fqdn), qtype)
-		msg.RecursionDesired = true
-		data, packErr := msg.PackBuffer(dataBuf)
+	for _, qtype := range []uint16{dnswire.TypeA, dnswire.TypeAAAA} {
+		data, packErr := dnswire.PackQuery(dataBuf, 0, dnswire.Fqdn(fqdn), qtype, true)
 		if packErr != nil {
 			log.WithField("qname", fqdn).WithField("qtype", qtype).
 				Errorf("ResolveForVerification: failed to pack DNS message: %v", packErr)

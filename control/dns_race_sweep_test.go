@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	dnsmessage "github.com/miekg/dns"
-
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -41,19 +41,11 @@ func (s *raceStubProxy) ListenPacket(ctx context.Context, address string) (net.P
 // raceTestAnswer builds a NOERROR response whose single A record answers ip.
 func raceTestAnswer(t testing.TB, name string, ip netip.Addr) []byte {
 	t.Helper()
-	msg := &dnsmessage.Msg{}
-	msg.SetQuestion(name+".", dnsmessage.TypeA)
+	msg := &dnstest.Msg{}
+	msg.SetQuestion(name+".", dnswire.TypeA)
 	msg.Response = true
 	msg.RecursionAvailable = true
-	msg.Answer = append(msg.Answer, &dnsmessage.A{
-		Hdr: dnsmessage.RR_Header{
-			Name:   name + ".",
-			Rrtype: dnsmessage.TypeA,
-			Class:  dnsmessage.ClassINET,
-			Ttl:    300,
-		},
-		A: ip.AsSlice(),
-	})
+	msg.Answer = append(msg.Answer, dnstest.A(name+".", 300, ip.String()))
 	b, err := msg.Pack()
 	if err != nil {
 		t.Fatalf("pack: %v", err)
@@ -108,8 +100,8 @@ func TestRaceCacheSweepServesFirstMemberInConfigOrder(t *testing.T) {
 	}
 
 	const qname = "raced.example.com"
-	keyA := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupA, dialerA)
-	keyB := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupB, dialerB)
+	keyA := c.GetHashKey(qname, uint16(dnswire.TypeA), groupA, dialerA)
+	keyB := c.GetHashKey(qname, uint16(dnswire.TypeA), groupB, dialerB)
 	ipA := netip.MustParseAddr("198.51.100.10")
 	ipB := netip.MustParseAddr("203.0.113.20")
 	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, ipA), dnsCacheSaveOptions{FixedTtl: 600})
@@ -130,7 +122,7 @@ func TestRaceCacheSweepServesFirstMemberInConfigOrder(t *testing.T) {
 	answerIP := func() netip.Addr {
 		t.Helper()
 		dnsResp := &dnsResponseData{}
-		qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+		qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 		groupUpstream := &dns.Upstream{Scheme: dns.UpstreamScheme_Race, Hostname: "race_dns", RaceGroup: &dns.RaceGroup{Tag: "race_dns", Members: members}}
 		if err := c.handleDNSRequestByUpstream(raceTestAnswer(t, qname, netip.IPv4Unspecified()), req, qi, groupUpstream, dnsResp); err != nil {
 			t.Fatalf("handleDNSRequestByUpstream: %v", err)
@@ -221,8 +213,8 @@ func TestRaceExpiredEntriesFallThroughToRacingRefresh(t *testing.T) {
 	}
 
 	const qname = "stale.example.com"
-	keyA := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupA, dialerA)
-	keyB := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupB, dialerB)
+	keyA := c.GetHashKey(qname, uint16(dnswire.TypeA), groupA, dialerA)
+	keyB := c.GetHashKey(qname, uint16(dnswire.TypeA), groupB, dialerB)
 	ipA := netip.MustParseAddr("198.51.100.10")
 	ipB := netip.MustParseAddr("203.0.113.20")
 	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, ipA), dnsCacheSaveOptions{FixedTtl: 600})
@@ -247,7 +239,7 @@ func TestRaceExpiredEntriesFallThroughToRacingRefresh(t *testing.T) {
 	members := []*dns.Upstream{upA, upB}
 
 	dnsResp := &dnsResponseData{}
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 	groupUpstream := &dns.Upstream{Scheme: dns.UpstreamScheme_Race, Hostname: "race_dns", RaceGroup: &dns.RaceGroup{Tag: "race_dns", Members: members}}
 	if err := c.handleDNSRequestByUpstream(raceTestAnswer(t, qname, netip.IPv4Unspecified()), req, qi, groupUpstream, dnsResp); err != nil {
 		t.Fatalf("handleDNSRequestByUpstream: %v", err)
@@ -327,7 +319,7 @@ func TestRaceMissForwardsOnEveryMember(t *testing.T) {
 
 	const qname = "miss.example.com"
 	dnsResp := &dnsResponseData{}
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 	// The stub dialers hand back pre-closed pipes, so every member fails; the
 	// round must still have tried all of them and report the failure.
 	if err := c.handleDNSRequestByUpstream(raceTestAnswer(t, qname, netip.IPv4Unspecified()), req, qi, groupUpstream, dnsResp); err == nil {
@@ -367,7 +359,7 @@ func TestSingleMemberRaceGroupBehavesLikeSingleUpstream(t *testing.T) {
 		},
 	}
 	const qname = "solo.example.com"
-	key := c.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
+	key := c.GetHashKey(qname, uint16(dnswire.TypeA), group, d)
 	ip := netip.MustParseAddr("198.51.100.7")
 	c.dnsCache.Save(key, raceTestAnswer(t, qname, ip), dnsCacheSaveOptions{FixedTtl: 600})
 	c.dnsCache.Get(key) // consume IsNew
@@ -383,7 +375,7 @@ func TestSingleMemberRaceGroupBehavesLikeSingleUpstream(t *testing.T) {
 		RaceGroup: &dns.RaceGroup{Tag: "race_solo", Members: []*dns.Upstream{up}},
 	}
 	dnsResp := &dnsResponseData{}
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 	if err := c.handleDNSRequestByUpstream(raceTestAnswer(t, qname, netip.IPv4Unspecified()), req, qi, solo, dnsResp); err != nil {
 		t.Fatalf("handleDNSRequestByUpstream: %v", err)
 	}
@@ -432,8 +424,8 @@ func TestRaceCacheProbeRecyclesUnusedCopies(t *testing.T) {
 	}
 
 	const qname = "recycle.example.com"
-	keyA := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupA, dialerA)
-	keyB := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupB, dialerB)
+	keyA := c.GetHashKey(qname, uint16(dnswire.TypeA), groupA, dialerA)
+	keyB := c.GetHashKey(qname, uint16(dnswire.TypeA), groupB, dialerB)
 	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.10")), dnsCacheSaveOptions{FixedTtl: 600})
 	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, netip.MustParseAddr("203.0.113.20")), dnsCacheSaveOptions{FixedTtl: 600})
 	// Clear both IsNew flags: the "new answer" epilogue needs an eBPF core.
@@ -448,7 +440,7 @@ func TestRaceCacheProbeRecyclesUnusedCopies(t *testing.T) {
 	members := []*dns.Upstream{upA, upB}
 	groupUpstream := &dns.Upstream{Scheme: dns.UpstreamScheme_Race, Hostname: "race_dns",
 		RaceGroup: &dns.RaceGroup{Tag: "race_dns", Members: members}}
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 
 	query := func() {
 		t.Helper()

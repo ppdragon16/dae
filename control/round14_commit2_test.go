@@ -11,8 +11,9 @@ import (
 	"unsafe"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/dae/component/dns"
-	dnsmessage "github.com/miekg/dns"
 )
 
 type rttFailFirstConn struct {
@@ -88,8 +89,8 @@ func TestCommonDnsCacheSaveReturnsSavedStatus(t *testing.T) {
 	defer cache.Close()
 
 	// Empty answer section -> Save must return false.
-	emptyResp := new(dnsmessage.Msg)
-	emptyResp.SetQuestion("empty.example.", dnsmessage.TypeA)
+	emptyResp := new(dnstest.Msg)
+	emptyResp.SetQuestion("empty.example.", dnswire.TypeA)
 	emptyResp.Response = true
 	rawEmpty, err := emptyResp.Pack()
 	if err != nil {
@@ -100,15 +101,10 @@ func TestCommonDnsCacheSaveReturnsSavedStatus(t *testing.T) {
 	}
 
 	// Valid answer with TTL 60 -> Save must return true.
-	okResp := new(dnsmessage.Msg)
-	okResp.SetQuestion("ok.example.", dnsmessage.TypeA)
+	okResp := new(dnstest.Msg)
+	okResp.SetQuestion("ok.example.", dnswire.TypeA)
 	okResp.Response = true
-	okResp.Answer = []dnsmessage.RR{
-		&dnsmessage.A{
-			Hdr: dnsmessage.RR_Header{Name: "ok.example.", Rrtype: dnsmessage.TypeA, Class: dnsmessage.ClassINET, Ttl: 60},
-			A:   net.ParseIP("1.2.3.4"),
-		},
-	}
+	okResp.Answer = []dnstest.RR{dnstest.A("ok.example.", 60, "1.2.3.4")}
 	rawOK, err := okResp.Pack()
 	if err != nil {
 		t.Fatal(err)

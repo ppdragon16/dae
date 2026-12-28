@@ -19,10 +19,10 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
-	dnsmessage "github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
 
 	"golang.org/x/sys/unix"
@@ -110,7 +110,7 @@ func (c *ControlPlane) handleTcpDns(
 		// Always reply from the original request buffer on errors so intermediate
 		// response-phase answers are never leaked in a SERVFAIL packet.
 		dataToWrite = data
-		dnsRcodeSet(dataToWrite, dnsmessage.RcodeServerFailure)
+		dnsRcodeSet(dataToWrite, dnswire.RcodeServerFailure)
 	}
 	if queryInfo.qname == "" {
 		log.Warnln("Failed to handle tcp dns request: empty qname")

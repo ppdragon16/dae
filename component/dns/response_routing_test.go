@@ -20,7 +20,7 @@ import (
 
 	"github.com/daeuniverse/dae/config"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 )
 
 func testResponseRule(outbound string, andFunctions ...*config_parser.Function) *config_parser.RoutingRule {
@@ -73,7 +73,7 @@ func TestResponseMatcherMacAndSip(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := m.Match("", 1, nil, consts.DnsRequestOutboundIndex_AsIs, tc.srcMac, tc.srcIp, uint16(dnsmessage.RcodeSuccess))
+			got, err := m.Match("", 1, nil, consts.DnsRequestOutboundIndex_AsIs, tc.srcMac, tc.srcIp, uint16(dnswire.RcodeSuccess))
 			if err != nil {
 				t.Fatalf("Match() error = %v", err)
 			}
@@ -89,7 +89,7 @@ func TestResponseMatcherSipIPv6(t *testing.T) {
 		testResponseRule("reject", testResponseFunction("sip", "2001:db8::/32")),
 	}, "accept")
 
-	got, err := m.Match("", 1, nil, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.MustParseAddr("2001:db8::1"), uint16(dnsmessage.RcodeSuccess))
+	got, err := m.Match("", 1, nil, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.MustParseAddr("2001:db8::1"), uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
@@ -98,7 +98,7 @@ func TestResponseMatcherSipIPv6(t *testing.T) {
 	}
 
 	// A source IP outside the prefix must fall through to the fallback.
-	got, err = m.Match("", 1, nil, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.MustParseAddr("2001:db9::1"), uint16(dnsmessage.RcodeSuccess))
+	got, err = m.Match("", 1, nil, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.MustParseAddr("2001:db9::1"), uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
@@ -230,7 +230,7 @@ func TestResponseMatcherIpSetEndToEnd(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := m.Match("", 1, tc.ips, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.Addr{}, uint16(dnsmessage.RcodeSuccess))
+			got, err := m.Match("", 1, tc.ips, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.Addr{}, uint16(dnswire.RcodeSuccess))
 			if err != nil {
 				t.Fatalf("Match() error = %v", err)
 			}
@@ -267,7 +267,7 @@ func TestResponseMatcherUpstreamCoversViaDesugaredNames(t *testing.T) {
 
 	match := func(from uint8) consts.DnsResponseOutboundIndex {
 		t.Helper()
-		idx, err := m.Match("x.example.com.", uint16(dnsmessage.TypeA), nil, consts.DnsRequestOutboundIndex(from), [6]byte{}, netip.Addr{}, uint16(dnsmessage.RcodeSuccess))
+		idx, err := m.Match("x.example.com.", uint16(dnswire.TypeA), nil, consts.DnsRequestOutboundIndex(from), [6]byte{}, netip.Addr{}, uint16(dnswire.RcodeSuccess))
 		if err != nil {
 			t.Fatalf("Match(from=%d): %v", from, err)
 		}
@@ -330,13 +330,13 @@ func TestResponseMatcherRCode(t *testing.T) {
 		rcode uint16
 		want  consts.DnsResponseOutboundIndex
 	}{
-		{"nxdomain", uint16(dnsmessage.RcodeNameError), consts.DnsResponseOutboundIndex_Accept},
-		{"servfail", uint16(dnsmessage.RcodeServerFailure), consts.DnsResponseOutboundIndex_Accept},
-		{"noerror", uint16(dnsmessage.RcodeSuccess), consts.DnsResponseOutboundIndex_Reject},
-		{"refused", uint16(dnsmessage.RcodeRefused), consts.DnsResponseOutboundIndex_Reject},
+		{"nxdomain", uint16(dnswire.RcodeNameError), consts.DnsResponseOutboundIndex_Accept},
+		{"servfail", uint16(dnswire.RcodeServerFailure), consts.DnsResponseOutboundIndex_Accept},
+		{"noerror", uint16(dnswire.RcodeSuccess), consts.DnsResponseOutboundIndex_Reject},
+		{"refused", uint16(dnswire.RcodeRefused), consts.DnsResponseOutboundIndex_Reject},
 	}
 	for _, tc := range cases {
-		idx, err := m.Match("x.example.com.", uint16(dnsmessage.TypeA), nil, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.Addr{}, tc.rcode)
+		idx, err := m.Match("x.example.com.", uint16(dnswire.TypeA), nil, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.Addr{}, tc.rcode)
 		if err != nil {
 			t.Fatalf("%s: Match: %v", tc.name, err)
 		}
@@ -386,7 +386,7 @@ func TestResponseSelectRCodeNxdomainAccept(t *testing.T) {
 
 	// NXDOMAIN from the member upstream: the rcode rule accepts it before the
 	// race rule can send it around again.
-	idx, _, err := s.ResponseSelect("gone.example.com.", uint16(dnsmessage.TypeA), nil, uint16(dnsmessage.RcodeNameError), member, [6]byte{}, netip.MustParseAddr("192.168.1.5"))
+	idx, _, err := s.ResponseSelect("gone.example.com.", uint16(dnswire.TypeA), nil, uint16(dnswire.RcodeNameError), member, [6]byte{}, netip.MustParseAddr("192.168.1.5"))
 	if err != nil {
 		t.Fatalf("ResponseSelect(nxdomain): %v", err)
 	}
@@ -396,7 +396,7 @@ func TestResponseSelectRCodeNxdomainAccept(t *testing.T) {
 
 	// NOERROR with answers from the same member: the upstream rule matches and
 	// hands back g_dns for re-resolution.
-	idx, up, err := s.ResponseSelect("x.example.com.", uint16(dnsmessage.TypeA), []netip.Addr{netip.MustParseAddr("1.2.3.4")}, uint16(dnsmessage.RcodeSuccess), member, [6]byte{}, netip.MustParseAddr("192.168.1.5"))
+	idx, up, err := s.ResponseSelect("x.example.com.", uint16(dnswire.TypeA), []netip.Addr{netip.MustParseAddr("1.2.3.4")}, uint16(dnswire.RcodeSuccess), member, [6]byte{}, netip.MustParseAddr("192.168.1.5"))
 	if err != nil {
 		t.Fatalf("ResponseSelect(noerror): %v", err)
 	}
@@ -467,8 +467,8 @@ func TestResponseMatcherExpandsRaceGroupTag(t *testing.T) {
 		{"g_dns member", memberG, true},
 		{"unrelated upstream", other, false},
 	} {
-		idx, _, err := s.ResponseSelect("x.example.com.", uint16(dnsmessage.TypeA), ips,
-			uint16(dnsmessage.RcodeSuccess), tc.from, [6]byte{}, netip.MustParseAddr("192.168.1.5"))
+		idx, _, err := s.ResponseSelect("x.example.com.", uint16(dnswire.TypeA), ips,
+			uint16(dnswire.RcodeSuccess), tc.from, [6]byte{}, netip.MustParseAddr("192.168.1.5"))
 		if err != nil {
 			t.Fatalf("%s: ResponseSelect: %v", tc.name, err)
 		}
@@ -487,7 +487,7 @@ func TestResponseMatcherIpEmpty(t *testing.T) {
 	}, "reject")
 
 	// An empty answer (NODATA / an emptied reject) hits ip(empty).
-	got, err := m.Match("empty.example.com.", uint16(dnsmessage.TypeA), nil, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnsmessage.RcodeSuccess))
+	got, err := m.Match("empty.example.com.", uint16(dnswire.TypeA), nil, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
@@ -496,7 +496,7 @@ func TestResponseMatcherIpEmpty(t *testing.T) {
 	}
 
 	// An answer with addresses skips ip(empty) and hits !ip(empty).
-	got, err = m.Match("full.example.com.", uint16(dnsmessage.TypeA), []netip.Addr{netip.MustParseAddr("1.2.3.4")}, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnsmessage.RcodeSuccess))
+	got, err = m.Match("full.example.com.", uint16(dnswire.TypeA), []netip.Addr{netip.MustParseAddr("1.2.3.4")}, consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
@@ -555,7 +555,7 @@ routing {
 	}
 
 	// Empty AAAA answer from local_dns: first rule hits, accepted.
-	got, err := m.Match("x.example.com.", uint16(dnsmessage.TypeAAAA), nil, 0, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnsmessage.RcodeSuccess))
+	got, err := m.Match("x.example.com.", uint16(dnswire.TypeAAAA), nil, 0, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
@@ -565,7 +565,7 @@ routing {
 
 	// Answer with an IP outside 8.8.8.8/32: first rule misses (ip(empty)
 	// false), second hits (!ip(empty) && !ip(8.8.8.8/32)), rejected.
-	got, err = m.Match("x.example.com.", uint16(dnsmessage.TypeA), []netip.Addr{netip.MustParseAddr("9.9.9.9")}, 0, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnsmessage.RcodeSuccess))
+	got, err = m.Match("x.example.com.", uint16(dnswire.TypeA), []netip.Addr{netip.MustParseAddr("9.9.9.9")}, 0, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
@@ -575,7 +575,7 @@ routing {
 
 	// Answer with the excluded IP: second rule misses on !ip(8.8.8.8/32),
 	// falls through to fallback accept.
-	got, err = m.Match("x.example.com.", uint16(dnsmessage.TypeA), []netip.Addr{netip.MustParseAddr("8.8.8.8")}, 0, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnsmessage.RcodeSuccess))
+	got, err = m.Match("x.example.com.", uint16(dnswire.TypeA), []netip.Addr{netip.MustParseAddr("8.8.8.8")}, 0, [6]byte{}, netip.MustParseAddr("192.168.1.1"), uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("Match() error = %v", err)
 	}
@@ -636,7 +636,7 @@ routing {
 		{"other answer", []netip.Addr{netip.MustParseAddr("8.8.8.8")}, consts.DnsResponseOutboundIndex_Accept},
 	}
 	for _, tc := range cases {
-		got, err := m.Match("example.com.", uint16(dnsmessage.TypeA), tc.ips,
+		got, err := m.Match("example.com.", uint16(dnswire.TypeA), tc.ips,
 			consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.Addr{}, 0)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)

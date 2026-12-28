@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/config"
@@ -287,8 +287,8 @@ func TestResponseSelectRaceTargetYieldsGroupUpstream(t *testing.T) {
 	}
 
 	ips := []netip.Addr{netip.MustParseAddr("1.2.3.4")}
-	idx, up, err := s.ResponseSelect("x.example.com.", uint16(dnsmessage.TypeA), ips,
-		uint16(dnsmessage.RcodeSuccess), memberCf, [6]byte{}, netip.MustParseAddr("192.168.1.5"))
+	idx, up, err := s.ResponseSelect("x.example.com.", uint16(dnswire.TypeA), ips,
+		uint16(dnswire.RcodeSuccess), memberCf, [6]byte{}, netip.MustParseAddr("192.168.1.5"))
 	if err != nil {
 		t.Fatalf("ResponseSelect(race target): %v", err)
 	}

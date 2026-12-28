@@ -11,9 +11,9 @@ import (
 	"strings"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	dnsmessage "github.com/miekg/dns"
 )
 
 // MatchStep records the evaluation of one compiled match set, so the explain
@@ -343,14 +343,14 @@ func (snap *explainSnapshot) conditionText(step MatchStep) string {
 }
 
 func dnsTypeName(t uint16) string {
-	if name, ok := dnsmessage.TypeToString[t]; ok {
+	if name, ok := dnswire.TypeToString[t]; ok {
 		return strings.ToLower(name)
 	}
 	return fmt.Sprintf("%d", t)
 }
 
 func dnsRcodeName(rcode uint16) string {
-	if name, ok := dnsmessage.RcodeToString[int(rcode)]; ok {
+	if name, ok := dnswire.RcodeToString[int(rcode)]; ok {
 		return strings.ToLower(name)
 	}
 	return fmt.Sprintf("%d", rcode)

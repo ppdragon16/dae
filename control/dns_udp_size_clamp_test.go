@@ -11,20 +11,16 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/pool"
-	dnsmessage "github.com/miekg/dns"
 )
 
 // queryWithUDPSize builds a wire-format query whose OPT advertises udpSize.
-func queryWithUDPSize(t *testing.T, udpSize uint16, opts []dnsmessage.EDNS0) []byte {
+func queryWithUDPSize(t *testing.T, udpSize uint16, opts []dnstest.EDNS0Option) []byte {
 	t.Helper()
-	opt := &dnsmessage.OPT{
-		Hdr:    dnsmessage.RR_Header{Name: ".", Rrtype: dnsmessage.TypeOPT},
-		Option: opts,
-	}
-	opt.SetUDPSize(udpSize)
-	return mustPackQuery(t, []dnsmessage.RR{opt})
+	return mustPackQuery(t, []dnstest.RR{dnstest.OPT(udpSize, false, opts...)})
 }
 
 // TestDnsClampUDPSizeLowersOversizedAdvertisement pins the request-side half
@@ -132,9 +128,9 @@ func TestRewriteUpstreamQueryComposesClampAndEcs(t *testing.T) {
 	})
 
 	t.Run("strip preserves the clamped size", func(t *testing.T) {
-		data := queryWithUDPSize(t, 4096, []dnsmessage.EDNS0{
+		data := queryWithUDPSize(t, 4096, []dnstest.EDNS0Option{
 			makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0)),
-			&dnsmessage.EDNS0_COOKIE{Code: dnsmessage.EDNS0COOKIE, Cookie: "0123456789abcdef"},
+			dnstest.CookieOption("0123456789abcdef"),
 		})
 		out, pooled := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
 		if pooled {
@@ -173,9 +169,10 @@ func TestRewriteUpstreamQueryComposesClampAndEcs(t *testing.T) {
 // findOptUDPSize returns the advertised UDP payload size of the first OPT.
 func findOptUDPSize(t *testing.T, data []byte) uint16 {
 	t.Helper()
-	for _, rr := range mustUnpack(t, data).Extra {
-		if opt, ok := rr.(*dnsmessage.OPT); ok {
-			return opt.UDPSize()
+	m := mustUnpack(t, data)
+	for i := range m.Extra {
+		if m.Extra[i].Type == dnswire.TypeOPT {
+			return m.Extra[i].UDPSize()
 		}
 	}
 	t.Fatal("no OPT record in message")

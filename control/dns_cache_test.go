@@ -7,28 +7,24 @@ package control
 
 import (
 	"hash/maphash"
-	"net"
 	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/outbound/pool"
-	dnsmessage "github.com/miekg/dns"
 )
 
 // buildCacheableResponse packs a minimal DNS response with one A record so
 // Save accepts it (anCount > 0, TTL >= minSaveTtl).
 func buildCacheableResponse(t *testing.T) []byte {
 	t.Helper()
-	msg := &dnsmessage.Msg{}
-	msg.SetQuestion("backoff.example.com.", dnsmessage.TypeA)
-	rr, err := dnsmessage.NewRR("backoff.example.com. 300 IN A 203.0.113.1")
-	if err != nil {
-		t.Fatalf("NewRR: %v", err)
-	}
-	msg.Answer = []dnsmessage.RR{rr}
+	msg := &dnstest.Msg{}
+	msg.SetQuestion("backoff.example.com.", dnswire.TypeA)
+	msg.Answer = []dnstest.RR{dnstest.A("backoff.example.com.", 300, "203.0.113.1")}
 	data, err := msg.Pack()
 	if err != nil {
 		t.Fatalf("Pack: %v", err)
@@ -249,7 +245,7 @@ func TestTransferResponseCacheNilIsSafe(t *testing.T) {
 func TestCacheStoresSVCBOnlyAnswer(t *testing.T) {
 	c := NewCommonDnsCache()
 	key := HashKey(0x5ecb)
-	data := packSVCBAnswer(t, "www.example.com", dnsmessage.TypeHTTPS, 300,
+	data := packSVCBAnswer(t, "www.example.com", dnswire.TypeHTTPS, 300,
 		[]string{"10.1.2.3"}, nil)
 	c.Save(key, data, dnsCacheSaveOptions{})
 
@@ -269,7 +265,7 @@ func TestCacheStoresSVCBOnlyAnswer(t *testing.T) {
 	}
 
 	// Still bounded below by minSaveTtl: an answer with a tiny TTL is skipped.
-	short := packSVCBAnswer(t, "www.example.com", dnsmessage.TypeHTTPS, 5, nil, nil)
+	short := packSVCBAnswer(t, "www.example.com", dnswire.TypeHTTPS, 5, nil, nil)
 	shortKey := HashKey(0x5ecc)
 	c.Save(shortKey, short, dnsCacheSaveOptions{})
 	if got, _, _ := c.Get(shortKey); got != nil {
@@ -286,22 +282,13 @@ func TestCacheAgesEveryRecordInACNAMEChain(t *testing.T) {
 	c := NewCommonDnsCache()
 	t.Cleanup(func() { _ = c.Close() })
 
-	msg := &dnsmessage.Msg{MsgHdr: dnsmessage.MsgHdr{Response: true, Rcode: dnsmessage.RcodeSuccess, RecursionDesired: true}}
-	msg.SetQuestion("captive.apple.com.", dnsmessage.TypeA)
-	hdr := func(name string, rtype uint16, ttl uint32) dnsmessage.RR_Header {
-		return dnsmessage.RR_Header{Name: name, Rrtype: rtype, Class: dnsmessage.ClassINET, Ttl: ttl}
-	}
+	msg := &dnstest.Msg{Response: true, Rcode: dnswire.RcodeSuccess, RecursionDesired: true}
+	msg.SetQuestion("captive.apple.com.", dnswire.TypeA)
 	addCNAME := func(name, target string, ttl uint32) {
-		msg.Answer = append(msg.Answer, &dnsmessage.CNAME{
-			Hdr:    hdr(name, dnsmessage.TypeCNAME, ttl),
-			Target: target,
-		})
+		msg.Answer = append(msg.Answer, dnstest.CNAME(name, ttl, target))
 	}
 	addA := func(name, ip string, ttl uint32) {
-		msg.Answer = append(msg.Answer, &dnsmessage.A{
-			Hdr: hdr(name, dnsmessage.TypeA, ttl),
-			A:   net.ParseIP(ip).To4(),
-		})
+		msg.Answer = append(msg.Answer, dnstest.A(name, ttl, ip))
 	}
 	addCNAME("captive.apple.com.", "captive.g.aaplimg.com.", 566)
 	addCNAME("captive.g.aaplimg.com.", "captive.apple.com.download.ks-cdn.com.", 52)
@@ -345,8 +332,8 @@ func TestCacheAgesEveryRecordInACNAMEChain(t *testing.T) {
 	if c.Fresh(key, time.Now()) {
 		t.Fatal("Fresh must be false once the shortest record TTL is used up")
 	}
-	var got dnsmessage.Msg
-	if err := got.Unpack(resp); err != nil {
+	got, err := dnstest.Unpack(resp)
+	if err != nil {
 		t.Fatalf("unpack: %v", err)
 	}
 	want := []uint32{466, 5, 5, 5, 13, 13, 13, 13, 13}
@@ -354,8 +341,8 @@ func TestCacheAgesEveryRecordInACNAMEChain(t *testing.T) {
 		t.Fatalf("%d answers, want %d", len(got.Answer), len(want))
 	}
 	for i, rr := range got.Answer {
-		if ttl := rr.Header().Ttl; ttl != want[i] {
-			t.Errorf("answer %d (%v) ttl = %d, want %d", i, rr.Header().Name, ttl, want[i])
+		if ttl := rr.TTL; ttl != want[i] {
+			t.Errorf("answer %d (%v) ttl = %d, want %d", i, rr.Name, ttl, want[i])
 		}
 	}
 }

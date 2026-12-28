@@ -22,7 +22,7 @@ import (
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	D "github.com/daeuniverse/outbound/dialer"
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 )
 
 func buildTestDnsRouter(t *testing.T, rawCfg string) *dns.Dns {
@@ -124,7 +124,7 @@ dns {
 
 	c1 := newCtrl(router1)
 	const qname = "verdict.example.com"
-	key := c1.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
+	key := c1.GetHashKey(qname, uint16(dnswire.TypeA), group, d)
 	c1.dnsCache.Save(key, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	// Burn IsNew so subsequent hits test the steady-state cached-verdict path.
 	if buf, _, _ := c1.dnsCache.Get(key); buf != nil {
@@ -132,7 +132,7 @@ dns {
 	}
 
 	data := raceTestAnswer(t, qname, netip.IPv4Unspecified())
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 	req := ObtainDnsRequest(
 		netip.MustParseAddrPort("192.168.1.10:50000"),
 		netip.MustParseAddrPort("8.8.8.8:53"),
@@ -214,7 +214,7 @@ dns {
 		t.Fatalf("expected HasClientResponseRules() == true for sip() response rule")
 	}
 	cClient := newCtrl(routerClient)
-	keyClient := cClient.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
+	keyClient := cClient.GetHashKey(qname, uint16(dnswire.TypeA), group, d)
 	cClient.dnsCache.Save(keyClient, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	if buf, _, _ := cClient.dnsCache.Get(keyClient); buf != nil {
 		putDnsRespBuf(buf)
@@ -327,13 +327,13 @@ func TestRaceGroupCacheHitZeroCopyAndOrder(t *testing.T) {
 	t.Cleanup(func() { _ = c.dnsCache.Close() })
 
 	const qname = "race-zero-copy.example.com"
-	keyA := c.GetHashKey(qname, uint16(dnsmessage.TypeA), grpA, dA)
-	keyB := c.GetHashKey(qname, uint16(dnsmessage.TypeA), grpB, dB)
+	keyA := c.GetHashKey(qname, uint16(dnswire.TypeA), grpA, dA)
+	keyB := c.GetHashKey(qname, uint16(dnswire.TypeA), grpB, dB)
 	c.dnsCache.Save(keyA, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	c.dnsCache.Save(keyB, raceTestAnswer(t, qname, netip.MustParseAddr("198.51.100.2")), dnsCacheSaveOptions{FixedTtl: 600})
 
 	data := raceTestAnswer(t, qname, netip.IPv4Unspecified())
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 	req := &dnsRequest{}
 	out := &dialArgument{}
 	dnsResp := &dnsResponseData{}

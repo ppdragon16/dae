@@ -8,15 +8,16 @@ package control
 import (
 	"testing"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 )
 
 // buildDNSQuery builds a minimal DNS query, optionally with an EDNS0 OPT
 // record advertising the given UDP payload size (0 means no EDNS0).
 func buildDNSQuery(t *testing.T, ednsSize int) []byte {
 	t.Helper()
-	req := &dnsmessage.Msg{}
-	req.SetQuestion("cdn.example.com.", dnsmessage.TypeA)
+	req := &dnstest.Msg{}
+	req.SetQuestion("cdn.example.com.", dnswire.TypeA)
 	if ednsSize > 0 {
 		req.SetEdns0(uint16(ednsSize), true)
 	}
@@ -30,18 +31,14 @@ func buildDNSQuery(t *testing.T, ednsSize int) []byte {
 // buildLargeDNSResponse builds a DNS response with many A records whose
 // packed size exceeds the classic 512-byte UDP limit (e.g., a CDN returning
 // 35 A records).
-func buildLargeDNSResponse(t *testing.T, count int) (*dnsmessage.Msg, []byte) {
+func buildLargeDNSResponse(t *testing.T, count int) (*dnstest.Msg, []byte) {
 	t.Helper()
-	msg := &dnsmessage.Msg{}
-	msg.SetQuestion("cdn.example.com.", dnsmessage.TypeA)
+	msg := &dnstest.Msg{}
+	msg.SetQuestion("cdn.example.com.", dnswire.TypeA)
 	msg.Response = true
 	msg.RecursionAvailable = true
 	for range count {
-		rr, err := dnsmessage.NewRR("cdn.example.com. 300 IN A 203.0.113.1")
-		if err != nil {
-			t.Fatalf("NewRR: %v", err)
-		}
-		msg.Answer = append(msg.Answer, rr)
+		msg.Answer = append(msg.Answer, dnstest.A("cdn.example.com.", 300, "203.0.113.1"))
 	}
 	data, err := msg.Pack()
 	if err != nil {
@@ -61,8 +58,8 @@ func TestTruncateDNSResponse(t *testing.T) {
 	reqData := buildDNSQuery(t, 0) // no EDNS0 → limit=512
 	truncated := truncateDNSResponse(reqData, respData)
 
-	var resp dnsmessage.Msg
-	if err := resp.Unpack(truncated); err != nil {
+	resp, err := dnstest.Unpack(truncated)
+	if err != nil {
 		t.Fatalf("Unpack truncated response: %v", err)
 	}
 	if !resp.Truncated {
@@ -111,16 +108,16 @@ func TestTruncateDNSResponseEDNS(t *testing.T) {
 
 func TestDnsUDPPayloadSize(t *testing.T) {
 	// No EDNS0 -> returns 0.
-	req := &dnsmessage.Msg{}
-	req.SetQuestion("example.com.", dnsmessage.TypeA)
+	req := &dnstest.Msg{}
+	req.SetQuestion("example.com.", dnswire.TypeA)
 	data, _ := req.Pack()
 	if got := dnsUDPPayloadSize(data); got != 0 {
 		t.Fatalf("no-EDNS0 payload size = %d, want 0", got)
 	}
 
 	// EDNS0 with 4096 -> 4096.
-	req2 := &dnsmessage.Msg{}
-	req2.SetQuestion("example.com.", dnsmessage.TypeA)
+	req2 := &dnstest.Msg{}
+	req2.SetQuestion("example.com.", dnswire.TypeA)
 	req2.SetEdns0(4096, true)
 	data2, _ := req2.Pack()
 	if got := dnsUDPPayloadSize(data2); got != 4096 {
@@ -128,8 +125,8 @@ func TestDnsUDPPayloadSize(t *testing.T) {
 	}
 
 	// EDNS0 with 128 -> returns 128 (raw value, clamping is caller's job).
-	req3 := &dnsmessage.Msg{}
-	req3.SetQuestion("example.com.", dnsmessage.TypeA)
+	req3 := &dnstest.Msg{}
+	req3.SetQuestion("example.com.", dnswire.TypeA)
 	req3.SetEdns0(128, true)
 	data3, _ := req3.Pack()
 	if got := dnsUDPPayloadSize(data3); got != 128 {

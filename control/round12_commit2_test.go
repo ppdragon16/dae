@@ -13,22 +13,18 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/dae/component/outbound"
-	dnsmessage "github.com/miekg/dns"
 )
 
 func TestDnsRejectTruncatesTrailingSections(t *testing.T) {
-	msg := &dnsmessage.Msg{}
-	msg.SetQuestion("example.com.", dnsmessage.TypeAAAA)
+	msg := &dnstest.Msg{}
+	msg.SetQuestion("example.com.", dnswire.TypeAAAA)
 	msg.Response = true
 	msg.Truncated = true
-	rr, err := dnsmessage.NewRR("example.com. 300 IN AAAA 2001:db8::1")
-	if err != nil {
-		t.Fatalf("NewRR: %v", err)
-	}
-	msg.Answer = []dnsmessage.RR{rr}
-	opt := &dnsmessage.OPT{Hdr: dnsmessage.RR_Header{Name: ".", Rrtype: dnsmessage.TypeOPT, Class: 1232}}
-	msg.Extra = []dnsmessage.RR{opt}
+	msg.Answer = []dnstest.RR{dnstest.AAAA("example.com.", 300, "2001:db8::1")}
+	msg.Extra = []dnstest.RR{dnstest.OPT(1232, false)}
 
 	raw, err := msg.Pack()
 	if err != nil {
@@ -46,8 +42,8 @@ func TestDnsRejectTruncatesTrailingSections(t *testing.T) {
 		t.Fatalf("reject changed slice cap: got %d, want %d (must stay pool-compatible)", cap(rejected), origCap)
 	}
 
-	var parsed dnsmessage.Msg
-	if err := parsed.Unpack(rejected); err != nil {
+	parsed, err := dnstest.Unpack(rejected)
+	if err != nil {
 		t.Fatalf("Unpack rejected packet failed: %v", err)
 	}
 	if !parsed.Response {
@@ -70,8 +66,8 @@ func TestDnsCacheFixedTtlDoesNotPinEmptyAnswer(t *testing.T) {
 	defer func() { _ = c.Close() }()
 
 	// Build a NODATA DNS response (ANCOUNT=0) that has no RR TTL offsets.
-	msg := &dnsmessage.Msg{}
-	msg.SetQuestion("empty.example.com.", dnsmessage.TypeAAAA)
+	msg := &dnstest.Msg{}
+	msg.SetQuestion("empty.example.com.", dnswire.TypeAAAA)
 	msg.Response = true
 	raw, err := msg.Pack()
 	if err != nil {
@@ -87,14 +83,10 @@ func TestDnsCacheFixedTtlDoesNotPinEmptyAnswer(t *testing.T) {
 
 func TestDnsAnswersAndLookupDomainsUnmapIPv4MappedIPv6(t *testing.T) {
 	common.InitMetrics()
-	msg := &dnsmessage.Msg{}
-	msg.SetQuestion("mapped.example.com.", dnsmessage.TypeAAAA)
+	msg := &dnstest.Msg{}
+	msg.SetQuestion("mapped.example.com.", dnswire.TypeAAAA)
 	msg.Response = true
-	rr, err := dnsmessage.NewRR("mapped.example.com. 120 IN AAAA ::ffff:192.0.2.55")
-	if err != nil {
-		t.Fatalf("NewRR: %v", err)
-	}
-	msg.Answer = []dnsmessage.RR{rr}
+	msg.Answer = []dnstest.RR{dnstest.AAAA("mapped.example.com.", 120, "::ffff:192.0.2.55")}
 	raw, err := msg.Pack()
 	if err != nil {
 		t.Fatalf("Pack: %v", err)
@@ -129,8 +121,8 @@ func TestHandleTcpDnsIgnoresResponseFlagQR1(t *testing.T) {
 	src := netip.MustParseAddrPort("127.0.0.1:23456")
 	dst := netip.MustParseAddrPort("127.0.0.1:53")
 
-	msg := &dnsmessage.Msg{}
-	msg.SetQuestion("qr1.example.com.", dnsmessage.TypeA)
+	msg := &dnstest.Msg{}
+	msg.SetQuestion("qr1.example.com.", dnswire.TypeA)
 	msg.Response = true
 	raw, err := msg.Pack()
 	if err != nil {

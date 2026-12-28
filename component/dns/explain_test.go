@@ -14,7 +14,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 )
 
 // explainTestRule builds a routing rule from a textual condition list, using
@@ -92,7 +92,7 @@ func TestExplainRequestPicksTheRuleAndShowsItsTrace(t *testing.T) {
 	}, nil, "asis", "accept")
 
 	mac := [6]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}
-	out, err := s.ExplainRequest("www.cn.example.", uint16(dnsmessage.TypeA), mac, netip.MustParseAddr("10.0.0.5"))
+	out, err := s.ExplainRequest("www.cn.example.", uint16(dnswire.TypeA), mac, netip.MustParseAddr("10.0.0.5"))
 	if err != nil {
 		t.Fatalf("ExplainRequest: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestExplainRequestPicksTheRuleAndShowsItsTrace(t *testing.T) {
 	}
 
 	// The second rule matches on qtype + client MAC and rejects.
-	out, err = s.ExplainRequest("exact.example.", uint16(dnsmessage.TypeAAAA), mac, netip.MustParseAddr("10.0.0.5"))
+	out, err = s.ExplainRequest("exact.example.", uint16(dnswire.TypeAAAA), mac, netip.MustParseAddr("10.0.0.5"))
 	if err != nil {
 		t.Fatalf("ExplainRequest(aaaa): %v", err)
 	}
@@ -154,7 +154,7 @@ func TestExplainRequestPicksTheRuleAndShowsItsTrace(t *testing.T) {
 	}
 
 	// A static() action resolves to the static entry's virtual upstream.
-	out, err = s.ExplainRequest("nas.lan.", uint16(dnsmessage.TypeA), mac, netip.MustParseAddr("10.0.0.5"))
+	out, err = s.ExplainRequest("nas.lan.", uint16(dnswire.TypeA), mac, netip.MustParseAddr("10.0.0.5"))
 	if err != nil {
 		t.Fatalf("ExplainRequest(static): %v", err)
 	}
@@ -166,7 +166,7 @@ func TestExplainRequestPicksTheRuleAndShowsItsTrace(t *testing.T) {
 	}
 
 	// Nothing matches: the fallback decides, and is reported as such.
-	out, err = s.ExplainRequest("other.example.", uint16(dnsmessage.TypeA), mac, netip.MustParseAddr("10.0.0.5"))
+	out, err = s.ExplainRequest("other.example.", uint16(dnswire.TypeA), mac, netip.MustParseAddr("10.0.0.5"))
 	if err != nil {
 		t.Fatalf("ExplainRequest(fallback): %v", err)
 	}
@@ -194,8 +194,8 @@ func TestExplainResponseDecisions(t *testing.T) {
 	cn := consts.DnsRequestOutboundIndex(0) // cn_dns
 
 	// A foreign answer from cn_dns for an AAAA query is asked again at cf_dns.
-	out, err := s.ExplainResponse("www.example.com.", uint16(dnsmessage.TypeAAAA),
-		[]netip.Addr{netip.MustParseAddr("2001:db8::1")}, cn, [6]byte{}, netip.Addr{}, uint16(dnsmessage.RcodeSuccess))
+	out, err := s.ExplainResponse("www.example.com.", uint16(dnswire.TypeAAAA),
+		[]netip.Addr{netip.MustParseAddr("2001:db8::1")}, cn, [6]byte{}, netip.Addr{}, uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("ExplainResponse: %v", err)
 	}
@@ -217,8 +217,8 @@ func TestExplainResponseDecisions(t *testing.T) {
 	}
 
 	// NXDOMAIN is accepted by the second rule; the rcode is reported.
-	out, err = s.ExplainResponse("nope.example.", uint16(dnsmessage.TypeA), nil, cn,
-		[6]byte{}, netip.Addr{}, uint16(dnsmessage.RcodeNameError))
+	out, err = s.ExplainResponse("nope.example.", uint16(dnswire.TypeA), nil, cn,
+		[6]byte{}, netip.Addr{}, uint16(dnswire.RcodeNameError))
 	if err != nil {
 		t.Fatalf("ExplainResponse(nxdomain): %v", err)
 	}
@@ -234,8 +234,8 @@ func TestExplainResponseDecisions(t *testing.T) {
 	}
 
 	// An empty answer (NODATA) is rejected by the last rule.
-	out, err = s.ExplainResponse("www.example.com.", uint16(dnsmessage.TypeAAAA), nil, cn,
-		[6]byte{}, netip.Addr{}, uint16(dnsmessage.RcodeSuccess))
+	out, err = s.ExplainResponse("www.example.com.", uint16(dnswire.TypeAAAA), nil, cn,
+		[6]byte{}, netip.Addr{}, uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("ExplainResponse(empty): %v", err)
 	}
@@ -263,10 +263,10 @@ func condTexts(steps []ExplainStep) []string {
 func TestExplainRequestNeedsASnapshot(t *testing.T) {
 	s := explainTestDns(t, []string{"qtype(ptr) -> reject"}, nil, "asis", "accept")
 	s.explain.Store(nil)
-	if _, err := s.ExplainRequest("example.com.", uint16(dnsmessage.TypeA), [6]byte{}, netip.Addr{}); err == nil {
+	if _, err := s.ExplainRequest("example.com.", uint16(dnswire.TypeA), [6]byte{}, netip.Addr{}); err == nil {
 		t.Fatal("ExplainRequest worked without a snapshot")
 	}
-	if _, err := s.ExplainResponse("example.com.", uint16(dnsmessage.TypeA), nil,
+	if _, err := s.ExplainResponse("example.com.", uint16(dnswire.TypeA), nil,
 		consts.DnsRequestOutboundIndex_AsIs, [6]byte{}, netip.Addr{}, 0); err == nil {
 		t.Fatal("ExplainResponse worked without a snapshot")
 	}
@@ -338,7 +338,7 @@ dns {
 		t.Fatalf("New: %v", err)
 	}
 
-	out, err := s.ExplainRequest("www.cn.example.", uint16(dnsmessage.TypeA), [6]byte{}, netip.Addr{})
+	out, err := s.ExplainRequest("www.cn.example.", uint16(dnswire.TypeA), [6]byte{}, netip.Addr{})
 	if err != nil {
 		t.Fatalf("ExplainRequest: %v", err)
 	}
@@ -358,9 +358,9 @@ dns {
 	if !s.HasResponseRules() {
 		t.Fatal("response rules were not compiled")
 	}
-	out, err = s.ExplainResponse("www.cn.example.", uint16(dnsmessage.TypeA),
+	out, err = s.ExplainResponse("www.cn.example.", uint16(dnswire.TypeA),
 		[]netip.Addr{netip.MustParseAddr("93.184.216.34")}, consts.DnsRequestOutboundIndex(0),
-		[6]byte{}, netip.Addr{}, uint16(dnsmessage.RcodeSuccess))
+		[6]byte{}, netip.Addr{}, uint16(dnswire.RcodeSuccess))
 	if err != nil {
 		t.Fatalf("ExplainResponse: %v", err)
 	}

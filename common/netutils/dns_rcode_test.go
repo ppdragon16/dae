@@ -6,9 +6,9 @@ import (
 	"net/netip"
 	"testing"
 
-	dnsmessage "github.com/miekg/dns"
-
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/outbound/netproxy"
 )
 
@@ -48,13 +48,18 @@ func startUDPDNSRcode(t *testing.T, rcode int) netip.AddrPort {
 			if err != nil {
 				return
 			}
-			var req dnsmessage.Msg
-			if err := req.Unpack(buf[:n]); err != nil {
+			req, err := dnstest.Unpack(buf[:n])
+			if err != nil {
 				continue
 			}
-			resp := new(dnsmessage.Msg)
-			resp.SetReply(&req)
-			resp.Rcode = rcode
+			resp := &dnstest.Msg{
+				ID:                 req.ID,
+				Response:           true,
+				RecursionDesired:   req.RecursionDesired,
+				RecursionAvailable: true,
+				Rcode:              uint16(rcode),
+				Question:           req.Question,
+			}
 			out, err := resp.Pack()
 			if err != nil {
 				continue
@@ -67,24 +72,16 @@ func startUDPDNSRcode(t *testing.T, rcode int) netip.AddrPort {
 
 func packedAnswer(t *testing.T, rcode int, withA bool) ([]byte, uint16) {
 	t.Helper()
-	m := new(dnsmessage.Msg)
-	m.SetQuestion("example.com.", dnsmessage.TypeA)
+	m := new(dnstest.Msg)
+	m.SetQuestion("example.com.", dnswire.TypeA)
 	m.Response = true
 	m.RecursionAvailable = true
-	m.Rcode = rcode
+	m.Rcode = uint16(rcode)
 	if withA {
-		m.Answer = append(m.Answer, &dnsmessage.A{
-			Hdr: dnsmessage.RR_Header{
-				Name:   "example.com.",
-				Rrtype: dnsmessage.TypeA,
-				Class:  dnsmessage.ClassINET,
-				Ttl:    60,
-			},
-			A: net.IPv4(93, 184, 216, 34).To4(),
-		})
+		m.Answer = append(m.Answer, dnstest.A("example.com.", 60, "93.184.216.34"))
 	}
 	const id = 0x4242
-	m.Id = id
+	m.ID = id
 	b, err := m.Pack()
 	if err != nil {
 		t.Fatalf("pack: %v", err)
@@ -137,8 +134,8 @@ func startUDPImpostor(t *testing.T, payload []byte) netip.AddrPort {
 
 func TestDnsCheckValidatesResponseHeader(t *testing.T) {
 	buildQuery := func() []byte {
-		m := new(dnsmessage.Msg)
-		m.SetQuestion("example.com.", dnsmessage.TypeA)
+		m := new(dnstest.Msg)
+		m.SetQuestion("example.com.", dnswire.TypeA)
 		m.RecursionDesired = true
 		b, err := m.Pack()
 		if err != nil {
@@ -149,7 +146,7 @@ func TestDnsCheckValidatesResponseHeader(t *testing.T) {
 	d := &testNetDialer{}
 
 	t.Run("genuine reply passes", func(t *testing.T) {
-		srv := startUDPDNSRcode(t, dnsmessage.RcodeSuccess)
+		srv := startUDPDNSRcode(t, dnswire.RcodeSuccess)
 		if ok, _, err := DnsCheck(d, srv.String(), "udp", buildQuery()); !ok {
 			t.Fatalf("genuine reply must pass, err=%v", err)
 		}
@@ -174,7 +171,7 @@ func TestDnsCheckValidatesResponseHeader(t *testing.T) {
 	t.Run("id mismatch fails", func(t *testing.T) {
 		// A DNS reply whose id does not match the query: genuine format, wrong
 		// transaction — the check must still reject it.
-		payload, _ := packedAnswer(t, dnsmessage.RcodeSuccess, false)
+		payload, _ := packedAnswer(t, dnswire.RcodeSuccess, false)
 		payload[0] ^= 0xff
 		payload[1] ^= 0xff
 		srv := startUDPDNSRaw(t, payload)

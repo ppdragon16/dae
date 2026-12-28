@@ -6,7 +6,8 @@ import (
 	"testing"
 	"time"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 )
 
 // slowDialer wraps testNetDialer and delays every dial, so the check's
@@ -28,9 +29,9 @@ func (d *slowDialer) DialContext(ctx context.Context, network, address string) (
 // TestDnsCheckExcludesDial pins that DnsCheck reports the query exchange
 // alone: the dial (session checkout, stream open) is not part of the value.
 func TestDnsCheckExcludesDial(t *testing.T) {
-	srv := startUDPDNSRcode(t, dnsmessage.RcodeSuccess)
-	q := new(dnsmessage.Msg)
-	q.SetQuestion("example.com.", dnsmessage.TypeA)
+	srv := startUDPDNSRcode(t, dnswire.RcodeSuccess)
+	q := new(dnstest.Msg)
+	q.SetQuestion("example.com.", dnswire.TypeA)
 	q.RecursionDesired = true
 	data, err := q.Pack()
 	if err != nil {

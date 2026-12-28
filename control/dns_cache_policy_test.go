@@ -13,12 +13,13 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
 	D "github.com/daeuniverse/outbound/dialer"
-	dnsmessage "github.com/miekg/dns"
 )
 
 // cacheEntryRemainingTtl reports how long the time wheel will keep key.
@@ -126,7 +127,7 @@ func TestNoOptimisticCacheSkipsStaleServing(t *testing.T) {
 		t.Fatalf("staleWindowFor(other) = %v, want 1h", got)
 	}
 
-	key := c.GetHashKey(strictQ, uint16(dnsmessage.TypeA), group, d)
+	key := c.GetHashKey(strictQ, dnswire.TypeA, group, d)
 	c.dnsCache.Save(key, raceTestAnswer(t, "strict.example.com", netip.MustParseAddr("203.0.113.9")),
 		dnsCacheSaveOptions{StaleWindow: time.Hour, MinSaveTtl: 15 * time.Second})
 	entry, ok := c.dnsCache.cache.Get(key)
@@ -136,8 +137,8 @@ func TestNoOptimisticCacheSkipsStaleServing(t *testing.T) {
 	// Age the entry past its record TTL.
 	entry.FetchedAt = time.Now().Add(-time.Hour)
 
-	msg := new(dnsmessage.Msg)
-	msg.SetQuestion(strictQ, dnsmessage.TypeA)
+	msg := new(dnstest.Msg)
+	msg.SetQuestion(strictQ, dnswire.TypeA)
 	query, err := msg.Pack()
 	if err != nil {
 		t.Fatalf("pack: %v", err)
@@ -149,7 +150,7 @@ func TestNoOptimisticCacheSkipsStaleServing(t *testing.T) {
 	defer RecycleDnsRequest(req)
 
 	staleBefore := queriedSeries(t, "dae_dns_cache_lookups_total", "stale")
-	qi := queryInfo{qname: strictQ, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: strictQ, qtype: dnswire.TypeA}
 	if _, err := c.forwardDNSSingle(query, req, qi, up, &dnsResponseData{}, &dialArgument{}); err == nil {
 		t.Fatal("expected the forward to fail against the stub dialer")
 	}

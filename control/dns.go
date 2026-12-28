@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
@@ -32,7 +33,6 @@ import (
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/http3"
-	dnsmessage "github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
 
 	utls "github.com/refraction-networking/utls"
@@ -894,6 +894,7 @@ type staticEntryCache struct {
 	ttl   uint32
 	a     [][4]byte
 	aaaa  [][16]byte
+	txt   [][]byte
 }
 
 type StaticForwarder struct {
@@ -930,49 +931,93 @@ func (s *StaticForwarder) parsedEntry(entry *config.DnsStaticEntry) *staticEntry
 			}
 		}
 	}
+	if len(entry.TXT) > 0 {
+		p.txt = make([][]byte, 0, len(entry.TXT))
+		for _, txt := range entry.TXT {
+			rdata, err := dnswire.EncodeTXTRdata(txt)
+			if err != nil {
+				log.WithError(err).Warnf("static DNS entry %q: skipping invalid TXT record", s.name)
+				continue
+			}
+			p.txt = append(p.txt, rdata)
+		}
+	}
 	s.parsed.Store(p)
 	return p
 }
 
-// buildStaticWireResponse encodes a single-question A/AAAA (or empty-answer
-// non-TXT/non-ANY) static DNS response directly onto the wire without full
-// miekg/dns Unpack/Pack reflection and RR allocations. When hasOPT is true, the
-// caller has verified that data[qEnd:qEnd+11] is an empty, zero-flag EDNS0 OPT
-// record (RDLEN == 0, TTL/flags == 0), which is echoed verbatim so behavior
-// matches the miekg/dns fallback path (including UDP payload size).
-func buildStaticWireResponse(data []byte, qEnd int, qtype uint16, hasOPT bool, p *staticEntryCache) []byte {
+// validateEDNS0TLVs verifies that the RDATA inside an OPT RR consists of
+// complete (code, length, data) TLVs.
+func validateEDNS0TLVs(optRaw []byte) bool {
+	if len(optRaw) < 11 {
+		return false
+	}
+	rdlen := int(binary.BigEndian.Uint16(optRaw[9:11]))
+	if 11+rdlen != len(optRaw) {
+		return false
+	}
+	rdata := optRaw[11:]
+	for off := 0; off < len(rdata); {
+		if off+4 > len(rdata) {
+			return false
+		}
+		n := int(binary.BigEndian.Uint16(rdata[off+2 : off+4]))
+		off += 4
+		if off+n > len(rdata) {
+			return false
+		}
+		off += n
+	}
+	return true
+}
+
+// buildStaticWireResponse encodes a static DNS response directly onto the wire
+// (A, AAAA, TXT, ANY, or empty-answer for other query types). When optRaw is
+// non-empty, it is echoed verbatim as the sole additional record so EDNS0
+// UDP payload size, DO bit, and options are preserved.
+func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16, optRaw []byte, p *staticEntryCache) ([]byte, error) {
 	var (
 		nA    int
 		nAAAA int
+		nTXT  int
 	)
-	switch qtype {
-	case dnsmessage.TypeA:
+	if qtype == dnswire.TypeA || qtype == dnswire.TypeANY {
 		nA = len(p.a)
-	case dnsmessage.TypeAAAA:
+	}
+	if qtype == dnswire.TypeAAAA || qtype == dnswire.TypeANY {
 		nAAAA = len(p.aaaa)
 	}
-	optLen := 0
+	txtLen := 0
+	if qtype == dnswire.TypeTXT || qtype == dnswire.TypeANY {
+		nTXT = len(p.txt)
+		for _, rdata := range p.txt {
+			txtLen += 12 + len(rdata)
+		}
+	}
+	ansTotal := nA + nAAAA + nTXT
+	if ansTotal > 0xffff {
+		return nil, fmt.Errorf("too many static DNS answers: %d", ansTotal)
+	}
 	arcount := uint16(0)
-	if hasOPT {
-		optLen = 11
+	if len(optRaw) > 0 {
 		arcount = 1
 	}
-	totalLen := qEnd + nA*16 + nAAAA*28 + optLen
+	totalLen := qEnd + nA*16 + nAAAA*28 + txtLen + len(optRaw)
 	resp := make([]byte, qEnd, totalLen)
 	copy(resp, data[:qEnd])
 	// Preserve ID (0..1) and RD/Opcode from flags[2], set QR=1, AA=0, TC=0, RA=1, RCODE=0.
 	resp[2] = (data[2] & 0x79) | 0x80
 	resp[3] = 0x80
-	binary.BigEndian.PutUint16(resp[4:6], 1)
-	binary.BigEndian.PutUint16(resp[6:8], uint16(nA+nAAAA))
+	binary.BigEndian.PutUint16(resp[4:6], qdcount)
+	binary.BigEndian.PutUint16(resp[6:8], uint16(ansTotal))
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], arcount)
 
 	for i := range nA {
 		var rr [16]byte
 		rr[0], rr[1] = 0xc0, 0x0c // compression pointer to QNAME at offset 12
-		binary.BigEndian.PutUint16(rr[2:4], dnsmessage.TypeA)
-		binary.BigEndian.PutUint16(rr[4:6], dnsmessage.ClassINET)
+		binary.BigEndian.PutUint16(rr[2:4], dnswire.TypeA)
+		binary.BigEndian.PutUint16(rr[4:6], dnswire.ClassINET)
 		binary.BigEndian.PutUint32(rr[6:10], p.ttl)
 		binary.BigEndian.PutUint16(rr[10:12], 4)
 		copy(rr[12:16], p.a[i][:])
@@ -981,17 +1026,27 @@ func buildStaticWireResponse(data []byte, qEnd int, qtype uint16, hasOPT bool, p
 	for i := range nAAAA {
 		var rr [28]byte
 		rr[0], rr[1] = 0xc0, 0x0c
-		binary.BigEndian.PutUint16(rr[2:4], dnsmessage.TypeAAAA)
-		binary.BigEndian.PutUint16(rr[4:6], dnsmessage.ClassINET)
+		binary.BigEndian.PutUint16(rr[2:4], dnswire.TypeAAAA)
+		binary.BigEndian.PutUint16(rr[4:6], dnswire.ClassINET)
 		binary.BigEndian.PutUint32(rr[6:10], p.ttl)
 		binary.BigEndian.PutUint16(rr[10:12], 16)
 		copy(rr[12:28], p.aaaa[i][:])
 		resp = append(resp, rr[:]...)
 	}
-	if hasOPT {
-		resp = append(resp, data[qEnd:qEnd+11]...)
+	for i := range nTXT {
+		var hdr [12]byte
+		hdr[0], hdr[1] = 0xc0, 0x0c
+		binary.BigEndian.PutUint16(hdr[2:4], dnswire.TypeTXT)
+		binary.BigEndian.PutUint16(hdr[4:6], dnswire.ClassINET)
+		binary.BigEndian.PutUint32(hdr[6:10], p.ttl)
+		binary.BigEndian.PutUint16(hdr[10:12], uint16(len(p.txt[i])))
+		resp = append(resp, hdr[:]...)
+		resp = append(resp, p.txt[i]...)
 	}
-	return resp
+	if len(optRaw) > 0 {
+		resp = append(resp, optRaw...)
+	}
+	return resp, nil
 }
 
 func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
@@ -1000,128 +1055,96 @@ func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("failed to get static entry")
 	}
 
-	// Fast wire path for single-question non-TXT/non-ANY queries (99.9% of
-	// static lookups: A, AAAA, HTTPS, SVCB, etc.), including bare EDNS0 OPT
-	// queries (version 0, flags/DO == 0, RDLEN == 0). Queries with EDNS0
-	// options (Cookie, ECS, padding, etc.) or non-zero flags (DO bit) fall back
-	// to miekg/dns so their OPT record is preserved verbatim.
+	// Fast wire path for single-question queries with no answer/authority and
+	// at most one EDNS0 OPT record in additional.
 	if len(data) >= 17 &&
 		binary.BigEndian.Uint16(data[4:6]) == 1 &&
 		binary.BigEndian.Uint16(data[6:8]) == 0 &&
 		binary.BigEndian.Uint16(data[8:10]) == 0 {
 		arcount := binary.BigEndian.Uint16(data[10:12])
 		if arcount <= 1 {
-			if nameEnd, err := dnsSkipDomain(data, 12); err == nil && nameEnd+4 <= len(data) {
+			if nameEnd, err := dnswire.SkipName(data, 12); err == nil && nameEnd+4 <= len(data) {
 				qEnd := nameEnd + 4
 				qtype := binary.BigEndian.Uint16(data[nameEnd : nameEnd+2])
-				if qtype != dnsmessage.TypeTXT && qtype != dnsmessage.TypeANY {
-					if arcount == 0 && qEnd == len(data) {
-						return buildStaticWireResponse(data, qEnd, qtype, false, s.parsedEntry(entry)), nil
-					}
-					if arcount == 1 &&
-						qEnd+11 == len(data) &&
-						data[qEnd] == 0x00 &&
-						binary.BigEndian.Uint16(data[qEnd+1:qEnd+3]) == dnsmessage.TypeOPT &&
-						binary.BigEndian.Uint32(data[qEnd+5:qEnd+9]) == 0 &&
-						binary.BigEndian.Uint16(data[qEnd+9:qEnd+11]) == 0 {
-						return buildStaticWireResponse(data, qEnd, qtype, true, s.parsedEntry(entry)), nil
+				if arcount == 0 && qEnd == len(data) {
+					return buildStaticWireResponse(data, 1, qEnd, qtype, nil, s.parsedEntry(entry))
+				}
+				if arcount == 1 &&
+					qEnd+11 <= len(data) &&
+					data[qEnd] == 0x00 &&
+					binary.BigEndian.Uint16(data[qEnd+1:qEnd+3]) == dnswire.TypeOPT {
+					optRaw := data[qEnd:]
+					if validateEDNS0TLVs(optRaw) {
+						return buildStaticWireResponse(data, 1, qEnd, qtype, optRaw, s.parsedEntry(entry))
 					}
 				}
 			}
 		}
 	}
 
-	// Fallback to miekg/dns for TXT, ANY, EDNS0 additional records, or unusual packets.
-	var msg dnsmessage.Msg
-	if err := msg.Unpack(data); err != nil {
-		return nil, fmt.Errorf("failed to unpack DNS request: %w", err)
+	// General wire path: validate header, all questions, and all RRs.
+	if len(data) < 12 {
+		return nil, fmt.Errorf("failed to unpack DNS request: truncated header")
 	}
-
-	if len(msg.Question) == 0 {
+	qdcount := binary.BigEndian.Uint16(data[4:6])
+	ancount := int(binary.BigEndian.Uint16(data[6:8]))
+	nscount := int(binary.BigEndian.Uint16(data[8:10]))
+	arcount := int(binary.BigEndian.Uint16(data[10:12]))
+	if qdcount == 0 {
 		return nil, fmt.Errorf("DNS request has no question section")
 	}
 
-	q := msg.Question[0]
-	qname := q.Name
-	qtype := q.Qtype
-
-	var answers []dnsmessage.RR
-	// Use configured TTL or default (300)
-	ttl := entry.TTL
-	if ttl == 0 {
-		ttl = 300
-	}
-
-	// Add A records
-	if qtype == dnsmessage.TypeA || qtype == dnsmessage.TypeANY {
-		for _, ip := range entry.A {
-			addr, err := netip.ParseAddr(ip)
-			if err != nil {
-				continue
-			}
-			if !addr.Is4() {
-				continue
-			}
-			answers = append(answers, &dnsmessage.A{
-				Hdr: dnsmessage.RR_Header{
-					Name:   qname,
-					Rrtype: dnsmessage.TypeA,
-					Class:  dnsmessage.ClassINET,
-					Ttl:    ttl,
-				},
-				A: addr.AsSlice(),
-			})
+	off := 12
+	var q0Type uint16
+	for i := range int(qdcount) {
+		nameEnd, err := dnswire.SkipName(data, off)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unpack DNS request: %w", err)
 		}
-	}
-
-	// Add AAAA records
-	if qtype == dnsmessage.TypeAAAA || qtype == dnsmessage.TypeANY {
-		for _, ip := range entry.AAAA {
-			addr, err := netip.ParseAddr(ip)
-			if err != nil {
-				continue
-			}
-			if !addr.Is6() {
-				continue
-			}
-			answers = append(answers, &dnsmessage.AAAA{
-				Hdr: dnsmessage.RR_Header{
-					Name:   qname,
-					Rrtype: dnsmessage.TypeAAAA,
-					Class:  dnsmessage.ClassINET,
-					Ttl:    ttl,
-				},
-				AAAA: addr.AsSlice(),
-			})
+		if nameEnd+4 > len(data) {
+			return nil, fmt.Errorf("failed to unpack DNS request: truncated question")
 		}
-	}
-
-	// Add TXT records
-	if qtype == dnsmessage.TypeTXT || qtype == dnsmessage.TypeANY {
-		for _, txt := range entry.TXT {
-			answers = append(answers, &dnsmessage.TXT{
-				Hdr: dnsmessage.RR_Header{
-					Name:   qname,
-					Rrtype: dnsmessage.TypeTXT,
-					Class:  dnsmessage.ClassINET,
-					Ttl:    ttl,
-				},
-				Txt: []string{txt},
-			})
+		if i == 0 {
+			q0Type = binary.BigEndian.Uint16(data[nameEnd : nameEnd+2])
 		}
+		off = nameEnd + 4
+	}
+	qEnd := off
+
+	for range ancount + nscount {
+		next, err := dnswire.SkipRR(data, off)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unpack DNS request: %w", err)
+		}
+		off = next
 	}
 
-	msg.Answer = answers
-	msg.Rcode = dnsmessage.RcodeSuccess
-	msg.Response = true
-	msg.RecursionAvailable = true
-	msg.Truncated = false
-
-	// Pack the response
-	resp, err := msg.Pack()
-	if err != nil {
-		return nil, fmt.Errorf("failed to pack DNS response: %w", err)
+	var optRaw []byte
+	for range arcount {
+		rrStart := off
+		nameEnd, err := dnswire.SkipName(data, rrStart)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unpack DNS request: %w", err)
+		}
+		if nameEnd+10 > len(data) {
+			return nil, fmt.Errorf("failed to unpack DNS request: truncated additional record")
+		}
+		rrtype := binary.BigEndian.Uint16(data[nameEnd : nameEnd+2])
+		rdlen := int(binary.BigEndian.Uint16(data[nameEnd+8 : nameEnd+10]))
+		rrEnd := nameEnd + 10 + rdlen
+		if rrEnd > len(data) {
+			return nil, fmt.Errorf("failed to unpack DNS request: truncated additional rdata")
+		}
+		if data[rrStart] == 0x00 && rrtype == dnswire.TypeOPT {
+			cand := data[rrStart:rrEnd]
+			if !validateEDNS0TLVs(cand) {
+				return nil, fmt.Errorf("failed to unpack DNS request: malformed EDNS0 OPT")
+			}
+			if optRaw == nil {
+				optRaw = cand
+			}
+		}
+		off = rrEnd
 	}
-
-	return resp, nil
+	return buildStaticWireResponse(data, qdcount, qEnd, q0Type, optRaw, s.parsedEntry(entry))
 }

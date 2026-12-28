@@ -13,7 +13,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 )
 
 func buildResponseDns(t *testing.T, responseBlock string) *Dns {
@@ -38,7 +38,7 @@ func buildResponseDns(t *testing.T, responseBlock string) *Dns {
 
 func selectResponse(t *testing.T, s *Dns, ips []netip.Addr) consts.DnsResponseOutboundIndex {
 	t.Helper()
-	idx, _, err := s.ResponseSelect("example.com.", uint16(dnsmessage.TypeA), ips, 0, nil, [6]byte{}, netip.Addr{})
+	idx, _, err := s.ResponseSelect("example.com.", uint16(dnswire.TypeA), ips, 0, nil, [6]byte{}, netip.Addr{})
 	if err != nil {
 		t.Fatalf("ResponseSelect: %v", err)
 	}

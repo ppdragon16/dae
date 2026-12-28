@@ -16,13 +16,14 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
-	dnsmessage "github.com/miekg/dns"
 )
 
 func TestConnectivitySuppressedDuringReloadAndClearedOnCutover(t *testing.T) {
@@ -262,18 +263,20 @@ func TestDnsControllerIpVersionPreferAlternateErrorPreservesPrimary(t *testing.T
 			if err != nil {
 				return
 			}
-			var msg dnsmessage.Msg
-			if err := msg.Unpack(buf[:n]); err != nil || len(msg.Question) == 0 {
+			msg, err := dnstest.Unpack(buf[:n])
+			if err != nil || len(msg.Question) == 0 {
 				continue
 			}
-			resp := new(dnsmessage.Msg)
-			resp.SetReply(&msg)
+			resp := &dnstest.Msg{
+				ID:                 msg.ID,
+				Response:           true,
+				RecursionDesired:   msg.RecursionDesired,
+				RecursionAvailable: true,
+				Question:           msg.Question,
+			}
 			q := msg.Question[0]
-			if q.Qtype == dnsmessage.TypeA {
-				resp.Answer = append(resp.Answer, &dnsmessage.A{
-					Hdr: dnsmessage.RR_Header{Name: q.Name, Rrtype: dnsmessage.TypeA, Class: dnsmessage.ClassINET, Ttl: 60},
-					A:   net.IPv4(93, 184, 216, 34),
-				})
+			if q.Qtype == dnswire.TypeA {
+				resp.Answer = append(resp.Answer, dnstest.A(q.Name, 60, "93.184.216.34"))
 			}
 			if wire, err := resp.Pack(); err == nil {
 				_, _ = pc.WriteToUDP(wire, from)
@@ -341,8 +344,8 @@ func TestDnsControllerIpVersionPreferAlternateErrorPreservesPrimary(t *testing.T
 	}
 	defer dc.Close()
 
-	q := new(dnsmessage.Msg)
-	q.SetQuestion("example.com.", dnsmessage.TypeA)
+	q := new(dnstest.Msg)
+	q.SetQuestion("example.com.", dnswire.TypeA)
 	wire, err := q.Pack()
 	if err != nil {
 		t.Fatal(err)
@@ -389,15 +392,20 @@ func TestDnsManagerStreamHealthySurvivesConcurrentSlowQueryOverTCP(t *testing.T)
 			if _, err := io.ReadFull(srv, msg); err != nil {
 				return
 			}
-			var q dnsmessage.Msg
-			if err := q.Unpack(msg); err != nil || len(q.Question) == 0 {
+			q, err := dnstest.Unpack(msg)
+			if err != nil || len(q.Question) == 0 {
 				continue
 			}
 			if q.Question[0].Name == "slow.example." {
 				continue
 			}
-			resp := new(dnsmessage.Msg)
-			resp.SetReply(&q)
+			resp := &dnstest.Msg{
+				ID:                 q.ID,
+				Response:           true,
+				RecursionDesired:   q.RecursionDesired,
+				RecursionAvailable: true,
+				Question:           q.Question,
+			}
 			wire, err := resp.Pack()
 			if err != nil {
 				continue
@@ -415,12 +423,12 @@ func TestDnsManagerStreamHealthySurvivesConcurrentSlowQueryOverTCP(t *testing.T)
 	dm := NewDnsManager(cli, true, "test-tcp")
 	defer dm.Close()
 
-	slowQ := new(dnsmessage.Msg)
-	slowQ.SetQuestion("slow.example.", dnsmessage.TypeA)
+	slowQ := new(dnstest.Msg)
+	slowQ.SetQuestion("slow.example.", dnswire.TypeA)
 	slowWire, _ := slowQ.Pack()
 
-	fastQ := new(dnsmessage.Msg)
-	fastQ.SetQuestion("fast.example.", dnsmessage.TypeA)
+	fastQ := new(dnstest.Msg)
+	fastQ.SetQuestion("fast.example.", dnswire.TypeA)
 	fastWire, _ := fastQ.Pack()
 
 	// Launch slow query and immediately send a fast query without sleeping so

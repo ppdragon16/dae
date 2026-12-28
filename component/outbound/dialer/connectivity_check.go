@@ -18,11 +18,11 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/common/netutils"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/protocol/direct"
-	dnsmessage "github.com/miekg/dns"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -214,12 +214,11 @@ func (d *Dialer) checkServers() (server4, server6 string) {
 }
 
 func (d *Dialer) createCheckOptions() []*CheckOption {
-	msg := dnsmessage.Msg{MsgHdr: dnsmessage.MsgHdr{RecursionDesired: true}}
-	msg.SetQuestion(common.CanonicalName(consts.UdpCheckLookupHost), dnsmessage.TypeA)
-	var newMsgData = func() []byte {
-		msg.Id = uint16(fastrand.Intn(math.MaxUint16 + 1))
-		d, _ := msg.Pack()
-		return d
+	qname := common.CanonicalName(consts.UdpCheckLookupHost)
+	newMsgData := func() []byte {
+		id := uint16(fastrand.Intn(math.MaxUint16 + 1))
+		data, _ := dnswire.PackQuery(nil, id, qname, dnswire.TypeA, true)
+		return data
 	}
 	// Prime the DNS parse/cache so an invalid value is reported at activation
 	// rather than only when the first probe runs.

@@ -8,7 +8,8 @@ package control
 import (
 	"testing"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 )
 
 // TestHandleDropsResponseFormedMessages pins that a client-supplied message
@@ -17,8 +18,8 @@ import (
 // destination. Without the gate, Handle would clear the QR bit and launder
 // the response into a query.
 func TestHandleDropsResponseFormedMessages(t *testing.T) {
-	msg := &dnsmessage.Msg{}
-	msg.SetQuestion("drop.example.com.", dnsmessage.TypeA)
+	msg := &dnstest.Msg{}
+	msg.SetQuestion("drop.example.com.", dnswire.TypeA)
 	data, err := msg.Pack()
 	if err != nil {
 		t.Fatalf("Pack: %v", err)

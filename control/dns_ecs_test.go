@@ -12,63 +12,48 @@ import (
 	"net/netip"
 	"testing"
 
+	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/common/dnswire/dnstest"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/pool"
-	dnsmessage "github.com/miekg/dns"
 	"hash/maphash"
 )
 
 // mustPackQuery builds a wire-format query with the given extra records.
-func mustPackQuery(t *testing.T, extra []dnsmessage.RR) []byte {
+func mustPackQuery(t *testing.T, extra []dnstest.RR) []byte {
 	t.Helper()
-	m := new(dnsmessage.Msg)
-	m.SetQuestion("example.com.", dnsmessage.TypeA)
-	m.Extra = extra
-	data, err := m.Pack()
-	if err != nil {
-		t.Fatalf("pack query: %v", err)
-	}
-	return data
+	return dnstest.MustPackQuery(t, "example.com.", dnswire.TypeA, extra...)
 }
 
-func ecsOpt(t *testing.T, opts []dnsmessage.EDNS0) *dnsmessage.OPT {
+func ecsOpt(t *testing.T, opts []dnstest.EDNS0Option) dnstest.RR {
 	t.Helper()
-	return &dnsmessage.OPT{
-		Hdr:    dnsmessage.RR_Header{Name: ".", Rrtype: dnsmessage.TypeOPT},
-		Option: opts,
-	}
+	return dnstest.OPT(0, false, opts...)
 }
 
-func makeEcsOption(family uint16, netmask uint8, addr net.IP) dnsmessage.EDNS0 {
-	return &dnsmessage.EDNS0_SUBNET{
-		Code:          dnsmessage.EDNS0SUBNET,
-		Family:        family,
-		SourceNetmask: netmask,
-		SourceScope:   0,
-		Address:       addr,
-	}
+func makeEcsOption(family uint16, netmask uint8, addr net.IP) dnstest.EDNS0Option {
+	return dnstest.ECSOption(family, netmask, addr)
 }
 
-// mustUnpack re-parses a (possibly rewritten) wire message with miekg to
-// verify the surgery produced a structurally valid message.
-func mustUnpack(t *testing.T, data []byte) *dnsmessage.Msg {
+// mustUnpack re-parses a (possibly rewritten) wire message to verify the
+// surgery produced a structurally valid message.
+func mustUnpack(t *testing.T, data []byte) *dnstest.Msg {
 	t.Helper()
-	m := new(dnsmessage.Msg)
-	if err := m.Unpack(data); err != nil {
-		t.Fatalf("rewritten message does not unpack: %v", err)
-	}
-	return m
+	return dnstest.MustUnpack(t, data)
 }
 
 // findOptEcs extracts the ECS option of the first OPT record after an
 // unpack, for field-level assertions.
-func findOptEcs(t *testing.T, m *dnsmessage.Msg) *dnsmessage.EDNS0_SUBNET {
+func findOptEcs(t *testing.T, m *dnstest.Msg) *dnstest.ECS {
 	t.Helper()
-	for _, rr := range m.Extra {
-		if opt, ok := rr.(*dnsmessage.OPT); ok {
-			for _, o := range opt.Option {
-				if e, ok := o.(*dnsmessage.EDNS0_SUBNET); ok {
+	for i := range m.Extra {
+		if m.Extra[i].Type == dnswire.TypeOPT {
+			opts, err := m.Extra[i].EDNS0Options()
+			if err != nil {
+				t.Fatalf("EDNS0Options: %v", err)
+			}
+			for _, o := range opts {
+				if e, ok := dnstest.ParseECS(o); ok {
 					return e
 				}
 			}
@@ -127,8 +112,8 @@ func TestParseEcsDefault(t *testing.T) {
 }
 
 func TestStripEcsRemovesWholeOptWhenOnlyEcs(t *testing.T) {
-	data := mustPackQuery(t, []dnsmessage.RR{
-		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0))}),
+	data := mustPackQuery(t, []dnstest.RR{
+		ecsOpt(t, []dnstest.EDNS0Option{makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0))}),
 	})
 	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
 	if !changed {
@@ -141,15 +126,15 @@ func TestStripEcsRemovesWholeOptWhenOnlyEcs(t *testing.T) {
 	if ar := binary.BigEndian.Uint16(out[10:12]); ar != 0 {
 		t.Fatalf("ARCOUNT not decremented: %d", ar)
 	}
-	if q := m.Question[0]; q.Name != "example.com." || q.Qtype != dnsmessage.TypeA {
+	if q := m.Question[0]; q.Name != "example.com." || q.Qtype != dnswire.TypeA {
 		t.Fatalf("question damaged: %+v", q)
 	}
 }
 
 func TestStripEcsKeepsOptWithOtherOptions(t *testing.T) {
-	nsid := &dnsmessage.EDNS0_LOCAL{Code: 3, Data: []byte("nsid")}
-	data := mustPackQuery(t, []dnsmessage.RR{
-		ecsOpt(t, []dnsmessage.EDNS0{nsid, makeEcsOption(1, 24, net.IPv4(198, 51, 100, 0))}),
+	nsid := dnstest.LocalOption(3, []byte("nsid"))
+	data := mustPackQuery(t, []dnstest.RR{
+		ecsOpt(t, []dnstest.EDNS0Option{nsid, makeEcsOption(1, 24, net.IPv4(198, 51, 100, 0))}),
 	})
 	origLen := len(data)
 	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
@@ -173,8 +158,8 @@ func TestStripEcsKeepsOptWithOtherOptions(t *testing.T) {
 }
 
 func TestStripEcsNoEcsIsNoop(t *testing.T) {
-	data := mustPackQuery(t, []dnsmessage.RR{
-		ecsOpt(t, []dnsmessage.EDNS0{&dnsmessage.EDNS0_LOCAL{Code: 3, Data: []byte("x")}}),
+	data := mustPackQuery(t, []dnstest.RR{
+		ecsOpt(t, []dnstest.EDNS0Option{dnstest.LocalOption(3, []byte("x"))}),
 	})
 	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
 	if changed || &out[0] != &data[0] {
@@ -191,8 +176,8 @@ func TestStripNoOptIsNoop(t *testing.T) {
 }
 
 func TestPassThroughPolicyIsNoop(t *testing.T) {
-	data := mustPackQuery(t, []dnsmessage.RR{
-		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(1, 2, 3, 0))}),
+	data := mustPackQuery(t, []dnstest.RR{
+		ecsOpt(t, []dnstest.EDNS0Option{makeEcsOption(1, 24, net.IPv4(1, 2, 3, 0))}),
 	})
 	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{PassThrough: true, Key: "pass"})
 	if changed || &out[0] != &data[0] {
@@ -231,10 +216,10 @@ func TestSetEcsInjectsOptWhenMissing(t *testing.T) {
 	if !e.Address.Equal(net.IPv4(203, 0, 113, 0)) {
 		t.Fatalf("wrong ECS address: %v", e.Address)
 	}
-	for _, rr := range m.Extra {
-		if opt, ok := rr.(*dnsmessage.OPT); ok {
-			if opt.UDPSize() != dnsUDPPayloadCap {
-				t.Fatalf("injected OPT udp size = %d, want %d", opt.UDPSize(), dnsUDPPayloadCap)
+	for i := range m.Extra {
+		if m.Extra[i].Type == dnswire.TypeOPT {
+			if m.Extra[i].UDPSize() != dnsUDPPayloadCap {
+				t.Fatalf("injected OPT udp size = %d, want %d", m.Extra[i].UDPSize(), dnsUDPPayloadCap)
 			}
 		}
 	}
@@ -244,9 +229,9 @@ func TestSetEcsInjectsOptWhenMissing(t *testing.T) {
 }
 
 func TestSetEcsReplacesExisting(t *testing.T) {
-	data := mustPackQuery(t, []dnsmessage.RR{
-		ecsOpt(t, []dnsmessage.EDNS0{
-			&dnsmessage.EDNS0_LOCAL{Code: 65001, Data: []byte("keepme")},
+	data := mustPackQuery(t, []dnstest.RR{
+		ecsOpt(t, []dnstest.EDNS0Option{
+			dnstest.LocalOption(65001, []byte("keepme")),
 			makeEcsOption(1, 24, net.IPv4(1, 2, 3, 0)),
 		}),
 	})
@@ -262,10 +247,14 @@ func TestSetEcsReplacesExisting(t *testing.T) {
 	}
 	// The unrelated option must survive the surgery.
 	found := false
-	for _, rr := range m.Extra {
-		if opt, ok := rr.(*dnsmessage.OPT); ok {
-			for _, o := range opt.Option {
-				if l, ok := o.(*dnsmessage.EDNS0_LOCAL); ok && string(l.Data) == "keepme" {
+	for i := range m.Extra {
+		if m.Extra[i].Type == dnswire.TypeOPT {
+			opts, err := m.Extra[i].EDNS0Options()
+			if err != nil {
+				t.Fatalf("EDNS0Options: %v", err)
+			}
+			for _, o := range opts {
+				if o.Code == 65001 && string(o.Data) == "keepme" {
 					found = true
 				}
 			}
@@ -305,8 +294,8 @@ func TestEcsCommonPathNoAlloc(t *testing.T) {
 }
 
 func TestSetEcsIdenticalNoAlloc(t *testing.T) {
-	data := mustPackQuery(t, []dnsmessage.RR{
-		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0))}),
+	data := mustPackQuery(t, []dnstest.RR{
+		ecsOpt(t, []dnstest.EDNS0Option{makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0))}),
 	})
 	prefix := netip.MustParsePrefix("203.0.113.0/24")
 	spec := &dialer.EcsSpec{Prefix: prefix, Key: prefix.String()}
@@ -323,7 +312,7 @@ func TestSetEcsIdenticalNoAlloc(t *testing.T) {
 
 func TestSetEcsIdenticalIsNoop(t *testing.T) {
 	ecs := makeEcsOption(1, 24, net.IPv4(203, 0, 113, 0))
-	data := mustPackQuery(t, []dnsmessage.RR{ecsOpt(t, []dnsmessage.EDNS0{ecs})})
+	data := mustPackQuery(t, []dnstest.RR{ecsOpt(t, []dnstest.EDNS0Option{ecs})})
 	out, changed := rewriteUpstreamQuery(data, &dialer.EcsSpec{Prefix: netip.MustParsePrefix("203.0.113.0/24"), Key: "203.0.113.0/24"})
 	if changed || &out[0] != &data[0] {
 		t.Fatal("identical ECS must be a no-op returning the original slice")
@@ -333,8 +322,8 @@ func TestSetEcsIdenticalIsNoop(t *testing.T) {
 // Rewrite paths (strip-hit and cidr-append) hand out pooled buffers;
 // with the pool warm, even the changing paths must not allocate.
 func TestEcsRewritePathsPooledNoAlloc(t *testing.T) {
-	withEcs := mustPackQuery(t, []dnsmessage.RR{
-		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(198, 51, 100, 0))}),
+	withEcs := mustPackQuery(t, []dnstest.RR{
+		ecsOpt(t, []dnstest.EDNS0Option{makeEcsOption(1, 24, net.IPv4(198, 51, 100, 0))}),
 	})
 	withoutOpt := mustPackQuery(t, nil)
 	strip := &dialer.EcsSpec{Strip: true, Key: "strip"}
@@ -388,8 +377,8 @@ func TestSetEcsMasksHostBits(t *testing.T) {
 
 func TestInputNeverMutated(t *testing.T) {
 	snapshot := func(b []byte) []byte { cp := append([]byte(nil), b...); return cp }
-	data := mustPackQuery(t, []dnsmessage.RR{
-		ecsOpt(t, []dnsmessage.EDNS0{makeEcsOption(1, 24, net.IPv4(1, 2, 3, 0))}),
+	data := mustPackQuery(t, []dnstest.RR{
+		ecsOpt(t, []dnstest.EDNS0Option{makeEcsOption(1, 24, net.IPv4(1, 2, 3, 0))}),
 	})
 	before := snapshot(data)
 	_, _ = rewriteUpstreamQuery(data, &dialer.EcsSpec{Strip: true, Key: "strip"})
@@ -511,11 +500,11 @@ func TestGetHashKeyLegacyUnchanged(t *testing.T) {
 	}
 }
 
-func countOpts(t *testing.T, m *dnsmessage.Msg) int {
+func countOpts(t *testing.T, m *dnstest.Msg) int {
 	t.Helper()
 	n := 0
 	for _, rr := range m.Extra {
-		if _, ok := rr.(*dnsmessage.OPT); ok {
+		if rr.Type == dnswire.TypeOPT {
 			n++
 		}
 	}

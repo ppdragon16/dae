@@ -9,7 +9,7 @@ import (
 	"hash/maphash"
 	"testing"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 
 	"github.com/daeuniverse/dae/component/dns"
 )
@@ -21,7 +21,7 @@ import (
 // same upstream still merge into one flight.
 func TestSingleFlightKeySeparatesUpstreams(t *testing.T) {
 	c := &DnsController{dnsCacheHashSeed: maphash.MakeSeed()}
-	qi := queryInfo{qname: "race.example.com.", qtype: dnsmessage.TypeA}
+	qi := queryInfo{qname: "race.example.com.", qtype: dnswire.TypeA}
 	dialArg := &dialArgument{}
 	u1 := &dns.Upstream{Scheme: dns.UpstreamScheme_UDP, Hostname: "1.1.1.1", Port: 53}
 	u2 := &dns.Upstream{Scheme: dns.UpstreamScheme_UDP, Hostname: "8.8.8.8", Port: 53}

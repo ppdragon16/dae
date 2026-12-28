@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	dnsmessage "github.com/miekg/dns"
 )
 
 func uint16LookupParserFactory[V ~int | ~uint16](
@@ -42,7 +42,7 @@ func uint16LookupParserFactory[V ~int | ~uint16](
 // operands are bare values; a named parameter would be read as one more
 // operand and build a different rule from a typo.
 func RCodeParserFactory(callback func(f *config_parser.Function, rcodes []uint16, overrideOutbound *routing.Outbound) (err error)) routing.FunctionParser {
-	return uint16LookupParserFactory(dnsmessage.StringToRcode, "DNS response code", callback)
+	return uint16LookupParserFactory(dnswire.StringToRcode, "DNS response code", callback)
 }
 
 // TypeParserFactory parses the qtype operands. The DNS request types are bare
@@ -50,5 +50,5 @@ func RCodeParserFactory(callback func(f *config_parser.Function, rcodes []uint16
 // empty-key contract: a named parameter would otherwise be read as one more
 // operand and build a different rule from a typo.
 func TypeParserFactory(callback func(f *config_parser.Function, types []uint16, overrideOutbound *routing.Outbound) (err error)) routing.FunctionParser {
-	return uint16LookupParserFactory(dnsmessage.StringToType, "DNS request type", callback)
+	return uint16LookupParserFactory(dnswire.StringToType, "DNS request type", callback)
 }

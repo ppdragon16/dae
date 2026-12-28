@@ -14,7 +14,7 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/dns"
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 )
 
 // TestDnsQtypeLabels pins the bounded qtype set: every label is a column in the
@@ -25,11 +25,11 @@ func TestDnsQtypeLabels(t *testing.T) {
 		qtype uint16
 		want  string
 	}{
-		{dnsmessage.TypeA, "A"},
-		{dnsmessage.TypeAAAA, "AAAA"},
-		{dnsmessage.TypeHTTPS, "HTTPS"},
-		{dnsmessage.TypePTR, "PTR"},
-		{dnsmessage.TypeTXT, "TXT"},
+		{dnswire.TypeA, "A"},
+		{dnswire.TypeAAAA, "AAAA"},
+		{dnswire.TypeHTTPS, "HTTPS"},
+		{dnswire.TypePTR, "PTR"},
+		{dnswire.TypeTXT, "TXT"},
 		{65400, "OTHER"},
 	}
 	for _, tc := range cases {
@@ -134,7 +134,7 @@ func TestDnsCacheLookupCounters(t *testing.T) {
 
 	query := buildCacheableResponse(t) // any well-formed message works as the query blob
 	dialArg := &dialArgument{}
-	qi := queryInfo{qname: "backoff.example.com.", qtype: dnsmessage.TypeA}
+	qi := queryInfo{qname: "backoff.example.com.", qtype: dnswire.TypeA}
 
 	read := func(result string) int64 {
 		return queriedSeries(t, "dae_dns_cache_lookups_total", result)
@@ -175,7 +175,7 @@ func TestDnsRejectAAAAcounter(t *testing.T) {
 	common.InitMetrics()
 	before := queriedSeries(t, "dae_dns_rejects_total", "aaaa")
 	c := &DnsController{}
-	c.rejectAAAA(queryInfo{qname: "v6.example.com.", qtype: dnsmessage.TypeAAAA}, buildCacheableResponse(t), &dnsResponseData{})
+	c.rejectAAAA(queryInfo{qname: "v6.example.com.", qtype: dnswire.TypeAAAA}, buildCacheableResponse(t), &dnsResponseData{})
 	if got := queriedSeries(t, "dae_dns_rejects_total", "aaaa") - before; got != 1 {
 		t.Fatalf("reject counter moved by %d, want 1", got)
 	}

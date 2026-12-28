@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
@@ -53,7 +53,7 @@ func BenchmarkDNSRequestSingleCacheHit(b *testing.B) {
 		},
 	}
 	const qname = "bench.example.com"
-	key := c.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
+	key := c.GetHashKey(qname, uint16(dnswire.TypeA), group, d)
 	c.dnsCache.Save(key, raceTestAnswer(b, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	// Consume IsNew so the eBPF epilogue stays out of the measurement.
 	c.dnsCache.Get(key)
@@ -64,7 +64,7 @@ func BenchmarkDNSRequestSingleCacheHit(b *testing.B) {
 		&bpfRoutingResult{}, false)
 	defer RecycleDnsRequest(req)
 	data := raceTestAnswer(b, qname, netip.IPv4Unspecified())
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 
 	dnsResp := &dnsResponseData{}
 	b.ReportAllocs()
@@ -121,7 +121,7 @@ func BenchmarkDNSRequestRaceGroupCacheHit(b *testing.B) {
 		},
 	}
 	const qname = "bench-race.example.com"
-	keyA := c.GetHashKey(qname, uint16(dnsmessage.TypeA), groupA, dA)
+	keyA := c.GetHashKey(qname, uint16(dnswire.TypeA), groupA, dA)
 	c.dnsCache.Save(keyA, raceTestAnswer(b, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	c.dnsCache.Get(keyA) // consume IsNew
 
@@ -131,7 +131,7 @@ func BenchmarkDNSRequestRaceGroupCacheHit(b *testing.B) {
 		&bpfRoutingResult{}, false)
 	defer RecycleDnsRequest(req)
 	data := raceTestAnswer(b, qname, netip.IPv4Unspecified())
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 	groupUpstream := &dns.Upstream{
 		Scheme:    dns.UpstreamScheme_Race,
 		Hostname:  "race_dns",
@@ -200,7 +200,7 @@ dns {
 	}
 	defer dnsRouter.Release()
 
-	reqIdx, err := dnsRouter.RequestSelect("bench-resp.example.com", uint16(dnsmessage.TypeA), [6]byte{}, netip.MustParseAddr("192.168.16.129"))
+	reqIdx, err := dnsRouter.RequestSelect("bench-resp.example.com", uint16(dnswire.TypeA), [6]byte{}, netip.MustParseAddr("192.168.16.129"))
 	if err != nil {
 		b.Fatalf("RequestSelect: %v", err)
 	}
@@ -229,14 +229,14 @@ dns {
 	defer c.requestSelectCache.Close()
 
 	const qname = "bench-resp.example.com"
-	key := c.GetHashKey(qname, uint16(dnsmessage.TypeA), group, d)
+	key := c.GetHashKey(qname, uint16(dnswire.TypeA), group, d)
 	c.dnsCache.Save(key, raceTestAnswer(b, qname, netip.MustParseAddr("198.51.100.1")), dnsCacheSaveOptions{FixedTtl: 600})
 	if buf, _, _ := c.dnsCache.Get(key); buf != nil {
 		putDnsRespBuf(buf)
 	}
 
 	data := raceTestAnswer(b, qname, netip.IPv4Unspecified())
-	qi := queryInfo{qname: qname, qtype: uint16(dnsmessage.TypeA)}
+	qi := queryInfo{qname: qname, qtype: uint16(dnswire.TypeA)}
 
 	b.Run("serial", func(b *testing.B) {
 		req := ObtainDnsRequest(

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"unsafe"
 
-	dnsmessage "github.com/miekg/dns"
+	"github.com/daeuniverse/dae/common/dnswire"
 
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
@@ -66,20 +66,20 @@ func TestRejectAAAAQueryStaticExempt(t *testing.T) {
 	staticUpstream := &dns.Upstream{Scheme: dns.UpstreamScheme_Static, Hostname: "op"}
 	realUpstream := &dns.Upstream{Scheme: "udp", Hostname: "223.5.5.5", Port: 53}
 
-	if rejectAAAAQuery(staticUpstream, noIpv6Dialer, uint16(dnsmessage.TypeAAAA)) {
+	if rejectAAAAQuery(staticUpstream, noIpv6Dialer, uint16(dnswire.TypeAAAA)) {
 		t.Fatal("static upstream must not be gated by the dummy dialer's NoIpv6")
 	}
-	if !rejectAAAAQuery(realUpstream, noIpv6Dialer, uint16(dnsmessage.TypeAAAA)) {
+	if !rejectAAAAQuery(realUpstream, noIpv6Dialer, uint16(dnswire.TypeAAAA)) {
 		t.Fatal("real upstream with an IPv6-incapable dialer must reject AAAA")
 	}
 	ipv6Dialer := newTestDialerWithIpv6(t, true)
-	if rejectAAAAQuery(realUpstream, ipv6Dialer, uint16(dnsmessage.TypeAAAA)) {
+	if rejectAAAAQuery(realUpstream, ipv6Dialer, uint16(dnswire.TypeAAAA)) {
 		t.Fatal("real upstream with an IPv6-capable dialer must not reject AAAA")
 	}
-	if rejectAAAAQuery(realUpstream, noIpv6Dialer, uint16(dnsmessage.TypeA)) {
+	if rejectAAAAQuery(realUpstream, noIpv6Dialer, uint16(dnswire.TypeA)) {
 		t.Fatal("only AAAA queries are gated")
 	}
-	if rejectAAAAQuery(realUpstream, nil, uint16(dnsmessage.TypeAAAA)) {
+	if rejectAAAAQuery(realUpstream, nil, uint16(dnswire.TypeAAAA)) {
 		t.Fatal("nil dialer must not gate (defensive)")
 	}
 }
