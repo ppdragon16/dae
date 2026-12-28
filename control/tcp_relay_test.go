@@ -224,6 +224,15 @@ func TestTCPRelayConnClose(t *testing.T) {
 			t.Fatalf("Close() = %v, want nil for an already-closed client", err)
 		}
 	})
+	t.Run("closed pipe on the remote is not an error", func(t *testing.T) {
+		// smux / proxy streams write their FIN to an io.Pipe; when the other
+		// side is already gone that is io.ErrClosedPipe. The connection is
+		// closed, so DELETE /api/connections/<id> must not report a failure.
+		remote := &closeRecorder{err: io.ErrClosedPipe}
+		if err := (&tcpRelayConn{client: &closeRecorder{}, remote: remote}).Close(); err != nil {
+			t.Fatalf("Close() = %v, want nil for an already-closed pipe", err)
+		}
+	})
 }
 
 // noHalfCloseConn models an inner conn that cannot half-close (an h2 stream,

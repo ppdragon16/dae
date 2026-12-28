@@ -736,13 +736,16 @@ func (c *tcpRelayConn) Close() error {
 // closeErrIgnorable reports whether a net.Conn.Close error only says the
 // connection/stream was already dead. QUIC transports (TUIC, ...) return
 // "close called for canceled stream N" when the peer already sent
-// STOP_SENDING/closed its side; the stream is gone and the relay still tears
-// down, so the API must not report a failed close for it.
+// STOP_SENDING/closed its side; smux / proxy streams return io.ErrClosedPipe
+// ("io: read/write on closed pipe") when the side was already gone; the stream
+// is gone and the relay still tears down, so the API must not report a failed
+// close for it (the connection is in fact closed, the panel would otherwise
+// alert "关闭失败" for a close that worked).
 func closeErrIgnorable(err error) bool {
 	if err == nil {
 		return true
 	}
-	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) {
 		return true
 	}
 	msg := err.Error()
