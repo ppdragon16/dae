@@ -99,6 +99,21 @@ group {
   #   policy: min_moving_avg
   # }
 
+  # Example: TLS first-byte (ClientHello -> ServerHello) racing / hedged dial.
+  # Alive dialers in the same group sharing race_tag race up to 3 candidates
+  # (primary + up to 2 best alive backups supporting the same tcp4/tcp6 family).
+  # race_delay defaults to 200ms (0ms = immediate concurrent race; early primary
+  # failure / empty EOF always fails over at 0ms). Non-TLS and TLS 1.3 0-RTT
+  # early_data safely fall back to the primary dialer without replaying bytes.
+  #
+  # race_sg {
+  #   filter: subtag(sub1) && name(regex:'tui_v6') [priority: '0,1(,200ms)', dns_cache_tag: 'sg', race_tag: 'sg', race_delay: '250ms']
+  #   filter: subtag(sub2) && name(regex:'sg')     [priority: '0,1(,200ms)', dns_cache_tag: 'sg', race_tag: 'sg', race_delay: '250ms']
+  #   # Or immediate 0ms concurrent race:
+  #   # filter: name(regex:'HK-1|HK-2') [race_tag: 'hk', race_delay: '0ms']
+  #   policy: min_moving_avg
+  # }
+
   # Redirect groups: no filter/policy required.
   # Traffic will be forwarded to the target group via direct dialer.
   macbook {
