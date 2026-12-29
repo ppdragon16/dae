@@ -35,7 +35,7 @@ dae (daeuniverse/dae)          — 原始项目
 | `udp_sniff_ports` | 可配置的 UDP 流量嗅探端口列表（默认 `443`） |
 | DNS `dns_cache_tag` | 节点级 DNS 缓存域标注（`-l`），同 VPS/地区的节点可共享 DNS 缓存 |
 | DNS `ecs` | EDNS0 Client Subnet 控制：全局 `dns.ecs` 默认值（`strip`）+ 节点级 `[ecs: ...]` 标注（`strip`/`<cidr>`/`pass`）——防止客户端网段经代理泄漏与 CDN 区域错配 |
-| Group `race_tag` / `race_delay` | 节点级 TCP TLS 首包（`ClientHello` → `ServerHello`）竞速与错峰对冲（同组同 tag 最多 3 个存活候选；同时兼容 TUIC/Hysteria2/AnyTLS 等 0-RTT/复用协议与 VLESS/Trojan/SS；非 TLS 与 TLS 1.3 0-RTT early_data 自动安全回退） |
+| Group `race_tag` / `race_delay` | 节点级 TCP TLS 首包（`ClientHello` → `ServerHello`）与 DNS 转发竞速 / 错峰对冲（同组同 tag 最多 3 个存活候选；覆盖 `udp://`、`tcp://`、`tls://`、`https://`、`h3://`、`quic://` DNS 上游并严格隔离各节点 `dns_cache_tag` / `ecs` 缓存域；同时兼容 TUIC/Hysteria2/AnyTLS 等 0-RTT/复用协议与 VLESS/Trojan/SS；非 TLS 与 TLS 1.3 0-RTT early_data 自动安全回退） |
 | DNS `static` | 用户自定义静态 DNS 条目，支持 A、AAAA、TXT 记录，可通过 HTTP API 热更新 |
 | DNS `via` | DNS 查询通过指定 outbound 组发出（如 `proxy_dns(via: ai)`） |
 | DNS `race` | 并发查询多个上游，取最快响应——在 `upstream` 段定义 race 组 |
@@ -786,9 +786,9 @@ group {
 
 应用不同 ECS 策略的节点不会共享缓存的 DNS 答案——生效策略会混入缓存键，CIDR 值的主机位会自动掩码。
 
-### `race_tag` 与 `race_delay`（TLS 首包竞速 / 错峰对冲）
+### `race_tag` 与 `race_delay`（TLS 首包与 DNS 竞速 / 错峰对冲）
 
-在同一个 group 中给多个节点标注相同的 `race_tag`（及可选的 `race_delay`），即可对 TCP TLS 连接启用端到端首包（`ClientHello` → `ServerHello`）竞速或错峰对冲：
+在同一个 group 中给多个节点标注相同的 `race_tag`（及可选的 `race_delay`），即可对 TCP TLS 连接与 DNS 转发启用端到端竞速或错峰对冲：
 
 ```shell
 group {
@@ -808,6 +808,7 @@ group {
 工作原理与注意事项：
 
 - **端到端首包延迟**：传统 `DialContext` 竞速在 TUIC、Hysteria2（`fast_open`）、AnyTLS 热连接池等 0-RTT/复用协议上会在本地 ~0ms 立刻返回，无法反映真实网络速度。本特性改为缓冲完整的纯 TLS `ClientHello`，并发重放给同组同 `race_tag` 下最多 **3** 个存活且支持对应协议族（`tcp4`/`tcp6`）的节点，取最先返回有效首包（`ServerHello`）的赢家；其余输家立即取消并关闭，不记 `ErrorCount` 也不触发 `ReportUnavailable`。
+- **支持 DNS 转发竞速**：缓存未命中时，非静态 DNS 上游（`udp://`、`tcp://`、`tls://`、`https://`、`h3://`、`quic://`、`tcp+udp://`）同样会在同组同 `race_tag` 下最多 **3** 个存活且兼容的节点间竞速或错峰对冲（`AAAA` 查询自动跳过不支持 IPv6 的备选节点）。每个候选节点仍应用自身的 `ecs` 策略，并将响应严格写入该节点自身 `dns_cache_tag`（及 `ecs`）对应的缓存域，避免不同区域的缓存互相污染；缓存命中不触发竞速，`static(...)` 上游跳过竞速。对于 DNS `race(...)` 上游组，各个上游的主节点会在 `0ms` 立即并发发起，各主节点展开的 `race_tag` 备选节点按所属主节点的 `race_delay` 错峰拉起（某主节点提前失败时仅立即拉起它自己的备选节点）。
 - **可配置 `race_delay`（默认 `200ms`）**：以当次选中的首选主节点上的 `race_delay` 为准。`race_delay > 0` 到点后**不会取消主节点**，而是主备同台竞速，若主节点先回首包仍由主节点胜出；若主节点提前报错或返回空 EOF，则 `0ms` 立即切备选。设为 `0ms` 表示立即全并发竞速。`race_delay` 需与 `race_tag` 写在同一条 `filter` 中。
 - **安全无损回退**：非 TLS 明文 TCP、超过 16 KiB 的分片握手、以及携带应用数据的 TLS 1.3 0-RTT `early_data` 绝不重放，自动无损回退至主节点单路转发。注意：对于服务端先发协议（如 SSH/SMTP），首包读取最多等待 `sniffing_timeout`（默认 `200ms`）。
 - **支持热更新**：修改 `race_tag` / `race_delay` 后可直接通过 `dae update sub` 或 `dae update smart` 热生效，不中断已有连接。
