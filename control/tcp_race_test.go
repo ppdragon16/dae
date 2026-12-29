@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/sniffing"
 	D "github.com/daeuniverse/outbound/dialer"
@@ -130,7 +131,10 @@ func TestDialAndRaceTLS_ZeroRTTZeroDelayPicksFasterFirstByte(t *testing.T) {
 	primary := newTestRaceDialer("tuic-slow", makeZeroRTTPeer(250*time.Millisecond, []byte("SLOW_HELLO"), primaryClosed))
 	backup := newTestRaceDialer("tuic-fast", makeZeroRTTPeer(10*time.Millisecond, []byte("FAST_HELLO"), nil))
 
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{primary, backup}, 0, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary, Delay: 0},
+		{Dialer: backup, Delay: 0},
+	}, "example.com:443", hello)
 	if err != nil {
 		t.Fatalf("dialAndRaceTLS: %v", err)
 	}
@@ -163,7 +167,10 @@ func TestDialAndRaceTLS_HedgeDelayKeepsPrimaryWhenFast(t *testing.T) {
 		return makeZeroRTTPeer(5*time.Millisecond, []byte("BACKUP_OK"), nil)(ctx, n, a)
 	})
 
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{primary, backup}, 200*time.Millisecond, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary, Delay: 200 * time.Millisecond},
+		{Dialer: backup, Delay: 0},
+	}, "example.com:443", hello)
 	if err != nil {
 		t.Fatalf("dialAndRaceTLS: %v", err)
 	}
@@ -187,7 +194,10 @@ func TestDialAndRaceTLS_HedgeDelayFiresBackupWhenPrimarySlow(t *testing.T) {
 	backup := newTestRaceDialer("backup-fast", makeZeroRTTPeer(10*time.Millisecond, []byte("FAST"), nil))
 
 	start := time.Now()
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{primary, backup}, 40*time.Millisecond, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary, Delay: 40 * time.Millisecond},
+		{Dialer: backup, Delay: 0},
+	}, "example.com:443", hello)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("dialAndRaceTLS: %v", err)
@@ -218,7 +228,10 @@ func TestDialAndRaceTLS_FastFailoverOnPrimaryEmptyEOF(t *testing.T) {
 	backup := newTestRaceDialer("backup-ok", makeZeroRTTPeer(10*time.Millisecond, []byte("RECOVERED"), nil))
 
 	start := time.Now()
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{primary, backup}, 500*time.Millisecond, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary, Delay: 500 * time.Millisecond},
+		{Dialer: backup, Delay: 0},
+	}, "example.com:443", hello)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("dialAndRaceTLS: %v", err)
@@ -243,7 +256,10 @@ func TestDialAndRaceTLS_AllFailReturnsError(t *testing.T) {
 	dA := newTestRaceDialer("a", func(context.Context, string, string) (net.Conn, error) { return nil, errA })
 	dB := newTestRaceDialer("b", func(context.Context, string, string) (net.Conn, error) { return nil, errB })
 
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{dA, dB}, 50*time.Millisecond, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: dA, Delay: 50 * time.Millisecond},
+		{Dialer: dB, Delay: 0},
+	}, "example.com:443", hello)
 	if win != nil || !errors.Is(err, errA) {
 		t.Fatalf("got (%v, %v), want (nil, %v)", win, err, errA)
 	}
@@ -263,7 +279,10 @@ func TestDialAndRaceTLS_PrimaryTimeoutNotAttributedToBackupError(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
-	win, err := dialAndRaceTLS(ctx, []*dialer.Dialer{primary, backup}, 0, "example.com:443", hello)
+	win, err := dialAndRaceTLS(ctx, []outbound.RaceCandidate{
+		{Dialer: primary, Delay: 0},
+		{Dialer: backup, Delay: 0},
+	}, "example.com:443", hello)
 	if win != nil {
 		t.Fatalf("expected nil win, got %v", win)
 	}
@@ -273,6 +292,210 @@ func TestDialAndRaceTLS_PrimaryTimeoutNotAttributedToBackupError(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("got err=%v, want context.DeadlineExceeded", err)
 	}
+}
+
+func TestDialAndRaceTLS_CascadingDelays(t *testing.T) {
+	hello := makeSampleClientHello("example.com")
+
+	t.Run("second wins skips third", func(t *testing.T) {
+		var c3Calls atomic.Int32
+		d1 := newTestRaceDialer("d1", makeZeroRTTPeer(400*time.Millisecond, []byte("D1"), nil))
+		d2 := newTestRaceDialer("d2", makeZeroRTTPeer(10*time.Millisecond, []byte("D2"), nil))
+		d3 := newTestRaceDialer("d3", func(ctx context.Context, n, a string) (net.Conn, error) {
+			c3Calls.Add(1)
+			return makeZeroRTTPeer(0, []byte("D3"), nil)(ctx, n, a)
+		})
+
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 30 * time.Millisecond},
+			{Dialer: d2, Delay: 300 * time.Millisecond},
+			{Dialer: d3, Delay: 0},
+		}, "example.com:443", hello)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d2 {
+			t.Fatalf("winner = %s, want d2", win.dialer.Name)
+		}
+		if c3Calls.Load() != 0 {
+			t.Fatalf("d3 was dialed %d times, want 0", c3Calls.Load())
+		}
+	})
+
+	t.Run("full three-step cascade ignores third delay", func(t *testing.T) {
+		var d2Elapsed, d3Elapsed atomic.Int64
+		start := time.Now()
+		d1 := newTestRaceDialer("d1", makeZeroRTTPeer(400*time.Millisecond, []byte("D1"), nil))
+		d2 := newTestRaceDialer("d2", func(ctx context.Context, n, a string) (net.Conn, error) {
+			d2Elapsed.CompareAndSwap(0, time.Since(start).Nanoseconds()+1)
+			return makeZeroRTTPeer(400*time.Millisecond, []byte("D2"), nil)(ctx, n, a)
+		})
+		d3 := newTestRaceDialer("d3", func(ctx context.Context, n, a string) (net.Conn, error) {
+			d3Elapsed.CompareAndSwap(0, time.Since(start).Nanoseconds()+1)
+			return makeZeroRTTPeer(5*time.Millisecond, []byte("D3"), nil)(ctx, n, a)
+		})
+
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 35 * time.Millisecond},
+			{Dialer: d2, Delay: 35 * time.Millisecond},
+			{Dialer: d3, Delay: 5 * time.Second},
+		}, "example.com:443", hello)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d3 {
+			t.Fatalf("winner = %s, want d3", win.dialer.Name)
+		}
+		if elapsed < 60*time.Millisecond {
+			t.Fatalf("expected cascading wait >= 60ms, got %v", elapsed)
+		}
+		if d2Elapsed.Load() == 0 || d3Elapsed.Load() == 0 || d3Elapsed.Load() < d2Elapsed.Load() {
+			t.Fatalf("expected d2 before d3, got d2=%d d3=%d", d2Elapsed.Load(), d3Elapsed.Load())
+		}
+	})
+
+	t.Run("mixed zero and positive delays", func(t *testing.T) {
+		var c3Calls atomic.Int32
+		d1 := newTestRaceDialer("d1", makeZeroRTTPeer(400*time.Millisecond, []byte("D1"), nil))
+		d2 := newTestRaceDialer("d2", makeZeroRTTPeer(10*time.Millisecond, []byte("D2"), nil))
+		d3 := newTestRaceDialer("d3", func(ctx context.Context, n, a string) (net.Conn, error) {
+			c3Calls.Add(1)
+			return makeZeroRTTPeer(0, []byte("D3"), nil)(ctx, n, a)
+		})
+
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 0},
+			{Dialer: d2, Delay: 300 * time.Millisecond},
+			{Dialer: d3, Delay: 0},
+		}, "example.com:443", hello)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS (0->300ms): %v", err)
+		}
+		pool.PutBuffer(win.firstBuf)
+		_ = win.conn.Close()
+		if win.dialer != d2 || c3Calls.Load() != 0 {
+			t.Fatalf("0->300ms: winner=%s d3Calls=%d, want d2/0", win.dialer.Name, c3Calls.Load())
+		}
+
+		// 35ms -> 0ms: after 35ms, d2 and d3 launch together and d3 wins.
+		var d2Calls, d3Calls atomic.Int32
+		d2b := newTestRaceDialer("d2b", func(ctx context.Context, n, a string) (net.Conn, error) {
+			d2Calls.Add(1)
+			return makeZeroRTTPeer(400*time.Millisecond, []byte("D2B"), nil)(ctx, n, a)
+		})
+		d3b := newTestRaceDialer("d3b", func(ctx context.Context, n, a string) (net.Conn, error) {
+			d3Calls.Add(1)
+			return makeZeroRTTPeer(5*time.Millisecond, []byte("D3B"), nil)(ctx, n, a)
+		})
+		win2, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 35 * time.Millisecond},
+			{Dialer: d2b, Delay: 0},
+			{Dialer: d3b, Delay: 500 * time.Millisecond},
+		}, "example.com:443", hello)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS (35ms->0): %v", err)
+		}
+		defer func() { pool.PutBuffer(win2.firstBuf); _ = win2.conn.Close() }()
+		if win2.dialer != d3b {
+			t.Fatalf("35ms->0: winner=%s, want d3b", win2.dialer.Name)
+		}
+		waitForCondition(t, time.Second, "both d2b and d3b launched", func() bool {
+			return d2Calls.Load() == 1 && d3Calls.Load() == 1
+		})
+	})
+
+	t.Run("early second failure immediately launches third", func(t *testing.T) {
+		d1 := newTestRaceDialer("d1", makeZeroRTTPeer(400*time.Millisecond, []byte("D1"), nil))
+		d2 := newTestRaceDialer("d2", func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("d2 failed")
+		})
+		d3 := newTestRaceDialer("d3", makeZeroRTTPeer(10*time.Millisecond, []byte("D3"), nil))
+
+		start := time.Now()
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 30 * time.Millisecond},
+			{Dialer: d2, Delay: 5 * time.Second},
+			{Dialer: d3, Delay: 0},
+		}, "example.com:443", hello)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d3 {
+			t.Fatalf("winner = %s, want d3", win.dialer.Name)
+		}
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("expected immediate 0ms launch of d3 after d2 failed, took %v", elapsed)
+		}
+	})
+
+	t.Run("0ms then 300ms early first failure keeps second timer", func(t *testing.T) {
+		var d3Calls atomic.Int32
+		d1 := newTestRaceDialer("d1", func(ctx context.Context, _, _ string) (net.Conn, error) {
+			time.Sleep(5 * time.Millisecond)
+			return nil, errors.New("d1 failed")
+		})
+		d2 := newTestRaceDialer("d2", makeZeroRTTPeer(60*time.Millisecond, []byte("D2"), nil))
+		d3 := newTestRaceDialer("d3", func(ctx context.Context, n, a string) (net.Conn, error) {
+			d3Calls.Add(1)
+			return makeZeroRTTPeer(0, []byte("D3"), nil)(ctx, n, a)
+		})
+
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 0},
+			{Dialer: d2, Delay: 300 * time.Millisecond},
+			{Dialer: d3, Delay: 0},
+		}, "example.com:443", hello)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d2 {
+			t.Fatalf("winner = %s, want d2", win.dialer.Name)
+		}
+		if d3Calls.Load() != 0 {
+			t.Fatalf("early d1 failure disturbed d2 timer: d3 dialed %d times", d3Calls.Load())
+		}
+	})
+
+	t.Run("slow first failure after second launched keeps second timer", func(t *testing.T) {
+		var d3Calls atomic.Int32
+		d1 := newTestRaceDialer("d1", func(ctx context.Context, _, _ string) (net.Conn, error) {
+			t := time.NewTimer(60 * time.Millisecond)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				return nil, errors.New("d1 slow fail")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		d2 := newTestRaceDialer("d2", makeZeroRTTPeer(90*time.Millisecond, []byte("D2"), nil))
+		d3 := newTestRaceDialer("d3", func(ctx context.Context, n, a string) (net.Conn, error) {
+			d3Calls.Add(1)
+			return makeZeroRTTPeer(0, []byte("D3"), nil)(ctx, n, a)
+		})
+
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 25 * time.Millisecond},
+			{Dialer: d2, Delay: 300 * time.Millisecond},
+			{Dialer: d3, Delay: 0},
+		}, "example.com:443", hello)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d2 {
+			t.Fatalf("winner = %s, want d2", win.dialer.Name)
+		}
+		if d3Calls.Load() != 0 {
+			t.Fatalf("slow d1 failure after d2 launch disturbed d2 timer: d3 dialed %d times", d3Calls.Load())
+		}
+	})
 }
 
 type closeWritePipeConn struct {

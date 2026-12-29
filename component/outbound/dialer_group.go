@@ -341,27 +341,36 @@ func buildRaceGroups(dialers []*dialer.Dialer, annos map[*dialer.Dialer]*dialer.
 	return groups
 }
 
+// RaceCandidate is one ranked dialer participating in a race_tag race.
+// Delay is the stagger wait after launching this candidate before launching
+// the next candidate in rank order (0 launches the successor immediately;
+// the last candidate's Delay is unused).
+type RaceCandidate struct {
+	Dialer *dialer.Dialer
+	Delay  time.Duration
+}
+
 // RaceCandidates returns [primary, backup1, ...] for dialers in g sharing
-// primary's non-empty race_tag annotation, along with primary's effective
-// stagger delay. Only alive dialers supporting networkType are included,
-// ordered with primary first and backups ranked by current priority and
-// latency. Returns (nil, 0) when racing does not apply (no race_tag or no
-// eligible backups).
-func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common.NetworkType, maxCount int) ([]*dialer.Dialer, time.Duration) {
+// primary's non-empty race_tag annotation. Only alive dialers supporting
+// networkType are included, ordered with primary first and backups ranked by
+// current priority and latency. Each entry carries its own EffectiveRaceDelay
+// for per-hop cascading launch. Returns nil when racing does not apply (no
+// race_tag or no eligible backups).
+func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common.NetworkType, maxCount int) []RaceCandidate {
 	if g == nil || primary == nil || g.closed.Load() {
-		return nil, 0
+		return nil
 	}
 	meta := g.metaSnap.Load()
 	if meta == nil || len(meta.raceGroups) == 0 {
-		return nil, 0
+		return nil
 	}
 	anno := meta.annotations[primary]
 	if anno == nil || anno.RaceTag == "" {
-		return nil, 0
+		return nil
 	}
 	members := meta.raceGroups[anno.RaceTag]
 	if len(members) <= 1 {
-		return nil, 0
+		return nil
 	}
 
 	netIdx := -1
@@ -400,7 +409,7 @@ func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common
 		backups = append(backups, rankedBackup{d: d, pri: pri, lat: effLat})
 	}
 	if len(backups) == 0 {
-		return nil, 0
+		return nil
 	}
 	if len(backups) > 1 {
 		slices.SortStableFunc(backups, func(a, b rankedBackup) int {
@@ -414,12 +423,13 @@ func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common
 	if maxCount > 0 && limit > maxCount {
 		limit = maxCount
 	}
-	out := make([]*dialer.Dialer, 0, limit)
-	out = append(out, primary)
+	out := make([]RaceCandidate, 0, limit)
+	out = append(out, RaceCandidate{Dialer: primary, Delay: anno.EffectiveRaceDelay()})
 	for i := 0; i < limit-1; i++ {
-		out = append(out, backups[i].d)
+		d := backups[i].d
+		out = append(out, RaceCandidate{Dialer: d, Delay: meta.annotations[d].EffectiveRaceDelay()})
 	}
-	return out, anno.EffectiveRaceDelay()
+	return out
 }
 
 func priorityForLatency(anno *dialer.Annotation, latency time.Duration) int {

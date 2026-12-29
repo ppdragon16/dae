@@ -84,15 +84,16 @@ type Annotation struct {
 	// RaceTag groups dialers within the same DialerGroup for TCP TLS
 	// first-byte (ClientHello -> ServerHello) racing / hedged dialing.
 	RaceTag string
-	// RaceDelay is the stagger delay before launching backup dialers sharing
-	// RaceTag when this dialer is chosen as primary. 0 means immediate
-	// concurrent racing; when HasRaceDelay is false, DefaultRaceDelay applies.
+	// RaceDelay is the stagger delay after launching this dialer before
+	// launching the next candidate sharing RaceTag in rank order. 0 launches
+	// the successor immediately; the last candidate's delay is ignored. When
+	// HasRaceDelay is false, DefaultRaceDelay applies.
 	RaceDelay    time.Duration
 	HasRaceDelay bool
 }
 
-// EffectiveRaceDelay returns the stagger delay to use when this dialer is
-// selected as the primary candidate of a race_tag group.
+// EffectiveRaceDelay returns the stagger delay after launching this dialer
+// before launching the next candidate in a race_tag group.
 func (a *Annotation) EffectiveRaceDelay() time.Duration {
 	if a != nil && a.HasRaceDelay {
 		return a.RaceDelay

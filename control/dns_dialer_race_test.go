@@ -34,13 +34,15 @@ import (
 
 type dnsMockProxy struct {
 	netproxy.Dialer
-	name    string
-	delay   time.Duration
-	dialErr error
-	ip      netip.Addr
-	calls   atomic.Int32
-	done    chan struct{}
-	once    sync.Once
+	name        string
+	delay       time.Duration
+	dialErr     error
+	ip          netip.Addr
+	calls       atomic.Int32
+	startTime   time.Time
+	firstDialNs atomic.Int64
+	done        chan struct{}
+	once        sync.Once
 }
 
 func newDNSMockProxy(name string, delay time.Duration, ip netip.Addr, dialErr error) *dnsMockProxy {
@@ -63,7 +65,20 @@ func (p *dnsMockProxy) Disconnect() error { return nil }
 
 func (p *dnsMockProxy) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	p.calls.Add(1)
+	if !p.startTime.IsZero() {
+		p.firstDialNs.CompareAndSwap(0, time.Since(p.startTime).Nanoseconds()+1)
+	}
 	if p.dialErr != nil {
+		if p.delay > 0 {
+			timer := time.NewTimer(p.delay)
+			select {
+			case <-timer.C:
+			case <-p.done:
+				timer.Stop()
+			case <-ctx.Done():
+				timer.Stop()
+			}
+		}
 		return nil, p.dialErr
 	}
 	client, peer := net.Pipe()
@@ -1051,5 +1066,418 @@ func TestDNSRaceGroupEarlyPrimaryFailureTriggersOnlyItsOwnBackups(t *testing.T) 
 	}
 	if p2Backup.calls.Load() != 0 {
 		t.Fatalf("u1 failure must NOT launch u2 backup, got %d calls", p2Backup.calls.Load())
+	}
+}
+
+func TestDNSDialerRaceCascadingDelays(t *testing.T) {
+	ip3 := netip.MustParseAddr("203.0.113.73")
+	p1 := newDNSMockProxy("d1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.71"), nil)
+	p2 := newDNSMockProxy("d2", 400*time.Millisecond, netip.MustParseAddr("198.51.100.72"), nil)
+	p3 := newDNSMockProxy("d3", 10*time.Millisecond, ip3, nil)
+
+	c, _, dialers, up := newDNSDialerRaceFixture(t,
+		[]*dnsMockProxy{p1, p2, p3},
+		[]*dialer.Annotation{
+			{RaceTag: "hk", RaceDelay: 35 * time.Millisecond, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 35 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 1},
+		},
+	)
+
+	const qname = "dns-cascade.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	start := time.Now()
+	p2.startTime = start
+	p3.startTime = start
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+		t.Fatalf("forwardDNSSingle: %v", err)
+	}
+	elapsed := time.Since(start)
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if out.Dialer != dialers[2] || len(ips) != 1 || ips[0] != ip3 {
+		t.Fatalf("expected d3 to win after cascading delays, got dialer=%v ips=%v", out.Dialer.Name, ips)
+	}
+	if elapsed < 60*time.Millisecond {
+		t.Fatalf("expected cascading wait >= 60ms, got %v", elapsed)
+	}
+	if p2.firstDialNs.Load() == 0 || p3.firstDialNs.Load() == 0 || p3.firstDialNs.Load() < p2.firstDialNs.Load() {
+		t.Fatalf("expected d2 dialed before d3, got d2=%d d3=%d", p2.firstDialNs.Load(), p3.firstDialNs.Load())
+	}
+}
+
+func TestDNSDialerRaceCascadingSecondWinsSkipsThird(t *testing.T) {
+	ip2 := netip.MustParseAddr("203.0.113.82")
+	p1 := newDNSMockProxy("d1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.81"), nil)
+	p2 := newDNSMockProxy("d2", 10*time.Millisecond, ip2, nil)
+	p3 := newDNSMockProxy("d3", 0, netip.MustParseAddr("203.0.113.83"), nil)
+
+	c, _, dialers, up := newDNSDialerRaceFixture(t,
+		[]*dnsMockProxy{p1, p2, p3},
+		[]*dialer.Annotation{
+			{RaceTag: "hk", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 400 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+		},
+	)
+
+	const qname = "dns-cascade-skip3.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+		t.Fatalf("forwardDNSSingle: %v", err)
+	}
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if out.Dialer != dialers[1] || len(ips) != 1 || ips[0] != ip2 {
+		t.Fatalf("expected d2 to win, got dialer=%v ips=%v", out.Dialer.Name, ips)
+	}
+	if p3.calls.Load() != 0 {
+		t.Fatalf("expected d3 never dialed when d2 won before d2's delay, got %d calls", p3.calls.Load())
+	}
+}
+
+func TestDNSDialerRaceCascadingMixedZeroAndDelay(t *testing.T) {
+	t.Run("0ms then 400ms skips third", func(t *testing.T) {
+		ip2 := netip.MustParseAddr("203.0.113.92")
+		p1 := newDNSMockProxy("d1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.91"), nil)
+		p2 := newDNSMockProxy("d2", 10*time.Millisecond, ip2, nil)
+		p3 := newDNSMockProxy("d3", 0, netip.MustParseAddr("203.0.113.93"), nil)
+
+		c, _, dialers, up := newDNSDialerRaceFixture(t,
+			[]*dnsMockProxy{p1, p2, p3},
+			[]*dialer.Annotation{
+				{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 3},
+				{RaceTag: "hk", RaceDelay: 400 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+				{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+			},
+		)
+
+		const qname = "dns-mix-0-400.example.com"
+		data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+		qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+		req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+		defer RecycleDnsRequest(req)
+
+		out := &dialArgument{}
+		dnsResp := &dnsResponseData{}
+		if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+			t.Fatalf("forwardDNSSingle: %v", err)
+		}
+		if dnsResp.respData != nil && dnsResp.fromPool {
+			putDnsRespBuf(dnsResp.respData)
+		}
+		if out.Dialer != dialers[1] || p3.calls.Load() != 0 {
+			t.Fatalf("expected d2 win with d3 untouched, got dialer=%v d3Calls=%d", out.Dialer.Name, p3.calls.Load())
+		}
+	})
+
+	t.Run("25ms then 0ms launches second and third together", func(t *testing.T) {
+		ip3 := netip.MustParseAddr("203.0.113.96")
+		p1 := newDNSMockProxy("d1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.94"), nil)
+		p2 := newDNSMockProxy("d2", 400*time.Millisecond, netip.MustParseAddr("198.51.100.95"), nil)
+		p3 := newDNSMockProxy("d3", 10*time.Millisecond, ip3, nil)
+
+		c, _, dialers, up := newDNSDialerRaceFixture(t,
+			[]*dnsMockProxy{p1, p2, p3},
+			[]*dialer.Annotation{
+				{RaceTag: "hk", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 3},
+				{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 2},
+				{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 1},
+			},
+		)
+
+		const qname = "dns-mix-25-0.example.com"
+		data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+		qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+		req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+		defer RecycleDnsRequest(req)
+
+		out := &dialArgument{}
+		dnsResp := &dnsResponseData{}
+		if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+			t.Fatalf("forwardDNSSingle: %v", err)
+		}
+		if dnsResp.respData != nil && dnsResp.fromPool {
+			putDnsRespBuf(dnsResp.respData)
+		}
+		if out.Dialer != dialers[2] {
+			t.Fatalf("expected d3 win, got %v", out.Dialer.Name)
+		}
+		waitForCondition(t, time.Second, "d2 and d3 both launched together", func() bool {
+			return p2.calls.Load() == 1 && p3.calls.Load() == 1
+		})
+	})
+}
+
+func TestDNSDialerRaceCascadingSecondEarlyFailureLaunchesThird(t *testing.T) {
+	ip3 := netip.MustParseAddr("203.0.113.99")
+	p1 := newDNSMockProxy("d1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.97"), nil)
+	p2 := newDNSMockProxy("d2", 0, netip.Addr{}, errors.New("d2 boom"))
+	p3 := newDNSMockProxy("d3", 10*time.Millisecond, ip3, nil)
+
+	c, _, dialers, up := newDNSDialerRaceFixture(t,
+		[]*dnsMockProxy{p1, p2, p3},
+		[]*dialer.Annotation{
+			{RaceTag: "hk", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+		},
+	)
+
+	const qname = "dns-cascade-d2-fail.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	start := time.Now()
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+		t.Fatalf("forwardDNSSingle: %v", err)
+	}
+	elapsed := time.Since(start)
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if out.Dialer != dialers[2] || len(ips) != 1 || ips[0] != ip3 {
+		t.Fatalf("expected d3 rescue after d2 failed, got dialer=%v ips=%v", out.Dialer.Name, ips)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("expected immediate 0ms launch of d3 after d2 failed, took %v", elapsed)
+	}
+}
+
+func TestDNSDialerRaceCascadingEarlyFirstFailKeepsSecondTimer(t *testing.T) {
+	ip2 := netip.MustParseAddr("203.0.113.102")
+	p1 := newDNSMockProxy("d1", 0, netip.Addr{}, errors.New("d1 immediate fail"))
+	p2 := newDNSMockProxy("d2", 60*time.Millisecond, ip2, nil)
+	p3 := newDNSMockProxy("d3", 0, netip.MustParseAddr("203.0.113.103"), nil)
+
+	c, _, dialers, up := newDNSDialerRaceFixture(t,
+		[]*dnsMockProxy{p1, p2, p3},
+		[]*dialer.Annotation{
+			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 300 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+		},
+	)
+
+	const qname = "dns-cascade-d1-early-fail.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+		t.Fatalf("forwardDNSSingle: %v", err)
+	}
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if out.Dialer != dialers[1] || len(ips) != 1 || ips[0] != ip2 {
+		t.Fatalf("expected d2 win, got dialer=%v ips=%v", out.Dialer.Name, ips)
+	}
+	if p3.calls.Load() != 0 {
+		t.Fatalf("early d1 failure disturbed d2 timer: d3 dialed %d times", p3.calls.Load())
+	}
+}
+
+func TestDNSDialerRaceCascadingSlowFirstFailAfterSecondLaunched(t *testing.T) {
+	ip2 := netip.MustParseAddr("203.0.113.112")
+	p1 := newDNSMockProxy("d1", 60*time.Millisecond, netip.Addr{}, errors.New("d1 slow fail"))
+	p2 := newDNSMockProxy("d2", 90*time.Millisecond, ip2, nil)
+	p3 := newDNSMockProxy("d3", 0, netip.MustParseAddr("203.0.113.113"), nil)
+
+	c, _, dialers, up := newDNSDialerRaceFixture(t,
+		[]*dnsMockProxy{p1, p2, p3},
+		[]*dialer.Annotation{
+			{RaceTag: "hk", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 300 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+		},
+	)
+
+	const qname = "dns-cascade-d1-slow-fail.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+		t.Fatalf("forwardDNSSingle: %v", err)
+	}
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if out.Dialer != dialers[1] || len(ips) != 1 || ips[0] != ip2 {
+		t.Fatalf("expected d2 win, got dialer=%v ips=%v", out.Dialer.Name, ips)
+	}
+	if p3.calls.Load() != 0 {
+		t.Fatalf("slow d1 failure after d2 launch disturbed d2 timer: d3 dialed %d times", p3.calls.Load())
+	}
+}
+
+func TestDNSDialerRaceCascadingAAAASkipsMiddleNoIpv6(t *testing.T) {
+	ip6Third := netip.MustParseAddr("2001:db8::303")
+	p1 := newDNSMockProxy("v6-1", 400*time.Millisecond, netip.MustParseAddr("2001:db8::301"), nil)
+	p2 := newDNSMockProxy("v4-2", 0, netip.MustParseAddr("2001:db8::302"), nil)
+	p3 := newDNSMockProxy("v6-3", 10*time.Millisecond, ip6Third, nil)
+
+	c, _, dialers, up := newDNSDialerRaceFixture(t,
+		[]*dnsMockProxy{p1, p2, p3},
+		[]*dialer.Annotation{
+			{RaceTag: "hk", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+		},
+	)
+	setTestDialerNoIpv6(t, dialers[0], false)
+	setTestDialerNoIpv6(t, dialers[1], true)
+	setTestDialerNoIpv6(t, dialers[2], false)
+
+	const qname = "dns-cascade-aaaa-skip2.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeAAAA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeAAAA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	start := time.Now()
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+		t.Fatalf("forwardDNSSingle: %v", err)
+	}
+	elapsed := time.Since(start)
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if out.Dialer != dialers[2] || len(ips) != 1 || ips[0] != ip6Third {
+		t.Fatalf("expected v6-3 win inheriting v6-1 delay, got dialer=%v ips=%v", out.Dialer.Name, ips)
+	}
+	if p2.calls.Load() != 0 {
+		t.Fatalf("NoIpv6 middle backup v4-2 must be skipped, got %d calls", p2.calls.Load())
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("filtered v4-2 delay (5s) leaked into chain: took %v", elapsed)
+	}
+}
+
+func TestDNSRaceGroupMultiHopCascading(t *testing.T) {
+	common.InitMetrics()
+	opt := &dialer.GlobalOption{
+		CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+			UdpCheckDns:   []string{"1.1.1.1:53"},
+			CheckInterval: time.Hour,
+		}),
+	}
+	ipWin := netip.MustParseAddr("203.0.113.123")
+	p1a := newDNSMockProxy("u1-1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.121"), nil)
+	p1b := newDNSMockProxy("u1-2", 400*time.Millisecond, netip.MustParseAddr("198.51.100.122"), nil)
+	p1c := newDNSMockProxy("u1-3", 10*time.Millisecond, ipWin, nil)
+	p2a := newDNSMockProxy("u2-1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.124"), nil)
+	p2b := newDNSMockProxy("u2-2", 0, netip.MustParseAddr("203.0.113.125"), nil)
+	proxies := []*dnsMockProxy{p1a, p1b, p1c, p2a, p2b}
+
+	d1a := dialer.NewDialer(p1a, opt, &dialer.Property{Property: D.Property{Name: p1a.name}}, false)
+	d1b := dialer.NewDialer(p1b, opt, &dialer.Property{Property: D.Property{Name: p1b.name}}, false)
+	d1c := dialer.NewDialer(p1c, opt, &dialer.Property{Property: D.Property{Name: p1c.name}}, false)
+	d2a := dialer.NewDialer(p2a, opt, &dialer.Property{Property: D.Property{Name: p2a.name}}, false)
+	d2b := dialer.NewDialer(p2b, opt, &dialer.Property{Property: D.Property{Name: p2b.name}}, false)
+
+	grp1 := outbound.NewDialerGroup(opt, "grp1", []*dialer.Dialer{d1a, d1b, d1c}, []*dialer.Annotation{
+		{RaceTag: "t1", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 3},
+		{RaceTag: "t1", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+		{RaceTag: "t1", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 1},
+	}, dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0}, func(bool, *common.NetworkType) {})
+	grp2 := outbound.NewDialerGroup(opt, "grp2", []*dialer.Dialer{d2a, d2b}, []*dialer.Annotation{
+		{RaceTag: "t2", RaceDelay: 500 * time.Millisecond, HasRaceDelay: true},
+		{RaceTag: "t2", RaceDelay: 500 * time.Millisecond, HasRaceDelay: true},
+	}, dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0}, func(bool, *common.NetworkType) {})
+
+	up1 := &dns.Upstream{Scheme: dns.UpstreamScheme_UDP, Hostname: "8.8.8.8", Port: 53, Ip4: netip.MustParseAddr("8.8.8.8")}
+	up2 := &dns.Upstream{Scheme: dns.UpstreamScheme_UDP, Hostname: "1.1.1.1", Port: 53, Ip4: netip.MustParseAddr("1.1.1.1")}
+	c := &DnsController{
+		enableCache:      true,
+		dnsCache:         NewCommonDnsCache(),
+		dnsCacheHashSeed: maphash.MakeSeed(),
+		routing:          &dns.Dns{},
+		matchBitmap:      func(string, []uint32) {},
+		bestDialerChooser: func(req *dnsRequest, upstream *dns.Upstream, outArg *dialArgument) error {
+			if upstream == up1 {
+				outArg.Outbound, outArg.Dialer = grp1, d1a
+			} else {
+				outArg.Outbound, outArg.Dialer = grp2, d2a
+			}
+			outArg.networkType = common.NETWORK_UDP4
+			outArg.Target = netip.AddrPortFrom(upstream.Ip4, upstream.Port)
+			return nil
+		},
+	}
+	t.Cleanup(func() {
+		for _, p := range proxies {
+			p.close()
+		}
+		_ = c.Close()
+		for _, d := range []*dialer.Dialer{d1a, d1b, d1c, d2a, d2b} {
+			_ = d.Close()
+		}
+	})
+
+	const qname = "race-grp-multihop.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	start := time.Now()
+	p1b.startTime = start
+	p1c.startTime = start
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	winUp, err := c.forwardDNSRaceGroup(data, req, qi, []*dns.Upstream{up1, up2}, dnsResp, out)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("forwardDNSRaceGroup: %v", err)
+	}
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if winUp != up1 || out.Dialer != d1c || len(ips) != 1 || ips[0] != ipWin {
+		t.Fatalf("expected up1/u1-3 to win, got up=%v dialer=%v ips=%v", winUp, out.Dialer.Name, ips)
+	}
+	if elapsed < 40*time.Millisecond {
+		t.Fatalf("expected multi-hop cascading wait >= 40ms, got %v", elapsed)
+	}
+	if p1b.firstDialNs.Load() == 0 || p1c.firstDialNs.Load() == 0 || p1c.firstDialNs.Load() < p1b.firstDialNs.Load() {
+		t.Fatalf("expected u1-2 dialed before u1-3, got u1-2=%d u1-3=%d", p1b.firstDialNs.Load(), p1c.firstDialNs.Load())
+	}
+	if p2b.calls.Load() != 0 {
+		t.Fatalf("expected u2-2 (500ms delay) never dialed, got %d calls", p2b.calls.Load())
 	}
 }
