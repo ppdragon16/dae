@@ -3,23 +3,18 @@ module github.com/daeuniverse/dae
 go 1.27.5
 
 require (
-	github.com/adrg/xdg v0.5.3
 	github.com/antlr4-go/antlr/v4 v4.13.1
 	github.com/cilium/ebpf v0.22.0
 	github.com/daeuniverse/outbound v0.0.0-20260623082230-cfd9e39fd5e0
 	github.com/daeuniverse/quic-go v0.0.0-20250210145620-2083199a7851
 	github.com/dlclark/regexp2 v1.12.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/mohae/deepcopy v0.0.0-20170929034955-c48cc78d4826
-	github.com/okzk/sdnotify v0.0.0-20240725214427-1c1fdd37c5ac
 	github.com/oschwald/maxminddb-golang/v2 v2.10.1
 	github.com/refraction-networking/utls v1.8.2
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/cobra v1.10.2
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
-	github.com/x-cray/logrus-prefixed-formatter v0.5.2
-	golang.org/x/exp v0.0.0-20261221221335-b60be12c2001
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
@@ -34,26 +29,21 @@ require (
 	github.com/dgryski/go-rc2 v0.0.0-20150621095337-8a9021637152 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-task/slim-sprig/v3 v3.0.0 // indirect
-	github.com/google/pprof v0.0.0-20261213200306-ca7c90aa472b // indirect
+	github.com/google/pprof v0.0.0-20261228195408-5a52a5d4ca5e // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
-	github.com/mattn/go-colorable v0.1.16 // indirect
-	github.com/mattn/go-isatty v0.0.24 // indirect
-	github.com/mgutz/ansi v0.0.0-20200706080929-d51e80ef957d // indirect
-	github.com/nxadm/tail v1.4.11 // indirect
-	github.com/onsi/ginkgo v1.16.5 // indirect
-	github.com/onsi/ginkgo/v2 v2.40.3 // indirect
+	github.com/onsi/ginkgo/v2 v2.41.0 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
 	gitlab.com/yawning/chacha20.git v0.0.0-20230427033715-7877545b1b37 // indirect
 	go.uber.org/mock v0.6.0 // indirect
 	golang.org/x/crypto v0.62.0 // indirect
+	golang.org/x/exp v0.0.0-20261221221335-b60be12c2001 // indirect
 	golang.org/x/mod v0.44.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/tools v0.54.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261221170044-6871568f69e5 // indirect

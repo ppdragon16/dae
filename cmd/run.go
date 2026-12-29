@@ -35,6 +35,7 @@ import (
 	_ "net/http/pprof"
 
 	"github.com/daeuniverse/dae/cmd/internal"
+	"github.com/daeuniverse/dae/cmd/internal/sdnotify"
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/subscription"
@@ -42,8 +43,6 @@ import (
 	"github.com/daeuniverse/dae/control"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/pkg/logger"
-	"github.com/mohae/deepcopy"
-	"github.com/okzk/sdnotify"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 )
@@ -292,7 +291,7 @@ loop:
 						_ = writeSignalProgressFile(append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...))
 						continue
 					}
-					newConf.Global = deepcopy.Copy(oldConf.Global).(config.Global)
+					newConf.Global = oldConf.Global.Clone()
 					newConf.Global.WanInterface = nil
 					newConf.Global.LanInterface = nil
 					newConf.Global.LogLevel = "warning"
@@ -722,7 +721,7 @@ func waitForNetwork(ctx context.Context, client *http.Client, links []string, pr
 
 func newControlPlane(bpf any, conf *config.Config, externGeoDataDirs []string, skipPersistCleanup bool) (c *control.ControlPlane, err error) {
 	// Deep copy to prevent modification.
-	conf = deepcopy.Copy(conf).(*config.Config)
+	conf = conf.Clone()
 
 	/// Init Direct Dialers.
 	direct.InitDirectDialers(conf.Global.FallbackResolver, conf.Global.Mptcp, int(conf.Global.SoMarkFromDae))

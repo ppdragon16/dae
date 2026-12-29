@@ -8,7 +8,6 @@ package logger
 import (
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
 	log "github.com/sirupsen/logrus"
-	prefixed "github.com/x-cray/logrus-prefixed-formatter"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
@@ -19,15 +18,12 @@ func SetLogger(logLevel string, disableTimestamp bool, logFileOpt *lumberjack.Lo
 	}
 
 	log.SetLevel(level)
-	log.SetFormatter(&prefixed.TextFormatter{
-		DisableTimestamp: disableTimestamp,
-		FullTimestamp:    true,
-		TimestampFormat:  "Jan 02 15:04:05",
-	})
 	// A nil logFileOpt (the reload path) means "keep the current output
 	// untouched": it is already validated by the initial run, re-wrapping it
 	// here would stack one validator per reload, and re-deriving the log
 	// path is both unnecessary and nil-unsafe.
+	// Configure the output BEFORE installing the formatter so TextFormatter's
+	// first Format call never latches TTY mode against the previous stdout.
 	if logFileOpt != nil {
 		// One validator instance shared by both loggers: logrus writes
 		// through it, and fastlog's out IS logrus's Out (captured here), so
@@ -38,6 +34,10 @@ func SetLogger(logLevel string, disableTimestamp bool, logFileOpt *lumberjack.Lo
 		fastlog.Configure(out)
 		logFilePath = logFileOpt.Filename
 	}
+	log.SetFormatter(&TextFormatter{
+		DisableTimestamp: disableTimestamp,
+		TimestampFormat:  "Jan 02 15:04:05",
+	})
 }
 
 // logFilePath is the file the loggers write to ("" when logging to a stream).

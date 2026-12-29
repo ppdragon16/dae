@@ -17,7 +17,6 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/exp/constraints"
 )
 
 type FunctionParser func(f *config_parser.Function, key string, paramValueGroup []string, overrideOutbound *Outbound) (err error)
@@ -176,7 +175,7 @@ func toProcessName(processName string) (procName [consts.TaskCommLen]byte) {
 	return procName
 }
 
-func UintParserFactory[T constraints.Unsigned](callback func(f *config_parser.Function, values []T, overrideOutbound *Outbound) (err error)) FunctionParser {
+func UintParserFactory[T ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr](callback func(f *config_parser.Function, values []T, overrideOutbound *Outbound) (err error)) FunctionParser {
 	bitSize := int(unsafe.Sizeof(T(0))) * 8
 	return emptyKeyOnly(func(f *config_parser.Function, key string, paramValueGroup []string, overrideOutbound *Outbound) (err error) {
 		var values []T

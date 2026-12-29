@@ -17,10 +17,56 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
-
-	"github.com/adrg/xdg"
 	log "github.com/sirupsen/logrus"
 )
+
+func expandHome(p, home string) string {
+	if home == "" {
+		return p
+	}
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+func xdgDataDirs() []string {
+	home, _ := os.UserHomeDir()
+	var dirs []string
+	seen := make(map[string]struct{})
+	add := func(p string) bool {
+		p = expandHome(p, home)
+		if p == "" || !filepath.IsAbs(p) {
+			return false
+		}
+		p = filepath.Clean(p)
+		if _, ok := seen[p]; ok {
+			return true
+		}
+		seen[p] = struct{}{}
+		dirs = append(dirs, p)
+		return true
+	}
+
+	if !add(os.Getenv("XDG_DATA_HOME")) && home != "" {
+		add(filepath.Join(home, ".local", "share"))
+	}
+
+	addedDataDir := false
+	for _, p := range filepath.SplitList(os.Getenv("XDG_DATA_DIRS")) {
+		if add(p) {
+			addedDataDir = true
+		}
+	}
+	if !addedDataDir {
+		add("/usr/local/share")
+		add("/usr/share")
+	}
+	return dirs
+}
 
 const CacheTimeout = 5 * time.Second
 
@@ -92,7 +138,7 @@ func (c *LocationFinder) GetLocationAsset(filename string) (path string, err err
 		searchDirs = append(searchDirs, c.externDirs...)
 		if runtime.GOOS != "windows" {
 			// Search XDG data directories on non windows platform
-			xdgDirs := append([]string{xdg.DataHome}, xdg.DataDirs...)
+			xdgDirs := xdgDataDirs()
 			for i := range xdgDirs {
 				xdgDirs[i] = filepath.Join(xdgDirs[i], folder)
 			}

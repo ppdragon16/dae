@@ -7,6 +7,9 @@ package assets
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -60,5 +63,62 @@ func TestGetLocationAssetSaysWhenTheVariableIsUnset(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "DAE_LOCATION_ASSET is not set") {
 		t.Fatalf("error does not report the unset variable: %v", err)
+	}
+}
+
+func TestXdgDataDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", "")
+	t.Setenv("XDG_DATA_DIRS", "")
+
+	got := xdgDataDirs()
+	want := []string{filepath.Join(home, ".local", "share"), "/usr/local/share", "/usr/share"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("default xdgDataDirs = %v, want %v", got, want)
+	}
+
+	customHome := t.TempDir()
+	customA := t.TempDir()
+	customB := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", customHome+"/")
+	t.Setenv("XDG_DATA_DIRS", "relative/path:"+customA+"/:"+customHome+":"+customB+":"+customA)
+
+	got = xdgDataDirs()
+	want = []string{customHome, customA, customB}
+	if !slices.Equal(got, want) {
+		t.Fatalf("custom xdgDataDirs = %v, want %v", got, want)
+	}
+
+	// Verify tilde expansion works for XDG_DATA_HOME.
+	t.Setenv("XDG_DATA_HOME", "~/custom-data")
+	t.Setenv("XDG_DATA_DIRS", "relative-only")
+	got = xdgDataDirs()
+	want = []string{filepath.Join(home, "custom-data"), "/usr/local/share", "/usr/share"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("tilde xdgDataDirs = %v, want %v", got, want)
+	}
+}
+
+func TestGetLocationAssetFindsInXdgDataHome(t *testing.T) {
+	t.Setenv("DAE_LOCATION_ASSET", "")
+	dataHome := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	assetDir := filepath.Join(dataHome, "dae")
+	if err := os.MkdirAll(assetDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	assetPath := filepath.Join(assetDir, "geoip.dat")
+	if err := os.WriteFile(assetPath, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	f := NewLocationFinder([]string{t.TempDir()})
+	found, err := f.GetLocationAsset("geoip.dat")
+	if err != nil {
+		t.Fatalf("GetLocationAsset: %v", err)
+	}
+	if found != assetPath {
+		t.Fatalf("found = %q, want %q", found, assetPath)
 	}
 }

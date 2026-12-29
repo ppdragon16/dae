@@ -112,6 +112,30 @@ type Param struct {
 	Annotation []*Param
 }
 
+// Clone returns a deep copy of p.
+func (p *Param) Clone() *Param {
+	if p == nil {
+		return nil
+	}
+	cp := &Param{
+		Key: p.Key,
+		Val: p.Val,
+	}
+	if p.AndFunctions != nil {
+		cp.AndFunctions = make([]*Function, len(p.AndFunctions))
+		for i, fn := range p.AndFunctions {
+			cp.AndFunctions[i] = fn.Clone()
+		}
+	}
+	if p.Annotation != nil {
+		cp.Annotation = make([]*Param, len(p.Annotation))
+		for i, a := range p.Annotation {
+			cp.Annotation[i] = a.Clone()
+		}
+	}
+	return cp
+}
+
 func (p *Param) String(compact bool, quoteVal bool) string {
 	var quote func(string) string
 	if quoteVal {
@@ -156,6 +180,24 @@ type Function struct {
 	Name   string
 	Not    bool
 	Params []*Param
+}
+
+// Clone returns a deep copy of f.
+func (f *Function) Clone() *Function {
+	if f == nil {
+		return nil
+	}
+	cp := &Function{
+		Name: f.Name,
+		Not:  f.Not,
+	}
+	if f.Params != nil {
+		cp.Params = make([]*Param, len(f.Params))
+		for i, p := range f.Params {
+			cp.Params[i] = p.Clone()
+		}
+	}
+	return cp
 }
 
 func (f *Function) String(compact bool, quoteVal bool, omitEmpty bool) string {
@@ -221,6 +263,23 @@ func (p *paramAndFunctions) String(compact bool, quoteVal bool) string {
 type RoutingRule struct {
 	AndFunctions []*Function
 	Outbound     Function
+}
+
+// Clone returns a deep copy of r.
+func (r *RoutingRule) Clone() *RoutingRule {
+	if r == nil {
+		return nil
+	}
+	cp := &RoutingRule{
+		Outbound: *r.Outbound.Clone(),
+	}
+	if r.AndFunctions != nil {
+		cp.AndFunctions = make([]*Function, len(r.AndFunctions))
+		for i, fn := range r.AndFunctions {
+			cp.AndFunctions[i] = fn.Clone()
+		}
+	}
+	return cp
 }
 
 // DisplayString renders the rule for a UI or a log: the parameters are shown,

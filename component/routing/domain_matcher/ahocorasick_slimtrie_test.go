@@ -7,12 +7,12 @@ package domain_matcher
 
 import (
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/exp/slices"
 )
 
 func TestAhocorasickSlimtrie(t *testing.T) {
