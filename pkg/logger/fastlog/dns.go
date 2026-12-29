@@ -98,13 +98,13 @@ func LogDnsResponse(
 	logBufPool.Put(base)
 }
 
-// rcodeNames indexes DNS response codes 0-15; rcode is a 4-bit header field,
-// so the index is always in range.
-var rcodeNames = [16]string{
+// rcodeNames indexes standard DNS response codes 0-11; codes 12-15 are
+// unassigned in the 4-bit header field (BADVERS/BADSIG..BADMODE are 12-bit
+// extended rcodes 16-19) and fall back to numeric formatting.
+var rcodeNames = [12]string{
 	"NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN",
 	"NOTIMP", "REFUSED", "YXDOMAIN", "YXRRSET",
 	"NXRRSET", "NOTAUTH", "NOTZONE", "DSOTYPENI",
-	"BADSIG", "BADKEY", "BADTIME", "BADMODE",
 }
 
 // LogDnsUpgrade writes the DNS response-phase upgrade line: a response rule

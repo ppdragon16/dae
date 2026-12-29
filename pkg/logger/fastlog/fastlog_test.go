@@ -770,6 +770,23 @@ func TestLogDnsUpgradeFormat(t *testing.T) {
 	if strings.Contains(output, "ip_truncated") {
 		t.Errorf("ip_truncated must be absent when the list is complete:\n%s", output)
 	}
+
+	// Codes 12-15 are unassigned in the 4-bit header field and must render numerically.
+	buf.Reset()
+	LogDnsUpgrade(
+		mustAddrPort("192.168.1.1:54321"),
+		"unassigned.example.com.",
+		1,
+		1,
+		12,
+		nil,
+		0,
+		"udp://223.5.5.5:53",
+		"udp://1.1.1.1:53",
+	)
+	if got := buf.String(); !strings.Contains(got, "rcode=12\n") {
+		t.Errorf("expected unassigned rcode=12 to render numerically, got:\n%s", got)
+	}
 }
 
 func TestLogDnsUpgradeTruncation(t *testing.T) {
