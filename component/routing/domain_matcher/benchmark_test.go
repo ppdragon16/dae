@@ -18,7 +18,7 @@ import (
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	"github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 var TestSample = []string{
@@ -171,7 +171,7 @@ routing {
 
 func BenchmarkBruteforce(b *testing.B) {
 	b.StopTimer()
-	logrus.SetLevel(logrus.WarnLevel)
+	log.SetLevel(log.WarnLevel)
 	simulatedDomainSet, err := getDomain()
 	if err != nil {
 		b.Fatal(err)
@@ -189,7 +189,7 @@ func BenchmarkBruteforce(b *testing.B) {
 
 func BenchmarkGoRegexpNfa(b *testing.B) {
 	b.StopTimer()
-	logrus.SetLevel(logrus.WarnLevel)
+	log.SetLevel(log.WarnLevel)
 	simulatedDomainSet, err := getDomain()
 	if err != nil {
 		b.Fatal(err)
@@ -207,7 +207,7 @@ func BenchmarkGoRegexpNfa(b *testing.B) {
 
 func BenchmarkAhocorasickSlimtrie(b *testing.B) {
 	b.StopTimer()
-	logrus.SetLevel(logrus.WarnLevel)
+	log.SetLevel(log.WarnLevel)
 	simulatedDomainSet, err := getDomain()
 	if err != nil {
 		b.Fatal(err)

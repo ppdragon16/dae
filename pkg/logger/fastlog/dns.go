@@ -33,13 +33,14 @@ func LogDnsResponse(
 	dscp uint8,
 	accepted bool,
 ) {
-	if !Enabled() {
+	target := enabledTarget()
+	if target == nil {
 		return
 	}
 
 	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
-	ts := std.getTs()
+	ts := target.CachedTimestamp()
 
 	// Header: time + level
 	buf = appendTs(buf, ts)
@@ -61,7 +62,7 @@ func LogDnsResponse(
 		// readers -- and the explain panel -- that the query went to a real
 		// upstream.
 		buf = append(buf, "static://"...)
-		buf = append(buf, staticEntry...)
+		buf = appendEscapedString(buf, staticEntry)
 		buf = append(buf, " ("...)
 		buf = appendAddrPort(buf, dst)
 		buf = append(buf, ')')
@@ -93,7 +94,7 @@ func LogDnsResponse(
 
 	buf = append(buf, '\n')
 
-	std.writeBuf(buf)
+	target.WriteRaw(buf)
 	logBufPool.Put(base)
 }
 
@@ -126,7 +127,8 @@ func LogDnsUpgrade(
 	ttl uint32, // minimum TTL of those records
 	lastUpstream, nextUpstream string,
 ) {
-	if !Enabled() {
+	target := enabledTarget()
+	if target == nil {
 		return
 	}
 	// Cap the list: CDN answers can carry dozens of records, and the line
@@ -139,7 +141,7 @@ func LogDnsUpgrade(
 
 	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
-	ts := std.getTs()
+	ts := target.CachedTimestamp()
 
 	// Header: time + level
 	buf = appendTs(buf, ts)
@@ -149,9 +151,9 @@ func LogDnsUpgrade(
 	buf = append(buf, ` msg="[DNS] `...)
 	buf = appendAddrPort(buf, src)
 	buf = append(buf, " <-> "...)
-	buf = append(buf, nextUpstream...)
+	buf = appendEscapedString(buf, nextUpstream)
 	buf = append(buf, ` (upgrade from `...)
-	buf = append(buf, lastUpstream...)
+	buf = appendEscapedString(buf, lastUpstream)
 	buf = append(buf, `)"`...)
 
 	// Fields
@@ -182,6 +184,6 @@ func LogDnsUpgrade(
 
 	buf = append(buf, '\n')
 
-	std.writeBuf(buf)
+	target.WriteRaw(buf)
 	logBufPool.Put(base)
 }

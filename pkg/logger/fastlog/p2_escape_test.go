@@ -9,7 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 func TestAppendStrAndPnameEscapeQuotesAndNewlines(t *testing.T) {
@@ -42,12 +42,13 @@ func TestTruncatedUTF8PnameAndUntrustedDialTargetPassByteValidator(t *testing.T)
 	}
 
 	var out bytes.Buffer
-	oldStd := std
+	oldOverride := override.Load()
 	oldLvl := log.GetLevel()
 	Configure(&out)
-	log.SetLevel(log.InfoLevel)
+	// Override logger must respect its own level even if StandardLogger is higher.
+	log.SetLevel(log.WarnLevel)
 	defer func() {
-		std = oldStd
+		override.Store(oldOverride)
 		log.SetLevel(oldLvl)
 	}()
 

@@ -42,8 +42,7 @@ import (
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	"github.com/daeuniverse/dae/pkg/logger"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/spf13/cobra"
 )
 
@@ -120,7 +119,7 @@ var (
 					Compress:   true,
 				}
 			}
-			logger.SetLogger(conf.Global.LogLevel, disableTimestamp, logOpts)
+			log.SetLogger(conf.Global.LogLevel, disableTimestamp, logOpts)
 
 			std.Infof("Include config files: [%v]", strings.Join(includes, ", "))
 			Run(conf, includes, []string{filepath.Dir(cfgFile)})
@@ -307,7 +306,7 @@ loop:
 					std.Infof("Include config files: [%v]", strings.Join(newIncludes, ", "))
 				}
 				// New logger.
-				logger.SetLogger(newConf.Global.LogLevel, disableTimestamp, nil)
+				log.SetLogger(newConf.Global.LogLevel, disableTimestamp, nil)
 
 				// Wait for any in-flight async hot-update goroutine (update-sub,
 				// update-dns, update-routing, deferred smart API restart) and
@@ -347,7 +346,7 @@ loop:
 						}
 						c.StartAutoUpdateSubscriptions()
 						planeCtx, cancelPlaneCtx = context.WithCancel(context.Background())
-						logger.SetLogger(oldConf.Global.LogLevel, disableTimestamp, nil)
+						log.SetLogger(oldConf.Global.LogLevel, disableTimestamp, nil)
 						sdnotify.Ready()
 						std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to roll back configuration; keeping the running control plane"))
 						_ = writeSignalProgressFile(append([]byte{consts.ReloadError}, []byte("\n"+err.Error())...))
@@ -355,7 +354,7 @@ loop:
 					}
 					newConf = &oldConf
 					newIncludes = append([]string(nil), curIncludes...)
-					logger.SetLogger(oldConf.Global.LogLevel, disableTimestamp, nil)
+					log.SetLogger(oldConf.Global.LogLevel, disableTimestamp, nil)
 					std.Errorln("[Reload] Last reload failed; rolled back configuration")
 				} else {
 					std.Warnln("[Reload] Stopped old control plane")
@@ -889,11 +888,11 @@ func init() {
 	quicpool.GetBuffer = pool.GetBuffer
 	quicpool.PutBuffer = pool.PutBuffer
 
-	// Inject dae's configured logrus logger into outbound so protocol logs
-	// (e.g. hy2 UDP relay stats) flow through the same level/formatter/output.
-	outbound_logger.Logger = log.StandardLogger()
+	// Inject dae's standard logger directly into outbound so protocol logs
+	// flow through the same level/formatting/output without an adapter.
+	outbound_logger.Set(log.StandardLogger())
 
-	// Inject logrus adapter so quic-go logs (e.g. frame sorter peak stats)
+	// Inject logger adapter so quic-go logs (e.g. frame sorter peak stats)
 	// flow through dae's logging and track log_level dynamically.
 	quic.SetLogger(common.NewQuicLogger())
 

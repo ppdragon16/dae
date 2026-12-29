@@ -16,8 +16,7 @@ import (
 
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
-	"github.com/daeuniverse/dae/pkg/logger"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 // errSmartFallback asks the signal loop to hand this request to the canonical
@@ -107,7 +106,7 @@ func routingAlreadyApplied(c *control.ControlPlane, routingCfg config.Routing) b
 // applyCommandGlobalUpdate mirrors the cmd-side effects of the update-global
 // signal: logger, API log level, pprof listener, and the applied-conf snapshot.
 func applyCommandGlobalUpdate(conf *config.Config, confMu *sync.RWMutex, newGlobal *config.Global) {
-	logger.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
+	log.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
 	setControlAPILogLevel(newGlobal.LogLevel)
 	confMu.Lock()
 	oldPprofPort := conf.Global.PprofPort

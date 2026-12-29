@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 
 	"github.com/daeuniverse/dae/common/consts"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"

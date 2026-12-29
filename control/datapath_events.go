@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf/ringbuf"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 
 	"github.com/daeuniverse/dae/common"
 )

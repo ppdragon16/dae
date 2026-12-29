@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 func TestWaitForNetworkRacesAndCancelsSlowProbe(t *testing.T) {
@@ -98,7 +98,7 @@ func (b *syncLogBuffer) Reset() {
 }
 
 func TestWaitForNetworkLogsTimeoutAtDebugAndSuppressesWinnerCancel(t *testing.T) {
-	prevOut := log.StandardLogger().Out
+	prevOut := log.GetOutput()
 	prevLevel := log.GetLevel()
 	var buf syncLogBuffer
 	log.SetOutput(&buf)

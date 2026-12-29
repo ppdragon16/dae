@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 func TestAhocorasickSlimtrie(t *testing.T) {

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 func mustAddrPort(s string) netip.AddrPort {
@@ -577,7 +577,7 @@ func BenchmarkFastLogDial(b *testing.B) {
 	}
 }
 
-func BenchmarkLogrusLogDial(b *testing.B) {
+func BenchmarkLoggerLogDial(b *testing.B) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	log.SetLevel(log.InfoLevel)
@@ -623,7 +623,7 @@ func BenchmarkFastLogDnsResponse(b *testing.B) {
 	}
 }
 
-func BenchmarkLogrusLogDnsResponse(b *testing.B) {
+func BenchmarkLoggerLogDnsResponse(b *testing.B) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	log.SetLevel(log.InfoLevel)

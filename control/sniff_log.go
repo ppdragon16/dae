@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/component/sniffing"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
-	log "github.com/sirupsen/logrus"
 )
 
 // sniffTimeoutCause classifies what a sniffing timeout saw, and reports the TLS

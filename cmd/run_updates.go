@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 // asyncUpdateWg tracks in-flight asynchronous SIGHUP hot-update goroutines

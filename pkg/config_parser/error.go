@@ -12,7 +12,7 @@ import (
 
 	"github.com/antlr4-go/antlr/v4"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 type ErrorType string

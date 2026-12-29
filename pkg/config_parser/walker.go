@@ -14,7 +14,7 @@ import (
 
 	"github.com/antlr4-go/antlr/v4"
 	"github.com/daeuniverse/dae/config_dist"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 type Walker struct {

@@ -17,8 +17,8 @@ import (
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/ahocorasick"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/dae/pkg/trie"
-	log "github.com/sirupsen/logrus"
 )
 
 var ValidDomainChars = trie.NewValidChars([]byte("0123456789abcdefghijklmnopqrstuvwxyz-.^_"))

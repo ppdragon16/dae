@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 
 	"github.com/daeuniverse/dae/component"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/dae/pkg/trie"
-	log "github.com/sirupsen/logrus"
 
 	"github.com/cilium/ebpf"
 	"github.com/daeuniverse/dae/common"

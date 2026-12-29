@@ -4,36 +4,24 @@
  */
 
 // Package fastlog provides a zero-allocation logger for high-frequency
-// Info-level events (DNS requests, TCP/UDP connections). It bypasses
-// logrus entirely and writes directly to the output using pooled buffers
-// and append-based formatting.
+// Info-level events (DNS requests, TCP/UDP connections). It formats lines
+// directly with pooled buffers and append-based encoding while sharing the
+// unified write mutex, output writer, level gate, and timestamp cache from
+// pkg/logger.
 package fastlog
 
 import (
 	"io"
 	"sync"
 	"sync/atomic"
-	"time"
 
-	log "github.com/sirupsen/logrus"
+	"github.com/daeuniverse/dae/pkg/logger"
 )
 
-type tsEntry struct {
-	unix int64
-	buf  [15]byte // len("Jan 02 15:04:05") == 15
-}
-
-// Logger is a zero-allocation structured logger for high-frequency events.
-// All methods are safe for concurrent use.
-type Logger struct {
-	mu  sync.Mutex // serializes writes to out
-	out io.Writer
-
-	tsCache atomic.Pointer[tsEntry]
-	tsMu    sync.Mutex // serializes once-per-second timestamp refresh
-}
-
-var std *Logger
+// override lets standalone callers/tests redirect fastlog to a dedicated
+// output without mutating logger.StandardLogger(). In production, override is
+// nil and fastlog writes directly through logger.StandardLogger().
+var override atomic.Pointer[logger.Logger]
 
 // logBufPool holds per-P reusable 512B formatting arrays so high-frequency
 // info logging avoids outbound/pool's global classPool mutex contention.
@@ -43,52 +31,40 @@ var logBufPool = sync.Pool{
 	},
 }
 
-// Configure initializes the global fast-log singleton.
-// It should be called once during startup from SetLogger.
+// Configure redirects fastlog to out (wrapped in ByteValidator).
+// Passing nil clears the override so fastlog follows logger.StandardLogger().
 func Configure(out io.Writer) {
-	if _, ok := out.(*ByteValidator); !ok {
-		out = &ByteValidator{W: out}
+	if out == nil {
+		override.Store(nil)
+		return
 	}
-	std = &Logger{out: out}
+	if _, ok := out.(*logger.ByteValidator); !ok {
+		out = &logger.ByteValidator{W: out}
+	}
+	l := logger.New()
+	l.SetOutput(out)
+	l.SetTimestampFormat("Jan 02 15:04:05")
+	l.SetFastLogEnabled(true)
+	override.Store(l)
 }
 
-// Enabled reports whether a Log* call would emit anything: the fast logger
-// must be configured and the logrus level must admit Info lines. fastlog
-// bypasses logrus — it hardcodes level=info into its output — so the level
-// gate lives here and inside every Log* function (this same check); callers
-// that precompute non-trivial arguments can additionally check Enabled()
-// before doing so. The level is read live, so a runtime log_level change
-// takes effect immediately.
+// enabledTarget loads the active fastlog target once and returns it only if
+// Info-level logging is enabled on that target.
+func enabledTarget() *logger.Logger {
+	if l := override.Load(); l != nil {
+		if l.IsLevelEnabled(logger.InfoLevel) {
+			return l
+		}
+		return nil
+	}
+	std := logger.StandardLogger()
+	if std.FastLogEnabled() && std.IsLevelEnabled(logger.InfoLevel) {
+		return std
+	}
+	return nil
+}
+
+// Enabled reports whether a Log* call would emit anything on the active target.
 func Enabled() bool {
-	return std != nil && log.IsLevelEnabled(log.InfoLevel)
-}
-
-// getTs returns a cached timestamp as []byte.
-// time.Time.AppendFormat is called at most once per second.
-func (l *Logger) getTs() []byte {
-	now := time.Now()
-	unix := now.Unix()
-
-	if e := l.tsCache.Load(); e != nil && e.unix == unix {
-		return e.buf[:]
-	}
-
-	l.tsMu.Lock()
-	defer l.tsMu.Unlock()
-	// Double-check after acquiring write lock.
-	if e := l.tsCache.Load(); e != nil && e.unix == unix {
-		return e.buf[:]
-	}
-	e := &tsEntry{unix: unix}
-	now.AppendFormat(e.buf[:0], "Jan 02 15:04:05")
-	l.tsCache.Store(e)
-	return e.buf[:]
-}
-
-// writeBuf writes the buffer to the output. It acquires the write lock
-// for serialization and releases it immediately after Write returns.
-func (l *Logger) writeBuf(buf []byte) {
-	l.mu.Lock()
-	l.out.Write(buf)
-	l.mu.Unlock()
+	return enabledTarget() != nil
 }

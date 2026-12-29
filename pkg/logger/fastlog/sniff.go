@@ -62,14 +62,15 @@ func LogSniffTimeout(
 	head []byte,
 	elapsed time.Duration,
 ) {
-	if !Enabled() {
+	target := enabledTarget()
+	if target == nil {
 		return
 	}
 
 	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
 
-	buf = appendTs(buf, std.getTs())
+	buf = appendTs(buf, target.CachedTimestamp())
 	buf = appendLvl(buf)
 	buf = append(buf, ` msg="Sniffing timeout"`...)
 	buf = appendAddrPortField(buf, "src", src)
@@ -86,6 +87,6 @@ func LogSniffTimeout(
 	}
 	buf = append(buf, '\n')
 
-	std.writeBuf(buf)
+	target.WriteRaw(buf)
 	logBufPool.Put(base)
 }

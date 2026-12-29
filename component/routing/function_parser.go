@@ -16,7 +16,7 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 type FunctionParser func(f *config_parser.Function, key string, paramValueGroup []string, overrideOutbound *Outbound) (err error)

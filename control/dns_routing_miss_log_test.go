@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 // TestLogDnsRoutingMissThrottled pins the anti-amplification property of the
@@ -20,12 +20,10 @@ import (
 // one per packet.
 func TestLogDnsRoutingMissThrottled(t *testing.T) {
 	var buf bytes.Buffer
-	logger := log.StandardLogger()
-	oldOut, oldFormatter := logger.Out, logger.Formatter
-	logger.SetOutput(&buf)
+	oldOut := log.GetOutput()
+	log.SetOutput(&buf)
 	defer func() {
-		logger.SetOutput(oldOut)
-		logger.SetFormatter(oldFormatter)
+		log.SetOutput(oldOut)
 	}()
 
 	// Open the window regardless of what earlier tests logged.

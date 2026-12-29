@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common/netutils"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol/direct"
-	log "github.com/sirupsen/logrus"
 )
 
 // swapDirect replaces the package-level direct dialer, which is where
@@ -229,7 +229,7 @@ func TestCreateCheckOptionsReportsParseFailure(t *testing.T) {
 		&Property{Property: D.Property{Name: "mock"}}, false)
 
 	var buf bytes.Buffer
-	oldOut := log.StandardLogger().Out
+	oldOut := log.GetOutput()
 	oldLevel := log.GetLevel()
 	log.SetOutput(&buf)
 	log.SetLevel(log.WarnLevel)

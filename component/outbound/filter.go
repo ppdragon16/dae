@@ -16,11 +16,11 @@ import (
 
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"github.com/dlclark/regexp2"
-	log "github.com/sirupsen/logrus"
 )
 
 const (

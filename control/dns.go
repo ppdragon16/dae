@@ -30,10 +30,10 @@ import (
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/quic-go"
 	"github.com/daeuniverse/quic-go/http3"
-	log "github.com/sirupsen/logrus"
 
 	utls "github.com/refraction-networking/utls"
 )

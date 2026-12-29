@@ -11,8 +11,8 @@ import (
 	"strings"
 	"sync"
 
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/fsnotify/fsnotify"
-	log "github.com/sirupsen/logrus"
 )
 
 const SysctlPrefixPath = "/proc/sys/"

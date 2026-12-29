@@ -14,8 +14,8 @@ import (
 	"syscall"
 
 	"github.com/daeuniverse/dae/cmd/internal"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/dae/trace"
-	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 )
 

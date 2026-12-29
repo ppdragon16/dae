@@ -17,11 +17,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/cilium/ebpf"
-	log "github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 
 	"github.com/daeuniverse/dae/common"
-	"github.com/daeuniverse/dae/pkg/logger"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/pool"
 )
 
@@ -551,7 +550,7 @@ func isIgnorableBatchLookupErr(err error) bool {
 // log file) to narrow down which fd it was. Read-only: ~64 KiB per janitor
 // round.
 func patrolLogTail() {
-	path := logger.LogFilePath()
+	path := log.LogFilePath()
 	if path == "" {
 		return
 	}

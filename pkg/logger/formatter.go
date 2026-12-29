@@ -8,13 +8,10 @@ package logger
 import (
 	"bytes"
 	"fmt"
-	"slices"
+	"math"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
-
-	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -27,169 +24,282 @@ const (
 	ansiBrightBlk = "\x1b[90m"
 )
 
-// TextFormatter formats logrus entries in the same layout as
-// logrus-prefixed-formatter (and matching pkg/logger/fastlog for non-TTY output)
-// without pulling in external color/TTY dependencies.
-type TextFormatter struct {
-	DisableTimestamp bool
-	TimestampFormat  string
-	DisableColors    bool
-	ForceColors      bool
-	ForceFormatting  bool
-	DisableSorting   bool
-	QuoteEmptyFields bool
+func float64bits(f float64) uint64 { return math.Float64bits(f) }
 
-	once       sync.Once
-	isTerminal bool
+func (l *Logger) emitMsg(level Level, fields []Field, msg string) {
+	cfg := l.fmtCfg.Load()
+	var ts []byte
+	if !cfg.disableTimestamp {
+		ts = l.CachedTimestamp()
+	}
+	base := bufPool.Get().(*[512]byte)
+	buf := formatRecord(base[:0], cfg, ts, level, fields, msg, nil, false)
+	l.WriteRaw(buf)
+	bufPool.Put(base)
 }
 
-func (f *TextFormatter) init(entry *logrus.Entry) {
-	if entry.Logger != nil {
-		f.isTerminal = isTerminal(entry.Logger.Out)
+func (l *Logger) emitMsgBytes(level Level, fields []Field, msg []byte) {
+	cfg := l.fmtCfg.Load()
+	var ts []byte
+	if !cfg.disableTimestamp {
+		ts = l.CachedTimestamp()
 	}
+	base := bufPool.Get().(*[512]byte)
+	buf := formatRecord(base[:0], cfg, ts, level, fields, "", msg, true)
+	l.WriteRaw(buf)
+	bufPool.Put(base)
 }
 
-func (f *TextFormatter) Format(entry *logrus.Entry) ([]byte, error) {
-	f.once.Do(func() { f.init(entry) })
-
-	keys := make([]string, 0, len(entry.Data))
-	for k := range entry.Data {
-		keys = append(keys, k)
-	}
-	if !f.DisableSorting {
-		slices.Sort(keys)
-	}
-
-	b := entry.Buffer
-	if b == nil {
-		b = &bytes.Buffer{}
-	}
-
-	tsFormat := f.TimestampFormat
-	if tsFormat == "" {
-		tsFormat = time.RFC3339
-	}
-
-	if f.ForceFormatting || f.isTerminal {
-		colored := (f.ForceColors || f.isTerminal) && !f.DisableColors
-		f.formatTTY(b, entry, keys, tsFormat, colored)
-	} else {
-		f.formatPlain(b, entry, keys, tsFormat)
-	}
-	b.WriteByte('\n')
-	return b.Bytes(), nil
-}
-
-func (f *TextFormatter) formatPlain(b *bytes.Buffer, entry *logrus.Entry, keys []string, tsFormat string) {
-	if !f.DisableTimestamp {
-		f.appendKV(b, "time", entry.Time.Format(tsFormat), true)
-	}
-	f.appendKV(b, "level", entry.Level.String(), entry.Message != "" || len(keys) > 0)
-	if entry.Message != "" {
-		f.appendKV(b, "msg", entry.Message, len(keys) > 0)
-	}
-	type kv struct {
-		outKey string
-		orig   string
-	}
-	if len(keys) == 0 {
-		return
-	}
-	pairs := make([]kv, len(keys))
-	hasClash := false
-	for i, k := range keys {
-		outKey := k
-		switch k {
-		case "time", "level", "msg":
-			outKey = "fields." + k
-			hasClash = true
-		}
-		pairs[i] = kv{outKey: outKey, orig: k}
-	}
-	if hasClash && !f.DisableSorting {
-		slices.SortFunc(pairs, func(a, b kv) int {
-			return strings.Compare(a.outKey, b.outKey)
-		})
-	}
-	for i, p := range pairs {
-		f.appendKV(b, p.outKey, entry.Data[p.orig], i < len(pairs)-1)
-	}
-}
-
-func (f *TextFormatter) formatTTY(b *bytes.Buffer, entry *logrus.Entry, keys []string, tsFormat string, colored bool) {
-	var levelColor string
-	switch entry.Level {
-	case logrus.InfoLevel:
-		levelColor = ansiGreen
-	case logrus.WarnLevel:
-		levelColor = ansiYellow
-	case logrus.ErrorLevel, logrus.FatalLevel, logrus.PanicLevel:
-		levelColor = ansiRed
-	default:
-		levelColor = ansiBlue
-	}
-
-	levelText := entry.Level.String()
-	if entry.Level == logrus.WarnLevel {
-		levelText = "warn"
-	}
-	levelText = fmt.Sprintf("%5s", strings.ToUpper(levelText))
-
-	message := entry.Message
-	prefix := ""
-	if v, ok := entry.Data["prefix"]; ok {
-		if ps, ok := v.(string); ok && ps != "" {
-			prefix = " " + ps + ":"
-		}
-	} else if p, trimmed := extractPrefix(entry.Message); p != "" {
-		prefix = " " + p + ":"
-		message = trimmed
-	}
-
-	if !f.DisableTimestamp {
-		ts := "[" + entry.Time.Format(tsFormat) + "]"
-		if colored {
-			b.WriteString(ansiBrightBlk)
-			b.WriteString(ts)
-			b.WriteString(ansiReset)
+func formatRecord(
+	dst []byte,
+	cfg *formatConfig,
+	ts []byte,
+	level Level,
+	fields []Field,
+	msgStr string,
+	msgBytes []byte,
+	useBytes bool,
+) []byte {
+	var stackFields [inlineFieldsCap]Field
+	ordered := fields
+	if !cfg.disableSorting && len(fields) > 1 {
+		if len(fields) <= inlineFieldsCap {
+			copy(stackFields[:], fields)
+			ordered = stackFields[:len(fields)]
 		} else {
-			b.WriteString(ts)
+			ordered = make([]Field, len(fields))
+			copy(ordered, fields)
 		}
-		b.WriteByte(' ')
+		if cfg.forceFormatting || cfg.isTTY {
+			sortFieldsTTY(ordered)
+		} else {
+			sortFieldsPlain(ordered)
+		}
+	}
+
+	if cfg.forceFormatting || cfg.isTTY {
+		colored := (cfg.forceColors || cfg.isTTY) && !cfg.disableColors
+		dst = formatTTY(dst, cfg, ts, level, ordered, msgStr, msgBytes, useBytes, colored)
+	} else {
+		dst = formatPlain(dst, cfg, ts, level, ordered, msgStr, msgBytes, useBytes)
+	}
+	dst = append(dst, '\n')
+	return dst
+}
+
+func plainOutKey(k string) string {
+	switch k {
+	case "time":
+		return "fields.time"
+	case "level":
+		return "fields.level"
+	case "msg":
+		return "fields.msg"
+	default:
+		return k
+	}
+}
+
+func sortFieldsPlain(fields []Field) {
+	for i := 1; i < len(fields); i++ {
+		cur := fields[i]
+		curKey := plainOutKey(cur.Key)
+		j := i - 1
+		for j >= 0 && plainOutKey(fields[j].Key) > curKey {
+			fields[j+1] = fields[j]
+			j--
+		}
+		fields[j+1] = cur
+	}
+}
+
+func sortFieldsTTY(fields []Field) {
+	for i := 1; i < len(fields); i++ {
+		cur := fields[i]
+		j := i - 1
+		for j >= 0 && fields[j].Key > cur.Key {
+			fields[j+1] = fields[j]
+			j--
+		}
+		fields[j+1] = cur
+	}
+}
+
+func formatPlain(
+	dst []byte,
+	cfg *formatConfig,
+	ts []byte,
+	level Level,
+	fields []Field,
+	msgStr string,
+	msgBytes []byte,
+	useBytes bool,
+) []byte {
+	hasMsg := (useBytes && len(msgBytes) > 0) || (!useBytes && msgStr != "")
+	if !cfg.disableTimestamp {
+		dst = append(dst, "time="...)
+		dst = appendQuotedBytes(dst, ts, cfg.quoteEmptyFields)
+		dst = append(dst, ' ')
+	}
+	dst = append(dst, "level="...)
+	dst = append(dst, level.String()...)
+	if hasMsg || len(fields) > 0 {
+		dst = append(dst, ' ')
+	}
+	if hasMsg {
+		dst = append(dst, "msg="...)
+		if useBytes {
+			dst = appendQuotedBytes(dst, msgBytes, cfg.quoteEmptyFields)
+		} else {
+			dst = appendQuotedStr(dst, msgStr, cfg.quoteEmptyFields)
+		}
+		if len(fields) > 0 {
+			dst = append(dst, ' ')
+		}
+	}
+	for i := range fields {
+		dst = append(dst, plainOutKey(fields[i].Key)...)
+		dst = append(dst, '=')
+		dst = appendFieldPlain(dst, fields[i], cfg.quoteEmptyFields)
+		if i < len(fields)-1 {
+			dst = append(dst, ' ')
+		}
+	}
+	return dst
+}
+
+func levelTTYText(level Level) string {
+	switch level {
+	case TraceLevel:
+		return "TRACE"
+	case DebugLevel:
+		return "DEBUG"
+	case InfoLevel:
+		return " INFO"
+	case WarnLevel:
+		return " WARN"
+	case ErrorLevel:
+		return "ERROR"
+	case FatalLevel:
+		return "FATAL"
+	case PanicLevel:
+		return "PANIC"
+	default:
+		return " UNKN"
+	}
+}
+
+func levelTTYColor(level Level) string {
+	switch level {
+	case InfoLevel:
+		return ansiGreen
+	case WarnLevel:
+		return ansiYellow
+	case ErrorLevel, FatalLevel, PanicLevel:
+		return ansiRed
+	default:
+		return ansiBlue
+	}
+}
+
+func formatTTY(
+	dst []byte,
+	cfg *formatConfig,
+	ts []byte,
+	level Level,
+	fields []Field,
+	msgStr string,
+	msgBytes []byte,
+	useBytes bool,
+	colored bool,
+) []byte {
+	color := levelTTYColor(level)
+	levelText := levelTTYText(level)
+
+	var prefixStr string
+	var prefixBytes []byte
+	hasPrefixField := false
+	for i := range fields {
+		if fields[i].Key == "prefix" {
+			hasPrefixField = true
+			if fields[i].kind == kindString && fields[i].str != "" {
+				prefixStr = fields[i].str
+			}
+			break
+		}
+	}
+
+	if !hasPrefixField {
+		if useBytes {
+			if p, rest := extractPrefixBytes(msgBytes); len(p) > 0 {
+				prefixBytes = p
+				msgBytes = rest
+			}
+		} else {
+			if p, rest := extractPrefix(msgStr); p != "" {
+				prefixStr = p
+				msgStr = rest
+			}
+		}
+	}
+
+	if !cfg.disableTimestamp {
+		if colored {
+			dst = append(dst, ansiBrightBlk...)
+		}
+		dst = append(dst, '[')
+		dst = append(dst, ts...)
+		dst = append(dst, ']')
+		if colored {
+			dst = append(dst, ansiReset...)
+		}
+		dst = append(dst, ' ')
 	}
 	if colored {
-		b.WriteString(levelColor)
-		b.WriteString(levelText)
-		b.WriteString(ansiReset)
-	} else {
-		b.WriteString(levelText)
+		dst = append(dst, color...)
 	}
-	if prefix != "" {
+	dst = append(dst, levelText...)
+	if colored {
+		dst = append(dst, ansiReset...)
+	}
+	if prefixStr != "" || len(prefixBytes) > 0 {
 		if colored {
-			b.WriteString(ansiCyan)
-			b.WriteString(prefix)
-			b.WriteString(ansiReset)
+			dst = append(dst, ansiCyan...)
+		}
+		dst = append(dst, ' ')
+		if prefixStr != "" {
+			dst = append(dst, prefixStr...)
 		} else {
-			b.WriteString(prefix)
+			dst = append(dst, prefixBytes...)
+		}
+		dst = append(dst, ':')
+		if colored {
+			dst = append(dst, ansiReset...)
 		}
 	}
-	b.WriteByte(' ')
-	b.WriteString(message)
+	dst = append(dst, ' ')
+	if useBytes {
+		dst = append(dst, msgBytes...)
+	} else {
+		dst = append(dst, msgStr...)
+	}
 
-	for _, k := range keys {
-		if k == "prefix" {
+	for i := range fields {
+		if fields[i].Key == "prefix" {
 			continue
 		}
-		b.WriteByte(' ')
+		dst = append(dst, ' ')
 		if colored {
-			b.WriteString(levelColor)
-			b.WriteString(k)
-			b.WriteString(ansiReset)
+			dst = append(dst, color...)
+			dst = append(dst, fields[i].Key...)
+			dst = append(dst, ansiReset...)
 		} else {
-			b.WriteString(k)
+			dst = append(dst, fields[i].Key...)
 		}
-		fmt.Fprintf(b, "=%+v", entry.Data[k])
+		dst = append(dst, '=')
+		dst = appendFieldTTY(dst, fields[i])
 	}
+	return dst
 }
 
 func extractPrefix(msg string) (prefix, rest string) {
@@ -203,8 +313,35 @@ func extractPrefix(msg string) (prefix, rest string) {
 	return msg[1:end], strings.TrimSpace(msg[end+1:])
 }
 
-func (f *TextFormatter) needsQuoting(text string) bool {
-	if f.QuoteEmptyFields && len(text) == 0 {
+func extractPrefixBytes(msg []byte) (prefix, rest []byte) {
+	if len(msg) == 0 || msg[0] != '[' {
+		return nil, msg
+	}
+	end := bytes.IndexByte(msg, ']')
+	if end <= 1 {
+		return nil, msg
+	}
+	return msg[1:end], bytes.TrimSpace(msg[end+1:])
+}
+
+func needsQuoting(text string, quoteEmpty bool) bool {
+	if quoteEmpty && len(text) == 0 {
+		return true
+	}
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if !((ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '-' || ch == '.') {
+			return true
+		}
+	}
+	return false
+}
+
+func needsQuotingBytes(text []byte, quoteEmpty bool) bool {
+	if quoteEmpty && len(text) == 0 {
 		return true
 	}
 	for _, ch := range text {
@@ -218,24 +355,79 @@ func (f *TextFormatter) needsQuoting(text string) bool {
 	return false
 }
 
-func (f *TextFormatter) appendKV(b *bytes.Buffer, key string, value any, appendSpace bool) {
-	b.WriteString(key)
-	b.WriteByte('=')
-	var s string
-	switch v := value.(type) {
-	case string:
-		s = v
-	case error:
-		s = v.Error()
+func appendQuotedStr(dst []byte, s string, quoteEmpty bool) []byte {
+	if needsQuoting(s, quoteEmpty) {
+		return strconv.AppendQuote(dst, s)
+	}
+	return append(dst, s...)
+}
+
+func appendQuotedBytes(dst, b []byte, quoteEmpty bool) []byte {
+	if needsQuotingBytes(b, quoteEmpty) {
+		return strconv.AppendQuote(dst, string(b))
+	}
+	return append(dst, b...)
+}
+
+func appendFieldPlain(dst []byte, f Field, quoteEmpty bool) []byte {
+	switch f.kind {
+	case kindString:
+		return appendQuotedStr(dst, f.str, quoteEmpty)
+	case kindInt64:
+		return strconv.AppendInt(dst, int64(f.num), 10)
+	case kindUint64:
+		return strconv.AppendUint(dst, f.num, 10)
+	case kindFloat64:
+		var tmp [32]byte
+		return appendQuotedBytes(dst, strconv.AppendFloat(tmp[:0], math.Float64frombits(f.num), 'g', -1, 64), quoteEmpty)
+	case kindBool:
+		return strconv.AppendBool(dst, f.num != 0)
+	case kindDuration:
+		return appendQuotedStr(dst, time.Duration(f.num).String(), quoteEmpty)
+	case kindError:
+		if f.anyV == nil {
+			return appendQuotedStr(dst, "<nil>", quoteEmpty)
+		}
+		err, ok := f.anyV.(error)
+		if !ok || err == nil {
+			return appendQuotedStr(dst, "<nil>", quoteEmpty)
+		}
+		return appendQuotedStr(dst, err.Error(), quoteEmpty)
 	default:
-		s = fmt.Sprint(v)
+		if f.anyV == nil {
+			return appendQuotedStr(dst, "<nil>", quoteEmpty)
+		}
+		return appendQuotedStr(dst, fmt.Sprint(f.anyV), quoteEmpty)
 	}
-	if f.needsQuoting(s) {
-		b.Write(strconv.AppendQuote(b.AvailableBuffer(), s))
-	} else {
-		b.WriteString(s)
-	}
-	if appendSpace {
-		b.WriteByte(' ')
+}
+
+func appendFieldTTY(dst []byte, f Field) []byte {
+	switch f.kind {
+	case kindString:
+		return append(dst, f.str...)
+	case kindInt64:
+		return strconv.AppendInt(dst, int64(f.num), 10)
+	case kindUint64:
+		return strconv.AppendUint(dst, f.num, 10)
+	case kindFloat64:
+		return strconv.AppendFloat(dst, math.Float64frombits(f.num), 'g', -1, 64)
+	case kindBool:
+		return strconv.AppendBool(dst, f.num != 0)
+	case kindDuration:
+		return append(dst, time.Duration(f.num).String()...)
+	case kindError:
+		if f.anyV == nil {
+			return append(dst, "<nil>"...)
+		}
+		err, ok := f.anyV.(error)
+		if !ok || err == nil {
+			return append(dst, "<nil>"...)
+		}
+		return append(dst, err.Error()...)
+	default:
+		if f.anyV == nil {
+			return append(dst, "<nil>"...)
+		}
+		return fmt.Appendf(dst, "%+v", f.anyV)
 	}
 }

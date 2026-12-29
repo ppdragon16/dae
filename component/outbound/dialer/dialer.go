@@ -18,10 +18,10 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/config"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
-	log "github.com/sirupsen/logrus"
 )
 
 // handshakeDialers maps a proxy address to the Dialer wrappers behind it. The

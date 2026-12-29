@@ -15,7 +15,7 @@ import (
 
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 func TestDiffConfigSections(t *testing.T) {
@@ -75,7 +75,7 @@ routing {}
 	}
 
 	var buf bytes.Buffer
-	oldOut := log.StandardLogger().Out
+	oldOut := log.GetOutput()
 	oldLevel := log.GetLevel()
 	log.SetOutput(&buf)
 	log.SetLevel(log.WarnLevel)

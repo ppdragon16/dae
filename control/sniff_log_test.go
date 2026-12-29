@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
-	log "github.com/sirupsen/logrus"
 )
 
 // TestSniffTimeoutCause pins the three shapes a sniffing timeout can report.
@@ -157,7 +157,7 @@ func TestSniffAbortFields(t *testing.T) {
 // return without any line at all.
 func TestReportSniffAbortIsReachable(t *testing.T) {
 	var buf bytes.Buffer
-	prevOut, prevLevel := log.StandardLogger().Out, log.GetLevel()
+	prevOut, prevLevel := log.GetOutput(), log.GetLevel()
 	log.SetOutput(&buf)
 	log.SetLevel(log.DebugLevel)
 	t.Cleanup(func() {

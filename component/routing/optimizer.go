@@ -18,8 +18,8 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	"github.com/daeuniverse/dae/pkg/geodata"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/oschwald/maxminddb-golang/v2"
-	log "github.com/sirupsen/logrus"
 )
 
 type RulesOptimizer interface {

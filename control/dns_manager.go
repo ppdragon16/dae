@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/pool"
-	log "github.com/sirupsen/logrus"
 )
 
 const (

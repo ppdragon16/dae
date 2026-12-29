@@ -48,7 +48,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"golang.org/x/net/publicsuffix"
 )
 

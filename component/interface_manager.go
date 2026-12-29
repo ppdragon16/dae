@@ -10,7 +10,7 @@ import (
 	"path"
 	"sync"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )

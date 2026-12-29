@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 func TestAddSetParallelBuildAndInternBalance(t *testing.T) {
@@ -75,7 +75,7 @@ func TestAddSetParallelBuildAndInternBalance(t *testing.T) {
 }
 
 func BenchmarkAhocorasickSlimtrieBuild(b *testing.B) {
-	prevOut := log.StandardLogger().Out
+	prevOut := log.GetOutput()
 	log.SetOutput(io.Discard)
 	b.Cleanup(func() { log.SetOutput(prevOut) })
 

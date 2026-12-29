@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	logger "github.com/daeuniverse/dae/pkg/logger"
 	bufpool "github.com/daeuniverse/outbound/pool"
-	logrus "github.com/sirupsen/logrus"
 )
 
 // route is one API endpoint. The table is the single source of truth: register()
@@ -771,13 +771,13 @@ func (s *Server) logEventsBlocked() (bool, string) {
 	if level == "" {
 		return false, ""
 	}
-	lvl, err := logrus.ParseLevel(level)
+	lvl, err := logger.ParseLevel(level)
 	if err != nil {
 		return false, ""
 	}
-	// logrus counts severity down: Panic=0 ... Trace=6, so "above info" is a
+	// logger counts severity down: Panic=0 ... Trace=6, so "above info" is a
 	// smaller number.
-	if lvl < logrus.InfoLevel {
+	if lvl < logger.InfoLevel {
 		return true, fmt.Sprintf("global.log_level is %q: /api/log/events needs info, debug or trace -- the connection records it shows are written at info", level)
 	}
 	return false, ""
@@ -835,7 +835,7 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			if buf.Len() > 0 {
 				if _, err := w.Write(buf.Bytes()); err != nil {
-					logrus.WithError(err).Error("control api: /api/log/events body truncated")
+					logger.WithError(err).Error("control api: /api/log/events body truncated")
 				}
 			}
 			return
@@ -852,7 +852,7 @@ func (s *Server) handleLogEvents(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Per-Page", strconv.Itoa(perPage))
 		w.WriteHeader(http.StatusOK)
 		if err := s.files.LogEventsPage(w, filter, total); err != nil {
-			logrus.WithError(err).Error("control api: /api/log/events body truncated")
+			logger.WithError(err).Error("control api: /api/log/events body truncated")
 		}
 		return
 	}

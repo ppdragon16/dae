@@ -26,8 +26,8 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
-	log "github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
 )
 

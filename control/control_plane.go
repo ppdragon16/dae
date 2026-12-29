@@ -48,8 +48,8 @@ import (
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"golang.org/x/sys/unix"
 
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/transport/grpc"
-	log "github.com/sirupsen/logrus"
 )
 
 var (

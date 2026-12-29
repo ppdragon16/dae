@@ -11,7 +11,6 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/oschwald/maxminddb-golang/v2 v2.10.1
 	github.com/refraction-networking/utls v1.8.2
-	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/cobra v1.10.2
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
@@ -53,7 +52,7 @@ require (
 
 //replace github.com/daeuniverse/outbound => ../outbound_ppdn
 
-replace github.com/daeuniverse/outbound => github.com/ppdragon16/outbound v1.0.3
+replace github.com/daeuniverse/outbound => github.com/ppdragon16/outbound v1.0.4
 
 //replace github.com/daeuniverse/quic-go => ../quic-go
 

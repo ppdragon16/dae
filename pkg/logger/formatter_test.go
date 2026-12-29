@@ -7,65 +7,46 @@ package logger
 
 import (
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/sirupsen/logrus"
 )
 
 func TestTextFormatterPlain(t *testing.T) {
-	ts := time.Date(2026, 12, 29, 8, 30, 45, 0, time.UTC)
-	f := &TextFormatter{TimestampFormat: "Jan 02 15:04:05"}
-	data := logrus.Fields{
-		"z":     "plain-val.1",
-		"a":     "hello world",
-		"err":   errors.New("boom now"),
-		"time":  "user-time",
-		"level": "user-level",
-		"msg":   "user-msg",
-		"n":     42,
+	ts := []byte("Dec 29 08:30:45")
+	cfg := &formatConfig{}
+	fields := []Field{
+		Str("z", "plain-val.1"),
+		Str("a", "hello world"),
+		Err(errors.New("boom now")),
+		Str("time", "user-time"),
+		Str("level", "user-level"),
+		Str("msg", "user-msg"),
+		Int("n", 42),
 	}
-	entry := &logrus.Entry{
-		Logger:  logrus.New(),
-		Time:    ts,
-		Level:   logrus.InfoLevel,
-		Message: "test message",
-		Data:    data,
-	}
+	// Replace Err key "error" with "err" to match original test case.
+	fields[2].Key = "err"
 
-	out, err := f.Format(entry)
-	if err != nil {
-		t.Fatalf("Format: %v", err)
-	}
+	out := formatRecord(nil, cfg, ts, InfoLevel, fields, "test message", nil, false)
 	want := `time="Dec 29 08:30:45" level=info msg="test message" a="hello world" err="boom now" fields.level=user-level fields.msg=user-msg fields.time=user-time n=42 z=plain-val.1` + "\n"
 	if string(out) != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
 	}
-	// Caller's entry.Data must not be mutated.
-	if _, ok := data["fields.time"]; ok {
-		t.Fatal("Format mutated entry.Data")
-	}
-	if got := data["time"]; got != "user-time" {
-		t.Fatalf("entry.Data[time] = %v, want user-time", got)
+	// Caller's fields slice must not be mutated.
+	if fields[3].Key != "time" {
+		t.Fatalf("formatRecord mutated caller fields slice: %q", fields[3].Key)
 	}
 
 	// DisableTimestamp omits time=... and empty message omits msg=.
-	f2 := &TextFormatter{DisableTimestamp: true}
-	entry2 := &logrus.Entry{Time: ts, Level: logrus.WarnLevel, Message: "", Data: logrus.Fields{"k": "v"}}
-	out2, err := f2.Format(entry2)
-	if err != nil {
-		t.Fatalf("Format(DisableTimestamp): %v", err)
-	}
+	cfgNoTS := &formatConfig{disableTimestamp: true}
+	out2 := formatRecord(nil, cfgNoTS, nil, WarnLevel, []Field{Str("k", "v")}, "", nil, false)
 	if got := string(out2); got != "level=warning k=v\n" {
 		t.Fatalf("got %q, want %q", got, "level=warning k=v\n")
 	}
 
 	// Empty message with no fields must not leave a trailing space.
-	outEmpty, err := f2.Format(&logrus.Entry{Time: ts, Level: logrus.InfoLevel})
-	if err != nil {
-		t.Fatalf("Format(empty): %v", err)
-	}
+	outEmpty := formatRecord(nil, cfgNoTS, nil, InfoLevel, nil, "", nil, false)
 	if got := string(outEmpty); got != "level=info\n" {
 		t.Fatalf("got %q, want %q", got, "level=info\n")
 	}
@@ -73,62 +54,59 @@ func TestTextFormatterPlain(t *testing.T) {
 	// Special chars (quotes, backslash, newline, invalid UTF-8) and default
 	// values with spaces must be escaped/quoted to prevent log injection.
 	type strVal struct{ s string }
-	outEsc, err := f2.Format(&logrus.Entry{
-		Time:    ts,
-		Level:   logrus.ErrorLevel,
-		Message: "line1\nline2 \"q\" \\ \xff",
-		Data: logrus.Fields{
-			"err": errors.New("bad\nerr"),
-			"val": strVal{s: "a b"},
-		},
-	})
-	if err != nil {
-		t.Fatalf("Format(escape): %v", err)
-	}
+	errField := Err(errors.New("bad\nerr"))
+	errField.Key = "err"
+	outEsc := formatRecord(nil, cfgNoTS, nil, ErrorLevel, []Field{
+		errField,
+		Any("val", strVal{s: "a b"}),
+	}, "line1\nline2 \"q\" \\ \xff", nil, false)
 	wantEsc := `level=error msg="line1\nline2 \"q\" \\ \xff" err="bad\nerr" val="{a b}"` + "\n"
 	if got := string(outEsc); got != wantEsc {
 		t.Fatalf("escaped mismatch:\ngot:  %q\nwant: %q", got, wantEsc)
 	}
+
+	// Typed duration, uint, bool, float64 (including +Inf quoting), nil error.
+	outTyped := formatRecord(nil, cfgNoTS, nil, InfoLevel, []Field{
+		Dur("d", 12*time.Millisecond),
+		Uint("u", 99),
+		Bool("b", true),
+		Float64("f", 1.5),
+		Float64("inf", math.Inf(1)),
+		Err(nil),
+	}, "typed", nil, false)
+	wantTyped := `level=info msg=typed b=true d=12ms error="<nil>" f=1.5 inf="+Inf" u=99` + "\n"
+	if got := string(outTyped); got != wantTyped {
+		t.Fatalf("typed mismatch:\ngot:  %q\nwant: %q", got, wantTyped)
+	}
 }
 
 func TestTextFormatterTTY(t *testing.T) {
-	ts := time.Date(2026, 12, 29, 8, 30, 45, 0, time.UTC)
+	ts := []byte("Dec 29 08:30:45")
 
 	// Uncolored TTY with [prefix] extracted from message and Warn -> WARN.
-	f := &TextFormatter{
-		ForceFormatting: true,
-		DisableColors:   true,
-		TimestampFormat: "Jan 02 15:04:05",
+	cfg := &formatConfig{
+		forceFormatting: true,
+		disableColors:   true,
 	}
-	out, err := f.Format(&logrus.Entry{
-		Time:    ts,
-		Level:   logrus.WarnLevel,
-		Message: "[Reload] Finished",
-		Data:    logrus.Fields{"b": 2, "a": 1},
-	})
-	if err != nil {
-		t.Fatalf("Format: %v", err)
-	}
+	out := formatRecord(nil, cfg, ts, WarnLevel, []Field{Int("b", 2), Int("a", 1)}, "[Reload] Finished", nil, false)
 	want := "[Dec 29 08:30:45]  WARN Reload: Finished a=1 b=2\n"
 	if string(out) != want {
 		t.Fatalf("got %q, want %q", string(out), want)
 	}
 
+	// Byte-message prefix extraction.
+	outB := formatRecord(nil, cfg, ts, InfoLevel, nil, "", []byte("[DNS] ready"), true)
+	wantB := "[Dec 29 08:30:45]  INFO DNS: ready\n"
+	if string(outB) != wantB {
+		t.Fatalf("got %q, want %q", string(outB), wantB)
+	}
+
 	// Colored TTY with non-string prefix field must not panic.
-	fc := &TextFormatter{
-		ForceFormatting: true,
-		ForceColors:     true,
-		TimestampFormat: "Jan 02 15:04:05",
+	cfgC := &formatConfig{
+		forceFormatting: true,
+		forceColors:     true,
 	}
-	outC, err := fc.Format(&logrus.Entry{
-		Time:    ts,
-		Level:   logrus.InfoLevel,
-		Message: "ready",
-		Data:    logrus.Fields{"prefix": 123, "k": "v"},
-	})
-	if err != nil {
-		t.Fatalf("Format(colored): %v", err)
-	}
+	outC := formatRecord(nil, cfgC, ts, InfoLevel, []Field{Int("prefix", 123), Str("k", "v")}, "ready", nil, false)
 	s := string(outC)
 	if !strings.Contains(s, ansiGreen) || !strings.Contains(s, " INFO") || !strings.Contains(s, "ready") {
 		t.Fatalf("unexpected colored output: %q", s)

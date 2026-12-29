@@ -20,10 +20,10 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/common/netutils"
+	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pkg/fastrand"
 	"github.com/daeuniverse/outbound/protocol/direct"
-	log "github.com/sirupsen/logrus"
 )
 
 const (

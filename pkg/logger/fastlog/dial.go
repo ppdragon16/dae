@@ -32,13 +32,14 @@ func LogDial(
 	outbound, policy, dialerName string,
 	originalOutbound, originalPolicy, fallbackDialer string,
 ) {
-	if !Enabled() {
+	target := enabledTarget()
+	if target == nil {
 		return
 	}
 
 	base := logBufPool.Get().(*[512]byte)
 	buf := base[:0]
-	ts := std.getTs()
+	ts := target.CachedTimestamp()
 
 	// Header: time + level
 	buf = appendTs(buf, ts)
@@ -100,6 +101,6 @@ func LogDial(
 
 	buf = append(buf, '\n')
 
-	std.writeBuf(buf)
+	target.WriteRaw(buf)
 	logBufPool.Put(base)
 }

@@ -11,7 +11,7 @@ import (
 	"os"
 	"slices"
 
-	log "github.com/sirupsen/logrus"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 type Symbol struct {
