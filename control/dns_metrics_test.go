@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
-	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/component/dns"
 )
 
 // TestDnsQtypeLabels pins the bounded qtype set: every label is a column in the

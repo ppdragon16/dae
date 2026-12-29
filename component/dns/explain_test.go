@@ -12,9 +12,9 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	"github.com/daeuniverse/dae/common/dnswire"
 )
 
 // explainTestRule builds a routing rule from a textual condition list, using

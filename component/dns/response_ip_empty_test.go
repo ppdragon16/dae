@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
-	"github.com/daeuniverse/dae/common/dnswire"
 )
 
 func buildResponseDns(t *testing.T, responseBlock string) *Dns {

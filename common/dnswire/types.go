@@ -114,27 +114,27 @@ const (
 
 // DNS response codes (RFC 1035, RFC 2136, RFC 6891, RFC 7873, RFC 8945).
 const (
-	RcodeSuccess        = 0
-	RcodeFormatError    = 1
-	RcodeServerFailure  = 2
-	RcodeNameError      = 3
-	RcodeNotImplemented = 4
-	RcodeRefused        = 5
-	RcodeYXDomain       = 6
-	RcodeYXRrset        = 7
-	RcodeNXRrset        = 8
-	RcodeNotAuth                     = 9
-	RcodeNotZone                     = 10
-	RcodeStatefulTypeNotImplemented  = 11
-	RcodeBadSig                      = 16
-	RcodeBadVers        = 16
-	RcodeBadKey         = 17
-	RcodeBadTime        = 18
-	RcodeBadMode        = 19
-	RcodeBadName        = 20
-	RcodeBadAlg         = 21
-	RcodeBadTrunc       = 22
-	RcodeBadCookie      = 23
+	RcodeSuccess                    = 0
+	RcodeFormatError                = 1
+	RcodeServerFailure              = 2
+	RcodeNameError                  = 3
+	RcodeNotImplemented             = 4
+	RcodeRefused                    = 5
+	RcodeYXDomain                   = 6
+	RcodeYXRrset                    = 7
+	RcodeNXRrset                    = 8
+	RcodeNotAuth                    = 9
+	RcodeNotZone                    = 10
+	RcodeStatefulTypeNotImplemented = 11
+	RcodeBadSig                     = 16
+	RcodeBadVers                    = 16
+	RcodeBadKey                     = 17
+	RcodeBadTime                    = 18
+	RcodeBadMode                    = 19
+	RcodeBadName                    = 20
+	RcodeBadAlg                     = 21
+	RcodeBadTrunc                   = 22
+	RcodeBadCookie                  = 23
 )
 
 // EDNS0 option codes (RFC 6891, RFC 5001, RFC 7871, RFC 7873, RFC 7830).
@@ -242,26 +242,26 @@ var StringToType map[string]uint16
 
 // RcodeToString maps DNS response codes to their uppercase mnemonic names.
 var RcodeToString = map[int]string{
-	RcodeSuccess:        "NOERROR",
-	RcodeFormatError:    "FORMERR",
-	RcodeServerFailure:  "SERVFAIL",
-	RcodeNameError:      "NXDOMAIN",
-	RcodeNotImplemented: "NOTIMP",
-	RcodeRefused:        "REFUSED",
-	RcodeYXDomain:       "YXDOMAIN",
-	RcodeYXRrset:        "YXRRSET",
-	RcodeNXRrset:        "NXRRSET",
+	RcodeSuccess:                    "NOERROR",
+	RcodeFormatError:                "FORMERR",
+	RcodeServerFailure:              "SERVFAIL",
+	RcodeNameError:                  "NXDOMAIN",
+	RcodeNotImplemented:             "NOTIMP",
+	RcodeRefused:                    "REFUSED",
+	RcodeYXDomain:                   "YXDOMAIN",
+	RcodeYXRrset:                    "YXRRSET",
+	RcodeNXRrset:                    "NXRRSET",
 	RcodeNotAuth:                    "NOTAUTH",
 	RcodeNotZone:                    "NOTZONE",
 	RcodeStatefulTypeNotImplemented: "DSOTYPENI",
 	RcodeBadSig:                     "BADSIG",
-	RcodeBadKey:         "BADKEY",
-	RcodeBadTime:        "BADTIME",
-	RcodeBadMode:        "BADMODE",
-	RcodeBadName:        "BADNAME",
-	RcodeBadAlg:         "BADALG",
-	RcodeBadTrunc:       "BADTRUNC",
-	RcodeBadCookie:      "BADCOOKIE",
+	RcodeBadKey:                     "BADKEY",
+	RcodeBadTime:                    "BADTIME",
+	RcodeBadMode:                    "BADMODE",
+	RcodeBadName:                    "BADNAME",
+	RcodeBadAlg:                     "BADALG",
+	RcodeBadTrunc:                   "BADTRUNC",
+	RcodeBadCookie:                  "BADCOOKIE",
 }
 
 // StringToRcode maps uppercase DNS response code names to their numeric values.
