@@ -296,6 +296,58 @@ func (tc *TrafficLogConn) EnableRTT(labels [4]string) {
 	tc.rttLabels = labels
 }
 
+// RecordInitialExchange accounts for an initial client-to-upstream request and
+// upstream-to-client response that already occurred before RelayTCP began
+// (used by TLS first-byte racing). It records upload/download traffic metrics
+// and marks the one-shot post-dial RTT as completed with rtt.
+func (tc *TrafficLogConn) RecordInitialExchange(upBytes, downBytes int64, rtt time.Duration) {
+	if tc.rttEnabled && tc.rttDone.CompareAndSwap(false, true) {
+		if tc.onRTT != nil {
+			tc.onRTT(rtt)
+		} else {
+			ms := max(rtt.Milliseconds(), 1)
+			common.Metrics.ConnRTTMs.With4(tc.rttLabels).Set(ms)
+			if tc.connEntry != nil {
+				tc.connEntry.rttMS.Store(ms)
+			}
+		}
+	}
+	if upBytes > 0 {
+		if tc.connEntry != nil {
+			if tc.counter != nil {
+				tc.counter.AddStripe(upBytes, tc.connEntry.ID)
+			}
+			recordTrafficStripe(true, upBytes, tc.connEntry.ID)
+			tc.connEntry.Up.Add(upBytes)
+		} else {
+			if tc.counter != nil {
+				tc.counter.Add(upBytes)
+			}
+			recordTraffic(true, upBytes)
+		}
+		if tc.onTraffic != nil {
+			tc.onTraffic("up", upBytes)
+		}
+	}
+	if downBytes > 0 {
+		if tc.connEntry != nil {
+			if tc.counter != nil {
+				tc.counter.AddStripe(downBytes, tc.connEntry.ID)
+			}
+			recordTrafficStripe(false, downBytes, tc.connEntry.ID)
+			tc.connEntry.Down.Add(downBytes)
+		} else {
+			if tc.counter != nil {
+				tc.counter.Add(downBytes)
+			}
+			recordTraffic(false, downBytes)
+		}
+		if tc.onTraffic != nil {
+			tc.onTraffic("down", downBytes)
+		}
+	}
+}
+
 func (tc *TrafficLogConn) CloseWrite() error {
 	if cw, ok := tc.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()

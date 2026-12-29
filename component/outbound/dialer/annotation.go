@@ -22,6 +22,12 @@ const (
 	AnnotationKey_Priority    = "priority"
 	AnnotationKey_DnsCacheTag = "dns_cache_tag"
 	AnnotationKey_Ecs         = "ecs"
+	AnnotationKey_RaceTag     = "race_tag"
+	AnnotationKey_RaceDelay   = "race_delay"
+
+	// DefaultRaceDelay is the stagger delay used when a dialer carries
+	// race_tag without an explicit race_delay annotation.
+	DefaultRaceDelay = 200 * time.Millisecond
 
 	// EcsModeStrip removes any EDNS0 Client Subnet option from queries
 	// forwarded via the annotated dialer.
@@ -75,6 +81,23 @@ type Annotation struct {
 	// Ecs carries the per-dialer EDNS0 Client Subnet policy
 	// ("strip" or a CIDR prefix). Nil means pass-through.
 	Ecs *EcsSpec
+	// RaceTag groups dialers within the same DialerGroup for TCP TLS
+	// first-byte (ClientHello -> ServerHello) racing / hedged dialing.
+	RaceTag string
+	// RaceDelay is the stagger delay before launching backup dialers sharing
+	// RaceTag when this dialer is chosen as primary. 0 means immediate
+	// concurrent racing; when HasRaceDelay is false, DefaultRaceDelay applies.
+	RaceDelay    time.Duration
+	HasRaceDelay bool
+}
+
+// EffectiveRaceDelay returns the stagger delay to use when this dialer is
+// selected as the primary candidate of a race_tag group.
+func (a *Annotation) EffectiveRaceDelay() time.Duration {
+	if a != nil && a.HasRaceDelay {
+		return a.RaceDelay
+	}
+	return DefaultRaceDelay
 }
 
 func (p *Priority) String() string {
@@ -178,9 +201,24 @@ func NewAnnotation(annotation []*config_parser.Param) (*Annotation, error) {
 				return nil, err
 			}
 			anno.Ecs = ecs
+		case AnnotationKey_RaceTag:
+			anno.RaceTag = strings.TrimSpace(param.Val)
+		case AnnotationKey_RaceDelay:
+			d, err := time.ParseDuration(strings.TrimSpace(param.Val))
+			if err != nil {
+				return nil, fmt.Errorf("incorrect race_delay format: %w", err)
+			}
+			if d < 0 {
+				return nil, fmt.Errorf("race_delay must be non-negative: %v", d)
+			}
+			anno.RaceDelay = d
+			anno.HasRaceDelay = true
 		default:
 			return nil, fmt.Errorf("unknown filter annotation: %v", param.Key)
 		}
+	}
+	if anno.HasRaceDelay && anno.RaceTag == "" {
+		return nil, fmt.Errorf("race_delay annotation requires a non-empty race_tag")
 	}
 	return &anno, nil
 }

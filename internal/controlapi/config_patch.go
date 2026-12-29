@@ -553,13 +553,22 @@ func PatchPriority(text, group string, lineIndex int, spec string, expect *strin
 		// Clearing a line that has no annotation: nothing to do.
 		return text, nil
 	}
-	// No priority annotation: append one at the end of the filter value.
-	insertAt := len(val)
+	// No priority annotation: insert into the existing annotation bracket if
+	// present (the grammar only permits one [...] per filter declaration), or
+	// append a new [priority: '...'] block otherwise.
+	var newVal string
 	if n := len(spans); n > 0 {
-		insertAt = spans[n-1][1]
+		last := spans[n-1]
+		inner := val[last[0]+1 : last[1]-1]
+		insertAt := last[1] - 1
+		addition := "priority: '" + spec + "'"
+		if strings.TrimSpace(inner) != "" {
+			addition = ", " + addition
+		}
+		newVal = val[:insertAt] + addition + val[insertAt:]
+	} else {
+		newVal = val + " [priority: '" + spec + "']"
 	}
-	addition := " [priority: '" + spec + "']"
-	newVal := val[:insertAt] + addition + val[insertAt:]
 	patched := body[:f.valStart] + newVal + body[f.valEnd:]
 	return text[:start] + patched + text[end:], nil
 }

@@ -6,8 +6,10 @@
 package outbound
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,11 @@ import (
 var ErrNoDialer = fmt.Errorf("no dialer")
 var ErrNoAliveDialer = fmt.Errorf("no alive dialer")
 
+type dialerGroupMeta struct {
+	annotations map[*dialer.Dialer]*dialer.Annotation
+	raceGroups  map[string][]*dialer.Dialer
+}
+
 type DialerGroup struct {
 	Name            string
 	Dialers         []*dialer.Dialer
@@ -33,12 +40,13 @@ type DialerGroup struct {
 	// priority definition, so the control panel groups them by this index.
 	dialerToAnnoLine map[*dialer.Dialer]int
 
-	// Immutable lock-free snapshots updated under mu in NewDialerGroup and
-	// ReplaceDialers so high-QPS hot paths (Select, GetAnnotation,
-	// dialersSnapshot) avoid RWMutex readerCount cache-line contention.
-	dialersSnap     atomic.Pointer[[]*dialer.Dialer]
-	annotationsSnap atomic.Pointer[map[*dialer.Dialer]*dialer.Annotation]
-	closed          atomic.Bool
+	// Immutable lock-free snapshots updated under mu in NewDialerGroup,
+	// ReplaceDialers, and UpdatePriorities so high-QPS hot paths (Select,
+	// GetAnnotation, RaceCandidates, dialersSnapshot) avoid RWMutex contention
+	// and never observe a torn annotations/raceGroups pair.
+	dialersSnap atomic.Pointer[[]*dialer.Dialer]
+	metaSnap    atomic.Pointer[dialerGroupMeta]
+	closed      atomic.Bool
 
 	mu sync.RWMutex
 }
@@ -66,9 +74,11 @@ func NewDialerGroup(
 		g.dialerToAnnotation[d] = dialersAnnotations[i]
 	}
 	dialersCopy := dialers
-	annosCopy := g.dialerToAnnotation
 	g.dialersSnap.Store(&dialersCopy)
-	g.annotationsSnap.Store(&annosCopy)
+	g.metaSnap.Store(&dialerGroupMeta{
+		annotations: g.dialerToAnnotation,
+		raceGroups:  buildRaceGroups(dialers, g.dialerToAnnotation),
+	})
 
 	var checkOptionsProvider dialer.CheckOptionsProvider
 	if option != nil {
@@ -144,8 +154,8 @@ func (g *DialerGroup) HasDialer(d *dialer.Dialer) bool {
 	if d == nil {
 		return false
 	}
-	if p := g.annotationsSnap.Load(); p != nil {
-		_, ok := (*p)[d]
+	if m := g.metaSnap.Load(); m != nil {
+		_, ok := m.annotations[d]
 		return ok
 	}
 	g.mu.RLock()
@@ -240,9 +250,11 @@ func (g *DialerGroup) ReplaceDialers(
 	g.Dialers = finalDialers
 	g.dialerToAnnotation = annotations
 	dialersCopy := finalDialers
-	annosCopy := annotations
 	g.dialersSnap.Store(&dialersCopy)
-	g.annotationsSnap.Store(&annosCopy)
+	g.metaSnap.Store(&dialerGroupMeta{
+		annotations: annotations,
+		raceGroups:  buildRaceGroups(finalDialers, annotations),
+	})
 
 	g.mu.Unlock()
 
@@ -295,16 +307,135 @@ func (g *DialerGroup) AnnotationLine(d *dialer.Dialer) (int, bool) {
 }
 
 func (g *DialerGroup) GetAnnotation(d *dialer.Dialer) *dialer.Annotation {
-	if p := g.annotationsSnap.Load(); p != nil {
-		return (*p)[d]
+	if m := g.metaSnap.Load(); m != nil {
+		return m.annotations[d]
 	}
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.dialerToAnnotation[d]
 }
 
+// buildRaceGroups indexes deduplicated dialers by their non-empty race_tag
+// annotation in dialer-slice order. Returns nil when no dialer carries a
+// race_tag so hot paths can skip racing with a single nil check.
+func buildRaceGroups(dialers []*dialer.Dialer, annos map[*dialer.Dialer]*dialer.Annotation) map[string][]*dialer.Dialer {
+	var groups map[string][]*dialer.Dialer
+	var seen map[*dialer.Dialer]struct{}
+	for _, d := range dialers {
+		anno := annos[d]
+		if anno == nil || anno.RaceTag == "" {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[*dialer.Dialer]struct{}, len(dialers))
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		if groups == nil {
+			groups = make(map[string][]*dialer.Dialer)
+		}
+		groups[anno.RaceTag] = append(groups[anno.RaceTag], d)
+	}
+	return groups
+}
+
+// RaceCandidates returns [primary, backup1, ...] for dialers in g sharing
+// primary's non-empty race_tag annotation, along with primary's effective
+// stagger delay. Only alive dialers supporting networkType are included,
+// ordered with primary first and backups ranked by current priority and
+// latency. Returns (nil, 0) when racing does not apply (no race_tag or no
+// eligible backups).
+func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common.NetworkType, maxCount int) ([]*dialer.Dialer, time.Duration) {
+	if g == nil || primary == nil || g.closed.Load() {
+		return nil, 0
+	}
+	meta := g.metaSnap.Load()
+	if meta == nil || len(meta.raceGroups) == 0 {
+		return nil, 0
+	}
+	anno := meta.annotations[primary]
+	if anno == nil || anno.RaceTag == "" {
+		return nil, 0
+	}
+	members := meta.raceGroups[anno.RaceTag]
+	if len(members) <= 1 {
+		return nil, 0
+	}
+
+	netIdx := -1
+	if networkType != nil {
+		netIdx = common.NetworkTypeToIndex(networkType)
+	}
+	type rankedBackup struct {
+		d   *dialer.Dialer
+		pri int
+		lat time.Duration
+	}
+	backups := make([]rankedBackup, 0, len(members)-1)
+	for _, d := range members {
+		if d == primary || d == nil || d.Closed() || !d.Alive() {
+			continue
+		}
+		if d.NeedAliveState() && netIdx >= 0 && !d.Supported(netIdx) {
+			continue
+		}
+		// Snapshot latency and priority once per candidate before sorting so
+		// concurrent connectivity checks cannot mutate keys mid-sort, and fall
+		// back to LastLatency on non-latency policies (random/fixed) so
+		// conditional priorities and tie-breaking still reflect measured RTT.
+		rawLat := g.CurrentLatency(d)
+		if rawLat == 0 {
+			if l, ok := d.LastLatency(g); ok {
+				rawLat = l
+			}
+		}
+		var addLat time.Duration
+		if da := meta.annotations[d]; da != nil {
+			addLat = da.AddLatency
+		}
+		effLat := rawLat + addLat
+		pri := priorityForLatency(meta.annotations[d], effLat)
+		backups = append(backups, rankedBackup{d: d, pri: pri, lat: effLat})
+	}
+	if len(backups) == 0 {
+		return nil, 0
+	}
+	if len(backups) > 1 {
+		slices.SortStableFunc(backups, func(a, b rankedBackup) int {
+			if a.pri != b.pri {
+				return cmp.Compare(b.pri, a.pri)
+			}
+			return cmp.Compare(a.lat, b.lat)
+		})
+	}
+	limit := len(backups) + 1
+	if maxCount > 0 && limit > maxCount {
+		limit = maxCount
+	}
+	out := make([]*dialer.Dialer, 0, limit)
+	out = append(out, primary)
+	for i := 0; i < limit-1; i++ {
+		out = append(out, backups[i].d)
+	}
+	return out, anno.EffectiveRaceDelay()
+}
+
+func priorityForLatency(anno *dialer.Annotation, latency time.Duration) int {
+	if anno == nil {
+		return 0
+	}
+	for _, p := range anno.ConditionalPriority {
+		if latency >= p.Low && latency <= p.High {
+			return p.Pri
+		}
+	}
+	return anno.Priority
+}
+
 // UpdatePriorities atomically updates the priority annotations of matching
-// dialers via copy-on-write so lock-free readers of annotationsSnap never race
+// dialers via copy-on-write so lock-free readers of metaSnap never race
 // with map or struct field mutations.
 func (g *DialerGroup) UpdatePriorities(match func(d *dialer.Dialer) bool, pri int, condPris []*dialer.Priority, hasPriority bool) int {
 	g.mu.Lock()
@@ -333,7 +464,14 @@ func (g *DialerGroup) UpdatePriorities(match func(d *dialer.Dialer) bool, pri in
 	}
 	if nextMap != nil {
 		g.dialerToAnnotation = nextMap
-		g.annotationsSnap.Store(&nextMap)
+		var rg map[string][]*dialer.Dialer
+		if cur := g.metaSnap.Load(); cur != nil {
+			rg = cur.raceGroups
+		}
+		g.metaSnap.Store(&dialerGroupMeta{
+			annotations: nextMap,
+			raceGroups:  rg,
+		})
 	}
 	return matched
 }

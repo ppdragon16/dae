@@ -37,7 +37,139 @@ const (
 	tlsHandshakeMaxSize         = 64 << 10
 	tlsMaxBufferedSize          = tlsHandshakeMaxSize + 4096
 	tlsMaxEmptyHandshakeRecords = 4
+
+	// TlsRaceMaxBufferedSize bounds the raw ClientHello wire bytes buffered
+	// when replaying a TLS handshake across race_tag dialers.
+	TlsRaceMaxBufferedSize = 16 << 10
 )
+
+// IsCompleteTlsClientHello reports whether b contains an exact, complete TLS
+// ClientHello handshake message (possibly fragmented across consecutive TLS
+// handshake records) with no trailing records or application data.
+//
+// Strictness guarantees:
+//   - Returns (false, true) while b is a valid incomplete prefix that can still
+//     finish within TlsRaceMaxBufferedSize.
+//   - Returns (true, false) only when all handshake records form a single
+//     complete ClientHello and end at len(b) with zero trailing bytes (rejecting
+//     TLS 1.3 0-RTT early_data ApplicationData records so application payload is
+//     never replayed across multiple dialers).
+//   - Returns (false, false) for non-TLS traffic, malformed headers, oversized
+//     handshakes, or trailing non-ClientHello records.
+func IsCompleteTlsClientHello(b []byte) (complete bool, maybeMore bool) {
+	if len(b) == 0 {
+		return false, true
+	}
+	if len(b) < 5 {
+		if isTlsRecordHeaderPrefix(b) {
+			return false, true
+		}
+		return false, false
+	}
+
+	var (
+		off          int
+		emptyRecords int
+		hsBytes      int
+		declaredLen  int
+		hsHdr        [6]byte
+		hsHdrN       int
+	)
+
+	for off < len(b) {
+		rem := len(b) - off
+		if rem < 5 {
+			if isTlsRecordHeaderPrefix(b[off:]) && len(b) < TlsRaceMaxBufferedSize {
+				return false, true
+			}
+			return false, false
+		}
+		if b[off] != ContentType_HandShake || !isTlsClientHelloVersion(b[off+1:off+3]) {
+			return false, false
+		}
+		recLen := int(binary.BigEndian.Uint16(b[off+3 : off+5]))
+		if recLen == 0 {
+			emptyRecords++
+			if emptyRecords > tlsMaxEmptyHandshakeRecords {
+				return false, false
+			}
+			off += 5
+			continue
+		}
+		recEnd := off + 5 + recLen
+		if recEnd > TlsRaceMaxBufferedSize {
+			return false, false
+		}
+
+		// Inspect the leading handshake bytes we already have (even if this
+		// record is still partial) so non-ClientHello handshake messages fail
+		// fast instead of waiting for the full record.
+		avail := min(len(b), recEnd) - (off + 5)
+		if hsHdrN < len(hsHdr) && avail > 0 {
+			n := copy(hsHdr[hsHdrN:], b[off+5:off+5+avail])
+			hsHdrN += n
+			if hsHdrN >= 1 && hsHdr[0] != HandShakeType_Hello {
+				return false, false
+			}
+			if hsHdrN >= 4 {
+				declaredLen = tlsHandshakeMessageLength(hsHdr[:4])
+				if declaredLen < 42 || declaredLen > TlsRaceMaxBufferedSize {
+					return false, false
+				}
+			}
+			if hsHdrN >= 6 && !isTlsClientHelloVersion(hsHdr[4:6]) {
+				return false, false
+			}
+		}
+		if declaredLen > 0 {
+			// Fail fast before waiting for the rest of a partial record if this
+			// record already overflows declaredLen or the remaining handshake
+			// cannot fit within TlsRaceMaxBufferedSize.
+			if hsBytes+recLen > declaredLen {
+				return false, false
+			}
+			if off+5+(declaredLen-hsBytes) > TlsRaceMaxBufferedSize {
+				return false, false
+			}
+		}
+
+		if recEnd > len(b) {
+			return false, true
+		}
+
+		hsBytes += recLen
+		off = recEnd
+
+		if declaredLen > 0 {
+			if hsBytes > declaredLen {
+				// Record contained extra handshake message(s) beyond ClientHello.
+				return false, false
+			}
+			if hsBytes == declaredLen {
+				// Complete ClientHello: reject if any trailing bytes/records exist
+				// (e.g. TLS 1.3 0-RTT ChangeCipherSpec + ApplicationData).
+				return off == len(b), false
+			}
+		}
+	}
+
+	if len(b) >= TlsRaceMaxBufferedSize {
+		return false, false
+	}
+	return false, true
+}
+
+// SniffTlsBytes extracts the SNI from a complete TLS ClientHello buffer.
+func SniffTlsBytes(b []byte) (string, error) {
+	d, err := sniffTlsBuffer(b, false)
+	if err != nil {
+		return "", err
+	}
+	if d = NormalizeDomain(d); d == "" {
+		return "", ErrNotFound
+	}
+	return d, nil
+}
 
 var (
 	Version_Tls1_0 = []byte{0x03, 0x01}

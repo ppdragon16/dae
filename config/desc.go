@@ -100,9 +100,11 @@ var GroupDesc = Desc{
 Available functions: name, subtag. Not operator is supported.
 Available keys in name function: keyword, regex. No key indicates full match.
 Available keys in subtag function: regex. No key indicates full match.
-Available annotations: priority, add_latency, dns_cache_tag, ecs.
+Available annotations: priority, add_latency, dns_cache_tag, ecs, race_tag, race_delay.
 dns_cache_tag: Group dialers sharing the same DNS cache domain. Dialers with the same non-empty tag share DNS cache entries (useful when multiple dialers are on the same VPS in the same region), while dialers with different tags are isolated. When empty, falls back to per-group caching. Syntax: [dns_cache_tag: 'my_region']
 ecs: Per-dialer EDNS0 Client Subnet policy for queries forwarded through this dialer. 'strip' removes any client-subnet option before forwarding (answers then follow the resolver's view of the exit IP, and the client subnet is not leaked through the proxy). A CIDR prefix (e.g. '203.0.113.0/24', host bits are masked) injects or replaces the client-subnet option so CDN answers match that region. 'pass' forwards queries as-is, overriding the dns.ecs global default for this dialer. Absent means the dns.ecs default applies. Syntax: [ecs: 'strip'] or [ecs: '203.0.113.0/24'] or [ecs: 'pass']
+race_tag: Group alive dialers within the same group for TCP TLS first-byte (ClientHello -> ServerHello) racing / hedged dialing (up to 3 candidates, works across both per-connection and 0-RTT/multiplexed protocols such as TUIC, Hysteria2, and AnyTLS). Non-TLS traffic and TLS 1.3 0-RTT early data safely fall back to the primary dialer without replaying bytes; note that reading initial client bytes waits up to sniffing_timeout (default 200ms) on server-speaks-first TCP protocols (e.g. SSH/SMTP). Syntax: [race_tag: 'hk']
+race_delay: Stagger delay before launching backup dialers sharing the same race_tag when this dialer is selected as primary. '0ms' launches all candidates immediately; omitted defaults to '200ms' (primary failures/EOF still fail over immediately at 0ms). Requires race_tag on the same filter line. Syntax: [race_tag: 'hk', race_delay: '150ms']
 `,
 	"policy": `Dialer selection policy. For each new connection, select a node as dialer from group by this policy.
 Available values: random, fixed, min, min_avg10, min_moving_avg.

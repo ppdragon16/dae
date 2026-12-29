@@ -296,6 +296,12 @@ func (s *Sniffer) Close() (err error) {
 	return nil
 }
 
+// SniffTcpBytes runs the TCP sniffer (TLS then HTTP) against an already-read
+// byte slice without touching any underlying connection.
+func SniffTcpBytes(b []byte) (string, error) {
+	return sniffTcpBuffer(b)
+}
+
 // sniffTcpBuffer mirrors SniffTcp's parser order over an explicit buffer.
 func sniffTcpBuffer(b []byte) (d string, err error) {
 	if d, err = sniffTlsBuffer(b, true); err == nil {

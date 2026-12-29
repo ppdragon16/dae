@@ -94,10 +94,16 @@ func TestPatchPriorityRewritesAnnotation(t *testing.T) {
 			want: "group {\n  hk {\n    filter: subtag(sub1) [priority: '3']\n  }\n}\n",
 		},
 		{
-			name: "append after an existing other annotation",
+			name: "append inside an existing other annotation",
 			spec: "3",
 			in:   "group {\n  hk {\n    filter: subtag(sub1) [ecs: 'strip']\n  }\n}\n",
-			want: "group {\n  hk {\n    filter: subtag(sub1) [ecs: 'strip'] [priority: '3']\n  }\n}\n",
+			want: "group {\n  hk {\n    filter: subtag(sub1) [ecs: 'strip', priority: '3']\n  }\n}\n",
+		},
+		{
+			name: "append inside race_tag annotation",
+			spec: "2",
+			in:   "group {\n  hk {\n    filter: subtag(sub1) [race_tag: 'hk', race_delay: '150ms']\n  }\n}\n",
+			want: "group {\n  hk {\n    filter: subtag(sub1) [race_tag: 'hk', race_delay: '150ms', priority: '2']\n  }\n}\n",
 		},
 		{
 			name: "second filter line",

@@ -20,6 +20,7 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/dnswire"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/sniffing"
 	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -264,6 +265,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	defer RecycleDialOption(dialOption)
 	sniffedDomain := ""
 	watchOnly := false
+	blockingSniffTimedOut := false
 	lConnRelay := lConn
 	globalCfg := c.runtimeConfig()
 	if globalCfg.sniffingTimeout > 0 {
@@ -309,6 +311,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 						}
 						return nil
 					}
+					blockingSniffTimedOut = true
 					if log.IsLevelEnabled(log.InfoLevel) {
 						// A timeout is the only sniffing failure reported at all, so
 						// say what it saw: no peer data (remote-first protocols,
@@ -340,6 +343,106 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	if err := c.RouteDialOption(src, dst, sniffedDomain, networkType, routingResult, dialOption); err != nil {
 		return err
 	}
+
+	dialParent := c.ctx
+	if dialParent == nil {
+		dialParent = context.Background()
+	}
+
+	// Check whether the selected dialer belongs to a race_tag cohort with at
+	// least one alive backup. When no race_tag applies (the common path), this
+	// is a single lock-free nil pointer check with zero allocations.
+	effectiveNetType := networkType
+	if dialOption.FallbackIpVersion {
+		effectiveNetType = networkType.GetAnotherIpVersion()
+	}
+	var raceCandidates []*dialer.Dialer
+	var raceDelay time.Duration
+	if !dialOption.FallbackDialer && dialOption.Outbound != nil {
+		raceCandidates, raceDelay = dialOption.Outbound.RaceCandidates(dialOption.Dialer, effectiveNetType, maxRaceCandidates)
+	}
+
+	var (
+		rConn             net.Conn
+		rConnOwnedByRelay bool
+		raceWin           *tlsRaceWin
+		raceHelloBytes    int64
+		watchSniffer      sniffing.WatchOnlyConnSnifferInterface
+	)
+	defer func() {
+		if raceWin != nil && raceWin.firstBuf != nil {
+			pool.PutBuffer(raceWin.firstBuf)
+			raceWin.firstBuf = nil
+		}
+		if rConn != nil && !rConnOwnedByRelay {
+			_ = rConn.Close()
+		}
+	}()
+
+	if len(raceCandidates) > 1 {
+		readTimeout := defaultRaceReadTimeout
+		if globalCfg.sniffingTimeout > 0 {
+			readTimeout = globalCfg.sniffingTimeout
+			if dstTcpAddr.Port == 443 {
+				readTimeout = 2 * readTimeout
+			}
+		}
+		hello, prefix, isTLS, clientClosed := readRaceClientHello(lConnRelay, readTimeout, blockingSniffTimedOut)
+		if clientClosed {
+			return nil
+		}
+		if isTLS {
+			if sniffedDomain == "" {
+				if d, serr := sniffing.SniffTlsBytes(hello); serr == nil {
+					sniffedDomain = d
+				}
+			}
+			watchOnly = false
+			win, rerr := dialAndRaceTLS(dialParent, raceCandidates, raceDelay, dialOption.DialTarget, hello)
+			if rerr != nil {
+				if c.ctx != nil && c.ctx.Err() != nil {
+					return nil
+				}
+				labels := [...]string{
+					dialOption.Outbound.Name,
+					dialOption.Dialer.Property.SubscriptionTag,
+					dialOption.Dialer.Name,
+					networkType.String(),
+					dialOption.Dialer.MetricID(),
+				}
+				LogDial(src, dst, sniffedDomain, dialOption, networkType, routingResult)
+				RecycleBpfRoutingResult(routingResult)
+				routingResult = nil
+				return reportRelayOrDialError("DialContext", "failed to DialContext (race)", rerr,
+					dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffedDomain, labels)
+			}
+			if win.dialer != dialOption.Dialer && log.IsLevelEnabled(log.DebugLevel) {
+				log.WithStr("primary", dialOption.Dialer.Name).
+					WithStr("winner", win.dialer.Name).
+					WithStr("outbound", dialOption.Outbound.Name).
+					WithInt("rtt_ms", int(win.rtt.Milliseconds())).
+					Debug("race_tag backup won TLS handshake race")
+			}
+			dialOption.Dialer = win.dialer
+			rConn = win.conn
+			raceWin = win
+			raceHelloBytes = int64(len(hello))
+		} else {
+			if len(prefix) > 0 {
+				lConnRelay = newPrefixConn(lConnRelay, prefix)
+				if sniffedDomain == "" {
+					d, serr := sniffing.SniffTcpBytes(prefix)
+					if serr == nil {
+						sniffedDomain = d
+						watchOnly = false
+					} else if !errors.Is(serr, sniffing.ErrNeedMore) {
+						watchOnly = false
+					}
+				}
+			}
+		}
+	}
+
 	labels := [...]string{
 		dialOption.Outbound.Name,
 		dialOption.Dialer.Property.SubscriptionTag,
@@ -359,11 +462,10 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	)
 
 	// Dial
-	var watchSniffer sniffing.WatchOnlyConnSnifferInterface
 	if watchOnly {
 		snap := *routingResult
 		dialOptSnap := *dialOption
-		w := sniffing.NewWatchOnlyConnSniffer(lConn, func(domain string) {
+		w := sniffing.NewWatchOnlyConnSniffer(lConnRelay, func(domain string) {
 			LogDial(src, dst, domain, &dialOptSnap, networkType, &snap)
 			// The connection table learned nothing about the domain on this
 			// path: the entry was registered at accept time and the dial
@@ -380,27 +482,26 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	} else {
 		LogDial(src, dst, sniffedDomain, dialOption, networkType, routingResult)
 	}
-	// routingResult is not used in following code, recycle it eariler.
+	// routingResult is not used in following code, recycle it earlier.
 	RecycleBpfRoutingResult(routingResult)
 	routingResult = nil
 
-	dialParent := c.ctx
-	if dialParent == nil {
-		dialParent = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(dialParent, consts.DefaultDialTimeout)
-	defer cancel()
-	rConn, err := dialOption.Dialer.DialContext(ctx, "tcp", dialOption.DialTarget)
-	if err != nil {
-		if c.ctx != nil && c.ctx.Err() != nil {
-			return nil
+	if rConn == nil {
+		ctx, cancel := context.WithTimeout(dialParent, consts.DefaultDialTimeout)
+		defer cancel()
+		var err error
+		rConn, err = dialOption.Dialer.DialContext(ctx, "tcp", dialOption.DialTarget)
+		if err != nil {
+			if c.ctx != nil && c.ctx.Err() != nil {
+				return nil
+			}
+			// TODO: UDP 是不是也有Direct Outbound出问题的情况?
+			// TODO: Control Plane Routing?
+			// TODO: 哪些错误说明节点不工作或GFW在工作?
+			// TCP: Connection Reset / Connection Refused
+			return reportRelayOrDialError("DialContext", "failed to DialContext", err,
+				dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffedDomain, labels)
 		}
-		// TODO: UDP 是不是也有Direct Outbound出问题的情况?
-		// TODO: Control Plane Routing?
-		// TODO: 哪些错误说明节点不工作或GFW在工作?
-		// TCP: Connection Reset / Connection Refused
-		return reportRelayOrDialError("DialContext", "failed to DialContext", err,
-			dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffedDomain, labels)
 	}
 
 	// Register the (lConnRelay, rConn) pair so that AbortConns can close
@@ -434,7 +535,12 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// ErrorCount or call ReportUnavailable — the connectivity check
 	// already did both when the dialer transitioned alive -> not-alive.
 	if dialOption.Dialer.Closed() || (dialOption.Dialer.NeedAliveState() && !dialOption.Dialer.Alive()) {
+		if raceWin != nil && raceWin.firstBuf != nil {
+			pool.PutBuffer(raceWin.firstBuf)
+			raceWin.firstBuf = nil
+		}
 		rConn.Close()
+		rConn = nil
 		lConn.Close()
 		return common.Errf("conn discarded due to dialer %q (outbound=%q) became not-alive",
 			dialOption.Dialer.Name, dialOption.Outbound.Name)
@@ -455,11 +561,37 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			tl.Log(srcStr, dstStr, dir, n)
 		}
 	}
+	rConnForRelay := rConn
+	if raceWin != nil && raceWin.firstEOF {
+		rConnForRelay = newEOFReadConn(rConn)
+	}
 	// Post-dial round trip for the dashboard is measured inline by TrafficLogConn:
 	// the first client payload written -> the first upstream bytes read back.
-	rLogConn := NewTrafficLogConn(rConn, common.Metrics.TrafficBytes.With5(labels), connEntry, onTraffic)
+	rLogConn := NewTrafficLogConn(rConnForRelay, common.Metrics.TrafficBytes.With5(labels), connEntry, onTraffic)
 	rLogConn.EnableRTT([4]string{labels[0], labels[1], labels[2], labels[4]})
+	rConnOwnedByRelay = true
 	defer rLogConn.Close()
+
+	if raceWin != nil {
+		rLogConn.RecordInitialExchange(raceHelloBytes, int64(raceWin.firstN), raceWin.rtt)
+		_ = lConn.SetWriteDeadline(time.Now().Add(DefaultTCPWriteTimeout))
+		_, werr := lConn.Write(raceWin.firstBuf[:raceWin.firstN])
+		_ = lConn.SetWriteDeadline(time.Time{})
+		pool.PutBuffer(raceWin.firstBuf)
+		raceWin.firstBuf = nil
+		if werr != nil {
+			// Local client dropped/reset mid-handshake (routine for browser
+			// preconnects / happy-eyeballs). Match RelayTCP's r -> l write
+			// handling: never charge ErrorCount or ReportUnavailable against
+			// the healthy winning upstream dialer.
+			if log.IsLevelEnabled(log.DebugLevel) && !errors.Is(werr, net.ErrClosed) {
+				log.WithStr("dialer", dialOption.Dialer.Name).
+					WithError(werr).
+					Debug("failed to write raced TLS response to local client")
+			}
+			return nil
+		}
+	}
 
 	// Relay
 	if watchSniffer != nil {
