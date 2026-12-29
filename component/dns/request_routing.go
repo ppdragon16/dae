@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"strconv"
 
-	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/component/routing/domain_matcher"
@@ -318,12 +317,8 @@ func (m *RequestMatcher) match(
 	srcIp netip.Addr,
 	trace *[]MatchStep,
 ) (upstreamIndex consts.DnsRequestOutboundIndex, err error) {
-	var domainMatchBitmap []uint32
-	defer func() {
-		if domainMatchBitmap != nil {
-			common.RecycleDomainBitmap(domainMatchBitmap)
-		}
-	}()
+	var preparedDomain domain_matcher.PreparedDomain
+	domainPrepared := false
 
 	goodSubrule := false
 	badRule := false
@@ -348,11 +343,11 @@ func (m *RequestMatcher) match(
 		}
 		switch match.Type {
 		case consts.MatchType_DomainSet:
-			if domainMatchBitmap == nil {
-				domainMatchBitmap = common.ObtainDomainBitmapFor(len(m.matches))
-				m.domainMatcher.MatchDomainBitmapInplace(qName, domainMatchBitmap)
+			if !domainPrepared {
+				preparedDomain = domain_matcher.PrepareDomain(qName)
+				domainPrepared = true
 			}
-			if (domainMatchBitmap[i>>5] & (1 << (uint(i) & 31))) != 0 {
+			if m.domainMatcher.MatchRule(i, &preparedDomain) {
 				goodSubrule = true
 			}
 		case consts.MatchType_QType:
