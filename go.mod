@@ -52,15 +52,15 @@ require (
 
 //replace github.com/daeuniverse/outbound => ../outbound_ppdn
 
-replace github.com/daeuniverse/outbound => github.com/ppdragon16/outbound v1.0.4
+replace github.com/daeuniverse/outbound => github.com/ppdragon16/outbound v1.0.5
 
 //replace github.com/daeuniverse/quic-go => ../quic-go
 
-replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.2
+replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.3
 
 //replace github.com/refraction-networking/utls => ../utls_ppdn
 
-replace github.com/refraction-networking/utls => github.com/ppdragon16/utls v1.0.2-ppdn
+replace github.com/refraction-networking/utls => github.com/ppdragon16/utls v1.0.3-ppdn
 
 // Vendored fork of cuckoofilter: drop the gob-using ScalableCuckooFilter
 // (vmess only uses the basic in-memory Filter), removing the ~512KB
