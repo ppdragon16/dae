@@ -1055,34 +1055,6 @@ func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("failed to get static entry")
 	}
 
-	// Fast wire path for single-question queries with no answer/authority and
-	// at most one EDNS0 OPT record in additional.
-	if len(data) >= 17 &&
-		binary.BigEndian.Uint16(data[4:6]) == 1 &&
-		binary.BigEndian.Uint16(data[6:8]) == 0 &&
-		binary.BigEndian.Uint16(data[8:10]) == 0 {
-		arcount := binary.BigEndian.Uint16(data[10:12])
-		if arcount <= 1 {
-			if nameEnd, err := dnswire.SkipName(data, 12); err == nil && nameEnd+4 <= len(data) {
-				qEnd := nameEnd + 4
-				qtype := binary.BigEndian.Uint16(data[nameEnd : nameEnd+2])
-				if arcount == 0 && qEnd == len(data) {
-					return buildStaticWireResponse(data, 1, qEnd, qtype, nil, s.parsedEntry(entry))
-				}
-				if arcount == 1 &&
-					qEnd+11 <= len(data) &&
-					data[qEnd] == 0x00 &&
-					binary.BigEndian.Uint16(data[qEnd+1:qEnd+3]) == dnswire.TypeOPT {
-					optRaw := data[qEnd:]
-					if validateEDNS0TLVs(optRaw) {
-						return buildStaticWireResponse(data, 1, qEnd, qtype, optRaw, s.parsedEntry(entry))
-					}
-				}
-			}
-		}
-	}
-
-	// General wire path: validate header, all questions, and all RRs.
 	if len(data) < 12 {
 		return nil, fmt.Errorf("failed to unpack DNS request: truncated header")
 	}
