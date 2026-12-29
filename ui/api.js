@@ -211,7 +211,7 @@ function splitHostPort(s) {
 
 function splitClientCell(cell) {
   const s = String(cell || '').trim();
-  const m = /^\[([A-Za-z][A-Za-z0-9]*)\]\s+(.+)$/.exec(s);
+  const m = /^\[([A-Za-z][A-Za-z0-9()_-]*)\]\s+(.+)$/.exec(s);
   if (m) return { tag: m[1], addr: m[2] };
   return { tag: '', addr: s };
 }

@@ -62,6 +62,8 @@ const mod = fn(win, doc, fetchImpl, win.localStorage, win.location, console, () 
   eq('带标签: 名字', mod.clientLabel('[TCP4] 192.168.16.180:31043'), '[TCP4] Pixel-9-Pro-XL');
   eq('带标签: 只有 MAC', mod.clientLabel('[UDP4] 192.168.16.157:53'), '[UDP4] 84:88:32:a8:67:fa');
   eq('带标签: IPv6', mod.clientLabel('[DNS] [2408:8207::4f1a]:64242'), '[DNS] Pixel-9-Pro-XL');
+  eq('带标签: DNS(TCP) IPv4', mod.clientLabel('[DNS(TCP)] 192.168.16.180:58129'), '[DNS(TCP)] Pixel-9-Pro-XL');
+  eq('带标签: DNS(TCP) IPv6', mod.clientLabel('[DNS(TCP)] [2408:8207::4f1a]:64242'), '[DNS(TCP)] Pixel-9-Pro-XL');
   eq('带标签: 查不到就原样', mod.clientLabel('[DNS] 1.2.3.4:53'), '');
   eq('IPv6 的方括号不是标签', mod.splitClientCell('[2408::1]:443').tag, '');
 
@@ -73,6 +75,10 @@ const mod = fn(win, doc, fetchImpl, win.localStorage, win.location, console, () 
     eq('popup: 只有 MAC', [d2.addr, d2.mac, d2.name], ['192.168.16.157', '84:88:32:a8:67:fa', '']);
     const d3 = mod.describeClient('[DNS] 9.9.9.9:53');
     eq('popup: 查不到', [d3.addr, d3.mac, d3.name], ['9.9.9.9', '', '']);
+    const dTcp4 = mod.describeClient('[DNS(TCP)] 192.168.16.180:58129');
+    eq('popup: DNS(TCP) IPv4 地址不误解析', [dTcp4.addr, dTcp4.mac, dTcp4.name], ['192.168.16.180', 'c0:1c:6a:79:06:11', 'Pixel-9-Pro-XL']);
+    const dTcp6 = mod.describeClient('[DNS(TCP)] [2408:8207::4f1a]:64242');
+    eq('popup: DNS(TCP) IPv6 地址不误解析', [dTcp6.addr, dTcp6.mac, dTcp6.name], ['2408:8207::4f1a', 'c0:1c:6a:79:06:11', 'Pixel-9-Pro-XL']);
 
     // 地址不在表里, 但日志行自带 MAC: 用行里的 MAC 查名字
     const d4 = mod.describeClient('[TCP6] [2408:dead::1]:443', 'c0:1c:6a:79:06:11');
