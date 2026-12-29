@@ -341,7 +341,9 @@
     // 字节数用 chart.js 的格式化 (binary = KiB/MiB, 与饼图/趋势同一口径);
     // 单位曾因标签滞后一位把 KiB 标成 MiB, 所以只留一个实现。
     const fmtDur = ms => {
-      const s = Math.floor(ms / 1000);
+      // 路由器与浏览器时钟略有偏差时 Date.now() - start_unix_ms 可能略小于 0,
+      // 钳位到 0 避免 Math.floor(-1/1000) 显示成 "-1s"。
+      const s = ms > 0 ? Math.floor(ms / 1000) : 0;
       if (s < 60) return s + 's';
       if (s < 3600) return Math.floor(s / 60) + 'm' + (s % 60) + 's';
       return Math.floor(s / 3600) + 'h' + Math.floor((s % 3600) / 60) + 'm';

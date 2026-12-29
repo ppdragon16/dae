@@ -863,6 +863,18 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
     search.oninput();
   }
 
+  // ---- 时钟偏差: start_unix_ms 略晚于浏览器 Date.now() 时时长钳位到 0s, 不显示 -1s ----
+  {
+    mod.setConns([
+      { id: 71, network: 'tcp4', src: '192.168.16.10:1003', dst: 'skew.example:443', domain: 'skew.example',
+        outbound: 'us', dialer: 'd1', up: 0, down: 0, start_unix_ms: Date.now() + 500, mac: '' },
+    ]);
+    mod.render();
+    eq('时钟超前时时长显示 0s 而非 -1s', mod.els().rows.get(71).cells[7].textContent, '0s');
+    mod.setConns([]);
+    mod.render();
+  }
+
   const html = fs.readFileSync(UI + '/dae_conn.html', 'utf8');
   eq('单条关闭用 DELETE /api/connections/<id>', /api\('\/api\/connections\/' \+ encodeURIComponent\(c\.id\), \{ method: 'DELETE' \}\)/.test(html), true);
   eq('批量关闭不再用 confirm 对话框', /confirm\(/.test(html), false);
