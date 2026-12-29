@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
-	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/sniffing"
 	log "github.com/daeuniverse/dae/pkg/logger"
@@ -185,17 +184,15 @@ type tlsRaceFail struct {
 	reportUnavailable bool
 }
 
-// dialAndRaceTLS dials candidates in strict rank order with per-hop cascading
-// stagger delays: candidate #1 launches at t=0, waits candidates[0].Delay
-// before launching #2, then waits candidates[1].Delay before launching #3
-// (the last candidate's Delay is ignored). A delay <= 0 launches the successor
-// immediately in the same wave; early failure of the pending candidate
-// launches its successor immediately at 0ms. All losing candidates are
-// immediately cancelled and closed without charging ErrorCount or
-// ReportUnavailable.
+// dialAndRaceTLS dials candidates[0] (primary) at t=0 and launches all
+// remaining backups concurrently after delay (or immediately at 0ms when
+// delay <= 0 or primary fails early). Backups' own race_delay values are
+// ignored. All losing candidates are immediately cancelled and closed without
+// charging ErrorCount or ReportUnavailable.
 func dialAndRaceTLS(
 	parentCtx context.Context,
-	candidates []outbound.RaceCandidate,
+	candidates []*dialer.Dialer,
+	delay time.Duration,
 	dialTarget string,
 	clientHello []byte,
 ) (*tlsRaceWin, error) {
@@ -343,7 +340,7 @@ func dialAndRaceTLS(
 		// this connection, handleConn will not call reportRelayOrDialError for
 		// primary — notify primary's health check once here.
 		if win.idx != 0 && primaryNeedsReport {
-			candidates[0].Dialer.ReportUnavailable()
+			candidates[0].ReportUnavailable()
 		}
 		return win, nil
 	}
@@ -368,63 +365,50 @@ func dialAndRaceTLS(
 		return nil, raceCtx.Err()
 	}
 
-	nextIdx := 0
 	var (
-		timer   *time.Timer
-		timerCh <-chan time.Time
+		timer           *time.Timer
+		timerCh         <-chan time.Time
+		backupsLaunched bool
 	)
 	defer func() {
 		if timer != nil {
 			timer.Stop()
 		}
 	}()
-	launchWave := func() {
-		for nextIdx < len(candidates) {
-			idx := nextIdx
-			nextIdx++
-			launch(idx, candidates[idx].Dialer)
-			if nextIdx >= len(candidates) {
-				if timer != nil {
-					timer.Stop()
-				}
-				timerCh = nil
-				return
-			}
-			if d := candidates[idx].Delay; d > 0 {
-				if timer == nil {
-					timer = time.NewTimer(d)
-				} else {
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					timer.Reset(d)
-				}
-				timerCh = timer.C
-				return
-			}
+	launchBackups := func() {
+		if backupsLaunched {
+			return
+		}
+		backupsLaunched = true
+		if timer != nil {
+			timer.Stop()
+		}
+		timerCh = nil
+		for i := 1; i < len(candidates); i++ {
+			launch(i, candidates[i])
 		}
 	}
 
-	launchWave()
+	launch(0, candidates[0])
+	if delay <= 0 || len(candidates) <= 1 {
+		launchBackups()
+	} else {
+		timer = time.NewTimer(delay)
+		timerCh = timer.C
+	}
 	for failed < len(candidates) {
 		select {
 		case win := <-winCh:
 			return finishWin(win)
 		case f := <-errCh:
 			recordFail(f)
-			// If the candidate whose stagger timer is currently pending failed,
-			// launch the next candidate immediately at 0ms without disturbing
-			// an already-launched successor's own grace window.
-			if !won.Load() && nextIdx < len(candidates) && f.idx == nextIdx-1 {
-				launchWave()
+			if f.idx == 0 && !backupsLaunched && !won.Load() {
+				launchBackups()
 			}
 		case <-timerCh:
 			timerCh = nil
-			if !won.Load() {
-				launchWave()
+			if !backupsLaunched && !won.Load() {
+				launchBackups()
 			}
 		case <-raceCtx.Done():
 			return onRaceDone()
