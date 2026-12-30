@@ -64,10 +64,10 @@ const (
 	// maxDomainsHard bounds the map between prune passes: pruning is a full sort,
 	// so it runs once per this many additions instead of once per new domain.
 	maxDomainsHard = MaxDomains * 2
-	// rollupCacheMax bounds the qname -> registrable-domain cache. A client that
-	// sprays random subdomains fills it; dropping the whole cache is cheaper than
-	// tracking recency for it.
-	rollupCacheMax = 4096
+	// rollupCacheMax bounds the qname -> registrable-domain cache to a single
+	// 512-slot Go SwissTable (512 * 7/8 = 448, ~18 KiB) so it never splits into
+	// 40 KiB 1024-slot shards. Full resets use clear() to reuse the backing table.
+	rollupCacheMax = 448
 	// flushEvery is how often the background goroutine writes the table.
 	flushEvery = time.Minute
 	// doneBuffer / rejectBuffer are the queues between the DNS path and the
@@ -229,7 +229,7 @@ type pruneRow struct {
 // entryPool recycles rows: a client that sprays new names creates and evicts
 // entries constantly; recycling reuses the small []slotCount backing array.
 var entryPool = sync.Pool{
-	New: func() any { return &entry{slots: make([]slotCount, 0, 2)} },
+	New: func() any { return &entry{} },
 }
 
 func newEntry() *entry { return entryPool.Get().(*entry) }
@@ -259,7 +259,7 @@ type Recorder struct {
 	// API take RLock. Nothing here is reached from the query path.
 	mu        sync.RWMutex
 	entries   map[string]*entry
-	rollup    map[string]string // qname -> registrable domain (or a special key)
+	rollup    map[string]string // qname -> registrable domain (single SwissTable)
 	slot      int64             // current slot start
 	version   uint64            // bumped by every change to the table
 	flushed   uint64            // version last written to disk
@@ -319,7 +319,7 @@ func newRecorder(dir string) (*Recorder, error) {
 		doneWake:    make(chan struct{}, 1),
 		rejectQueue: make(chan string, rejectBuffer),
 		entries:     make(map[string]*entry, MaxDomains),
-		rollup:      make(map[string]string, 256),
+		rollup:      make(map[string]string, rollupCacheMax),
 		slot:        slotStart(time.Now()),
 		stop:        make(chan struct{}),
 		done:        make(chan struct{}),
@@ -438,7 +438,7 @@ func (r *Recorder) countLocked(key string, slot int64, queries, rejected int64) 
 			r.pruneLocked()
 		}
 		e = newEntry()
-		r.entries[key] = e
+		r.entries[strings.Clone(key)] = e
 	}
 	e.add(slot, queries, rejected)
 }
@@ -519,16 +519,21 @@ func (r *Recorder) pruneLocked() {
 }
 
 // keyLocked maps a query name to its table row: eTLD+1, or one of the special
-// rows. The mapping is cached because publicsuffix parsing is not free and the
-// same names come back constantly. Only the aggregator goroutine calls it, so the
-// cache needs no lock of its own.
+// rows. The mapping is cached because publicsuffix.PublicSuffix calls
+// netip.ParseAddr (allocating an error on every non-IP name). Only the
+// aggregator goroutine calls it, so the cache needs no lock of its own.
 func (r *Recorder) keyLocked(qname string) string {
 	if key, ok := r.rollup[qname]; ok {
 		return key
 	}
 	key := rollupOf(qname)
+	// Reverse lookups (in-addr.arpa / ip6.arpa) are cheap suffix checks and
+	// often arrive as thousands of distinct PTR names; never pollute the cache.
+	if key == keyReverse || key == keyOther {
+		return key
+	}
 	if len(r.rollup) >= rollupCacheMax {
-		r.rollup = make(map[string]string, 256)
+		clear(r.rollup)
 	}
 	r.rollup[qname] = key
 	return key
@@ -546,10 +551,27 @@ func rollupOf(qname string) string {
 	if isReverseName(q) {
 		return keyReverse
 	}
-	if dom, err := publicsuffix.EffectiveTLDPlusOne(q); err == nil && dom != "" {
+	if dom := effectiveTLDPlusOne(q); dom != "" {
 		return dom
 	}
 	return q
+}
+
+// effectiveTLDPlusOne mirrors publicsuffix.EffectiveTLDPlusOne but returns ""
+// instead of allocating a fmt.Errorf on names without an eTLD+1.
+func effectiveTLDPlusOne(domain string) string {
+	if strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+		return ""
+	}
+	suffix, _ := publicsuffix.PublicSuffix(domain)
+	if len(domain) <= len(suffix) {
+		return ""
+	}
+	i := len(domain) - len(suffix) - 1
+	if domain[i] != '.' {
+		return ""
+	}
+	return domain[1+strings.LastIndexByte(domain[:i], '.'):]
 }
 
 func isReverseName(q string) bool {
@@ -936,6 +958,11 @@ func (r *Recorder) load() error {
 			continue
 		}
 		e := newEntry()
+		if len(rest) > 0 {
+			if need := min(bytes.Count(rest, tab)+1, Slots); cap(e.slots) < need {
+				e.slots = make([]slotCount, 0, need)
+			}
+		}
 		for len(rest) > 0 {
 			var field []byte
 			field, rest, _ = cut(rest, '\t')
@@ -970,6 +997,7 @@ func nextLine(data []byte) (line, rest []byte) {
 }
 
 var crlf = []byte("\r")
+var tab = []byte("\t")
 
 // cut splits b at the first sep; ok is false when there is none.
 func cut(b []byte, sep byte) (before, after []byte, ok bool) {

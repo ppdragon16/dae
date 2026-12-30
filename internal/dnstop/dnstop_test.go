@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // nowSlot is half past the current bucket: far enough from a boundary that a
@@ -47,6 +50,97 @@ func TestRollup(t *testing.T) {
 		if got := rollupOf(tc.qname); got != tc.want {
 			t.Errorf("rollupOf(%q) = %q, want %q", tc.qname, got, tc.want)
 		}
+	}
+}
+
+// TestEffectiveTLDPlusOneMatchesPublicSuffix checks that our zero-alloc helper
+// matches publicsuffix.EffectiveTLDPlusOne exactly across normal, suffix, IP,
+// single-label, malformed, and .lan inputs.
+func TestEffectiveTLDPlusOneMatchesPublicSuffix(t *testing.T) {
+	cases := []string{
+		"www.example.com",
+		"example.com",
+		"a.b.co.uk",
+		"foo.github.io",
+		"com",
+		"github.io",
+		"localhost",
+		"127.0.0.1",
+		"::1",
+		".example.com",
+		"example.com.",
+		"a..b.com",
+		"v3.gdt.qq.com.lan",
+	}
+	for _, domain := range cases {
+		got := effectiveTLDPlusOne(domain)
+		want, err := publicsuffix.EffectiveTLDPlusOne(domain)
+		if err != nil {
+			if got != "" {
+				t.Errorf("effectiveTLDPlusOne(%q) = %q, want \"\" (publicsuffix err: %v)", domain, got, err)
+			}
+			continue
+		}
+		if got != want {
+			t.Errorf("effectiveTLDPlusOne(%q) = %q, want %q", domain, got, want)
+		}
+	}
+}
+
+// TestRollupBypassAndBounds ensures reverse/empty names never enter r.rollup
+// (and stay zero-alloc without caching), and that filling r.rollup triggers
+// clear() rather than exceeding rollupCacheMax.
+func TestRollupBypassAndBounds(t *testing.T) {
+	r := newTestRecorder(t)
+	for _, tc := range []struct{ qname, want string }{
+		{"1.0.0.127.in-addr.arpa.", keyReverse},
+		{"b.a.9.8.ip6.arpa.", keyReverse},
+		{"", keyOther},
+	} {
+		if got := r.keyLocked(tc.qname); got != tc.want {
+			t.Fatalf("keyLocked(%q) = %q, want %q", tc.qname, got, tc.want)
+		}
+	}
+	if len(r.rollup) != 0 {
+		t.Fatalf("len(r.rollup) = %d after reverse/empty names, want 0", len(r.rollup))
+	}
+	for _, qname := range []string{"1.0.0.127.in-addr.arpa.", ""} {
+		if got := testing.AllocsPerRun(50, func() { _ = r.keyLocked(qname) }); got != 0 {
+			t.Fatalf("keyLocked(%q) allocs = %v, want 0", qname, got)
+		}
+	}
+
+	const extra = 10
+	for i := 0; i < rollupCacheMax+extra; i++ {
+		_ = r.keyLocked("sub" + itoa(i) + ".example.com.")
+	}
+	if len(r.rollup) != extra {
+		t.Fatalf("len(r.rollup) = %d after %d inserts, want %d", len(r.rollup), rollupCacheMax+extra, extra)
+	}
+}
+
+// TestRollupMapClearNoGrow pins that rollupCacheMax fits inside a single
+// non-growing SwissTable across repeated clear() cycles.
+func TestRollupMapClearNoGrow(t *testing.T) {
+	keysA := make([]string, rollupCacheMax)
+	keysB := make([]string, rollupCacheMax)
+	for i := range rollupCacheMax {
+		keysA[i] = "a" + itoa(i) + ".example.com."
+		keysB[i] = "b" + itoa(i) + ".example.com."
+	}
+	m := make(map[string]string, rollupCacheMax)
+	got := testing.AllocsPerRun(10, func() {
+		clear(m)
+		for _, k := range keysA {
+			m[k] = "example.com"
+		}
+		clear(m)
+		for _, k := range keysB {
+			m[k] = "example.com"
+		}
+	})
+	if got != 0 {
+		t.Fatalf("rollup map clear/refill allocs = %v, want 0", got)
 	}
 }
 
@@ -343,6 +437,67 @@ func TestHotPathsDoNotAllocate(t *testing.T) {
 		r.mu.RUnlock()
 	}); got != 0 {
 		t.Fatalf("encode allocs = %v, want 0", got)
+	}
+
+	special := []string{"1.0.0.127.in-addr.arpa.", "localhost."}
+	r.apply(special, false, base)
+	if got := testing.AllocsPerRun(50, func() { r.apply(special, false, base) }); got != 0 {
+		t.Fatalf("apply(special) allocs = %v, want 0", got)
+	}
+}
+
+// TestCountLockedClonesKey ensures inserting a new row clones the map key so
+// short eTLD+1 keys do not pin longer subdomain backing buffers.
+func TestCountLockedClonesKey(t *testing.T) {
+	r := newTestRecorder(t)
+	full := strings.Repeat("sub.", 16) + "example.com"
+	key := rollupOf(full)
+	r.countLocked(key, slotStart(nowSlot()), 1, 0)
+
+	var stored string
+	for k := range r.entries {
+		stored = k
+	}
+	if stored != "example.com" {
+		t.Fatalf("stored key = %q, want example.com", stored)
+	}
+	fullStart := uintptr(unsafe.Pointer(unsafe.StringData(full)))
+	fullEnd := fullStart + uintptr(len(full))
+	storedPtr := uintptr(unsafe.Pointer(unsafe.StringData(stored)))
+	if storedPtr >= fullStart && storedPtr < fullEnd {
+		t.Fatalf("stored key shares backing buffer with qname")
+	}
+}
+
+// TestLoadPreSizesSlots checks that loading a full Slots-bucket row does not
+// over-allocate past Slots.
+func TestLoadPreSizesSlots(t *testing.T) {
+	dir := t.TempDir()
+	now := slotStart(nowSlot())
+	bucketSec := int64(Bucket / time.Second)
+	var b strings.Builder
+	b.WriteString(formatHead + "\n")
+	b.WriteString("q\texample.com")
+	for i := Slots - 1; i >= 0; i-- {
+		b.WriteByte('\t')
+		b.WriteString(itoa64(now - int64(i)*bucketSec))
+		b.WriteString(":1:0")
+	}
+	b.WriteByte('\n')
+	if err := os.WriteFile(filepath.Join(dir, fileName), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := newRecorder(dir)
+	if err != nil {
+		t.Fatalf("newRecorder: %v", err)
+	}
+	t.Cleanup(r.Close)
+	e := r.entries["example.com"]
+	if e == nil {
+		t.Fatal("example.com not loaded")
+	}
+	if len(e.slots) != Slots || cap(e.slots) != Slots {
+		t.Fatalf("loaded slots len=%d cap=%d, want len=%d cap=%d", len(e.slots), cap(e.slots), Slots, Slots)
 	}
 }
 
