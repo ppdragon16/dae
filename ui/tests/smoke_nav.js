@@ -97,4 +97,8 @@ if (JSON.stringify(gotOrder) !== JSON.stringify(wantOrder)) fail++;
 // 标签翻译 (浏览器语言 en)
 const labels = items2.children.map(a => a.children[1].textContent);
 console.log('英文标签:', labels.join(' | '));
+// 顶栏切换项不再带重复的 hover title / data-i18n-title
+const withHint = items2.children.filter(a => a.attrs['data-i18n-title'] || a.attrs.title || a.title);
+console.log(`${withHint.length === 0 ? 'ok  ' : 'FAIL'} 导航项无冗余 hover hint (${withHint.length})`);
+if (withHint.length !== 0) fail++;
 process.exit(fail ? 1 : 0);

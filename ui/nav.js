@@ -1269,7 +1269,6 @@
       a.href = decorate(item.href);
       a.setAttribute('draggable', 'false');
       if (isCurrent) a.setAttribute('aria-current', 'page');
-      a.setAttribute('data-i18n-title', item.nameKey);
       a.setAttribute('data-nav', item.href);
 
       var icon = document.createElement('span');
