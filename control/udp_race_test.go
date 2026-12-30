@@ -734,6 +734,9 @@ func TestCreateUdpEndpoint_QuicRaceOnUdpSniffPortsAndFallback(t *testing.T) {
 		if ue.connEntry.rttMS.Load() < 1 {
 			t.Fatalf("expected rttMS >= 1, got %d", ue.connEntry.rttMS.Load())
 		}
+		if got := cp.outbounds.Load().groups[2].LastConnRTT(time.Minute); got != ue.connEntry.rttMS.Load() {
+			t.Fatalf("outbound LastConnRTT = %d, want %d", got, ue.connEntry.rttMS.Load())
+		}
 		if ue.connEntry.Up.Load() != int64(len(testQuicStream3)) {
 			t.Fatalf("Up = %d, want %d", ue.connEntry.Up.Load(), len(testQuicStream3))
 		}

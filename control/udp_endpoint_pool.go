@@ -18,6 +18,7 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/dae/pkg/logger/fastlog"
@@ -45,6 +46,7 @@ type UdpEndpoint struct {
 
 	closed atomic.Bool
 
+	outbound       *outbound.DialerGroup
 	dialer         *dialer.Dialer
 	labels         [5]string
 	counterTraffic *common.Series
@@ -120,6 +122,15 @@ func udpReadSizeAfterShrinkStep(size int) int {
 		return udpReadSize
 	}
 	return max(size>>1, udpReadSize)
+}
+
+func (ue *UdpEndpoint) recordRTT(d time.Duration) {
+	ms := max(d.Milliseconds(), 1)
+	ue.connEntry.rttMS.Store(ms)
+	if ue.labels[0] != "" {
+		common.Metrics.ConnRTTMs.With4([4]string{ue.labels[0], ue.labels[1], ue.labels[2], ue.labels[4]}).Set(ms)
+	}
+	ue.outbound.RecordConnRTT(ms)
 }
 
 func (ue *UdpEndpoint) run() {
@@ -248,14 +259,7 @@ func (ue *UdpEndpoint) run() {
 		// reported once, same semantics as the TCP relay's rttConn sample.
 		if ue.connEntry != nil && !ue.rttReported.Load() {
 			if w := ue.firstWriteNano.Load(); w > 0 && ue.rttReported.CompareAndSwap(false, true) {
-				ms := (relayMonotonicNano() - w) / int64(time.Millisecond)
-				if ms < 1 {
-					ms = 1
-				}
-				ue.connEntry.rttMS.Store(ms)
-				if ue.labels[0] != "" {
-					common.Metrics.ConnRTTMs.With4([4]string{ue.labels[0], ue.labels[1], ue.labels[2], ue.labels[4]}).Set(ms)
-				}
+				ue.recordRTT(time.Duration(relayMonotonicNano() - w))
 			}
 		}
 		_, writeErr := writeFunc(buf[:n], ue.Src)
@@ -382,14 +386,7 @@ func (ue *UdpEndpoint) recordRacedInitialExchange(upBytes, downBytes int64, rtt 
 		fastlog.LogUdpReply(ue.Src, from)
 	}
 	if ue.connEntry != nil && ue.rttReported.CompareAndSwap(false, true) {
-		ms := rtt.Milliseconds()
-		if ms < 1 {
-			ms = 1
-		}
-		ue.connEntry.rttMS.Store(ms)
-		if ue.labels[0] != "" {
-			common.Metrics.ConnRTTMs.With4([4]string{ue.labels[0], ue.labels[1], ue.labels[2], ue.labels[4]}).Set(ms)
-		}
+		ue.recordRTT(rtt)
 	}
 	if _, werr := ue.af.WriteToUDPAddrPort(firstReply, ue.Src); werr == nil {
 		ue.receivedReply = true

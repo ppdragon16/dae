@@ -66,8 +66,9 @@ type Plane interface {
 	// WriteRealtime writes the per-second dashboard payload as JSON straight to
 	// w (the overview polls it every second): the memory gauges, the global
 	// per-second traffic rate and one row per outbound (connection count with
-	// its outbound|subtag breakdown, the selected dialer's RTT and the
-	// selection fields, the outbound's traffic rate).
+	// its outbound|subtag breakdown, the outbound's latest real connection RTT
+	// (including race winners, falling back to the selected dialer's RTT when
+	// idle) and the selection fields, the outbound's traffic rate).
 	WriteRealtime(w io.Writer) error
 	// NewConnectionDiffer starts a streaming view of the connection table: one
 	// snapshot, then per-second deltas. Every stream gets its own differ so

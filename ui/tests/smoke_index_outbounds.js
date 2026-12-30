@@ -52,8 +52,8 @@ const inline = [...src.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script
 const fn = new Function('document','window','t','I18N','apiText','api','apiJSON','setInterval','clearInterval','console',
   'setTimeout','clearTimeout','localStorage','HIST','CHART','RANGE', inline + `
   return { renderOutbounds, historyCheckLatency, parseRealtime, pollLive };`);
-// 每秒的 /api/realtime：outbound 行 (daemon 已按 outbound 聚合, 选中 dialer 的 RTT
-// 就在行里)
+// 每秒的 /api/realtime：outbound 行 (daemon 已按 outbound 聚合, 最近一次真实连接/竞速胜出
+// RTT 优先，空闲回退选中 dialer 的 RTT)
 const realtime = {
   memory: { rss_kb: 0, heap_inuse_kb: 0, mem_limit_bytes: 0 },
   traffic: { down: 0, up: 0 },

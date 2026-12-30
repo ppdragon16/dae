@@ -273,11 +273,13 @@ type TrafficLogConn struct {
 
 	// Optional post-dial RTT measurement: first client payload written -> first
 	// upstream bytes read back after it. Reported once per connection.
-	rttEnabled    bool
-	rttFirstWrite atomic.Int64 // monotonic ns from relayMonotonicNano(); 0 = none yet
-	rttDone       atomic.Bool
+	// Scalars sit after pointer-bearing fields to minimize padding and GC scan size.
 	rttLabels     [4]string
-	onRTT         func(time.Duration) // optional hook (tests); nil updates ConnRTTMs + connEntry.rttMS
+	rttOutbound   *outbound.DialerGroup
+	onRTT         func(time.Duration) // optional hook (tests); nil updates ConnRTTMs + connEntry.rttMS + rttOutbound
+	rttFirstWrite atomic.Int64        // monotonic ns from relayMonotonicNano(); 0 = none yet
+	rttDone       atomic.Bool
+	rttEnabled    bool
 }
 
 func NewTrafficLogConn(conn net.Conn, counter *common.Series, connEntry *connectionEntry, onTraffic func(dir string, n int64)) *TrafficLogConn {
@@ -289,11 +291,26 @@ func NewTrafficLogConn(conn net.Conn, counter *common.Series, connEntry *connect
 	}
 }
 
-// EnableRTT turns on one-shot post-dial RTT measurement for ConnRTTMs and
-// connEntry.rttMS without an extra wrapper allocation or closure.
-func (tc *TrafficLogConn) EnableRTT(labels [4]string) {
+// EnableRTT turns on one-shot post-dial RTT measurement for ConnRTTMs,
+// outboundGroup's latest connection RTT, and connEntry.rttMS without an extra
+// wrapper allocation or closure.
+func (tc *TrafficLogConn) EnableRTT(labels [4]string, outboundGroup *outbound.DialerGroup) {
 	tc.rttEnabled = true
 	tc.rttLabels = labels
+	tc.rttOutbound = outboundGroup
+}
+
+func (tc *TrafficLogConn) recordRTT(d time.Duration) {
+	if tc.onRTT != nil {
+		tc.onRTT(d)
+		return
+	}
+	ms := max(d.Milliseconds(), 1)
+	common.Metrics.ConnRTTMs.With4(tc.rttLabels).Set(ms)
+	tc.rttOutbound.RecordConnRTT(ms)
+	if tc.connEntry != nil {
+		tc.connEntry.rttMS.Store(ms)
+	}
 }
 
 // RecordInitialExchange accounts for an initial client-to-upstream request and
@@ -302,15 +319,7 @@ func (tc *TrafficLogConn) EnableRTT(labels [4]string) {
 // and marks the one-shot post-dial RTT as completed with rtt.
 func (tc *TrafficLogConn) RecordInitialExchange(upBytes, downBytes int64, rtt time.Duration) {
 	if tc.rttEnabled && tc.rttDone.CompareAndSwap(false, true) {
-		if tc.onRTT != nil {
-			tc.onRTT(rtt)
-		} else {
-			ms := max(rtt.Milliseconds(), 1)
-			common.Metrics.ConnRTTMs.With4(tc.rttLabels).Set(ms)
-			if tc.connEntry != nil {
-				tc.connEntry.rttMS.Store(ms)
-			}
-		}
+		tc.recordRTT(rtt)
 	}
 	if upBytes > 0 {
 		if tc.connEntry != nil {
@@ -361,16 +370,7 @@ func (tc *TrafficLogConn) Read(p []byte) (int, error) {
 	if n > 0 {
 		if tc.rttEnabled && !tc.rttDone.Load() {
 			if w := tc.rttFirstWrite.Load(); w > 0 && tc.rttDone.CompareAndSwap(false, true) {
-				d := time.Duration(relayMonotonicNano() - w)
-				if tc.onRTT != nil {
-					tc.onRTT(d)
-				} else {
-					ms := max(d.Milliseconds(), 1)
-					common.Metrics.ConnRTTMs.With4(tc.rttLabels).Set(ms)
-					if tc.connEntry != nil {
-						tc.connEntry.rttMS.Store(ms)
-					}
-				}
+				tc.recordRTT(time.Duration(relayMonotonicNano() - w))
 			}
 		}
 		n64 := int64(n)

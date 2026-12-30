@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/sniffing"
@@ -621,7 +622,7 @@ func TestTrafficLogConnRecordInitialExchange(t *testing.T) {
 		}
 	})
 	var gotRTT time.Duration
-	tc.EnableRTT([4]string{"out", "sub", "d1", "m1"})
+	tc.EnableRTT([4]string{"out", "sub", "d1", "m1"}, nil)
 	tc.onRTT = func(d time.Duration) { gotRTT = d }
 
 	tc.RecordInitialExchange(512, 1200, 35*time.Millisecond)
@@ -638,5 +639,64 @@ func TestTrafficLogConnRecordInitialExchange(t *testing.T) {
 	tc.RecordInitialExchange(0, 0, 999*time.Millisecond)
 	if gotRTT != 35*time.Millisecond {
 		t.Fatalf("one-shot RTT overwritten: got %v, want 35ms", gotRTT)
+	}
+}
+
+func TestTrafficLogConnRecordsOutboundRTT(t *testing.T) {
+	common.InitMetrics()
+	defer common.Metrics.ConnRTTMs.Reset()
+
+	opt := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{CheckInterval: time.Hour})}
+	d := newTestRaceDialer("d1", nil)
+	grp := outbound.NewDialerGroup(opt, "tcp-rtt-grp", []*dialer.Dialer{d}, []*dialer.Annotation{{}},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0},
+		func(bool, *common.NetworkType) {})
+	defer grp.Close()
+
+	// Raced path (RecordInitialExchange).
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+	e1 := &connectionEntry{ID: 1}
+	tc1 := NewTrafficLogConn(c1, nil, e1, nil)
+	labels := [4]string{"tcp-rtt-grp", "sub", "d1", d.MetricID()}
+	tc1.EnableRTT(labels, grp)
+	tc1.RecordInitialExchange(100, 200, 5*time.Second)
+	if got := grp.LastConnRTT(time.Minute); got != 5000 {
+		t.Fatalf("raced outbound LastConnRTT = %d, want 5000", got)
+	}
+	if got := e1.rttMS.Load(); got != 5000 {
+		t.Fatalf("raced connEntry.rttMS = %d, want 5000", got)
+	}
+	if got := common.Metrics.ConnRTTMs.With4(labels).Load(); got != 5000 {
+		t.Fatalf("raced ConnRTTMs = %d, want 5000", got)
+	}
+
+	// Non-raced path (Write -> Read).
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	e2 := &connectionEntry{ID: 2}
+	tc2 := NewTrafficLogConn(c2, nil, e2, nil)
+	tc2.EnableRTT(labels, grp)
+	go func() {
+		buf := make([]byte, 16)
+		if _, err := s2.Read(buf); err != nil {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+		_, _ = s2.Write([]byte("pong"))
+	}()
+	if _, err := tc2.Write([]byte("ping")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, 16)
+	if _, err := tc2.Read(buf); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	got := grp.LastConnRTT(time.Minute)
+	want := e2.rttMS.Load()
+	if got != want || got < 10 || got >= 5000 {
+		t.Fatalf("non-raced outbound LastConnRTT = %d (entry=%d), want updated sample matching entry in [10, 5000)ms", got, want)
 	}
 }

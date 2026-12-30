@@ -37,6 +37,11 @@ type realtimeRTT struct {
 
 var realtimeScratchPool = sync.Pool{New: func() any { return new(realtimeScratch) }}
 
+// realtimeConnRTTMaxAge bounds how long an outbound's latest real proxied
+// connection RTT (including race winners) overrides the selected dialer's
+// ConnRTTMs in /api/realtime before falling back while idle.
+var realtimeConnRTTMaxAge = 60 * time.Second
+
 // realtimeSlotOrder is the overview's outbound selection order: tcp6 -> tcp4 ->
 // udp6 -> udp4.
 var realtimeSlotOrder = [4]int{1, 0, 3, 2}
@@ -107,9 +112,11 @@ func hexDigit(v byte) byte {
 //	traffic:  {down, up}
 //
 // connection is the live connection count of the outbound, subtags its
-// outbound|subtag breakdown (the connection pie), rtt the RTT of the currently
-// selected dialer (tcp6 -> tcp4 -> udp6 -> udp4, the same slot order the
-// overview's row uses), and dialer/network/cover/alive describe that selection.
+// outbound|subtag breakdown (the connection pie), rtt the outbound's latest
+// real proxied connection RTT (including race_tag winners) within
+// realtimeConnRTTMaxAge — falling back to the currently selected dialer's
+// ConnRTTMs when idle (tcp6 -> tcp4 -> udp6 -> udp4, the same slot order the
+// overview's row uses) — and dialer/network/cover/alive describe that selection.
 // An outbound with no selection whose dialers are all dead is reported broken
 // (with the dialer names for the tooltip); first-probe and built-in-only
 // outbounds, redirect sources and direct/block selections are left out. The
@@ -135,11 +142,9 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 	})
 	sc.conns = mergeConns(sc.conns)
 
-	// RTT samples (outbound, dialer, dialer_id) -> ms.
-	sc.rtts = sc.rtts[:0]
-	common.Metrics.ConnRTTMs.Visit(func(labels [5]string, v int64) {
-		sc.rtts = append(sc.rtts, realtimeRTT{out: labels[0], dialer: labels[2], id: labels[3], ms: v})
-	})
+	// ConnRTTMs samples are loaded lazily only when at least one outbound has no
+	// recent real connection RTT and falls back to its selected dialer.
+	rttsLoaded := false
 
 	upRate, downRate, totUp, totDown := trafficRates()
 
@@ -228,8 +233,15 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 			sc.buf = append(sc.buf, `,"connection":`...)
 			sc.buf = strconv.AppendInt(sc.buf, conns, 10)
 			if !broken {
-				var rtt int64
-				if sel != nil {
+				rtt := dg.LastConnRTT(realtimeConnRTTMaxAge)
+				if rtt == 0 {
+					if !rttsLoaded {
+						sc.rtts = sc.rtts[:0]
+						common.Metrics.ConnRTTMs.Visit(func(labels [5]string, v int64) {
+							sc.rtts = append(sc.rtts, realtimeRTT{out: labels[0], dialer: labels[2], id: labels[3], ms: v})
+						})
+						rttsLoaded = true
+					}
 					for i := range sc.rtts {
 						r := &sc.rtts[i]
 						if r.out == dg.Name && r.dialer == sel.Name && r.id == sel.MetricID() {
@@ -242,8 +254,6 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 					sc.buf = append(sc.buf, `,"rtt":`...)
 					sc.buf = strconv.AppendInt(sc.buf, rtt, 10)
 				}
-			}
-			if !broken {
 				sc.buf = append(sc.buf, `,"dialer":`...)
 				sc.buf = appendJSONString(sc.buf, sel.Name)
 				sc.buf = append(sc.buf, `,"network":`...)

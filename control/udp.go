@@ -309,6 +309,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 		_ = udpConn.Close()
 		return nil, false, err
 	}
+	ue.outbound = dialOption.Outbound
 	ue.dialer = dialOption.Dialer
 	ue.labels = labels
 	ue.counterTraffic = common.Metrics.TrafficBytes.With5(labels)

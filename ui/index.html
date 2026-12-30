@@ -896,8 +896,8 @@
       return { checkExact: checkExact, checkAny: checkAny };
     }
 
-    // 实时"出口"行的数值: 优先 /api/realtime 该出口行里的 RTT (服务端按选中 dialer
-    // 选好的那条), 没有样本时退回周期检查时延。
+    // 实时"出口"行的数值: 优先 /api/realtime 该出口行里的 RTT (服务端优先取最近一次
+    // 真实连接/竞速胜出 RTT，空闲时回退选中 dialer 的 RTT), 没有样本时退回周期检查时延。
     function outLatValue(lat, outbound, dialer, net, rtt) {
       if (rtt > 0) return { v: rtt, rtt: true };
       const key = outbound + '\u0000' + dialer;
@@ -907,7 +907,7 @@
       return { v: undefined, rtt: false };
     }
 
-    // 出口行: 每个出口当前选中 dialer 的 RTT (没有样本时退回 30s 一次的检查时延).
+    // 出口行: 每个出口最近一次真实连接/竞速胜出 RTT (空闲时回退选中 dialer 的 RTT，没有样本时退回 30s 一次的检查时延).
     function renderOutbounds(rows, lat) {
       const box = document.getElementById('v-outbounds');
       if (!box) return;

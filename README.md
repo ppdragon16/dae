@@ -352,8 +352,9 @@ Install it by copying the directory to wherever `ui_dir` points:
 cp -r ui /etc/dae/ui
 ```
 
-`index` shows live counters (via `/api/realtime`), the selected dialer's realtime
-latency per outbound, trends over 5m-48h (memory, connections, outbound latency,
+`index` shows live counters (via `/api/realtime`), realtime latency per
+outbound (latest real connection / race winner RTT, falling back to the selected
+dialer when idle), trends over 5m-48h (memory, connections, outbound latency,
 and traffic on a logarithmic axis, fetched incrementally with schema reuse), and
 connections/traffic pies; cards on the overview, traffic, connections, dialers and
 buffer pages can be dragged to reorder and resized (with a reset-layout button);

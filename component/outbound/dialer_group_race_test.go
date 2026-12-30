@@ -136,3 +136,59 @@ func TestDialerGroupRaceCandidates(t *testing.T) {
 		t.Fatalf("expected nil after ReplaceDialers cleared race_tag, got %v", cands)
 	}
 }
+
+func TestDialerGroupConnRTT(t *testing.T) {
+	var nilGrp *DialerGroup
+	nilGrp.RecordConnRTT(42)
+	if got := nilGrp.LastConnRTT(time.Minute); got != 0 {
+		t.Fatalf("nil LastConnRTT = %d, want 0", got)
+	}
+
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{CheckInterval: time.Hour})}
+	d1 := newRaceTestDialer(option, "d1", true, 1)
+	d2 := newRaceTestDialer(option, "d2", true, 1)
+	g := NewDialerGroup(
+		option,
+		"rtt-grp",
+		[]*dialer.Dialer{d1, d2},
+		[]*dialer.Annotation{{}, {}},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0},
+		nil,
+	)
+
+	if got := g.LastConnRTT(time.Minute); got != 0 {
+		t.Fatalf("initial LastConnRTT = %d, want 0", got)
+	}
+	g.RecordConnRTT(0)
+	g.RecordConnRTT(-5)
+	if got := g.LastConnRTT(time.Minute); got != 0 {
+		t.Fatalf("non-positive RecordConnRTT should be ignored, got %d", got)
+	}
+
+	g.RecordConnRTT(int64(groupRTTValueMask) + 100)
+	if got := g.LastConnRTT(time.Minute); got != groupRTTValueMask {
+		t.Fatalf("clamped LastConnRTT = %d, want %d", got, groupRTTValueMask)
+	}
+
+	g.RecordConnRTT(73)
+	if got := g.LastConnRTT(time.Minute); got != 73 {
+		t.Fatalf("fresh LastConnRTT = %d, want 73", got)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := g.LastConnRTT(10 * time.Millisecond); got != 0 {
+		t.Fatalf("stale LastConnRTT = %d, want 0", got)
+	}
+	if got := g.LastConnRTT(0); got != 73 {
+		t.Fatalf("unbounded LastConnRTT(0) = %d, want 73", got)
+	}
+
+	// ReplaceDialers preserves RTT when all dialers are reused, clears it when any leaves.
+	g.ReplaceDialers([]*dialer.Dialer{d1, d2}, []*dialer.Annotation{{}, {}})
+	if got := g.LastConnRTT(time.Minute); got != 73 {
+		t.Fatalf("ReplaceDialers with reused dialers cleared RTT: got %d, want 73", got)
+	}
+	g.ReplaceDialers([]*dialer.Dialer{d1}, []*dialer.Annotation{{}})
+	if got := g.LastConnRTT(time.Minute); got != 0 {
+		t.Fatalf("ReplaceDialers with departing dialer kept stale RTT: got %d, want 0", got)
+	}
+}

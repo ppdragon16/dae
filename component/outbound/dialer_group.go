@@ -23,6 +23,13 @@ import (
 var ErrNoDialer = fmt.Errorf("no dialer")
 var ErrNoAliveDialer = fmt.Errorf("no alive dialer")
 
+var groupRTTClockBase = time.Now()
+
+const (
+	groupRTTValueBits = 24
+	groupRTTValueMask = (1 << groupRTTValueBits) - 1
+)
+
 type dialerGroupMeta struct {
 	annotations map[*dialer.Dialer]*dialer.Annotation
 	raceGroups  map[string][]*dialer.Dialer
@@ -48,7 +55,48 @@ type DialerGroup struct {
 	metaSnap    atomic.Pointer[dialerGroupMeta]
 	closed      atomic.Bool
 
+	// lastConnRTT packs (monotonicMs << 24) | rttMs for the most recent real
+	// proxied connection RTT observed on this group (including race winners).
+	// 0 means no sample recorded.
+	lastConnRTT atomic.Uint64
+
 	mu sync.RWMutex
+}
+
+// RecordConnRTT updates this group's most recent real proxied connection RTT
+// (in milliseconds) using a monotonic timestamp so /api/realtime stays
+// lock-free and allocation-free.
+func (g *DialerGroup) RecordConnRTT(ms int64) {
+	if g == nil || ms <= 0 {
+		return
+	}
+	if ms > groupRTTValueMask {
+		ms = groupRTTValueMask
+	}
+	nowMs := uint64(time.Since(groupRTTClockBase).Milliseconds()) + 1
+	g.lastConnRTT.Store((nowMs << groupRTTValueBits) | uint64(ms))
+}
+
+// LastConnRTT returns the most recent real proxied connection RTT (in
+// milliseconds) recorded on this group if it is no older than maxAge (or
+// regardless of age when maxAge <= 0). Returns 0 when absent or stale.
+func (g *DialerGroup) LastConnRTT(maxAge time.Duration) int64 {
+	if g == nil {
+		return 0
+	}
+	packed := g.lastConnRTT.Load()
+	if packed == 0 {
+		return 0
+	}
+	ms := int64(packed & groupRTTValueMask)
+	if maxAge > 0 {
+		sampleAt := int64(packed >> groupRTTValueBits)
+		nowMs := time.Since(groupRTTClockBase).Milliseconds() + 1
+		if nowMs-sampleAt > maxAge.Milliseconds() {
+			return 0
+		}
+	}
+	return ms
 }
 
 func NewDialerGroup(
@@ -255,6 +303,9 @@ func (g *DialerGroup) ReplaceDialers(
 		annotations: annotations,
 		raceGroups:  buildRaceGroups(finalDialers, annotations),
 	})
+	if len(leaving) > 0 {
+		g.lastConnRTT.Store(0)
+	}
 
 	g.mu.Unlock()
 

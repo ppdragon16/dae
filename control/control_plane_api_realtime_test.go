@@ -192,6 +192,68 @@ func TestControlPlaneRealtimeStats(t *testing.T) {
 	}
 }
 
+func TestWriteRealtimePrefersOutboundConnRTTAndFallsBackWhenStale(t *testing.T) {
+	common.InitMetrics()
+	rttMetric := common.Metrics.ConnRTTMs
+	defer rttMetric.Reset()
+
+	prevMaxAge := realtimeConnRTTMaxAge
+	realtimeConnRTTMaxAge = 20 * time.Millisecond
+	defer func() { realtimeConnRTTMaxAge = prevMaxAge }()
+
+	option := &dialer.GlobalOption{CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{UdpCheckDns: []string{"1.1.1.1:53"}, CheckInterval: time.Hour})}
+	dPrimary := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "sg1"}}, false)
+	dBackup := dialer.NewDialer(&raceStubProxy{}, option, &dialer.Property{Property: D.Property{Name: "my1"}}, false)
+	g := outbound.NewDialerGroup(option, "sg", []*dialer.Dialer{dPrimary, dBackup}, []*dialer.Annotation{{}, {}},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0},
+		func(bool, *common.NetworkType) {})
+	defer g.Close()
+
+	// Seed selected primary's ConnRTTMs (e.g. from periodic check).
+	rttMetric.With4([4]string{"sg", "", dPrimary.Name, dPrimary.MetricID()}).Set(240)
+
+	var cp ControlPlane
+	cp.outbounds.Store(testOutboundTable([]*outbound.DialerGroup{g}))
+
+	readRow := func() (gotRTT int64, gotDialer string) {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := cp.WriteRealtime(&buf); err != nil {
+			t.Fatalf("WriteRealtime: %v", err)
+		}
+		var doc struct {
+			Outbound []struct {
+				RTT    int64  `json:"rtt"`
+				Dialer string `json:"dialer"`
+			} `json:"outbound"`
+		}
+		if err := json.Unmarshal(buf.Bytes(), &doc); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(doc.Outbound) != 1 {
+			t.Fatalf("outbound rows = %d, want 1", len(doc.Outbound))
+		}
+		return doc.Outbound[0].RTT, doc.Outbound[0].Dialer
+	}
+
+	// Idle: falls back to selected primary's ConnRTTMs.
+	if gotRTT, gotDialer := readRow(); gotRTT != 240 || gotDialer != "sg1" {
+		t.Fatalf("idle = (rtt=%d, dialer=%q), want (240, sg1)", gotRTT, gotDialer)
+	}
+
+	// Recent real connection RTT (e.g. backup race winner): overrides rtt while keeping dialer=sg1.
+	g.RecordConnRTT(95)
+	if gotRTT, gotDialer := readRow(); gotRTT != 95 || gotDialer != "sg1" {
+		t.Fatalf("raced = (rtt=%d, dialer=%q), want (95, sg1)", gotRTT, gotDialer)
+	}
+
+	// After freshness window expires: falls back to selected primary's ConnRTTMs.
+	time.Sleep(35 * time.Millisecond)
+	if gotRTT, gotDialer := readRow(); gotRTT != 240 || gotDialer != "sg1" {
+		t.Fatalf("stale = (rtt=%d, dialer=%q), want (240, sg1)", gotRTT, gotDialer)
+	}
+}
+
 func BenchmarkControlPlaneWriteRealtime(b *testing.B) {
 	common.InitMetrics()
 	ac := common.Metrics.ActiveConnections

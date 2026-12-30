@@ -565,7 +565,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// Post-dial round trip for the dashboard is measured inline by TrafficLogConn:
 	// the first client payload written -> the first upstream bytes read back.
 	rLogConn := NewTrafficLogConn(rConnForRelay, common.Metrics.TrafficBytes.With5(labels), connEntry, onTraffic)
-	rLogConn.EnableRTT([4]string{labels[0], labels[1], labels[2], labels[4]})
+	rLogConn.EnableRTT([4]string{labels[0], labels[1], labels[2], labels[4]}, dialOption.Outbound)
 	rConnOwnedByRelay = true
 	defer rLogConn.Close()
 
