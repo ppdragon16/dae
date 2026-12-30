@@ -99,22 +99,25 @@ group {
   #   policy: min_moving_avg
   # }
 
-  # Example: TLS first-byte (ClientHello -> ServerHello) and DNS forwarding racing / hedged dial.
+  # Example: TLS first-byte (ClientHello -> ServerHello), UDP QUIC Initial
+  # first-reply (on udp_sniff_ports, default 443), and DNS forwarding racing /
+  # hedged dial.
   # Alive dialers in the same group sharing race_tag race up to 3 candidates
   # (primary + up to 2 best alive backups supporting the same address family).
-  # Covers TCP TLS connections and all non-static DNS upstreams (udp://,
-  # tcp://, tls://, https://, h3://, quic://, tcp+udp://). For DNS, each
-  # candidate keeps its own ecs policy and stores answers under its own
-  # dns_cache_tag (+ ecs) cache domain; DNS race(...) groups launch all
-  # member primaries at 0ms and launch each member's race_tag backups
-  # concurrently after that primary's race_delay (0ms failover on early
+  # Covers TCP TLS connections, QUIC Initial flows on udp_sniff_ports, and all
+  # non-static DNS upstreams (udp://, tcp://, tls://, https://, h3://, quic://,
+  # tcp+udp://). For DNS, each candidate keeps its own ecs policy and stores
+  # answers under its own dns_cache_tag (+ ecs) cache domain; DNS race(...)
+  # groups launch all member primaries at 0ms and launch each member's race_tag
+  # backups concurrently after that primary's race_delay (0ms failover on early
   # primary failure).
   # race_delay defaults to 200ms and only applies to the selected primary
   # (#1): after primary's race_delay, up to 2 backups (#2 and #3) launch
   # concurrently (backups' own race_delay is ignored; 0ms = immediate
   # concurrent race; early primary failure / empty EOF launches backups at 0ms).
-  # Non-TLS TCP and TLS 1.3 0-RTT early_data safely fall back to the primary
-  # dialer without replaying bytes.
+  # Non-TLS TCP, TLS 1.3 0-RTT early_data, non-QUIC UDP (games, WireGuard,
+  # WebRTC/STUN, etc.), and coalesced QUIC 0-RTT / non-Initial datagrams safely
+  # fall back to the primary dialer without replaying bytes.
   #
   # race_sg {
   #   filter: subtag(sub1) && name(regex:'tui_v6') [priority: '0,1(,200ms)', dns_cache_tag: 'sg', race_tag: 'sg', race_delay: '250ms']

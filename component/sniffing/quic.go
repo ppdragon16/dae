@@ -51,13 +51,155 @@ func IsLikelyQuicInitialPacket(buf []byte) bool {
 	return pktType == QuicFlag_LongPacketType_Initial
 }
 
+type quicRaceStatus uint8
+
+const (
+	quicRaceUnsupported quicRaceStatus = iota
+	quicRaceNeedMore
+	quicRaceComplete
+)
+
+// parseQuicInitialBlockEnd validates a single QUIC Initial long-header packet
+// starting at buf[0] and returns its end offset.
+func parseQuicInitialBlockEnd(buf []byte) (int, bool) {
+	const (
+		minQuicInitialHeaderLen = 7
+		maxQuicConnIDLen        = 20
+	)
+	if len(buf) < minQuicInitialHeaderLen {
+		return 0, false
+	}
+	// Require Long Header Form (bit 7) AND Fixed Bit (bit 6).
+	if buf[0]&0xc0 != 0xc0 {
+		return 0, false
+	}
+	version, err := quicutils.ParseVersion(binary.BigEndian.Uint32(buf[1:5]))
+	if err != nil {
+		return 0, false
+	}
+	if ((buf[0] >> QuicFlag_LongPacketType) & 0b11) != quicutils.InitialTypeBits(version) {
+		return 0, false
+	}
+	dcidLen := int(buf[5])
+	if dcidLen > maxQuicConnIDLen || 6+dcidLen >= len(buf) {
+		return 0, false
+	}
+	pos := 6 + dcidLen
+	scidLen := int(buf[pos])
+	pos++
+	if scidLen > maxQuicConnIDLen || pos+scidLen >= len(buf) {
+		return 0, false
+	}
+	pos += scidLen
+
+	tokenLen, n, err := quicutils.BigEndianUvarint(buf[pos:])
+	if err != nil || n <= 0 || tokenLen > uint64(len(buf)-pos-n) {
+		return 0, false
+	}
+	pos += n + int(tokenLen)
+	if pos >= len(buf) {
+		return 0, false
+	}
+
+	pktLen, n, err := quicutils.BigEndianUvarint(buf[pos:])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	pos += n
+	if pktLen < quicutils.MaxPacketNumberLength+quicutils.SampleSize || pktLen > uint64(len(buf)-pos) {
+		return 0, false
+	}
+	return pos + int(pktLen), true
+}
+
+// IsRaceSafeQuicInitialDatagram reports whether buf consists exclusively of one
+// or more structurally valid QUIC Initial packets (with optional trailing zero
+// padding). Any coalesced 0-RTT, Handshake, Retry, or Short-Header packet
+// causes it to return false so non-idempotent payloads are never replayed.
+func IsRaceSafeQuicInitialDatagram(buf []byte) bool {
+	rem := buf
+	blocks := 0
+	for len(rem) > 0 {
+		if blocks > 0 && rem[0] == 0 {
+			for _, b := range rem {
+				if b != 0 {
+					return false
+				}
+			}
+			return true
+		}
+		blockEnd, ok := parseQuicInitialBlockEnd(rem)
+		if !ok {
+			return false
+		}
+		blocks++
+		rem = rem[blockEnd:]
+	}
+	return blocks > 0
+}
+
+func (s *Sniffer) quicClientHelloStatus() quicRaceStatus {
+	if s.quicRaceUnsafe || len(s.quicCryptos) == 0 {
+		return quicRaceUnsupported
+	}
+	var hdr [6]byte
+	hdrLen := 0
+	coveredEnd := 0
+	for _, f := range s.quicCryptos {
+		if f.UpperAppOffset > coveredEnd {
+			break
+		}
+		if hdrLen < len(hdr) && f.UpperAppOffset <= hdrLen {
+			startInFrame := hdrLen - f.UpperAppOffset
+			if startInFrame < len(f.Data) {
+				hdrLen += copy(hdr[hdrLen:], f.Data[startInFrame:])
+			}
+		}
+		if end := f.UpperAppOffset + len(f.Data); end > coveredEnd {
+			coveredEnd = end
+		}
+	}
+	if coveredEnd < len(hdr) {
+		if s.quicNextRead < 3600 {
+			return quicRaceNeedMore
+		}
+		return quicRaceUnsupported
+	}
+	if hdr[0] != HandShakeType_Hello || hdr[4] != Version_Tls1_2[0] || hdr[5] != Version_Tls1_2[1] {
+		return quicRaceUnsupported
+	}
+	msgLen := int(hdr[1])<<16 | int(hdr[2])<<8 | int(hdr[3])
+	totalLen := 4 + msgLen
+	if totalLen < 42 || totalLen > TlsRaceMaxBufferedSize {
+		return quicRaceUnsupported
+	}
+	if coveredEnd >= totalLen {
+		return quicRaceComplete
+	}
+	if s.quicNextRead < 3600 {
+		return quicRaceNeedMore
+	}
+	return quicRaceUnsupported
+}
+
+// IsQuicRaceReady reports whether the sniffer has already decrypted a
+// complete, pure QUIC Initial ClientHello safe for replay (used after SniffUdp
+// without decrypting packets a second time).
+func (s *Sniffer) IsQuicRaceReady() bool {
+	return s != nil && s.quicClientHelloStatus() == quicRaceComplete
+}
+
 func (s *Sniffer) SniffQuic() (d string, err error) {
 	nextBlock := s.buf.Bytes()[s.quicNextRead:]
 
 	// Consume as many consecutive QUIC blocks as we can find.
 	for len(nextBlock) > 0 {
+		if nextBlock[0] == 0 {
+			break
+		}
 		nextBlock, err = s.sniffQuicBlock(nextBlock)
 		if err != nil {
+			s.quicRaceUnsafe = true
 			if errors.Is(err, fs.ErrClosed) {
 				return "", ErrNotFound
 			}
@@ -99,9 +241,13 @@ func (s *Sniffer) SniffQuic() (d string, err error) {
 	}
 	if err != nil {
 		// Determine whether more data might help.
-		if errors.Is(err, quicutils.ErrMissingCrypto) {
-			// CRYPTO frames have gaps — more Initial packets may fill them.
-			// Allow up to ~3 full-size Initial packets before giving up.
+		if errors.Is(err, ErrNotFound) {
+			// The full ClientHello was parsed and contains no SNI extension
+			// (e.g. IP-literal QUIC): waiting for more packets cannot produce
+			// an SNI, and releasing immediately lets race_tag race packet 1.
+		} else if errors.Is(err, quicutils.ErrMissingCrypto) || s.quicClientHelloStatus() == quicRaceNeedMore {
+			// CRYPTO frames have gaps or the ClientHello spans further Initial
+			// packets — allow up to ~3 full-size Initial packets before giving up.
 			if s.quicNextRead < 3600 {
 				s.needMore = true
 			}
@@ -219,6 +365,7 @@ func (s *Sniffer) sniffQuicBlock(buf []byte) (next []byte, err error) {
 	cryptos, err := quicutils.ReassembleCryptos(s.quicCryptos, plaintext)
 	if err != nil {
 		if errors.Is(err, fs.ErrClosed) {
+			s.quicRaceUnsafe = true
 			return nil, err
 		}
 		return buf[blockEnd:], ErrNotApplicable

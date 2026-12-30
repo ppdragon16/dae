@@ -8,6 +8,7 @@ package control
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/sniffing"
 	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -26,9 +28,10 @@ const (
 )
 
 type sniffingResult struct {
-	domain  string
-	pending [][]byte
-	ignored bool
+	domain        string
+	pending       [][]byte
+	ignored       bool
+	quicRaceReady bool
 }
 
 // release returns any copied pending datagram buffers to the shared pool.
@@ -83,8 +86,9 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result sniff
 			log.Tracef("sniffUDP: %v (from=%v to=%v)", err, key.Src, key.Dst)
 		}
 		if !local.NeedMore() {
+			quicRaceReady := local.IsQuicRaceReady()
 			local.Close()
-			return sniffingResult{domain: domain}, true, nil
+			return sniffingResult{domain: domain, quicRaceReady: quicRaceReady}, true, nil
 		}
 		DefaultPacketSnifferSessionMgr.Register(key, local, nil)
 		return sniffingResult{}, false, nil
@@ -119,8 +123,9 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result sniff
 			}
 		}
 		result = sniffingResult{
-			domain:  domain,
-			pending: pending,
+			domain:        domain,
+			pending:       pending,
+			quicRaceReady: sniffer.IsQuicRaceReady(),
 		}
 		ready = true
 		// Sniffing is complete — reclaim the sniffer immediately instead
@@ -159,11 +164,11 @@ func retrieveUdpEndpointRoutingResult(
 	return nil
 }
 
-func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue *UdpEndpoint, err error) {
+func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue *UdpEndpoint, consumed bool, err error) {
 	networkType := common.GetNetworkType(consts.L4ProtoStr_UDP, ueKey.Dst.Addr())
 	sniffingResult, ready, err := c.sniffPkt(ueKey, data)
 	if !ready {
-		return nil, err
+		return nil, false, err
 	}
 	defer sniffingResult.release()
 	src := ueKey.Src
@@ -197,7 +202,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 			// Relayed DNS reaches here only when the DNS module did not
 			// handle the packet (for example must_rules bypasses the
 			// hijack); both the normalized and real source-port keys missed.
-			return nil, common.Wrap(err, "No AddrPort presented")
+			return nil, false, common.Wrap(err, "No AddrPort presented")
 		}
 	}
 
@@ -205,15 +210,19 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	dialOption := ObtainDialOption()
 	defer RecycleDialOption(dialOption)
 	if err = c.RouteDialOption(src, ueKey.Dst, sniffingResult.domain, networkType, routingResult, dialOption); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	// labels will be recycled in ue's Close().
-	labels := [...]string{
-		dialOption.Outbound.Name,
-		dialOption.Dialer.Property.SubscriptionTag,
-		dialOption.Dialer.Name,
-		networkType.String(),
-		dialOption.Dialer.MetricID(),
+
+	effectiveNetType := networkType
+	if dialOption.FallbackIpVersion {
+		effectiveNetType = networkType.GetAnotherIpVersion()
+	}
+	var (
+		raceCandidates []*dialer.Dialer
+		raceDelay      time.Duration
+	)
+	if sniffingResult.quicRaceReady && !dialOption.FallbackDialer && dialOption.Outbound != nil {
+		raceCandidates, raceDelay = dialOption.Outbound.RaceCandidates(dialOption.Dialer, effectiveNetType, maxRaceCandidates)
 	}
 
 	// Dial
@@ -221,16 +230,72 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	if dialParent == nil {
 		dialParent = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(dialParent, consts.DefaultDialTimeout)
-	defer cancel()
-	udpConn, err := dialOption.Dialer.ListenPacket(ctx, dialOption.DialTarget)
-	if err != nil {
-		return nil, reportRelayOrDialError("ListenPacket", "failed to ListenPacket", err,
-			dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffingResult.domain, labels)
+	var (
+		udpConn          net.PacketConn
+		raceWin          udpRaceWin
+		hasRaceWin       bool
+		raceInitialBytes int64
+	)
+	if len(raceCandidates) > 1 {
+		initialPkts, totalBytes := cloneRaceDatagrams(sniffingResult.pending, data)
+		win, rerr := dialAndRaceUDP(dialParent, raceCandidates, raceDelay, dialOption.DialTarget, dst, initialPkts)
+		if rerr != nil {
+			if c.ctx != nil && c.ctx.Err() != nil {
+				return nil, false, nil
+			}
+			labels := [...]string{
+				dialOption.Outbound.Name,
+				dialOption.Dialer.Property.SubscriptionTag,
+				dialOption.Dialer.Name,
+				networkType.String(),
+				dialOption.Dialer.MetricID(),
+			}
+			return nil, false, reportRelayOrDialError("ListenPacket", "failed to ListenPacket (race)", rerr,
+				dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffingResult.domain, labels)
+		}
+		if win.dialer != dialOption.Dialer && log.IsLevelEnabled(log.DebugLevel) {
+			log.WithStr("primary", dialOption.Dialer.Name).
+				WithStr("winner", win.dialer.Name).
+				WithStr("outbound", dialOption.Outbound.Name).
+				WithInt("rtt_ms", int(win.rtt.Milliseconds())).
+				Debug("race_tag backup won QUIC Initial race")
+		}
+		dialOption.Dialer = win.dialer
+		udpConn = win.conn
+		raceWin = win
+		hasRaceWin = true
+		raceInitialBytes = totalBytes
+	} else {
+		ctx, cancel := context.WithTimeout(dialParent, consts.DefaultDialTimeout)
+		defer cancel()
+		udpConn, err = dialOption.Dialer.ListenPacket(ctx, dialOption.DialTarget)
+		if err != nil {
+			labels := [...]string{
+				dialOption.Outbound.Name,
+				dialOption.Dialer.Property.SubscriptionTag,
+				dialOption.Dialer.Name,
+				networkType.String(),
+				dialOption.Dialer.MetricID(),
+			}
+			return nil, false, reportRelayOrDialError("ListenPacket", "failed to ListenPacket", err,
+				dialOption.Dialer, dialOption.Outbound.Name, src, dst, sniffingResult.domain, labels)
+		}
 	}
 	if c.ctx != nil && c.ctx.Err() != nil {
+		if hasRaceWin {
+			pool.PutBuffer(raceWin.firstBuf)
+		}
 		_ = udpConn.Close()
-		return nil, nil
+		return nil, false, nil
+	}
+	// labels will be recycled in ue's Close(). Compute after race resolution so
+	// metrics and connection-table attribution follow the winning dialer.
+	labels := [...]string{
+		dialOption.Outbound.Name,
+		dialOption.Dialer.Property.SubscriptionTag,
+		dialOption.Dialer.Name,
+		networkType.String(),
+		dialOption.Dialer.MetricID(),
 	}
 	// Create & init ue. The first datagram and the sniffed domain classify the
 	// flow for its NAT window; see udpNatTimeoutFor.
@@ -240,8 +305,11 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// buffered handshake packets.
 	ue, err = DefaultUdpEndpointPool.newEndpoint(ueKey, udpConn, udpNatTimeoutFor(dialOption.Dialer, sniffingResult.domain, data))
 	if err != nil {
+		if hasRaceWin {
+			pool.PutBuffer(raceWin.firstBuf)
+		}
 		_ = udpConn.Close()
-		return nil, err
+		return nil, false, err
 	}
 	ue.dialer = dialOption.Dialer
 	ue.labels = labels
@@ -278,7 +346,7 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// reason (NAT timeout, pool removal, dialer abort, or connection API).
 	ue.registeredOnDialer = ue.dialer.RegisterUdpEndpointDirect(ue)
 
-	if !ue.IsClosed() && !sniffingResult.ignored {
+	if !hasRaceWin && !ue.IsClosed() && !sniffingResult.ignored {
 		for _, d := range sniffingResult.pending {
 			if _, err := ue.WriteTo(d, dst); err != nil {
 				log.Warnf("write pending data: %v", err)
@@ -290,12 +358,20 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// flushing pending datagrams (e.g. dialer closed, went dead after AbortConns,
 	// or connection API close), clean up without publishing a dead endpoint.
 	if ue.IsClosed() || ue.dialer.Closed() || (ue.dialer.NeedAliveState() && !ue.dialer.Alive()) {
+		if hasRaceWin {
+			pool.PutBuffer(raceWin.firstBuf)
+		}
 		_ = ue.Close()
 		if ue.afPool != nil {
 			ue.afPool.Recycle(ue.Dst, ue.af)
 		}
 		ue.runOnClose()
-		return nil, nil
+		return nil, false, nil
+	}
+
+	if hasRaceWin {
+		ue.recordRacedInitialExchange(raceInitialBytes, int64(raceWin.firstN), raceWin.rtt, raceWin.firstFrom, raceWin.firstBuf[:raceWin.firstN])
+		pool.PutBuffer(raceWin.firstBuf)
 	}
 
 	// Publish before starting ue.run() so ue.run()'s RemoveIfMatch can never
@@ -305,14 +381,14 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	// Receive UDP messages.
 	go ue.run()
 
-	return ue, nil
+	return ue, hasRaceWin, nil
 }
 
 func (c *ControlPlane) getOrCreateUdpEndpoint(
 	ueKey UdpEndpointKey,
 	data []byte,
 	src, dst netip.AddrPort,
-) (*UdpEndpoint, error) {
+) (ue *UdpEndpoint, consumed bool, err error) {
 	l := DefaultUdpEndpointPool.UdpEndpointKeyLocker.Lock(ueKey)
 	defer l.Unlock()
 
@@ -335,7 +411,7 @@ func (c *ControlPlane) getOrCreateUdpEndpoint(
 	if !ok {
 		return c.createUdpEndpoint(ueKey, data)
 	}
-	return ue, nil
+	return ue, false, nil
 }
 
 func (c *ControlPlane) handlePkt(data []byte, src, dst netip.AddrPort) (err error) {
@@ -345,8 +421,9 @@ func (c *ControlPlane) handlePkt(data []byte, src, dst netip.AddrPort) (err erro
 	// and pending handshake packets are initialized/flushed before publication.
 	ue, ok := DefaultUdpEndpointPool.Get(ueKey)
 	if !ok || ue.dialer == nil || !ue.dialer.Alive() || ue.IsClosed() {
-		ue, err = c.getOrCreateUdpEndpoint(ueKey, data, src, dst)
-		if ue == nil {
+		var consumed bool
+		ue, consumed, err = c.getOrCreateUdpEndpoint(ueKey, data, src, dst)
+		if ue == nil || consumed {
 			return err
 		}
 	}

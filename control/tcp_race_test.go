@@ -245,7 +245,7 @@ func TestDialAndRaceTLS_AllFailReturnsError(t *testing.T) {
 	dB := newTestRaceDialer("b", func(context.Context, string, string) (net.Conn, error) { return nil, errB })
 
 	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{dA, dB}, 50*time.Millisecond, "example.com:443", hello)
-	if win != nil || !errors.Is(err, errA) {
+	if win.conn != nil || !errors.Is(err, errA) {
 		t.Fatalf("got (%v, %v), want (nil, %v)", win, err, errA)
 	}
 }
@@ -265,7 +265,7 @@ func TestDialAndRaceTLS_PrimaryTimeoutNotAttributedToBackupError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
 	win, err := dialAndRaceTLS(ctx, []*dialer.Dialer{primary, backup}, 0, "example.com:443", hello)
-	if win != nil {
+	if win.conn != nil {
 		t.Fatalf("expected nil win, got %v", win)
 	}
 	if errors.Is(err, errBackup) {

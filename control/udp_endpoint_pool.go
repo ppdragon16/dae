@@ -350,6 +350,52 @@ func (ue *UdpEndpoint) IsClosed() bool {
 	return ue.closed.Load()
 }
 
+// recordRacedInitialExchange credits the raced initial client datagrams and
+// the winning server reply, records the one-shot RTT sample, logs the reply,
+// and synchronously forwards the first reply to the local client before
+// ue.run() starts reading subsequent replies (preserving reply order while
+// leaving firstReply buffer ownership with the caller).
+func (ue *UdpEndpoint) recordRacedInitialExchange(upBytes, downBytes int64, rtt time.Duration, from netip.AddrPort, firstReply []byte) {
+	if ue.connEntry != nil {
+		if upBytes > 0 {
+			ue.counterTraffic.AddStripe(upBytes, ue.connEntry.ID)
+			recordTrafficStripe(true, upBytes, ue.connEntry.ID)
+			ue.connEntry.Up.Add(upBytes)
+		}
+		if downBytes > 0 {
+			ue.counterTraffic.AddStripe(downBytes, ue.connEntry.ID)
+			recordTrafficStripe(false, downBytes, ue.connEntry.ID)
+			ue.connEntry.Down.Add(downBytes)
+		}
+	} else {
+		if upBytes > 0 {
+			ue.counterTraffic.Add(upBytes)
+			recordTraffic(true, upBytes)
+		}
+		if downBytes > 0 {
+			ue.counterTraffic.Add(downBytes)
+			recordTraffic(false, downBytes)
+		}
+	}
+	ue.markNatTraffic()
+	if !ue.receivedReply {
+		fastlog.LogUdpReply(ue.Src, from)
+	}
+	if ue.connEntry != nil && ue.rttReported.CompareAndSwap(false, true) {
+		ms := rtt.Milliseconds()
+		if ms < 1 {
+			ms = 1
+		}
+		ue.connEntry.rttMS.Store(ms)
+		if ue.labels[0] != "" {
+			common.Metrics.ConnRTTMs.With4([4]string{ue.labels[0], ue.labels[1], ue.labels[2], ue.labels[4]}).Set(ms)
+		}
+	}
+	if _, werr := ue.af.WriteToUDPAddrPort(firstReply, ue.Src); werr == nil {
+		ue.receivedReply = true
+	}
+}
+
 func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error) {
 	// Stamp monotonic first-write time BEFORE the underlying write so a fast
 	// reply cannot beat firstWriteNano (and include proxy write latency).

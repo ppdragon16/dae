@@ -513,6 +513,9 @@ func (c *controlPlaneCore) RetrieveTCPRoutingResult(src, dst netip.AddrPort, out
 }
 
 func (c *controlPlaneCore) RetrieveUDPRoutingResult(src, dst netip.AddrPort, outResult *bpfRoutingResult) error {
+	if c == nil || c.bpf == nil || c.bpf.RoutingTuplesMap == nil {
+		return errors.New("routing tuples map not initialized")
+	}
 	tuples := obtainBpfTuplesKey(src, dst, unix.IPPROTO_UDP)
 	defer recycleBpfTuplesKey(tuples)
 	err := c.bpf.RoutingTuplesMap.Lookup(unsafe.Pointer(tuples), unsafe.Pointer(outResult))

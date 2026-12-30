@@ -35,7 +35,7 @@ dae (daeuniverse/dae)          — Original project
 | `udp_sniff_ports` | Configurable UDP port list for traffic sniffing (default: `443`) |
 | DNS `dns_cache_tag` | Dialer-level DNS cache domain annotation (`-l`), allowing dialers on the same VPS/region to share DNS cache |
 | DNS `ecs` | EDNS0 Client Subnet control: global `dns.ecs` default (`strip`) plus per-dialer `[ecs: ...]` annotation (`strip`/`<cidr>`/`pass`) — stops client-subnet leaks and CDN region mismatch through proxies |
-| Group `race_tag` / `race_delay` | Per-filter TLS first-byte (`ClientHello` → `ServerHello`) and DNS forwarding racing / hedged dialing across alive dialers sharing the same tag (up to 3 candidates; covers `udp://`, `tcp://`, `tls://`, `https://`, `h3://`, `quic://`, `tcp+udp://` DNS upstreams with per-dialer `dns_cache_tag` / `ecs` isolation, and works with 0-RTT/multiplexed protocols like TUIC/Hysteria2/AnyTLS as well as VLESS/Trojan/SS; non-TLS & TLS 1.3 0-RTT early data fall back safely) |
+| Group `race_tag` / `race_delay` | Per-filter TLS first-byte (`ClientHello` → `ServerHello`), UDP QUIC `Initial` first-reply (on `udp_sniff_ports`), and DNS forwarding racing / hedged dialing across alive dialers sharing the same tag (up to 3 candidates; covers `udp://`, `tcp://`, `tls://`, `https://`, `h3://`, `quic://`, `tcp+udp://` DNS upstreams with per-dialer `dns_cache_tag` / `ecs` isolation, and works with 0-RTT/multiplexed protocols like TUIC/Hysteria2/AnyTLS as well as VLESS/Trojan/SS; non-TLS, TLS 1.3 0-RTT early data, non-QUIC UDP, and coalesced QUIC 0-RTT fall back safely) |
 | DNS `static` | User-defined static DNS entries with A, AAAA, TXT records — hot-reloadable via HTTP API |
 | DNS `via` | Route DNS queries through a specific outbound group (e.g. `proxy_dns(via: ai)`) |
 | DNS `race` | Query multiple upstreams concurrently, first response wins — define race groups in the `upstream` section |
@@ -865,9 +865,9 @@ group {
 
 Dialers applying different ECS policies never share cached DNS answers — the effective policy is mixed into the cache key, and a CIDR value has its host bits masked automatically.
 
-### `race_tag` & `race_delay` (TLS First-Byte & DNS Racing / Hedged Dial)
+### `race_tag` & `race_delay` (TLS, QUIC & DNS Racing / Hedged Dial)
 
-Annotate dialers in the same group with a shared `race_tag` (and optional `race_delay`) to enable end-to-end TCP TLS first-byte (`ClientHello` → `ServerHello`) and DNS forwarding racing or hedged dialing:
+Annotate dialers in the same group with a shared `race_tag` (and optional `race_delay`) to enable end-to-end TCP TLS first-byte (`ClientHello` → `ServerHello`), UDP QUIC `Initial` (on `udp_sniff_ports`), and DNS forwarding racing or hedged dialing:
 
 ```shell
 group {
@@ -887,9 +887,10 @@ group {
 How it works:
 
 - **End-to-end first-byte latency**: Instead of racing `DialContext` (which returns locally in ~0ms on 0-RTT/multiplexed protocols like TUIC, Hysteria2 `fast_open`, and hot-pooled AnyTLS), dae buffers a complete, pure TLS `ClientHello`, replays it across up to **3** alive candidates supporting the connection's address family (`tcp4`/`tcp6`), and picks the first dialer to return a valid response chunk (`ServerHello`). Losers are immediately cancelled and closed without charging `ErrorCount` or `ReportUnavailable`.
+- **UDP QUIC `Initial` racing (`udp_sniff_ports`, default `443`)**: Any UDP flow on `udp_sniff_ports` whose initial datagram(s) form a complete, pure QUIC `Initial` `ClientHello` (v1/v2/draft, single- or multi-packet, including ECH and SNI-less Initials) also races or hedges across up to **3** alive compatible candidates (`udp4`/`udp6`). The first valid upstream reply wins and is forwarded to the client immediately before reading subsequent replies, preserving packet order. Losers are cancelled and closed without charging `ErrorCount` or `ReportUnavailable`. Non-QUIC UDP (games, WireGuard, WebRTC/STUN, etc.) and QUIC datagrams carrying coalesced `0-RTT` / non-`Initial` packets fall back safely without replaying bytes.
 - **DNS forwarding support**: Non-static DNS upstreams (`udp://`, `tcp://`, `tls://`, `https://`, `h3://`, `quic://`, `tcp+udp://`) also race or hedge across up to **3** alive compatible dialers sharing the same `race_tag` on cache miss (AAAA queries automatically skip `NoIpv6` backups). Each candidate keeps its own `ecs` policy and saves its answer under its own `dns_cache_tag` (+ `ecs`) cache domain, so mixing different `dns_cache_tag` values under one `race_tag` never pollutes another region's cache. Cache hits stay on the fast path, `static(...)` upstreams are skipped, and DNS `race(...)` upstream groups launch all member primaries immediately at `0ms` while launching each member's `race_tag` backups concurrently after that primary's `race_delay` (or `0ms` on early primary failure).
 - **Primary `race_delay` (default `200ms`)**: Uses only the selected primary dialer's (`#1`) `race_delay` (backup dialers' own `race_delay` values are ignored for that round). When `race_delay > 0`, the primary is NOT cancelled when the timer fires — up to 2 best alive backups (`#2` and `#3`, ranked by priority and effective latency) launch concurrently alongside it, and primary can still win if it answers first. If primary fails or returns empty EOF before `race_delay`, backups launch immediately at `0ms`. Set `race_delay: '0ms'` for immediate concurrent racing. `race_delay` requires `race_tag` on the same filter line.
-- **Safe fallback**: Non-TLS TCP traffic, fragmented handshakes exceeding 16 KiB, and TLS 1.3 0-RTT `early_data` (any trailing record after `ClientHello`) are never replayed and fall back losslessly to the primary dialer. Note that reading the initial client bytes waits up to `sniffing_timeout` (default `200ms`) on server-speaks-first TCP protocols (e.g. SSH/SMTP).
+- **Safe fallback**: Non-TLS TCP traffic, fragmented TCP handshakes exceeding 16 KiB, TLS 1.3 0-RTT `early_data` (any trailing record after `ClientHello`), non-QUIC UDP traffic, multi-packet QUIC `Initial` handshakes exceeding 3600 bytes, and QUIC datagrams with coalesced `0-RTT` or other non-`Initial` packets are never replayed and fall back losslessly to the primary dialer. Note that reading the initial client bytes waits up to `sniffing_timeout` (default `200ms`) on server-speaks-first TCP protocols (e.g. SSH/SMTP).
 - **Hot-reloadable**: Changes to `race_tag` / `race_delay` apply live via `dae update sub` and `dae update smart` without dropping existing connections.
 
 ### `dns/static`

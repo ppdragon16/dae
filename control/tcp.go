@@ -365,15 +365,12 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	var (
 		rConn             net.Conn
 		rConnOwnedByRelay bool
-		raceWin           *tlsRaceWin
+		raceWin           tlsRaceWin
+		hasRaceWin        bool
 		raceHelloBytes    int64
 		watchSniffer      sniffing.WatchOnlyConnSnifferInterface
 	)
 	defer func() {
-		if raceWin != nil && raceWin.firstBuf != nil {
-			pool.PutBuffer(raceWin.firstBuf)
-			raceWin.firstBuf = nil
-		}
 		if rConn != nil && !rConnOwnedByRelay {
 			_ = rConn.Close()
 		}
@@ -426,6 +423,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			dialOption.Dialer = win.dialer
 			rConn = win.conn
 			raceWin = win
+			hasRaceWin = true
 			raceHelloBytes = int64(len(hello))
 		} else {
 			if len(prefix) > 0 {
@@ -535,9 +533,8 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// ErrorCount or call ReportUnavailable — the connectivity check
 	// already did both when the dialer transitioned alive -> not-alive.
 	if dialOption.Dialer.Closed() || (dialOption.Dialer.NeedAliveState() && !dialOption.Dialer.Alive()) {
-		if raceWin != nil && raceWin.firstBuf != nil {
+		if hasRaceWin {
 			pool.PutBuffer(raceWin.firstBuf)
-			raceWin.firstBuf = nil
 		}
 		rConn.Close()
 		rConn = nil
@@ -562,7 +559,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		}
 	}
 	rConnForRelay := rConn
-	if raceWin != nil && raceWin.firstEOF {
+	if hasRaceWin && raceWin.firstEOF {
 		rConnForRelay = newEOFReadConn(rConn)
 	}
 	// Post-dial round trip for the dashboard is measured inline by TrafficLogConn:
@@ -572,13 +569,12 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	rConnOwnedByRelay = true
 	defer rLogConn.Close()
 
-	if raceWin != nil {
+	if hasRaceWin {
 		rLogConn.RecordInitialExchange(raceHelloBytes, int64(raceWin.firstN), raceWin.rtt)
 		_ = lConn.SetWriteDeadline(time.Now().Add(DefaultTCPWriteTimeout))
 		_, werr := lConn.Write(raceWin.firstBuf[:raceWin.firstN])
 		_ = lConn.SetWriteDeadline(time.Time{})
 		pool.PutBuffer(raceWin.firstBuf)
-		raceWin.firstBuf = nil
 		if werr != nil {
 			// Local client dropped/reset mid-handshake (routine for browser
 			// preconnects / happy-eyeballs). Match RelayTCP's r -> l write

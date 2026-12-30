@@ -48,6 +48,10 @@ type Sniffer struct {
 	// PayloadDecrypt. The crypto frames slice these buffers, so they must stay
 	// alive until the sniffer is done and are released in Close.
 	plaintextBufs [][]byte
+	// quicRaceUnsafe records that at least one datagram fed into this sniffer
+	// failed IsRaceSafeQuicInitialDatagram (e.g. coalesced 0-RTT/Handshake or
+	// non-Initial packet) or failed decryption/closed, disallowing replay.
+	quicRaceUnsafe bool
 }
 
 func NewStreamSniffer(r io.Reader) *Sniffer {
@@ -68,9 +72,10 @@ func NewPacketSniffer(data []byte) *Sniffer {
 	buffer := pool.NewPooledBuffer()
 	buffer.Write(data)
 	s := &Sniffer{
-		r:       nil,
-		buf:     buffer,
-		pktLens: []int{len(data)},
+		r:              nil,
+		buf:            buffer,
+		pktLens:        []int{len(data)},
+		quicRaceUnsafe: !IsRaceSafeQuicInitialDatagram(data),
 	}
 	return s
 }
@@ -201,6 +206,9 @@ func (s *Sniffer) AppendData(data []byte) {
 		return
 	}
 	s.needMore = false
+	if !IsRaceSafeQuicInitialDatagram(data) {
+		s.quicRaceUnsafe = true
+	}
 	s.buf.Write(data)
 	s.pktLens = append(s.pktLens, len(data))
 }

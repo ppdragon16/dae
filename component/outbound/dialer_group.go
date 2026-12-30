@@ -373,7 +373,11 @@ func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common
 		pri int
 		lat time.Duration
 	}
-	backups := make([]rankedBackup, 0, len(members)-1)
+	var backupsBuf [8]rankedBackup
+	backups := backupsBuf[:0]
+	if n := len(members) - 1; n > len(backupsBuf) {
+		backups = make([]rankedBackup, 0, n)
+	}
 	for _, d := range members {
 		if d == primary || d == nil || d.Closed() || !d.Alive() {
 			continue
