@@ -26,12 +26,98 @@
     { href: 'dae_buffer.html',  icon: '🧺', nameKey: 'tile.buffer.name' }
   ];
 
+  var ORDER_KEY = 'dae.navOrder';
   var HEIGHT = 44;
   // 窄屏阈值: 手机竖屏的 CSS 宽度多在 360~430, 620 以下顶栏分两行。
   // 桌面宽度下若导航与右侧控件会撞上, 也分两行 (见 applyNarrow)。
   var NARROW_MAX = 620;
   var navEl = null;
+  var navItemsEl = null;
+  var navStatusEl = null;
+  var lastNavW = 0;
+  var lastStatusW = 0;
   var shellEl = null;   // 承载 #main 的滚动容器 (见 mountShell)
+
+  // 读取保存的顶栏顺序: 只保留已知 href (去重), 新增加的入口自动补在末尾;
+  // 不修改默认 NAV 数组, 方便与默认顺序比对和 resetOrder().
+  function orderedNav() {
+    var saved = null;
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      try { saved = JSON.parse(localStorage.getItem(ORDER_KEY) || 'null'); } catch (_) { saved = null; }
+    }
+    if (!Array.isArray(saved) || !saved.length) return NAV.slice();
+    var byHref = {};
+    for (var i = 0; i < NAV.length; i++) byHref[NAV[i].href] = NAV[i];
+    var out = [];
+    var seen = {};
+    for (var j = 0; j < saved.length; j++) {
+      var h = saved[j];
+      if (typeof h !== 'string' || seen[h] || !byHref[h]) continue;
+      seen[h] = true;
+      out.push(byHref[h]);
+    }
+    for (var k = 0; k < NAV.length; k++) {
+      if (!seen[NAV[k].href]) out.push(NAV[k]);
+    }
+    return out;
+  }
+
+  function navLinks(items) {
+    var out = [];
+    var kids = (items && items.children) || [];
+    for (var i = 0; i < kids.length; i++) {
+      var c = kids[i];
+      if (c && c.getAttribute && c.getAttribute('data-nav')) out.push(c);
+    }
+    return out;
+  }
+
+  function currentOrder(items) {
+    return navLinks(items).map(function (a) { return a.getAttribute('data-nav'); });
+  }
+
+  function isDefaultOrder(order) {
+    if (!order || order.length !== NAV.length) return false;
+    for (var i = 0; i < NAV.length; i++) {
+      if (order[i] !== NAV[i].href) return false;
+    }
+    return true;
+  }
+
+  function clearSavedOrder() {
+    if (typeof localStorage === 'undefined' || !localStorage) return;
+    try {
+      if (localStorage.removeItem) localStorage.removeItem(ORDER_KEY);
+      else localStorage.setItem(ORDER_KEY, '');
+    } catch (_) {}
+  }
+
+  function saveOrder(items) {
+    if (typeof localStorage === 'undefined' || !localStorage) return;
+    var order = currentOrder(items);
+    if (isDefaultOrder(order)) {
+      clearSavedOrder();
+      return;
+    }
+    try { localStorage.setItem(ORDER_KEY, JSON.stringify(order)); } catch (_) {}
+  }
+
+  function applySavedOrder(items) {
+    if (!items) return;
+    var byHref = {};
+    var links = navLinks(items);
+    for (var i = 0; i < links.length; i++) byHref[links[i].getAttribute('data-nav')] = links[i];
+    var list = orderedNav();
+    for (var j = 0; j < list.length; j++) {
+      var el = byHref[list[j].href];
+      if (el) items.appendChild(el);
+    }
+  }
+
+  function resetOrder() {
+    clearSavedOrder();
+    if (navItemsEl) applySavedOrder(navItemsEl);
+  }
 
   function t(key, vars) {
     // 转发 vars: '启动于 {time}' 这类带占位符的文案靠它替换
@@ -70,8 +156,8 @@
     var items = null, controls = null;
     for (var i = 0; i < navEl.children.length; i++) {
       var c = navEl.children[i];
-      if (c.className === 'nav-items') items = c;
-      else if (c.className === 'nav-controls') controls = c;
+      if ((c.classList && c.classList.contains && c.classList.contains('nav-items')) || c.className === 'nav-items') items = c;
+      else if ((c.classList && c.classList.contains && c.classList.contains('nav-controls')) || c.className === 'nav-controls') controls = c;
     }
     // 量导航内容的自然宽度: 单行布局里 .nav-items 是 flex:1 1 auto (会撑满),
     // 直接读 scrollWidth 拿到的是撑满后的宽度 -> 永远"放不下" -> 永远两行.
@@ -114,6 +200,8 @@
       document.body.style.paddingTop = (h + 12) + 'px';
     }
     publishNavHeight(h);
+    lastNavW = navEl.clientWidth || 0;
+    lastStatusW = (navStatusEl && navStatusEl.offsetWidth) || 0;
     return rows;
   }
 
@@ -185,6 +273,7 @@
       + '  min-width: 0; max-width: 100%;'
       + '  justify-content: flex-start;'
       + '  overflow-x: auto; overflow-y: hidden;'
+      + '  touch-action: pan-x;'
       + '  -webkit-overflow-scrolling: touch; scrollbar-width: none;'
       + '}'
       + '.topnav .nav-items::-webkit-scrollbar { display: none; }'
@@ -198,6 +287,17 @@
       + '  .topnav .nav-items.nav-dragging { cursor: grabbing; user-select: none; }'
       + '}'
       + '.topnav .nav-items.nav-dragging a { pointer-events: none; }'
+      + '.topnav .nav-items.nav-reordering { cursor: grabbing; user-select: none; -webkit-user-select: none; touch-action: none; }'
+      + '.topnav .nav-items.nav-reordering a { cursor: grabbing; }'
+      + '.topnav .nav-items a.nav-tab-dragging {'
+      + '  position: relative; z-index: 2; opacity: .92;'
+      + '  background: var(--row-hover);'
+      + '  box-shadow: 0 2px 6px rgba(0, 0, 0, .22);'
+      + '  outline: 1.5px dashed var(--primary-color); outline-offset: -1.5px;'
+      + '}'
+      + '.topnav .nav-items a[aria-current="page"].nav-tab-dragging {'
+      + '  background: var(--primary-color); outline-color: #fff;'
+      + '}'
       + '.topnav .nav-controls {'
       + '  flex: 0 0 auto;'
       + '  display: flex; align-items: center; gap: 6px; min-width: 0;'
@@ -225,6 +325,7 @@
       + '  flex: 0 0 auto; padding: 5px 10px; border-radius: 8px;'
       + '  font-size: 12.5px; color: var(--grey); text-decoration: none;'
       + '  white-space: nowrap;'
+      + '  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;'
       + '}'
       + '.topnav a:hover { background: var(--row-hover); color: var(--text-color); }'
       + '.topnav a:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 1px; }'
@@ -349,6 +450,7 @@
     box.appendChild(dot);
     box.appendChild(text);
     box.appendChild(up);
+    navStatusEl = box;
     return box;
   }
 
@@ -401,6 +503,8 @@
 
   function emitStatus(detail) {
     lastState = (detail && detail.state) || '';
+    // 状态文案切换 (如 "检查中..." -> "已连接" / "API 不可达") 会改变右侧控件宽度
+    if (navEl) onResize();
     if (typeof global.CustomEvent !== 'function') return;
     try {
       document.dispatchEvent(new global.CustomEvent('dae-status', { detail: detail }));
@@ -630,9 +734,11 @@
     return controls;
   }
 
-  // 顶栏横向滚动 (桌面): 触屏用手指拖, 桌面补两条 ——
-  //   - 滚轮/触控板在导航上滚动时, 竖向滚动量当成横向 (否则鼠标滚轮只能滚页面)
-  //   - 按住拖动 (pointer events), 拖过 4px 就吞掉随后的 click, 避免误跳转
+  // 顶栏横向滚动与标签拖动排序 (统一处理):
+  //   - 滚轮/触控板在导航上滚动时, 竖向滚动量当成横向 (溢出时拦截页面滚动)
+  //   - 在空白区域按住拖动 -> 横向滚动 (拖过 4px 吞掉随后的 click)
+  //   - 在标签上: 鼠标左键横向拖动 >= 5px 调整顺序; 触屏长按 350ms 后拖动调整顺序
+  //     (短划交给原生滚动, 短按正常跳转)
   function wireNavScroll(items) {
     if (!items || !items.addEventListener) return;
     items.addEventListener('wheel', function (e) {
@@ -646,42 +752,371 @@
       items.scrollLeft = items.scrollLeft + d;
     }, { passive: false });
 
-    var drag = null;
-    items.addEventListener('pointerdown', function (e) {
-      if (e.pointerType === 'touch' || e.button !== 0) return;   // 手指交给原生滚动
-      if (items.scrollWidth <= items.clientWidth) return;
-      drag = { x: e.clientX, left: items.scrollLeft, moved: false, id: e.pointerId };
+    // 禁用浏览器原生链接拖拽, 否则鼠标拖 <a> 会变成拖 URL 而不是排序
+    items.addEventListener('dragstart', function (e) {
+      if (e && e.preventDefault) e.preventDefault();
     });
-    items.addEventListener('pointermove', function (e) {
-      if (!drag) return;
-      var dx = e.clientX - drag.x;
-      if (!drag.moved && Math.abs(dx) < 4) return;
-      drag.moved = true;
-      items.classList.add('nav-dragging');
-      items.scrollLeft = drag.left - dx;
-      if (items.setPointerCapture && drag.id != null) {
-        try { items.setPointerCapture(drag.id); } catch (_) {}
+
+    var HOLD_MS = 350;
+    var HOLD_MOVE = 8;
+    var REORDER_THRESHOLD = 5;
+    var EDGE = 36;
+    var EDGE_SPEED = 10;
+
+    var scrollDrag = null;
+    var reorder = null;
+    var hold = null;
+    var winBound = false;
+    var lastHandledEv = null;
+    var swallowFn = null;
+    var swallowTimer = 0;
+
+    function onContextMenu(e) {
+      if ((hold || (reorder && reorder.active)) && e && e.preventDefault) e.preventDefault();
+    }
+
+    // 提前常驻非 passive touchmove 监听: 移动端合成器只有在 touchstart 前就知道
+    // 可能 preventDefault, 才会在长按进入排序后把后续手势交给 JS 而不是发 pointercancel。
+    // 空闲和长按等待期不调用 preventDefault, 原生横向滚动不受影响。
+    items.addEventListener('touchmove', blockTouchScroll, { passive: false });
+    items.addEventListener('contextmenu', onContextMenu);
+
+    function navLinkOf(target) {
+      if (!target) return null;
+      if (target.closest) {
+        var found = target.closest('a[data-nav]');
+        if (found && (!found.parentNode || found.parentNode === items)) return found;
       }
-    });
-    function endDrag() {
-      if (!drag) return;
-      var moved = drag.moved;
-      drag = null;
-      items.classList.remove('nav-dragging');
-      if (moved) {
-        // 拖动结束时吞掉这次 click (捕获阶段, 免得链接被点开)
-        var swallow = function (ev) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          items.removeEventListener('click', swallow, true);
-        };
-        items.addEventListener('click', swallow, true);
-        setTimeout(function () { items.removeEventListener('click', swallow, true); }, 0);
+      var cur = target;
+      while (cur && cur !== items) {
+        if (cur.getAttribute && cur.getAttribute('data-nav') && (!cur.parentNode || cur.parentNode === items)) {
+          return cur;
+        }
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+
+    function clearSwallow() {
+      if (swallowTimer) { clearTimeout(swallowTimer); swallowTimer = 0; }
+      if (swallowFn) {
+        items.removeEventListener('click', swallowFn, true);
+        swallowFn = null;
       }
     }
-    items.addEventListener('pointerup', endDrag);
-    items.addEventListener('pointercancel', endDrag);
-    items.addEventListener('pointerleave', endDrag);
+
+    function swallowNextClick() {
+      clearSwallow();
+      swallowFn = function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        clearSwallow();
+      };
+      items.addEventListener('click', swallowFn, true);
+      // 400ms 覆盖移动端延迟触发的合成 click; 下一次 pointerdown 会立刻 clearSwallow()
+      swallowTimer = setTimeout(clearSwallow, 400);
+    }
+
+    function sameNodes(a, b) {
+      if (!a || !b || a.length !== b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    }
+
+    function blockTouchScroll(ev) {
+      if (reorder && reorder.active && ev && ev.cancelable && ev.preventDefault) ev.preventDefault();
+    }
+
+    function onReorderKey(ev) {
+      if (ev && ev.key === 'Escape') {
+        cancelHold();
+        finishReorder(false);
+      }
+    }
+
+    function onReorderBlur() {
+      cancelHold();
+      finishReorder(false);
+    }
+
+    function bindWin() {
+      if (winBound) return;
+      winBound = true;
+      if (global.addEventListener && global.removeEventListener) {
+        global.addEventListener('pointermove', onPointerMove);
+        global.addEventListener('pointerup', onPointerUp);
+        global.addEventListener('pointercancel', onPointerCancel);
+        global.addEventListener('blur', onReorderBlur);
+        global.addEventListener('touchmove', blockTouchScroll, { passive: false });
+      }
+      if (document.addEventListener && document.removeEventListener) {
+        document.addEventListener('keydown', onReorderKey);
+        document.addEventListener('contextmenu', onContextMenu);
+      }
+    }
+
+    function unbindWin() {
+      if (!winBound || hold || reorder) return;
+      winBound = false;
+      if (global.removeEventListener) {
+        global.removeEventListener('pointermove', onPointerMove);
+        global.removeEventListener('pointerup', onPointerUp);
+        global.removeEventListener('pointercancel', onPointerCancel);
+        global.removeEventListener('blur', onReorderBlur);
+        global.removeEventListener('touchmove', blockTouchScroll);
+      }
+      if (document.removeEventListener) {
+        document.removeEventListener('keydown', onReorderKey);
+        document.removeEventListener('contextmenu', onContextMenu);
+      }
+    }
+
+    function cancelHold() {
+      if (!hold) return;
+      var h = hold;
+      hold = null;
+      clearTimeout(h.timer);
+      unbindWin();
+    }
+
+    function measureSlot(r) {
+      if (r.link.style) r.link.style.transform = '';
+      var rect = r.link.getBoundingClientRect ? r.link.getBoundingClientRect() : null;
+      r.width = rect ? rect.width : 0;
+      r.baseLeft = rect ? rect.left : 0;
+      r.baseScroll = items.scrollLeft || 0;
+      return rect;
+    }
+
+    function edgeScrollStep(r) {
+      if (!reorder || reorder !== r || !r.active) return;
+      r.raf = 0;
+      if (items.scrollWidth > items.clientWidth && items.getBoundingClientRect) {
+        var box = items.getBoundingClientRect();
+        if (box && box.width > 0) {
+          var delta = 0;
+          if (r.lastX < box.left + EDGE) {
+            var kl = Math.min(1, (box.left + EDGE - r.lastX) / EDGE);
+            delta = -Math.ceil(kl * EDGE_SPEED);
+          } else if (r.lastX > box.right - EDGE) {
+            var kr = Math.min(1, (r.lastX - (box.right - EDGE)) / EDGE);
+            delta = Math.ceil(kr * EDGE_SPEED);
+          }
+          if (delta) {
+            var prev = items.scrollLeft || 0;
+            items.scrollLeft = prev + delta;
+            if ((items.scrollLeft || 0) !== prev) updateReorder(r.lastX);
+          }
+        }
+      }
+      if (global.requestAnimationFrame) r.raf = global.requestAnimationFrame(function () { edgeScrollStep(r); });
+    }
+
+    function activateReorder(r) {
+      if (!r || r.active) return;
+      r.active = true;
+      r.startOrder = navLinks(items);
+      var rect = measureSlot(r);
+      r.grabOffset = r.width > 0 ? (r.startX - (rect ? rect.left : 0)) : 0;
+      if (items.classList) items.classList.add('nav-reordering');
+      if (r.link.classList) r.link.classList.add('nav-tab-dragging');
+      // 触屏已有隐式 target capture, 在 setTimeout 里调 setPointerCapture 在部分
+      // 移动浏览器上不稳定甚至破坏后续事件派发, 仅对鼠标/笔使用显式捕获
+      if (r.pointerType !== 'touch' && items.setPointerCapture && r.id != null) {
+        try { items.setPointerCapture(r.id); } catch (_) {}
+      }
+      bindWin();
+      if (items.scrollWidth > items.clientWidth && global.requestAnimationFrame) {
+        r.raf = global.requestAnimationFrame(function () { edgeScrollStep(r); });
+      }
+    }
+
+    function updateReorder(clientX) {
+      var r = reorder;
+      if (!r || !r.active) return;
+      var visLeft = r.width > 0 ? (clientX - r.grabOffset) : clientX;
+      var cx = r.width > 0 ? (visLeft + r.width / 2) : clientX;
+      while (true) {
+        var links = navLinks(items);
+        var idx = links.indexOf(r.link);
+        if (idx < 0) break;
+        var swapped = false;
+        if (idx > 0) {
+          var prev = links[idx - 1];
+          var pr = prev.getBoundingClientRect ? prev.getBoundingClientRect() : null;
+          if (pr && pr.width > 0 && cx < pr.left + pr.width / 2) {
+            // 移动相邻节点而非被拖节点 r.link, 保持被触摸节点始终在 DOM 中不丢失捕获
+            var afterLink = links[idx + 1] || null;
+            if (afterLink) items.insertBefore(prev, afterLink);
+            else items.appendChild(prev);
+            measureSlot(r);
+            swapped = true;
+          }
+        }
+        if (!swapped && idx < links.length - 1) {
+          var next = links[idx + 1];
+          var nr = next.getBoundingClientRect ? next.getBoundingClientRect() : null;
+          if (nr && nr.width > 0 && cx > nr.left + nr.width / 2) {
+            items.insertBefore(next, r.link);
+            measureSlot(r);
+            swapped = true;
+          }
+        }
+        if (!swapped) break;
+      }
+      var curBaseLeft = r.baseLeft - ((items.scrollLeft || 0) - r.baseScroll);
+      if (r.width > 0 && r.link.style) {
+        var tx = visLeft - curBaseLeft;
+        var box = items.getBoundingClientRect ? items.getBoundingClientRect() : null;
+        if (box && box.width > 0) {
+          var minTx = box.left - curBaseLeft;
+          var maxTx = (box.right - r.width) - curBaseLeft;
+          if (maxTx >= minTx) tx = Math.max(minTx, Math.min(maxTx, tx));
+        }
+        r.link.style.transform = 'translateX(' + tx.toFixed(1) + 'px)';
+      }
+    }
+
+    function finishReorder(commit) {
+      cancelHold();
+      if (!reorder) { unbindWin(); return; }
+      var r = reorder;
+      reorder = null;
+      if (r.raf && global.cancelAnimationFrame) global.cancelAnimationFrame(r.raf);
+      if (r.pointerType !== 'touch' && items.releasePointerCapture && r.id != null) {
+        try { items.releasePointerCapture(r.id); } catch (_) {}
+      }
+      if (items.classList) items.classList.remove('nav-reordering');
+      if (r.link.classList) r.link.classList.remove('nav-tab-dragging');
+      if (r.link.style) r.link.style.transform = '';
+      unbindWin();
+      if (!r.active) return;
+      swallowNextClick();
+      if (commit) {
+        if (!sameNodes(r.startOrder, navLinks(items))) saveOrder(items);
+      } else if (r.startOrder) {
+        for (var i = 0; i < r.startOrder.length; i++) items.appendChild(r.startOrder[i]);
+      }
+    }
+
+    function endScrollDrag() {
+      if (!scrollDrag) return;
+      var moved = scrollDrag.moved;
+      scrollDrag = null;
+      items.classList.remove('nav-dragging');
+      if (moved) swallowNextClick();
+    }
+
+    function onPointerMove(e) {
+      if (e && e === lastHandledEv) return;
+      lastHandledEv = e;
+      if (scrollDrag) {
+        if (e.pointerId != null && scrollDrag.id != null && e.pointerId !== scrollDrag.id) return;
+        var dx = e.clientX - scrollDrag.x;
+        if (!scrollDrag.moved && Math.abs(dx) < 4) return;
+        scrollDrag.moved = true;
+        items.classList.add('nav-dragging');
+        items.scrollLeft = scrollDrag.left - dx;
+        if (items.setPointerCapture && scrollDrag.id != null) {
+          try { items.setPointerCapture(scrollDrag.id); } catch (_) {}
+        }
+        return;
+      }
+      if (hold && (e.pointerId == null || hold.id == null || e.pointerId === hold.id)) {
+        var hdx = e.clientX - hold.x;
+        var hdy = e.clientY - hold.y;
+        if (hdx * hdx + hdy * hdy >= HOLD_MOVE * HOLD_MOVE) cancelHold();
+        return;
+      }
+      if (reorder && (e.pointerId == null || reorder.id == null || e.pointerId === reorder.id)) {
+        reorder.lastX = e.clientX;
+        if (!reorder.active) {
+          if (Math.abs(e.clientX - reorder.startX) < REORDER_THRESHOLD) return;
+          activateReorder(reorder);
+        }
+        updateReorder(e.clientX);
+      }
+    }
+
+    function onPointerUp(e) {
+      if (e && e === lastHandledEv) return;
+      lastHandledEv = e;
+      if (scrollDrag) { endScrollDrag(); return; }
+      if (hold && (e && (e.pointerId == null || hold.id == null || e.pointerId === hold.id))) {
+        cancelHold();
+        return;
+      }
+      if (reorder && (!e || e.pointerId == null || reorder.id == null || e.pointerId === reorder.id)) {
+        finishReorder(true);
+      }
+    }
+
+    function onPointerCancel(e) {
+      if (e && e === lastHandledEv) return;
+      lastHandledEv = e;
+      if (scrollDrag) { endScrollDrag(); return; }
+      if (hold && (!e || e.pointerId == null || hold.id == null || e.pointerId === hold.id)) {
+        cancelHold();
+        return;
+      }
+      if (reorder && (!e || e.pointerId == null || reorder.id == null || e.pointerId === reorder.id)) {
+        finishReorder(false);
+      }
+    }
+
+    items.addEventListener('pointerdown', function (e) {
+      clearSwallow();
+      var link = navLinkOf(e && e.target);
+      if (!link) {
+        cancelHold();
+        if (reorder) finishReorder(false);
+        if (e.pointerType === 'touch' || e.button !== 0) return;   // 手指交给原生滚动
+        if (items.scrollWidth <= items.clientWidth) return;
+        scrollDrag = { x: e.clientX, left: items.scrollLeft, moved: false, id: e.pointerId };
+        return;
+      }
+      endScrollDrag();
+      cancelHold();
+      if (reorder) finishReorder(false);
+      if (e.pointerType === 'touch') {
+        var h = { id: e.pointerId, x: e.clientX, y: e.clientY, link: link, timer: 0 };
+        hold = h;
+        bindWin();
+        h.timer = setTimeout(function () {
+          if (hold !== h) return;
+          hold = null;
+          reorder = {
+            link: h.link, id: h.id, startX: h.x, startY: h.y, lastX: h.x,
+            active: false, pointerType: 'touch', startOrder: null,
+            grabOffset: 0, width: 0, baseLeft: 0, baseScroll: 0, raf: 0
+          };
+          activateReorder(reorder);
+          try { if (global.navigator && global.navigator.vibrate) global.navigator.vibrate(10); } catch (_) {}
+        }, HOLD_MS);
+        return;
+      }
+      if (e.button !== 0) return;
+      reorder = {
+        link: link, id: e.pointerId, startX: e.clientX, startY: e.clientY, lastX: e.clientX,
+        active: false, pointerType: e.pointerType || 'mouse', startOrder: null,
+        grabOffset: 0, width: 0, baseLeft: 0, baseScroll: 0, raf: 0
+      };
+      bindWin();
+    });
+
+    items.addEventListener('pointermove', onPointerMove);
+    items.addEventListener('pointerup', onPointerUp);
+    items.addEventListener('pointercancel', onPointerCancel);
+    // pointerleave 只结束空白处滚动拖动, 避免排序拖出标签栏上/下边缘时误中断
+    items.addEventListener('pointerleave', endScrollDrag);
+
+    if (global.addEventListener) {
+      global.addEventListener('storage', function (e) {
+        if (e && e.key === ORDER_KEY) applySavedOrder(items);
+      });
+    }
   }
 
   function build() {
@@ -694,10 +1129,11 @@
 
     var current = currentHref();
     var currentLink = null;
-    NAV.forEach(function (item) {
+    orderedNav().forEach(function (item) {
       var a = document.createElement('a');
       var isCurrent = item.href === current;
       a.href = decorate(item.href);
+      a.setAttribute('draggable', 'false');
       if (isCurrent) a.setAttribute('aria-current', 'page');
       a.setAttribute('data-i18n-title', item.nameKey);
       a.setAttribute('data-nav', item.href);
@@ -723,6 +1159,7 @@
 
 
     navEl = nav;
+    navItemsEl = items;
     document.body.insertBefore(nav, document.body.firstChild);
     mountShell();
     applyNarrow();
@@ -765,7 +1202,9 @@
       applyNarrow();
       syncShellHeight();
       // 两行模式下重新把当前项滚进视野: 行高变了, 滚动位置可能偏了
-      if (navEl && (navEl.classList.contains('nav-narrow') || navEl.classList.contains('nav-collide'))) {
+      if (navEl && navEl.classList && navEl.classList.contains &&
+          (navEl.classList.contains('nav-narrow') || navEl.classList.contains('nav-collide')) &&
+          navEl.querySelector) {
         var cur = navEl.querySelector('[aria-current="page"]');
         if (cur && cur.scrollIntoView) {
           try { cur.scrollIntoView({ inline: 'center', block: 'nearest' }); } catch (_) {}
@@ -781,8 +1220,31 @@
     injectStyle();
     build();
     startStatusProbe();
-    if (global.addEventListener) global.addEventListener('resize', onResize);
-    if (global.addEventListener) global.addEventListener('orientationchange', onResize);
+    if (global.addEventListener) {
+      global.addEventListener('resize', onResize);
+      global.addEventListener('orientationchange', onResize);
+      // 重新打开 PWA / 页面资源与字体就绪后窗口与文字宽度可能才稳定
+      global.addEventListener('load', onResize);
+      global.addEventListener('pageshow', onResize);
+    }
+    if (document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+      document.fonts.ready.then(onResize);
+    }
+    // 监听顶栏与状态簇自身的宽度变化 (仅在宽度真变时重算, 避免两行切换触发死循环)
+    if (typeof global.ResizeObserver === 'function' && navEl) {
+      lastNavW = navEl.clientWidth || 0;
+      lastStatusW = (navStatusEl && navStatusEl.offsetWidth) || 0;
+      var ro = new global.ResizeObserver(function () {
+        var nw = navEl.clientWidth || 0;
+        var sw = (navStatusEl && navStatusEl.offsetWidth) || 0;
+        if (nw === lastNavW && sw === lastStatusW) return;
+        lastNavW = nw;
+        lastStatusW = sw;
+        onResize();
+      });
+      ro.observe(navEl);
+      if (navStatusEl) ro.observe(navStatusEl);
+    }
   }
 
   // 运行时长: 页面把 /api/status 的 started_at 交进来, 这里本地按 30s 推进,
@@ -803,15 +1265,19 @@
   function syncUptime() {
     var el = document.getElementById('navUptime');
     if (!el) return;
+    var prevHidden = el.hidden;
+    var prevText = el.textContent;
     if (!startedAt) {
       el.hidden = true;
       el.textContent = '';
-      return;
+    } else {
+      var sec = Math.max(0, Math.floor(Date.now() / 1000) - startedAt);
+      el.hidden = false;
+      el.textContent = fmtUptime(sec);
+      el.title = t('status.startedAt', { time: new Date(startedAt * 1000).toLocaleString() });
     }
-    var sec = Math.max(0, Math.floor(Date.now() / 1000) - startedAt);
-    el.hidden = false;
-    el.textContent = fmtUptime(sec);
-    el.title = t('status.startedAt', { time: new Date(startedAt * 1000).toLocaleString() });
+    // 运行时长从隐藏变为显示或位数变长时, 右侧控件变宽 -> 重算是否需要拆两行
+    if (navEl && (el.hidden !== prevHidden || el.textContent !== prevText)) onResize();
   }
 
   // startedAt=0 表示"不知道/未连接", 隐藏运行时长
@@ -827,6 +1293,7 @@
   global.NAV = {
     items: NAV, currentHref: currentHref, setStartedAt: setStartedAt, fmtUptime: fmtUptime,
     probeStatus: probeStatus,
+    ORDER_KEY: ORDER_KEY, resetOrder: resetOrder,
     // 窄屏布局: applyNarrow 供窗口尺寸变化与测试调用
     NARROW_MAX: NARROW_MAX, applyNarrow: applyNarrow, isNarrow: isNarrow,
     nav: function () { return navEl; }

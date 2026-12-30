@@ -297,5 +297,80 @@ const eq = (label, got, want) => {
   eq('body 不再滚', /body \{ overflow: hidden; \}/.test(css), true);
 }
 
+// 异步宽度变化后重算是否切两行: uptime 出现、load/pageshow、ResizeObserver
+{
+  const { env, nav } = run(980, 44);
+  const items = nav.children.find(c => c.className === 'nav-items');
+  const controls = nav.children.find(c => c.className === 'nav-controls');
+  const status = controls.children.find(c => c.className === 'nav-status');
+  const up = status.children.find(c => c.className === 'nav-uptime');
+  const origGet = env.document.getElementById;
+  env.document.getElementById = (id) => (id === 'navUptime' ? up : origGet(id));
+
+  // 首帧放得下: avail=948, needRow=700+240+6=946
+  items.scrollWidth = 700;
+  controls.offsetWidth = 240;
+  env_apply(nav, 980);
+  eq('uptime 出现前保持单行', nav.classList.contains('nav-collide'), false);
+
+  // /api/status 返回后 uptime 显示, 右侧变宽 -> 自动切两行
+  controls.offsetWidth = 290;
+  env.win.NAV.setStartedAt(Math.floor(Date.now() / 1000) - 3600);
+  eq('uptime 出现后自动切两行', nav.classList.contains('nav-collide'), true);
+
+  // load 与 pageshow 监听均已注册, 且窗口收窄时重新判定
+  eq('注册了 load 与 pageshow 监听',
+     [typeof env.win._handlers['load'], typeof env.win._handlers['pageshow']],
+     ['function', 'function']);
+  controls.offsetWidth = 240;
+  env_apply(nav, 1200);
+  eq('恢复宽屏回单行', nav.classList.contains('nav-collide'), false);
+  nav.clientWidth = 900;
+  env.win._handlers['pageshow']();
+  eq('pageshow 后按新宽度切两行', nav.classList.contains('nav-collide'), true);
+}
+
+{
+  // ResizeObserver: 监听 navEl 与 .nav-status, 仅在宽度真实变化时重算
+  const env = makeEnv(1000);
+  let roCb = null;
+  const observed = [];
+  env.win.ResizeObserver = class {
+    constructor(cb) { roCb = cb; }
+    observe(target) { observed.push(target); }
+  };
+  for (const f of ['theme.js', 'i18n.js', 'nav.js']) {
+    new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia','setInterval','clearInterval',
+      fs.readFileSync(UI + '/' + f, 'utf8'))(
+      env.win, env.document, env.win.navigator, env.win.localStorage, env.win.location,
+      env.win.history, URL, URLSearchParams, env.win.matchMedia, setInterval, clearInterval);
+  }
+  env.document._ready();
+  const nav = env.win.NAV.nav();
+  const items = nav.children.find(c => c.className === 'nav-items');
+  const controls = nav.children.find(c => c.className === 'nav-controls');
+  const status = controls.children.find(c => c.className === 'nav-status');
+  eq('ResizeObserver 监听 navEl 与 .nav-status',
+     observed.length === 2 && observed[0] === nav && observed[1] === status, true);
+  items.scrollWidth = 700;
+  controls.offsetWidth = 240;
+  nav.clientWidth = 980;
+  env.win.NAV.applyNarrow();
+  eq('初始单行 (RO)', nav.classList.contains('nav-collide'), false);
+  // 宽度没变 -> 不重复触发
+  let rafCalls = 0;
+  const origRaf = env.win.requestAnimationFrame;
+  env.win.requestAnimationFrame = (fn) => { rafCalls++; fn(); return 1; };
+  roCb();
+  eq('宽度未变时 ResizeObserver 不重算', rafCalls, 0);
+  // .nav-status 变宽 -> 触发重算并切两行
+  status.offsetWidth = 120;
+  controls.offsetWidth = 300;
+  roCb();
+  eq('status 变宽时 ResizeObserver 触发重算并切两行',
+     [rafCalls, nav.classList.contains('nav-collide')], [1, true]);
+  env.win.requestAnimationFrame = origRaf;
+}
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
 process.exit(fail ? 1 : 0);
