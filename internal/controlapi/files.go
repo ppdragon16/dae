@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/pkg/config_parser"
@@ -1006,17 +1007,40 @@ func (f *FilesImpl) writeConfigFileLocked(name string, content []byte) error {
 	return nil
 }
 
-// findSingleConfigFile locates the unique included editable config file for
-// which match(content) is true. "Exactly one" matters: two definitions would
-// make a rewrite ambiguous, so the caller refuses instead of picking one.
-func (f *FilesImpl) findSingleConfigFile(match func(string) bool, missingMsg, multiFmt string) (name string, content []byte, err error) {
+// uniqueFileMatch tracks included file matches without heap allocation on
+// 0- or 1-match paths; extra is allocated only on a second (ambiguous) match.
+type uniqueFileMatch struct {
+	first   string
+	extra   []string
+	content []byte
+}
+
+func (m *uniqueFileMatch) add(name string, content []byte) {
+	if m.first == "" {
+		m.first = name
+		m.content = content
+		return
+	}
+	if m.extra == nil {
+		m.extra = []string{m.first, name}
+	} else {
+		m.extra = append(m.extra, name)
+	}
+	m.content = nil
+}
+
+// findConfigBlockFile locates the unique included editable config file for
+// section (and optionally child inside section) in a single pass with zero
+// string copies. When fallbackToSection is true and no included file defines
+// child inside section, it falls back to the unique included file defining
+// section.
+func (f *FilesImpl) findConfigBlockFile(section, child string, fallbackToSection bool) (name string, content []byte, err error) {
 	files, err := f.ConfigFiles()
 	if err != nil {
 		return "", nil, err
 	}
 	cfgDir := filepath.Dir(f.cfgPath)
-	var found []string
-	var foundContent []byte
+	var childMatch, secMatch uniqueFileMatch
 	for _, cf := range files {
 		if !cf.Included {
 			continue
@@ -1025,38 +1049,57 @@ func (f *FilesImpl) findSingleConfigFile(match func(string) bool, missingMsg, mu
 		if err != nil {
 			continue
 		}
-		if match(string(b)) {
-			found = append(found, cf.Name)
-			foundContent = b
+		text := unsafe.String(unsafe.SliceData(b), len(b))
+		_, _, _, _, hasSection, hasChild, err := findSectionChild(text, section, child)
+		if err != nil {
+			continue
+		}
+		if hasChild {
+			childMatch.add(cf.Name, b)
+			secMatch.content = nil
+		} else if fallbackToSection && hasSection && childMatch.first == "" {
+			secMatch.add(cf.Name, b)
 		}
 	}
-	switch len(found) {
-	case 0:
-		return "", nil, errors.New(missingMsg)
-	case 1:
-		return found[0], foundContent, nil
+	if child != "" {
+		switch {
+		case len(childMatch.extra) > 0:
+			if !fallbackToSection {
+				return "", nil, fmt.Errorf("%s %q is defined in several config files: %v", section, child, childMatch.extra)
+			}
+			return "", nil, fmt.Errorf("config block %q is defined in several files: %v", section+"."+child, childMatch.extra)
+		case childMatch.first != "":
+			return childMatch.first, childMatch.content, nil
+		case !fallbackToSection:
+			return "", nil, fmt.Errorf("%s %q is not defined in any config file", section, child)
+		}
+	}
+	switch {
+	case len(secMatch.extra) > 0:
+		return "", nil, fmt.Errorf("config section %q is defined in several files: %v", section, secMatch.extra)
+	case secMatch.first != "":
+		return secMatch.first, secMatch.content, nil
 	default:
-		return "", nil, fmt.Errorf(multiFmt, found)
+		return "", nil, fmt.Errorf("config section %q is not defined in any file", section)
 	}
 }
 
 // FindSectionFile locates the one editable config file that defines a top-level
 // section (dns, group, ...). Same "exactly one" rule as FindGroupFile.
 func (f *FilesImpl) FindSectionFile(section string) (name string, content []byte, err error) {
-	return f.findSingleConfigFile(
-		func(s string) bool { _, _, err := findTopBlock(s, section); return err == nil },
-		fmt.Sprintf("config section %q is not defined in any file", section),
-		fmt.Sprintf("config section %q is defined in several files: %%v", section),
-	)
+	return f.findConfigBlockFile(section, "", true)
+}
+
+// FindSectionFilePreferChild locates the unique included config file defining
+// child inside section (e.g. dns.static in split configs), falling back to the
+// unique included file defining section when no file defines child.
+func (f *FilesImpl) FindSectionFilePreferChild(section, child string) (name string, content []byte, err error) {
+	return f.findConfigBlockFile(section, child, true)
 }
 
 // FindGroupFile locates the one editable config file that defines a group.
 func (f *FilesImpl) FindGroupFile(group string) (name string, content []byte, err error) {
-	return f.findSingleConfigFile(
-		func(s string) bool { return HasGroup(s, group) },
-		fmt.Sprintf("group %q is not defined in any config file", group),
-		fmt.Sprintf("group %q is defined in several config files: %%v", group),
-	)
+	return f.findConfigBlockFile("group", group, false)
 }
 
 // PatchConfigFile applies edit to the content of one editable file and saves it

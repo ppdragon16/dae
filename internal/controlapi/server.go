@@ -226,6 +226,10 @@ type Files interface {
 	// FindSectionFile returns the one editable file that defines a top-level
 	// section such as dns.
 	FindSectionFile(section string) (name string, content []byte, err error)
+	// FindSectionFilePreferChild prefers the unique included file defining
+	// child inside section (e.g. dns.static), falling back to the unique file
+	// defining section when no file defines child.
+	FindSectionFilePreferChild(section, child string) (name string, content []byte, err error)
 	// PatchConfigFile re-reads a file, applies edit to its text and saves the
 	// result through the validated write path.
 	PatchConfigFile(name string, edit func(content string) (string, error)) error

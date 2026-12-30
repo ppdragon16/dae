@@ -494,3 +494,204 @@ func TestNormalizeFilterLineQuoting(t *testing.T) {
 		t.Fatal("different subtags normalized equal")
 	}
 }
+
+func TestFindSectionFilePreferChildSplitDNS(t *testing.T) {
+	setup := func(t *testing.T, entryContent string, files map[string]string) (*FilesImpl, string) {
+		t.Helper()
+		dir := t.TempDir()
+		cfg := filepath.Join(dir, "config.dae")
+		log := filepath.Join(dir, "dae.log")
+		if err := os.WriteFile(cfg, []byte(entryContent), 0640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(log, nil, 0640); err != nil {
+			t.Fatal(err)
+		}
+		cfgDir := filepath.Join(dir, "config.d")
+		if err := os.MkdirAll(cfgDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(cfgDir, name), []byte(body), 0640); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return NewFilesImpl(cfg, log, func([]byte) error { return nil }), cfgDir
+	}
+
+	t.Run("prefers unique dns.static across split files and ignores unincluded backup", func(t *testing.T) {
+		f, cfgDir := setup(t,
+			"include {\n  config.d/dns.dae\n  config.d/dns.upstream.dae\n  config.d/dns.static.dae\n}\nglobal {}\n",
+			map[string]string{
+				"dns.dae":            "dns {\n  routing {\n    request {\n      fallback: alidns\n    }\n  }\n}\n",
+				"dns.upstream.dae":   "dns {\n  upstream {\n    alidns: 'udp://223.5.5.5:53'\n  }\n}\n",
+				"dns.static.dae":     "dns {\n  static {\n    nas {\n      a: '192.168.1.10'\n      ttl: 60\n    }\n  }\n}\n",
+				"dns.static.bak.dae": "dns {\n  static {\n    nas {\n      a: '10.0.0.1'\n      ttl: 60\n    }\n  }\n}\n",
+			},
+		)
+		name, _, err := f.FindSectionFilePreferChild("dns", "static")
+		if err != nil {
+			t.Fatalf("FindSectionFilePreferChild: %v", err)
+		}
+		if name != "config.d/dns.static.dae" {
+			t.Fatalf("got %q, want config.d/dns.static.dae", name)
+		}
+		if err := f.PatchConfigFile(name, func(text string) (string, error) {
+			return PatchStaticEntry(text, "nas", StaticEntry{A: []string{"192.168.1.20"}, TTL: 120}, nil)
+		}); err != nil {
+			t.Fatalf("PatchConfigFile: %v", err)
+		}
+		got, _ := os.ReadFile(filepath.Join(cfgDir, "dns.static.dae"))
+		if !strings.Contains(string(got), "a: '192.168.1.20'") || !strings.Contains(string(got), "ttl: 120") {
+			t.Fatalf("static file not patched: %q", string(got))
+		}
+	})
+
+	t.Run("picks empty dns.static block over other dns files", func(t *testing.T) {
+		f, cfgDir := setup(t,
+			"include {\n  config.d/*.dae\n}\nglobal {}\n",
+			map[string]string{
+				"dns.dae":          "dns {\n  ipversion_prefer: 4\n}\n",
+				"dns.upstream.dae": "dns {\n  upstream {\n    alidns: 'udp://223.5.5.5:53'\n  }\n}\n",
+				"dns.static.dae":   "dns {\n  static {}\n}\n",
+			},
+		)
+		name, _, err := f.FindSectionFilePreferChild("dns", "static")
+		if err != nil {
+			t.Fatalf("FindSectionFilePreferChild: %v", err)
+		}
+		if name != "config.d/dns.static.dae" {
+			t.Fatalf("got %q, want config.d/dns.static.dae", name)
+		}
+		if err := f.PatchConfigFile(name, func(text string) (string, error) {
+			return PatchStaticEntry(text, "op", StaticEntry{A: []string{"192.168.1.1"}, TTL: 60}, nil)
+		}); err != nil {
+			t.Fatalf("PatchConfigFile: %v", err)
+		}
+		got, _ := os.ReadFile(filepath.Join(cfgDir, "dns.static.dae"))
+		if !strings.Contains(string(got), "op {") || !strings.Contains(string(got), "a: '192.168.1.1'") || !strings.Contains(string(got), "    }\n  }\n}") {
+			t.Fatalf("empty static block not cleanly patched:\n%s", string(got))
+		}
+	})
+
+	t.Run("falls back to unique dns file when no static block exists", func(t *testing.T) {
+		f, cfgDir := setup(t,
+			"include {\n  config.d/*.dae\n}\nglobal {}\n",
+			map[string]string{
+				"dns.dae": "dns {\n  ipversion_prefer: 4\n}\n",
+			},
+		)
+		name, _, err := f.FindSectionFilePreferChild("dns", "static")
+		if err != nil {
+			t.Fatalf("FindSectionFilePreferChild: %v", err)
+		}
+		if name != "config.d/dns.dae" {
+			t.Fatalf("got %q, want config.d/dns.dae", name)
+		}
+		if err := f.PatchConfigFile(name, func(text string) (string, error) {
+			return PatchStaticEntry(text, "nas", StaticEntry{A: []string{"10.0.0.2"}, TTL: 300}, nil)
+		}); err != nil {
+			t.Fatalf("PatchConfigFile: %v", err)
+		}
+		got, _ := os.ReadFile(filepath.Join(cfgDir, "dns.dae"))
+		if !strings.Contains(string(got), "static {") || !strings.Contains(string(got), "nas {") {
+			t.Fatalf("fallback dns file did not create static block: %q", string(got))
+		}
+	})
+
+	t.Run("rejects multiple files defining dns.static", func(t *testing.T) {
+		f, _ := setup(t,
+			"include {\n  config.d/*.dae\n}\nglobal {}\n",
+			map[string]string{
+				"a.dae": "dns {\n  static {\n    a {}\n  }\n}\n",
+				"b.dae": "dns {\n  static {\n    b {}\n  }\n}\n",
+			},
+		)
+		_, _, err := f.FindSectionFilePreferChild("dns", "static")
+		if err == nil || !strings.Contains(err.Error(), "config.d/a.dae") || !strings.Contains(err.Error(), "config.d/b.dae") {
+			t.Fatalf("expected ambiguity error naming both files, got: %v", err)
+		}
+	})
+
+	t.Run("rejects multiple dns files when none defines static", func(t *testing.T) {
+		f, _ := setup(t,
+			"include {\n  config.d/*.dae\n}\nglobal {}\n",
+			map[string]string{
+				"dns.dae":          "dns {\n  ipversion_prefer: 4\n}\n",
+				"dns.upstream.dae": "dns {\n  upstream {\n    alidns: 'udp://223.5.5.5:53'\n  }\n}\n",
+			},
+		)
+		_, _, err := f.FindSectionFilePreferChild("dns", "static")
+		if err == nil || !strings.Contains(err.Error(), "config.d/dns.dae") || !strings.Contains(err.Error(), "config.d/dns.upstream.dae") {
+			t.Fatalf("expected ambiguity error naming both dns files, got: %v", err)
+		}
+	})
+}
+
+func TestPatchStaticEntryMultipleDNSBlocksInSameFile(t *testing.T) {
+	cfg := `dns {
+  upstream {
+    alidns: 'udp://223.5.5.5:53'
+  }
+}
+dns {
+  static {
+    nas {
+      a: '192.168.1.10'
+      ttl: 60
+    }
+  }
+}
+`
+	got, err := PatchStaticEntry(cfg, "nas", StaticEntry{A: []string{"192.168.1.99"}, TTL: 300}, nil)
+	if err != nil {
+		t.Fatalf("PatchStaticEntry: %v", err)
+	}
+	if strings.Count(got, "static {") != 1 {
+		t.Fatalf("expected single static block, got:\n%s", got)
+	}
+	if !strings.Contains(got, "a: '192.168.1.99'") || !strings.Contains(got, "ttl: 300") {
+		t.Fatalf("entry not updated in second dns block:\n%s", got)
+	}
+}
+
+func TestConfigBlockHelpersZeroAlloc(t *testing.T) {
+	dnsCfg := "dns {\n  upstream {\n    alidns: 'udp://223.5.5.5:53'\n  }\n}\ndns {\n  static {\n    nas {\n      a: '1.2.3.4'\n    }\n  }\n}\n"
+	grpCfg := "group {\n  proxy {\n    filter: subtag(a)\n  }\n}\n"
+	body := "\n    a: '1.2.3.4'\n"
+
+	check := func(name string, fn func()) {
+		t.Helper()
+		if allocs := testing.AllocsPerRun(100, fn); allocs != 0 {
+			t.Fatalf("%s allocated %.2f times per run, want 0", name, allocs)
+		}
+	}
+
+	check("findSectionChild hit", func() {
+		_, _, _, _, hasSec, hasChild, err := findSectionChild(dnsCfg, "dns", "static")
+		if err != nil || !hasSec || !hasChild {
+			t.Fatalf("unexpected result: hasSec=%v hasChild=%v err=%v", hasSec, hasChild, err)
+		}
+	})
+	check("findSectionChild miss", func() {
+		_, _, _, _, hasSec, hasChild, err := findSectionChild(dnsCfg, "dns", "missing")
+		if err != nil || !hasSec || hasChild {
+			t.Fatalf("unexpected result: hasSec=%v hasChild=%v err=%v", hasSec, hasChild, err)
+		}
+	})
+	check("HasGroup hit", func() {
+		if !HasGroup(grpCfg, "proxy") {
+			t.Fatal("expected HasGroup hit")
+		}
+	})
+	check("HasGroup miss", func() {
+		if HasGroup(grpCfg, "missing") {
+			t.Fatal("expected HasGroup miss")
+		}
+	})
+	check("indentOf", func() {
+		if got := indentOf(body, "  "); got != "    " {
+			t.Fatalf("indentOf = %q, want 4 spaces", got)
+		}
+	})
+}

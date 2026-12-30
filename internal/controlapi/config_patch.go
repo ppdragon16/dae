@@ -114,11 +114,13 @@ func matchBrace(s string, i int) (int, error) {
 	return 0, syntaxErrorf("unbalanced braces")
 }
 
-// findNamedBlock returns the body range [start, end) of the first `name { ... }`
-// block at the top level of s. Nested blocks and substring identifier matches
-// (such as `my_group {` when searching for `group`) are skipped cleanly.
-func findNamedBlock(s, name, notFoundFmt string) (start, end int, err error) {
-	for pos := 0; pos < len(s); {
+// findNamedBlockRange returns the body range [start, end) of the first
+// `name { ... }` block at the top level of s starting at byte offset from.
+// It returns found=false, err=nil when no matching block exists (avoiding
+// error allocations during multi-file scans), and only returns a non-nil err
+// on malformed braces.
+func findNamedBlockRange(s string, from int, name string) (start, end int, found bool, err error) {
+	for pos := from; pos < len(s); {
 		pos = skipSpaceAndComments(s, pos)
 		if pos >= len(s) {
 			break
@@ -130,7 +132,7 @@ func findNamedBlock(s, name, notFoundFmt string) (start, end int, err error) {
 		if s[pos] == '{' {
 			blockEnd, err := matchBrace(s, pos)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, false, err
 			}
 			pos = blockEnd + 1
 			continue
@@ -148,17 +150,63 @@ func findNamedBlock(s, name, notFoundFmt string) (start, end int, err error) {
 		if p < len(s) && s[p] == '{' {
 			blockEnd, err := matchBrace(s, p)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, false, err
 			}
 			if word == name {
-				return p + 1, blockEnd, nil
+				return p + 1, blockEnd, true, nil
 			}
 			pos = blockEnd + 1
 			continue
 		}
 		pos = p
 	}
-	return 0, 0, syntaxErrorf(notFoundFmt, name)
+	return 0, 0, false, nil
+}
+
+// findNamedBlock returns the body range [start, end) of the first `name { ... }`
+// block at the top level of s. Nested blocks and substring identifier matches
+// (such as `my_group {` when searching for `group`) are skipped cleanly.
+func findNamedBlock(s, name, notFoundFmt string) (start, end int, err error) {
+	start, end, found, err := findNamedBlockRange(s, 0, name)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !found {
+		return 0, 0, syntaxErrorf(notFoundFmt, name)
+	}
+	return start, end, nil
+}
+
+// findSectionChild scans top-level `section { ... }` blocks in s without
+// allocating. It records the first matching section body range and, when child
+// is non-empty, returns the absolute byte range of the first `child { ... }`
+// block found inside any top-level `section` block.
+func findSectionChild(s, section, child string) (secStart, secEnd, childStart, childEnd int, hasSection, hasChild bool, err error) {
+	for pos := 0; pos < len(s); {
+		sStart, sEnd, found, ferr := findNamedBlockRange(s, pos, section)
+		if ferr != nil {
+			return 0, 0, 0, 0, false, false, ferr
+		}
+		if !found {
+			break
+		}
+		if !hasSection {
+			secStart, secEnd = sStart, sEnd
+			hasSection = true
+		}
+		if child == "" {
+			return secStart, secEnd, 0, 0, true, false, nil
+		}
+		cStart, cEnd, cFound, cerr := findNamedBlockRange(s[sStart:sEnd], 0, child)
+		if cerr != nil {
+			return 0, 0, 0, 0, false, false, cerr
+		}
+		if cFound {
+			return sStart, sEnd, sStart + cStart, sStart + cEnd, true, true, nil
+		}
+		pos = sEnd + 1
+	}
+	return secStart, secEnd, 0, 0, hasSection, false, nil
 }
 
 // findTopBlock returns the body range [start, end) of the first top-level
@@ -174,18 +222,16 @@ func findChildBlock(body, name string) (start, end int, err error) {
 }
 
 // groupBody locates the body of the block named name inside a `group { ... }`
-// section. It returns the byte range [start, end) of the body content. It is the
-// group-specific shorthand for findTopBlock("group") + findChildBlock(name).
+// section. It returns the byte range [start, end) of the body content.
 func groupBody(s, name string) (start, end int, err error) {
-	sectionStart, sectionEnd, err := findTopBlock(s, "group")
+	_, _, cStart, cEnd, _, hasChild, err := findSectionChild(s, "group", name)
 	if err != nil {
+		return 0, 0, err
+	}
+	if !hasChild {
 		return 0, 0, syntaxErrorf("group %q not found", name)
 	}
-	bodyStart, bodyEnd, err := findChildBlock(s[sectionStart:sectionEnd], name)
-	if err != nil {
-		return 0, 0, syntaxErrorf("group %q not found", name)
-	}
-	return sectionStart + bodyStart, sectionStart + bodyEnd, nil
+	return cStart, cEnd, nil
 }
 
 // param is one `key: value` entry of a block body.
@@ -704,8 +750,8 @@ func NormalizeFilterLine(s string) string {
 
 // HasGroup reports whether text defines a group with this name.
 func HasGroup(text, group string) bool {
-	_, _, err := groupBody(text, group)
-	return err == nil
+	_, _, _, _, _, hasChild, err := findSectionChild(text, "group", group)
+	return err == nil && hasChild
 }
 
 // staticEntryLines renders the fields of the `dns.static` entry body (a, aaaa,
@@ -743,7 +789,7 @@ func staticEntryLines(entry StaticEntry, indent string) string {
 // indentOf returns the leading whitespace of the first line in body that has
 // content, defaulting to fallback.
 func indentOf(body, fallback string) string {
-	for _, line := range strings.Split(body, "\n") {
+	for line := range strings.SplitSeq(body, "\n") {
 		trimmed := strings.TrimLeft(line, " \t")
 		if trimmed == "" || trimmed == "\r" {
 			continue
@@ -761,14 +807,16 @@ func PatchStaticEntry(text, name string, entry StaticEntry, expect *StaticEntry)
 	if name == "" || strings.ContainsAny(name, " \t\n\r{}#\"'") {
 		return "", syntaxErrorf("invalid static entry name %q", name)
 	}
-	dnsStart, dnsEnd, err := findTopBlock(text, "dns")
+	dnsStart, dnsEnd, staticStart, staticEnd, hasDNS, hasStatic, err := findSectionChild(text, "dns", "static")
 	if err != nil {
+		return "", err
+	}
+	if !hasDNS {
 		return "", syntaxErrorf("config has no dns section; declare one before adding static entries")
 	}
-	dnsBody := text[dnsStart:dnsEnd]
 
-	staticStart, staticEnd, err := findChildBlock(dnsBody, "static")
-	if err != nil {
+	if !hasStatic {
+		dnsBody := text[dnsStart:dnsEnd]
 		if expect != nil && !sameStaticEntry(StaticEntry{}, *expect) {
 			return "", &ConflictError{
 				Area:     "static",
@@ -789,11 +837,14 @@ func PatchStaticEntry(text, name string, entry StaticEntry, expect *StaticEntry)
 		patched := dnsBody[:insertAt] + "\n" + block + dnsBody[insertAt:]
 		return text[:dnsStart] + patched + text[dnsEnd:], nil
 	}
-	staticBody := dnsBody[staticStart:staticEnd]
+	staticBody := text[staticStart:staticEnd]
 	entryIndent := indentOf(staticBody, "    ")
 
-	entryStart, entryEnd, err := findChildBlock(staticBody, name)
-	if err == nil {
+	entryStart, entryEnd, found, err := findNamedBlockRange(staticBody, 0, name)
+	if err != nil {
+		return "", err
+	}
+	if found {
 		cur := parseStaticEntry(staticBody[entryStart:entryEnd])
 		if expect != nil && !sameStaticEntry(cur, *expect) {
 			return "", &ConflictError{
@@ -806,7 +857,7 @@ func PatchStaticEntry(text, name string, entry StaticEntry, expect *StaticEntry)
 		fieldIndent := indentOf(staticBody[entryStart:entryEnd], entryIndent+"  ")
 		body := "\n" + staticEntryLines(entry, fieldIndent) + entryIndent
 		patched := staticBody[:entryStart] + body + staticBody[entryEnd:]
-		return text[:dnsStart] + dnsBody[:staticStart] + patched + dnsBody[staticEnd:] + text[dnsEnd:], nil
+		return text[:staticStart] + patched + text[staticEnd:], nil
 	}
 
 	if expect != nil && !sameStaticEntry(StaticEntry{}, *expect) {
@@ -823,8 +874,12 @@ func PatchStaticEntry(text, name string, entry StaticEntry, expect *StaticEntry)
 		staticEntryLines(entry, fieldIndent) +
 		entryIndent + "}"
 	insertAt := len(strings.TrimRight(staticBody, " \t\r\n"))
-	patched := staticBody[:insertAt] + "\n" + block + staticBody[insertAt:]
-	return text[:dnsStart] + dnsBody[:staticStart] + patched + dnsBody[staticEnd:] + text[dnsEnd:], nil
+	suffix := staticBody[insertAt:]
+	if suffix == "" {
+		suffix = "\n" + indentOf(text[dnsStart:dnsEnd], "  ")
+	}
+	patched := staticBody[:insertAt] + "\n" + block + suffix
+	return text[:staticStart] + patched + text[staticEnd:], nil
 }
 
 // parseStaticEntry reads the fields of one `static { name { ... } }` block, so a

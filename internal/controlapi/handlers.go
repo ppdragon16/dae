@@ -196,7 +196,7 @@ func (s *Server) persistStaticEntry(name string, entry StaticEntry, expect *Stat
 	if s.files == nil {
 		return nil, fmt.Errorf("config files are not available")
 	}
-	fileName, _, err := s.files.FindSectionFile("dns")
+	fileName, _, err := s.files.FindSectionFilePreferChild("dns", "static")
 	if err != nil {
 		return nil, err
 	}
