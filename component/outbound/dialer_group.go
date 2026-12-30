@@ -42,7 +42,7 @@ type DialerGroup struct {
 
 	// Immutable lock-free snapshots updated under mu in NewDialerGroup,
 	// ReplaceDialers, and UpdatePriorities so high-QPS hot paths (Select,
-	// GetAnnotation, RaceCandidates, dialersSnapshot) avoid RWMutex contention
+	// GetAnnotation, AppendRaceCandidates, dialersSnapshot) avoid RWMutex contention
 	// and never observe a torn annotations/raceGroups pair.
 	dialersSnap atomic.Pointer[[]*dialer.Dialer]
 	metaSnap    atomic.Pointer[dialerGroupMeta]
@@ -341,27 +341,36 @@ func buildRaceGroups(dialers []*dialer.Dialer, annos map[*dialer.Dialer]*dialer.
 	return groups
 }
 
-// RaceCandidates returns [primary, backup1, ...] for dialers in g sharing
-// primary's non-empty race_tag annotation, along with primary's effective
-// stagger delay (backups' own race_delay values are ignored for this round).
+// RaceCandidate pairs a dialer participating in a race_tag round with its
+// launch delay relative to t=0. The primary candidate (index 0) always has
+// Delay == 0; each backup carries its own EffectiveRaceDelay().
+type RaceCandidate struct {
+	Dialer *dialer.Dialer
+	Delay  time.Duration
+}
+
+// AppendRaceCandidates appends [primary, backup1, ...] for dialers in g sharing
+// primary's non-empty race_tag annotation onto dst and returns the extended
+// slice. Primary always has Delay == 0 (its own race_delay is ignored for this
+// round); each backup carries its own EffectiveRaceDelay() relative to t=0.
 // Only alive dialers supporting networkType are included, ordered with primary
-// first and backups ranked by current priority and latency. Returns (nil, 0)
-// when racing does not apply (no race_tag or no eligible backups).
-func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common.NetworkType, maxCount int) ([]*dialer.Dialer, time.Duration) {
+// first and backups ranked by current priority and latency. Returns dst
+// unchanged when racing does not apply (no race_tag or no eligible backups).
+func (g *DialerGroup) AppendRaceCandidates(dst []RaceCandidate, primary *dialer.Dialer, networkType *common.NetworkType, maxCount int) []RaceCandidate {
 	if g == nil || primary == nil || g.closed.Load() {
-		return nil, 0
+		return dst
 	}
 	meta := g.metaSnap.Load()
 	if meta == nil || len(meta.raceGroups) == 0 {
-		return nil, 0
+		return dst
 	}
 	anno := meta.annotations[primary]
 	if anno == nil || anno.RaceTag == "" {
-		return nil, 0
+		return dst
 	}
 	members := meta.raceGroups[anno.RaceTag]
 	if len(members) <= 1 {
-		return nil, 0
+		return dst
 	}
 
 	netIdx := -1
@@ -369,9 +378,10 @@ func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common
 		netIdx = common.NetworkTypeToIndex(networkType)
 	}
 	type rankedBackup struct {
-		d   *dialer.Dialer
-		pri int
-		lat time.Duration
+		d     *dialer.Dialer
+		pri   int
+		lat   time.Duration
+		delay time.Duration
 	}
 	var backupsBuf [8]rankedBackup
 	backups := backupsBuf[:0]
@@ -395,16 +405,22 @@ func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common
 				rawLat = l
 			}
 		}
+		da := meta.annotations[d]
 		var addLat time.Duration
-		if da := meta.annotations[d]; da != nil {
+		if da != nil {
 			addLat = da.AddLatency
 		}
 		effLat := rawLat + addLat
-		pri := priorityForLatency(meta.annotations[d], effLat)
-		backups = append(backups, rankedBackup{d: d, pri: pri, lat: effLat})
+		pri := priorityForLatency(da, effLat)
+		backups = append(backups, rankedBackup{
+			d:     d,
+			pri:   pri,
+			lat:   effLat,
+			delay: da.EffectiveRaceDelay(),
+		})
 	}
 	if len(backups) == 0 {
-		return nil, 0
+		return dst
 	}
 	if len(backups) > 1 {
 		slices.SortStableFunc(backups, func(a, b rankedBackup) int {
@@ -418,12 +434,19 @@ func (g *DialerGroup) RaceCandidates(primary *dialer.Dialer, networkType *common
 	if maxCount > 0 && limit > maxCount {
 		limit = maxCount
 	}
-	out := make([]*dialer.Dialer, 0, limit)
-	out = append(out, primary)
-	for i := 0; i < limit-1; i++ {
-		out = append(out, backups[i].d)
+	if cap(dst)-len(dst) < limit {
+		grown := make([]RaceCandidate, len(dst), len(dst)+limit)
+		copy(grown, dst)
+		dst = grown
 	}
-	return out, anno.EffectiveRaceDelay()
+	dst = append(dst, RaceCandidate{Dialer: primary})
+	for i := 0; i < limit-1; i++ {
+		dst = append(dst, RaceCandidate{
+			Dialer: backups[i].d,
+			Delay:  backups[i].delay,
+		})
+	}
+	return dst
 }
 
 func priorityForLatency(anno *dialer.Annotation, latency time.Duration) int {

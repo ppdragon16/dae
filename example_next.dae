@@ -108,20 +108,26 @@ group {
   # non-static DNS upstreams (udp://, tcp://, tls://, https://, h3://, quic://,
   # tcp+udp://). For DNS, each candidate keeps its own ecs policy and stores
   # answers under its own dns_cache_tag (+ ecs) cache domain; DNS race(...)
-  # groups launch all member primaries at 0ms and launch each member's race_tag
-  # backups concurrently after that primary's race_delay (0ms failover on early
-  # primary failure).
-  # race_delay defaults to 200ms and only applies to the selected primary
-  # (#1): after primary's race_delay, up to 2 backups (#2 and #3) launch
-  # concurrently (backups' own race_delay is ignored; 0ms = immediate
-  # concurrent race; early primary failure / empty EOF launches backups at 0ms).
+  # groups launch all member primaries at 0ms and schedule each member's
+  # race_tag backups independently at each backup's race_delay relative to t=0
+  # (0ms failover on early primary failure).
+  # race_delay defaults to 200ms and applies per backup (relative to t=0,
+  # non-cumulative); the selected primary (#1) always starts at 0ms and its own
+  # race_delay is ignored. Use 0ms for immediate concurrent launch, same delay
+  # for homogeneous hedging, or a positive delay on faster protocols (e.g. TUIC)
+  # to handicap them when racing as backups against VLESS. Early primary failure
+  # / empty EOF launches all unlaunched backups immediately at 0ms.
   # Non-TLS TCP, TLS 1.3 0-RTT early_data, non-QUIC UDP (games, WireGuard,
   # WebRTC/STUN, etc.), and coalesced QUIC 0-RTT / non-Initial datagrams safely
   # fall back to the primary dialer without replaying bytes.
   #
   # race_sg {
+  #   # Homogeneous hedged dial (primary starts at 0ms; backups wait 250ms):
   #   filter: subtag(sub1) && name(regex:'tui_v6') [priority: '0,1(,200ms)', dns_cache_tag: 'sg', race_tag: 'sg', race_delay: '250ms']
   #   filter: subtag(sub2) && name(regex:'sg')     [priority: '0,1(,200ms)', dns_cache_tag: 'sg', race_tag: 'sg', race_delay: '250ms']
+  #   # Heterogeneous handicap (VLESS peers race at 0ms; TUIC backup waits 150ms):
+  #   # filter: subtag(sub1) && name(regex:'sg_vless') [add_latency: '-120ms', race_tag: 'sg', race_delay: '0ms']
+  #   # filter: subtag(sub2) && name(regex:'my_tuic')  [race_tag: 'sg', race_delay: '150ms']
   #   # Or immediate 0ms concurrent race:
   #   # filter: name(regex:'HK-1|HK-2') [race_tag: 'hk', race_delay: '0ms']
   #   policy: min_moving_avg

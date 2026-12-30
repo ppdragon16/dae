@@ -25,7 +25,7 @@ const (
 	AnnotationKey_RaceTag     = "race_tag"
 	AnnotationKey_RaceDelay   = "race_delay"
 
-	// DefaultRaceDelay is the stagger delay used when a dialer carries
+	// DefaultRaceDelay is the backup launch delay used when a dialer carries
 	// race_tag without an explicit race_delay annotation.
 	DefaultRaceDelay = 200 * time.Millisecond
 
@@ -82,18 +82,19 @@ type Annotation struct {
 	// ("strip" or a CIDR prefix). Nil means pass-through.
 	Ecs *EcsSpec
 	// RaceTag groups dialers within the same DialerGroup for TCP TLS
-	// first-byte (ClientHello -> ServerHello) racing / hedged dialing.
+	// first-byte (ClientHello -> ServerHello), UDP QUIC Initial first-reply
+	// (on udp_sniff_ports), and DNS forwarding racing / hedged dialing.
 	RaceTag string
-	// RaceDelay is the stagger delay before launching backup dialers sharing
-	// RaceTag concurrently when this dialer is selected as primary. 0 launches
-	// all candidates immediately; backup dialers' own RaceDelay is ignored.
+	// RaceDelay is this dialer's launch delay relative to t=0 when
+	// participating as a backup in a race_tag round (0 launches immediately
+	// alongside primary; ignored when this dialer is selected as primary).
 	// When HasRaceDelay is false, DefaultRaceDelay applies.
 	RaceDelay    time.Duration
 	HasRaceDelay bool
 }
 
-// EffectiveRaceDelay returns the stagger delay to use when this dialer is
-// selected as the primary candidate of a race_tag group.
+// EffectiveRaceDelay returns the launch delay relative to t=0 to use when this
+// dialer participates as a backup candidate in a race_tag round.
 func (a *Annotation) EffectiveRaceDelay() time.Duration {
 	if a != nil && a.HasRaceDelay {
 		return a.RaceDelay

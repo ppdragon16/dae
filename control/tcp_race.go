@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -175,18 +176,18 @@ func discardTLSRaceWin(win tlsRaceWin) {
 	_ = win.conn.Close()
 }
 
-// dialAndRaceTLS dials candidates[0] (primary) at t=0 and launches all
-// remaining backups concurrently after delay (or immediately at 0ms when
-// delay <= 0 or primary fails early), replaying clientHello and picking the
-// first candidate to return a valid TLS response chunk.
+// dialAndRaceTLS dials candidates[0] (primary) at t=0 and launches each backup
+// candidates[i] (i >= 1) independently at candidates[i].Delay relative to t=0
+// (or immediately at 0ms when Delay <= 0 or primary fails early), replaying
+// clientHello and picking the first candidate to return a valid TLS response
+// chunk.
 func dialAndRaceTLS(
 	parentCtx context.Context,
-	candidates []*dialer.Dialer,
-	delay time.Duration,
+	candidates []outbound.RaceCandidate,
 	dialTarget string,
 	clientHello []byte,
 ) (tlsRaceWin, error) {
-	return raceDial(parentCtx, candidates, delay,
+	return raceDial(parentCtx, candidates,
 		func(idx int, d *dialer.Dialer, candCtx context.Context, raceDeadline time.Time, won *atomic.Bool) (tlsRaceWin, bool, error, bool) {
 			conn, err := d.DialContext(candCtx, "tcp", dialTarget)
 			if err != nil {

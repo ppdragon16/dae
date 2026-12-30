@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
@@ -64,19 +65,18 @@ func discardUDPRaceWin(win udpRaceWin) {
 }
 
 // dialAndRaceUDP opens PacketConns on candidates[0] (primary) at t=0 and
-// launches all remaining backups concurrently after delay (or immediately at
-// 0ms when delay <= 0 or primary fails early), replaying initialPkts (pure
-// QUIC Initial fragments) and picking the first candidate to return a valid
-// reply datagram.
+// launches each backup candidates[i] (i >= 1) independently at
+// candidates[i].Delay relative to t=0 (or immediately at 0ms when Delay <= 0
+// or primary fails early), replaying initialPkts (pure QUIC Initial fragments)
+// and picking the first candidate to return a valid reply datagram.
 func dialAndRaceUDP(
 	parentCtx context.Context,
-	candidates []*dialer.Dialer,
-	delay time.Duration,
+	candidates []outbound.RaceCandidate,
 	dialTarget string,
 	dst netip.AddrPort,
 	initialPkts [][]byte,
 ) (udpRaceWin, error) {
-	return raceDial(parentCtx, candidates, delay,
+	return raceDial(parentCtx, candidates,
 		func(idx int, d *dialer.Dialer, candCtx context.Context, raceDeadline time.Time, won *atomic.Bool) (udpRaceWin, bool, error, bool) {
 			conn, err := d.ListenPacket(candCtx, dialTarget)
 			if err != nil {

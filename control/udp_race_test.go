@@ -227,7 +227,10 @@ func TestDialAndRaceUDP_ZeroDelayPicksFasterFirstReply(t *testing.T) {
 	})
 
 	dst := netip.MustParseAddrPort("93.184.216.34:443")
-	win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{slow, fast}, 0, dst.String(), dst, [][]byte{testQuicStream3})
+	win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+		{Dialer: slow},
+		{Dialer: fast, Delay: 0},
+	}, dst.String(), dst, [][]byte{testQuicStream3})
 	if err != nil {
 		t.Fatalf("dialAndRaceUDP: %v", err)
 	}
@@ -263,7 +266,10 @@ func TestDialAndRaceUDP_HedgeDelayKeepsPrimaryWhenFast(t *testing.T) {
 	})
 
 	dst := netip.MustParseAddrPort("93.184.216.34:443")
-	win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{primary, backup}, 200*time.Millisecond, dst.String(), dst, [][]byte{testQuicStream3})
+	win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary},
+		{Dialer: backup, Delay: 200 * time.Millisecond},
+	}, dst.String(), dst, [][]byte{testQuicStream3})
 	if err != nil {
 		t.Fatalf("dialAndRaceUDP: %v", err)
 	}
@@ -277,11 +283,11 @@ func TestDialAndRaceUDP_HedgeDelayKeepsPrimaryWhenFast(t *testing.T) {
 	}
 }
 
-func TestDialAndRaceUDP_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T) {
+func TestDialAndRaceUDP_PerBackupDelayScheduling(t *testing.T) {
 	from := &net.UDPAddr{IP: net.IPv4(93, 184, 216, 34), Port: 443}
 	dst := netip.MustParseAddrPort("93.184.216.34:443")
 
-	t.Run("primary fast skips both backups", func(t *testing.T) {
+	t.Run("primary fast skips delayed backups", func(t *testing.T) {
 		var d2Calls, d3Calls atomic.Int32
 		d1 := newTestRacePacketDialer(t, "d1", func(context.Context, string) (net.PacketConn, error) {
 			return makeDelayedReplyPacketConn(10*time.Millisecond, []byte("D1"), from, nil), nil
@@ -295,7 +301,11 @@ func TestDialAndRaceUDP_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 			return makeDelayedReplyPacketConn(0, []byte("D3"), from, nil), nil
 		})
 
-		win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1, d2, d3}, 200*time.Millisecond, dst.String(), dst, [][]byte{testQuicStream3})
+		win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 200 * time.Millisecond},
+			{Dialer: d3, Delay: 200 * time.Millisecond},
+		}, dst.String(), dst, [][]byte{testQuicStream3})
 		if err != nil {
 			t.Fatalf("dialAndRaceUDP: %v", err)
 		}
@@ -305,7 +315,7 @@ func TestDialAndRaceUDP_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		}
 	})
 
-	t.Run("primary delay launches both backups together", func(t *testing.T) {
+	t.Run("equal backup delays launch both backups together", func(t *testing.T) {
 		var d2Calls atomic.Int32
 		var d2Once sync.Once
 		d2Dialed := make(chan struct{})
@@ -327,7 +337,11 @@ func TestDialAndRaceUDP_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		})
 
 		start := time.Now()
-		win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1, d2, d3}, 35*time.Millisecond, dst.String(), dst, [][]byte{testQuicStream3})
+		win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 35 * time.Millisecond},
+			{Dialer: d3, Delay: 35 * time.Millisecond},
+		}, dst.String(), dst, [][]byte{testQuicStream3})
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("dialAndRaceUDP: %v", err)
@@ -344,7 +358,77 @@ func TestDialAndRaceUDP_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		}
 	})
 
-	t.Run("primary early ListenPacket failure launches both backups immediately", func(t *testing.T) {
+	t.Run("mixed backup delays launch 0ms backup immediately regardless of order", func(t *testing.T) {
+		var d2Calls atomic.Int32
+		d1 := newTestRacePacketDialer(t, "d1", func(context.Context, string) (net.PacketConn, error) {
+			return makeDelayedReplyPacketConn(600*time.Millisecond, []byte("D1"), from, nil), nil
+		})
+		d2 := newTestRacePacketDialer(t, "d2", func(context.Context, string) (net.PacketConn, error) {
+			d2Calls.Add(1)
+			return makeDelayedReplyPacketConn(0, []byte("D2"), from, nil), nil
+		})
+		d3 := newTestRacePacketDialer(t, "d3", func(context.Context, string) (net.PacketConn, error) {
+			return makeDelayedReplyPacketConn(5*time.Millisecond, []byte("D3"), from, nil), nil
+		})
+
+		start := time.Now()
+		win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 200 * time.Millisecond},
+			{Dialer: d3, Delay: 0},
+		}, dst.String(), dst, [][]byte{testQuicStream3})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAndRaceUDP: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d3 {
+			t.Fatalf("winner = %s, want d3", win.dialer.Name)
+		}
+		if elapsed >= 150*time.Millisecond {
+			t.Fatalf("expected d3 to launch at 0ms and win immediately, took %v", elapsed)
+		}
+		if d2Calls.Load() != 0 {
+			t.Fatalf("d2 (200ms delay) must not be dialed, got %d calls", d2Calls.Load())
+		}
+	})
+
+	t.Run("staggered distinct backup delays isolate early backup failure", func(t *testing.T) {
+		var d2Calls atomic.Int32
+		d1 := newTestRacePacketDialer(t, "d1", func(context.Context, string) (net.PacketConn, error) {
+			return makeDelayedReplyPacketConn(600*time.Millisecond, []byte("D1"), from, nil), nil
+		})
+		d2 := newTestRacePacketDialer(t, "d2", func(context.Context, string) (net.PacketConn, error) {
+			d2Calls.Add(1)
+			return nil, &net.OpError{Op: "dial", Net: "udp", Err: errors.New("d2 boom")}
+		})
+		d3 := newTestRacePacketDialer(t, "d3", func(context.Context, string) (net.PacketConn, error) {
+			return makeDelayedReplyPacketConn(0, []byte("D3"), from, nil), nil
+		})
+
+		start := time.Now()
+		win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 25 * time.Millisecond},
+			{Dialer: d3, Delay: 90 * time.Millisecond},
+		}, dst.String(), dst, [][]byte{testQuicStream3})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAndRaceUDP: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d3 {
+			t.Fatalf("winner = %s, want d3", win.dialer.Name)
+		}
+		if d2Calls.Load() != 1 {
+			t.Fatalf("d2Calls = %d, want 1", d2Calls.Load())
+		}
+		if elapsed < 70*time.Millisecond || elapsed >= 400*time.Millisecond {
+			t.Fatalf("expected d3 to launch at ~90ms relative to t=0 (not prematurely on d2 failure), took %v", elapsed)
+		}
+	})
+
+	t.Run("primary early ListenPacket failure launches all unlaunched backups immediately", func(t *testing.T) {
 		var d2Calls atomic.Int32
 		var d2Once sync.Once
 		d2Dialed := make(chan struct{})
@@ -366,7 +450,11 @@ func TestDialAndRaceUDP_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		})
 
 		start := time.Now()
-		win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1, d2, d3}, 5*time.Second, dst.String(), dst, [][]byte{testQuicStream3})
+		win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1},
+			{Dialer: d2, Delay: 5 * time.Second},
+			{Dialer: d3, Delay: 6 * time.Second},
+		}, dst.String(), dst, [][]byte{testQuicStream3})
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("dialAndRaceUDP: %v", err)
@@ -383,7 +471,7 @@ func TestDialAndRaceUDP_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		}
 	})
 
-	t.Run("zero delay launches all three immediately", func(t *testing.T) {
+	t.Run("zero backup delays launch all three immediately", func(t *testing.T) {
 		var d1Calls, d2Calls atomic.Int32
 		var d1Once, d2Once sync.Once
 		d1Dialed := make(chan struct{})
@@ -412,7 +500,11 @@ func TestDialAndRaceUDP_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 			return makeDelayedReplyPacketConn(0, []byte("D3"), from, nil), nil
 		})
 
-		win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1, d2, d3}, 0, dst.String(), dst, [][]byte{testQuicStream3})
+		win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 0},
+			{Dialer: d3, Delay: 0},
+		}, dst.String(), dst, [][]byte{testQuicStream3})
 		if err != nil {
 			t.Fatalf("dialAndRaceUDP: %v", err)
 		}
@@ -453,7 +545,7 @@ func TestDialAndRaceUDP_MultiPacketInitialSendsAllFragments(t *testing.T) {
 		return pc, nil
 	})
 	dst := netip.MustParseAddrPort("93.184.216.34:443")
-	win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1}, 0, dst.String(), dst, cloned)
+	win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{{Dialer: d1}}, dst.String(), dst, cloned)
 	if err != nil {
 		t.Fatalf("dialAndRaceUDP: %v", err)
 	}
@@ -482,7 +574,7 @@ func TestDialAndRaceUDP_ShortBufferGrowsAndWins(t *testing.T) {
 		return pc, nil
 	})
 	dst := netip.MustParseAddrPort("93.184.216.34:443")
-	win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1}, 0, dst.String(), dst, [][]byte{testQuicStream3})
+	win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{{Dialer: d1}}, dst.String(), dst, [][]byte{testQuicStream3})
 	if err != nil {
 		t.Fatalf("dialAndRaceUDP: %v", err)
 	}
@@ -503,7 +595,7 @@ func TestDialAndRaceUDP_AllFailReturnsPrimaryError(t *testing.T) {
 		return nil, errBackup
 	})
 	dst := netip.MustParseAddrPort("93.184.216.34:443")
-	if _, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1, d2}, 0, dst.String(), dst, [][]byte{testQuicStream3}); !errors.Is(err, errPrimary) {
+	if _, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{{Dialer: d1}, {Dialer: d2}}, dst.String(), dst, [][]byte{testQuicStream3}); !errors.Is(err, errPrimary) {
 		t.Fatalf("err = %v, want %v", err, errPrimary)
 	}
 
@@ -514,7 +606,7 @@ func TestDialAndRaceUDP_AllFailReturnsPrimaryError(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
-	if _, err := dialAndRaceUDP(ctx, []*dialer.Dialer{dSlow, d2}, 0, dst.String(), dst, [][]byte{testQuicStream3}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := dialAndRaceUDP(ctx, []outbound.RaceCandidate{{Dialer: dSlow}, {Dialer: d2}}, dst.String(), dst, [][]byte{testQuicStream3}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 	}
 }
@@ -569,8 +661,8 @@ func TestCreateUdpEndpoint_QuicRaceOnUdpSniffPortsAndFallback(t *testing.T) {
 			"proxy",
 			[]*dialer.Dialer{d1, d2},
 			[]*dialer.Annotation{
-				{RaceTag: "q", RaceDelay: delay, HasRaceDelay: true, Priority: 2},
-				{RaceTag: "q", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+				{RaceTag: "q", RaceDelay: 0, HasRaceDelay: true, Priority: 2},
+				{RaceTag: "q", RaceDelay: delay, HasRaceDelay: true, Priority: 1},
 			},
 			dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0},
 			func(bool, *common.NetworkType) {},
@@ -881,9 +973,13 @@ func TestDialAndRaceUDP_ReportUnavailableParity(t *testing.T) {
 		})
 		defer func() { _ = d1.Close(); _ = d2.Close(); _ = d3.Close() }()
 
-		// Non-zero delay guarantees d1 fails and triggers 0ms backup launch
+		// Non-zero backup delay guarantees d1 fails and triggers 0ms backup launch
 		// before d2/d3 run, removing any select-order flakiness.
-		win, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1, d2, d3}, 5*time.Second, dst.String(), dst, [][]byte{testQuicStream3})
+		win, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1},
+			{Dialer: d2, Delay: 5 * time.Second},
+			{Dialer: d3, Delay: 5 * time.Second},
+		}, dst.String(), dst, [][]byte{testQuicStream3})
 		if err != nil {
 			t.Fatalf("dialAndRaceUDP: %v", err)
 		}
@@ -910,7 +1006,7 @@ func TestDialAndRaceUDP_ReportUnavailableParity(t *testing.T) {
 		})
 		defer func() { _ = d1.Close(); _ = d2.Close() }()
 
-		if _, err := dialAndRaceUDP(context.Background(), []*dialer.Dialer{d1, d2}, 0, dst.String(), dst, [][]byte{testQuicStream3}); !errors.Is(err, netErr) {
+		if _, err := dialAndRaceUDP(context.Background(), []outbound.RaceCandidate{{Dialer: d1}, {Dialer: d2}}, dst.String(), dst, [][]byte{testQuicStream3}); !errors.Is(err, netErr) {
 			t.Fatalf("err = %v, want %v", err, netErr)
 		}
 		if got := dialerCheckNotified(t, d1); got != 0 {

@@ -1070,7 +1070,7 @@ func TestDNSRaceGroupEarlyPrimaryFailureTriggersOnlyItsOwnBackups(t *testing.T) 
 	}
 }
 
-func TestDNSDialerRaceConcurrentBackupsAfterPrimaryDelay(t *testing.T) {
+func TestDNSDialerRaceConcurrentBackupsWithEqualDelay(t *testing.T) {
 	ip3 := netip.MustParseAddr("203.0.113.73")
 	p1 := newDNSMockProxy("d1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.71"), nil)
 	p2 := newDNSMockProxy("d2", 400*time.Millisecond, netip.MustParseAddr("198.51.100.72"), nil)
@@ -1079,9 +1079,9 @@ func TestDNSDialerRaceConcurrentBackupsAfterPrimaryDelay(t *testing.T) {
 	c, _, dialers, up := newDNSDialerRaceFixture(t,
 		[]*dnsMockProxy{p1, p2, p3},
 		[]*dialer.Annotation{
-			{RaceTag: "hk", RaceDelay: 35 * time.Millisecond, HasRaceDelay: true, Priority: 3},
-			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 2},
-			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 1},
+			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 35 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "hk", RaceDelay: 35 * time.Millisecond, HasRaceDelay: true, Priority: 1},
 		},
 	)
 
@@ -1104,10 +1104,10 @@ func TestDNSDialerRaceConcurrentBackupsAfterPrimaryDelay(t *testing.T) {
 		putDnsRespBuf(dnsResp.respData)
 	}
 	if out.Dialer != dialers[2] || len(ips) != 1 || ips[0] != ip3 {
-		t.Fatalf("expected d3 to win concurrently with d2 after primary delay, got dialer=%v ips=%v", out.Dialer.Name, ips)
+		t.Fatalf("expected d3 to win concurrently with d2 after backup delay, got dialer=%v ips=%v", out.Dialer.Name, ips)
 	}
 	if elapsed >= 250*time.Millisecond {
-		t.Fatalf("expected d2's 5s delay ignored and d2+d3 launched after 35ms, took %v", elapsed)
+		t.Fatalf("expected primary's 5s delay ignored and d2+d3 launched after 35ms, took %v", elapsed)
 	}
 	waitForCondition(t, time.Second, "d2 and d3 both launched concurrently", func() bool {
 		return p2.calls.Load() == 1 && p3.calls.Load() == 1 && p2.firstDialNs.Load() > 0 && p3.firstDialNs.Load() > 0
@@ -1119,7 +1119,7 @@ func TestDNSDialerRaceConcurrentBackupsAfterPrimaryDelay(t *testing.T) {
 	}
 }
 
-func TestDNSDialerRaceZeroDelayLaunchesAllThreeImmediately(t *testing.T) {
+func TestDNSDialerRaceZeroBackupDelayLaunchesAllThreeImmediately(t *testing.T) {
 	ip3 := netip.MustParseAddr("203.0.113.83")
 	p1 := newDNSMockProxy("d1", 400*time.Millisecond, netip.MustParseAddr("198.51.100.81"), nil)
 	p2 := newDNSMockProxy("d2", 400*time.Millisecond, netip.MustParseAddr("198.51.100.82"), nil)
@@ -1128,9 +1128,9 @@ func TestDNSDialerRaceZeroDelayLaunchesAllThreeImmediately(t *testing.T) {
 	c, _, dialers, up := newDNSDialerRaceFixture(t,
 		[]*dnsMockProxy{p1, p2, p3},
 		[]*dialer.Annotation{
-			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 3},
-			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 2},
-			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 1},
+			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
 		},
 	)
 
@@ -1230,9 +1230,9 @@ func TestDNSDialerRaceAAAASkipsMiddleNoIpv6(t *testing.T) {
 	c, _, dialers, up := newDNSDialerRaceFixture(t,
 		[]*dnsMockProxy{p1, p2, p3},
 		[]*dialer.Annotation{
-			{RaceTag: "hk", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 3},
 			{RaceTag: "hk", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 2},
-			{RaceTag: "hk", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+			{RaceTag: "hk", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 1},
 		},
 	)
 	setTestDialerNoIpv6(t, dialers[0], false)
@@ -1257,17 +1257,17 @@ func TestDNSDialerRaceAAAASkipsMiddleNoIpv6(t *testing.T) {
 		putDnsRespBuf(dnsResp.respData)
 	}
 	if out.Dialer != dialers[2] || len(ips) != 1 || ips[0] != ip6Third {
-		t.Fatalf("expected v6-3 win after v6-1 delay, got dialer=%v ips=%v", out.Dialer.Name, ips)
+		t.Fatalf("expected v6-3 win after its 25ms backup delay, got dialer=%v ips=%v", out.Dialer.Name, ips)
 	}
 	if p2.calls.Load() != 0 {
 		t.Fatalf("NoIpv6 middle backup v4-2 must be skipped, got %d calls", p2.calls.Load())
 	}
 	if elapsed >= 500*time.Millisecond {
-		t.Fatalf("expected v6-3 launched after v6-1's 25ms delay (ignoring v4-2's 5s delay): took %v", elapsed)
+		t.Fatalf("expected v6-3 launched after its own 25ms delay (ignoring v6-1's and v4-2's 5s delays): took %v", elapsed)
 	}
 }
 
-func TestDNSRaceGroupConcurrentBackupsAfterPrimaryDelay(t *testing.T) {
+func TestDNSRaceGroupConcurrentBackupsWithEqualDelay(t *testing.T) {
 	common.InitMetrics()
 	opt := &dialer.GlobalOption{
 		CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
@@ -1290,9 +1290,9 @@ func TestDNSRaceGroupConcurrentBackupsAfterPrimaryDelay(t *testing.T) {
 	d2b := dialer.NewDialer(p2b, opt, &dialer.Property{Property: D.Property{Name: p2b.name}}, false)
 
 	grp1 := outbound.NewDialerGroup(opt, "grp1", []*dialer.Dialer{d1a, d1b, d1c}, []*dialer.Annotation{
-		{RaceTag: "t1", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 3},
-		{RaceTag: "t1", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 2},
-		{RaceTag: "t1", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 1},
+		{RaceTag: "t1", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 3},
+		{RaceTag: "t1", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+		{RaceTag: "t1", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 1},
 	}, dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0}, func(bool, *common.NetworkType) {})
 	grp2 := outbound.NewDialerGroup(opt, "grp2", []*dialer.Dialer{d2a, d2b}, []*dialer.Annotation{
 		{RaceTag: "t2", RaceDelay: 500 * time.Millisecond, HasRaceDelay: true},
@@ -1364,5 +1364,92 @@ func TestDNSRaceGroupConcurrentBackupsAfterPrimaryDelay(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 	if p2b.calls.Load() != 0 {
 		t.Fatalf("expected u2-2 (500ms delay) never dialed, got %d calls", p2b.calls.Load())
+	}
+}
+
+func TestDNSDialerRaceMixedBackupDelays(t *testing.T) {
+	ip3 := netip.MustParseAddr("203.0.113.133")
+	p1 := newDNSMockProxy("d1", 600*time.Millisecond, netip.MustParseAddr("198.51.100.131"), nil)
+	p2 := newDNSMockProxy("d2", 0, netip.MustParseAddr("198.51.100.132"), nil)
+	p3 := newDNSMockProxy("d3", 5*time.Millisecond, ip3, nil)
+
+	c, _, dialers, up := newDNSDialerRaceFixture(t,
+		[]*dnsMockProxy{p1, p2, p3},
+		[]*dialer.Annotation{
+			{RaceTag: "sg", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "sg", RaceDelay: 500 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "sg", RaceDelay: 0, HasRaceDelay: true, Priority: 1},
+		},
+	)
+
+	const qname = "dns-mixed-backup-delays.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	start := time.Now()
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+		t.Fatalf("forwardDNSSingle: %v", err)
+	}
+	elapsed := time.Since(start)
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if out.Dialer != dialers[2] || len(ips) != 1 || ips[0] != ip3 {
+		t.Fatalf("expected 0ms backup d3 to win, got dialer=%v ips=%v", out.Dialer.Name, ips)
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("expected d3 to launch immediately at 0ms, took %v", elapsed)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if p2.calls.Load() != 0 {
+		t.Fatalf("d2 (500ms delay) must not be dialed, got %d calls", p2.calls.Load())
+	}
+}
+
+func TestDNSDialerRaceStaggeredBackupDelaysAndBackupFailIsolation(t *testing.T) {
+	ip3 := netip.MustParseAddr("203.0.113.143")
+	p1 := newDNSMockProxy("d1", 600*time.Millisecond, netip.MustParseAddr("198.51.100.141"), nil)
+	p2 := newDNSMockProxy("d2", 0, netip.Addr{}, errors.New("d2 boom"))
+	p3 := newDNSMockProxy("d3", 0, ip3, nil)
+
+	c, _, dialers, up := newDNSDialerRaceFixture(t,
+		[]*dnsMockProxy{p1, p2, p3},
+		[]*dialer.Annotation{
+			{RaceTag: "sg", RaceDelay: 5 * time.Second, HasRaceDelay: true, Priority: 3},
+			{RaceTag: "sg", RaceDelay: 25 * time.Millisecond, HasRaceDelay: true, Priority: 2},
+			{RaceTag: "sg", RaceDelay: 90 * time.Millisecond, HasRaceDelay: true, Priority: 1},
+		},
+	)
+
+	const qname = "dns-staggered-backup-isolation.example.com"
+	data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	start := time.Now()
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	if _, err := c.forwardDNSSingle(data, req, qi, up, dnsResp, out); err != nil {
+		t.Fatalf("forwardDNSSingle: %v", err)
+	}
+	elapsed := time.Since(start)
+	ips, _ := dnsAnswers(dnsResp.respData)
+	if dnsResp.respData != nil && dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	if out.Dialer != dialers[2] || len(ips) != 1 || ips[0] != ip3 {
+		t.Fatalf("expected d3 to win, got dialer=%v ips=%v", out.Dialer.Name, ips)
+	}
+	if p2.calls.Load() != 1 {
+		t.Fatalf("expected d2 attempted once at 25ms, got %d", p2.calls.Load())
+	}
+	if elapsed < 70*time.Millisecond || elapsed >= 400*time.Millisecond {
+		t.Fatalf("expected d3 to launch at ~90ms relative to t=0 (not prematurely on d2 failure), took %v", elapsed)
 	}
 }

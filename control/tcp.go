@@ -20,7 +20,7 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/common/dnswire"
-	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/sniffing"
 	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -356,10 +356,10 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	if dialOption.FallbackIpVersion {
 		effectiveNetType = networkType.GetAnotherIpVersion()
 	}
-	var raceCandidates []*dialer.Dialer
-	var raceDelay time.Duration
+	var raceCandidatesBuf [maxRaceCandidates]outbound.RaceCandidate
+	var raceCandidates []outbound.RaceCandidate
 	if !dialOption.FallbackDialer && dialOption.Outbound != nil {
-		raceCandidates, raceDelay = dialOption.Outbound.RaceCandidates(dialOption.Dialer, effectiveNetType, maxRaceCandidates)
+		raceCandidates = dialOption.Outbound.AppendRaceCandidates(raceCandidatesBuf[:0], dialOption.Dialer, effectiveNetType, maxRaceCandidates)
 	}
 
 	var (
@@ -395,7 +395,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 				}
 			}
 			watchOnly = false
-			win, rerr := dialAndRaceTLS(dialParent, raceCandidates, raceDelay, dialOption.DialTarget, hello)
+			win, rerr := dialAndRaceTLS(dialParent, raceCandidates, dialOption.DialTarget, hello)
 			if rerr != nil {
 				if c.ctx != nil && c.ctx.Err() != nil {
 					return nil

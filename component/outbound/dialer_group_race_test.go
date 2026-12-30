@@ -66,45 +66,52 @@ func TestDialerGroupRaceCandidates(t *testing.T) {
 		nil,
 	)
 
-	// No race_tag -> nil.
-	if cands, _ := g.RaceCandidates(dPlain, tcp4, 3); cands != nil {
+	// No race_tag -> nil (or dst unchanged).
+	if cands := g.AppendRaceCandidates(nil, dPlain, tcp4, 3); cands != nil {
 		t.Fatalf("expected nil for plain dialer, got %v", cands)
 	}
+	var stackBuf [3]RaceCandidate
+	if cands := g.AppendRaceCandidates(stackBuf[:0], dPlain, tcp4, 3); len(cands) != 0 {
+		t.Fatalf("expected empty slice for plain dialer with stack buf, got %v", cands)
+	}
 	// Single member in tag -> nil.
-	if cands, _ := g.RaceCandidates(dOther, tcp4, 3); cands != nil {
+	if cands := g.AppendRaceCandidates(nil, dOther, tcp4, 3); cands != nil {
 		t.Fatalf("expected nil for single-member tag, got %v", cands)
 	}
 
-	// Primary d1 with explicit 0ms delay (ignoring backups' 80ms/120ms delays), capped at 3:
-	// Backups alive for tcp4: d3 (pri 3), d4 (pri 1, +10ms), d2 (pri 1, +50ms); dDead skipped.
-	cands, delay := g.RaceCandidates(d1, tcp4, 3)
-	if delay != 0 {
-		t.Fatalf("delay = %v, want primary d1's 0ms", delay)
+	// Primary d1 always gets Delay == 0; backups keep their own EffectiveRaceDelay:
+	// Backups alive for tcp4: d3 (pri 3, 80ms), d4 (pri 1, +10ms, 120ms), d2 (pri 1, +50ms, default 200ms); dDead skipped.
+	cands := g.AppendRaceCandidates(stackBuf[:0], d1, tcp4, 3)
+	if len(cands) != 3 ||
+		cands[0].Dialer != d1 || cands[0].Delay != 0 ||
+		cands[1].Dialer != d3 || cands[1].Delay != 80*time.Millisecond ||
+		cands[2].Dialer != d4 || cands[2].Delay != 120*time.Millisecond {
+		t.Fatalf("tcp4 candidates = %+v, want [hk-1@0, hk-3@80ms, hk-4@120ms]", cands)
 	}
-	if len(cands) != 3 || cands[0] != d1 || cands[1] != d3 || cands[2] != d4 {
-		t.Fatalf("tcp4 candidates = [%s, %s, %s], want [hk-1, hk-3, hk-4]",
-			cands[0].Name, cands[1].Name, cands[2].Name)
+	if &cands[0] != &stackBuf[0] {
+		t.Fatal("AppendRaceCandidates reallocated even though stackBuf had capacity 3")
 	}
 
 	// maxCount == 0 returns all alive compatible candidates in rank order (used by DNS AAAA filtering).
-	allCands, allDelay := g.RaceCandidates(d1, tcp4, 0)
-	if allDelay != 0 {
-		t.Fatalf("allDelay = %v, want primary d1's 0ms", allDelay)
-	}
-	if len(allCands) != 4 || allCands[0] != d1 || allCands[1] != d3 || allCands[2] != d4 || allCands[3] != d2 {
-		t.Fatalf("maxCount=0 tcp4 candidates = %v, want [hk-1, hk-3, hk-4, hk-2]", allCands)
-	}
-
-	// tcp6 excludes d2 (only tcp4 supported); returns primary d3's delay (80ms).
-	cands6, delay6 := g.RaceCandidates(d3, tcp6, 4)
-	if delay6 != 80*time.Millisecond {
-		t.Fatalf("delay6 = %v, want primary d3's 80ms", delay6)
-	}
-	if len(cands6) != 3 || cands6[0] != d3 || cands6[1] != d1 || cands6[2] != d4 {
-		t.Fatalf("unexpected tcp6 candidates: %v", cands6)
+	allCands := g.AppendRaceCandidates(nil, d1, tcp4, 0)
+	if len(allCands) != 4 ||
+		allCands[0].Dialer != d1 || allCands[0].Delay != 0 ||
+		allCands[1].Dialer != d3 || allCands[1].Delay != 80*time.Millisecond ||
+		allCands[2].Dialer != d4 || allCands[2].Delay != 120*time.Millisecond ||
+		allCands[3].Dialer != d2 || allCands[3].Delay != dialer.DefaultRaceDelay {
+		t.Fatalf("maxCount=0 tcp4 candidates = %+v, want [hk-1@0, hk-3@80ms, hk-4@120ms, hk-2@%v]", allCands, dialer.DefaultRaceDelay)
 	}
 
-	// Default delay applies when primary omits race_delay.
+	// tcp6 excludes d2 (only tcp4 supported); primary d3's own 80ms delay is ignored (Delay == 0).
+	cands6 := g.AppendRaceCandidates(nil, d3, tcp6, 4)
+	if len(cands6) != 3 ||
+		cands6[0].Dialer != d3 || cands6[0].Delay != 0 ||
+		cands6[1].Dialer != d1 || cands6[1].Delay != 0 ||
+		cands6[2].Dialer != d4 || cands6[2].Delay != 120*time.Millisecond {
+		t.Fatalf("unexpected tcp6 candidates: %+v", cands6)
+	}
+
+	// Default delay applies to backups omitting race_delay; primary still gets 0.
 	gDefault := NewDialerGroup(
 		option,
 		"default-delay-grp",
@@ -113,19 +120,19 @@ func TestDialerGroupRaceCandidates(t *testing.T) {
 		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0},
 		nil,
 	)
-	if defCands, defDelay := gDefault.RaceCandidates(d1, tcp4, 3); len(defCands) != 2 || defDelay != dialer.DefaultRaceDelay {
-		t.Fatalf("expected default race delay %v, got cands=%v delay=%v", dialer.DefaultRaceDelay, defCands, defDelay)
+	if defCands := gDefault.AppendRaceCandidates(nil, d1, tcp4, 3); len(defCands) != 2 || defCands[0].Delay != 0 || defCands[1].Delay != dialer.DefaultRaceDelay {
+		t.Fatalf("expected primary=0 backup=%v, got %+v", dialer.DefaultRaceDelay, defCands)
 	}
 
 	// UpdatePriorities preserves RaceTag/RaceDelay.
 	g.UpdatePriorities(func(d *dialer.Dialer) bool { return d == d1 }, 10, nil, true)
-	if got, gotDelay := g.RaceCandidates(d1, tcp4, 3); len(got) != 3 || gotDelay != 0 {
-		t.Fatalf("UpdatePriorities lost RaceDelay: got=%v delay=%v", got, gotDelay)
+	if got := g.AppendRaceCandidates(nil, d1, tcp4, 3); len(got) != 3 || got[0].Delay != 0 || got[1].Delay != 80*time.Millisecond || got[2].Delay != 120*time.Millisecond {
+		t.Fatalf("UpdatePriorities lost RaceDelay: got=%+v", got)
 	}
 
 	// ReplaceDialers updates raceGroupsSnap (dropping race_tag clears it).
 	g.ReplaceDialers([]*dialer.Dialer{d1, d2}, []*dialer.Annotation{{}, {}})
-	if cands, _ := g.RaceCandidates(d1, tcp4, 3); cands != nil {
+	if cands := g.AppendRaceCandidates(nil, d1, tcp4, 3); cands != nil {
 		t.Fatalf("expected nil after ReplaceDialers cleared race_tag, got %v", cands)
 	}
 }

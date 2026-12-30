@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/component/sniffing"
 	D "github.com/daeuniverse/outbound/dialer"
@@ -131,7 +132,10 @@ func TestDialAndRaceTLS_ZeroRTTZeroDelayPicksFasterFirstByte(t *testing.T) {
 	primary := newTestRaceDialer("tuic-slow", makeZeroRTTPeer(250*time.Millisecond, []byte("SLOW_HELLO"), primaryClosed))
 	backup := newTestRaceDialer("tuic-fast", makeZeroRTTPeer(10*time.Millisecond, []byte("FAST_HELLO"), nil))
 
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{primary, backup}, 0, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary},
+		{Dialer: backup, Delay: 0},
+	}, "example.com:443", hello)
 	if err != nil {
 		t.Fatalf("dialAndRaceTLS: %v", err)
 	}
@@ -164,7 +168,10 @@ func TestDialAndRaceTLS_HedgeDelayKeepsPrimaryWhenFast(t *testing.T) {
 		return makeZeroRTTPeer(5*time.Millisecond, []byte("BACKUP_OK"), nil)(ctx, n, a)
 	})
 
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{primary, backup}, 200*time.Millisecond, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary},
+		{Dialer: backup, Delay: 200 * time.Millisecond},
+	}, "example.com:443", hello)
 	if err != nil {
 		t.Fatalf("dialAndRaceTLS: %v", err)
 	}
@@ -188,7 +195,10 @@ func TestDialAndRaceTLS_HedgeDelayFiresBackupWhenPrimarySlow(t *testing.T) {
 	backup := newTestRaceDialer("backup-fast", makeZeroRTTPeer(10*time.Millisecond, []byte("FAST"), nil))
 
 	start := time.Now()
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{primary, backup}, 40*time.Millisecond, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary},
+		{Dialer: backup, Delay: 40 * time.Millisecond},
+	}, "example.com:443", hello)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("dialAndRaceTLS: %v", err)
@@ -219,7 +229,10 @@ func TestDialAndRaceTLS_FastFailoverOnPrimaryEmptyEOF(t *testing.T) {
 	backup := newTestRaceDialer("backup-ok", makeZeroRTTPeer(10*time.Millisecond, []byte("RECOVERED"), nil))
 
 	start := time.Now()
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{primary, backup}, 500*time.Millisecond, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: primary},
+		{Dialer: backup, Delay: 500 * time.Millisecond},
+	}, "example.com:443", hello)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("dialAndRaceTLS: %v", err)
@@ -244,7 +257,10 @@ func TestDialAndRaceTLS_AllFailReturnsError(t *testing.T) {
 	dA := newTestRaceDialer("a", func(context.Context, string, string) (net.Conn, error) { return nil, errA })
 	dB := newTestRaceDialer("b", func(context.Context, string, string) (net.Conn, error) { return nil, errB })
 
-	win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{dA, dB}, 50*time.Millisecond, "example.com:443", hello)
+	win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+		{Dialer: dA},
+		{Dialer: dB, Delay: 50 * time.Millisecond},
+	}, "example.com:443", hello)
 	if win.conn != nil || !errors.Is(err, errA) {
 		t.Fatalf("got (%v, %v), want (nil, %v)", win, err, errA)
 	}
@@ -264,7 +280,10 @@ func TestDialAndRaceTLS_PrimaryTimeoutNotAttributedToBackupError(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
-	win, err := dialAndRaceTLS(ctx, []*dialer.Dialer{primary, backup}, 0, "example.com:443", hello)
+	win, err := dialAndRaceTLS(ctx, []outbound.RaceCandidate{
+		{Dialer: primary},
+		{Dialer: backup, Delay: 0},
+	}, "example.com:443", hello)
 	if win.conn != nil {
 		t.Fatalf("expected nil win, got %v", win)
 	}
@@ -276,10 +295,10 @@ func TestDialAndRaceTLS_PrimaryTimeoutNotAttributedToBackupError(t *testing.T) {
 	}
 }
 
-func TestDialAndRaceTLS_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T) {
+func TestDialAndRaceTLS_PerBackupDelayScheduling(t *testing.T) {
 	hello := makeSampleClientHello("example.com")
 
-	t.Run("primary fast skips both backups", func(t *testing.T) {
+	t.Run("primary fast skips delayed backups", func(t *testing.T) {
 		var d2Calls, d3Calls atomic.Int32
 		d1 := newTestRaceDialer("d1", makeZeroRTTPeer(10*time.Millisecond, []byte("D1"), nil))
 		d2 := newTestRaceDialer("d2", func(ctx context.Context, n, a string) (net.Conn, error) {
@@ -291,7 +310,11 @@ func TestDialAndRaceTLS_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 			return makeZeroRTTPeer(0, []byte("D3"), nil)(ctx, n, a)
 		})
 
-		win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{d1, d2, d3}, 200*time.Millisecond, "example.com:443", hello)
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 200 * time.Millisecond},
+			{Dialer: d3, Delay: 200 * time.Millisecond},
+		}, "example.com:443", hello)
 		if err != nil {
 			t.Fatalf("dialAndRaceTLS: %v", err)
 		}
@@ -301,7 +324,7 @@ func TestDialAndRaceTLS_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		}
 	})
 
-	t.Run("primary delay launches both backups together", func(t *testing.T) {
+	t.Run("equal backup delays launch both backups together", func(t *testing.T) {
 		var d2Calls atomic.Int32
 		var d2Once sync.Once
 		d2Dialed := make(chan struct{})
@@ -321,7 +344,11 @@ func TestDialAndRaceTLS_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		})
 
 		start := time.Now()
-		win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{d1, d2, d3}, 35*time.Millisecond, "example.com:443", hello)
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 35 * time.Millisecond},
+			{Dialer: d3, Delay: 35 * time.Millisecond},
+		}, "example.com:443", hello)
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("dialAndRaceTLS: %v", err)
@@ -338,7 +365,69 @@ func TestDialAndRaceTLS_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		}
 	})
 
-	t.Run("primary early failure launches both backups immediately", func(t *testing.T) {
+	t.Run("mixed backup delays launch 0ms backup immediately regardless of order", func(t *testing.T) {
+		var d2Calls atomic.Int32
+		d1 := newTestRaceDialer("d1", makeZeroRTTPeer(600*time.Millisecond, []byte("D1"), nil))
+		d2 := newTestRaceDialer("d2", func(ctx context.Context, n, a string) (net.Conn, error) {
+			d2Calls.Add(1)
+			return makeZeroRTTPeer(0, []byte("D2"), nil)(ctx, n, a)
+		})
+		d3 := newTestRaceDialer("d3", makeZeroRTTPeer(5*time.Millisecond, []byte("D3"), nil))
+
+		start := time.Now()
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 200 * time.Millisecond},
+			{Dialer: d3, Delay: 0},
+		}, "example.com:443", hello)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d3 {
+			t.Fatalf("winner = %s, want d3", win.dialer.Name)
+		}
+		if elapsed >= 150*time.Millisecond {
+			t.Fatalf("expected d3 to launch at 0ms and win immediately, took %v", elapsed)
+		}
+		if d2Calls.Load() != 0 {
+			t.Fatalf("d2 (200ms delay) must not be dialed, got %d calls", d2Calls.Load())
+		}
+	})
+
+	t.Run("staggered distinct backup delays isolate early backup failure", func(t *testing.T) {
+		var d2Calls atomic.Int32
+		d1 := newTestRaceDialer("d1", makeZeroRTTPeer(600*time.Millisecond, []byte("D1"), nil))
+		d2 := newTestRaceDialer("d2", func(context.Context, string, string) (net.Conn, error) {
+			d2Calls.Add(1)
+			return nil, errors.New("d2 boom")
+		})
+		d3 := newTestRaceDialer("d3", makeZeroRTTPeer(0, []byte("D3"), nil))
+
+		start := time.Now()
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 25 * time.Millisecond},
+			{Dialer: d3, Delay: 90 * time.Millisecond},
+		}, "example.com:443", hello)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("dialAndRaceTLS: %v", err)
+		}
+		defer func() { pool.PutBuffer(win.firstBuf); _ = win.conn.Close() }()
+		if win.dialer != d3 {
+			t.Fatalf("winner = %s, want d3", win.dialer.Name)
+		}
+		if d2Calls.Load() != 1 {
+			t.Fatalf("d2Calls = %d, want 1", d2Calls.Load())
+		}
+		if elapsed < 70*time.Millisecond || elapsed >= 400*time.Millisecond {
+			t.Fatalf("expected d3 to launch at ~90ms relative to t=0 (not prematurely on d2 failure), took %v", elapsed)
+		}
+	})
+
+	t.Run("primary early failure launches all unlaunched backups immediately", func(t *testing.T) {
 		var d2Calls atomic.Int32
 		var d2Once sync.Once
 		d2Dialed := make(chan struct{})
@@ -360,7 +449,11 @@ func TestDialAndRaceTLS_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		})
 
 		start := time.Now()
-		win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{d1, d2, d3}, 5*time.Second, "example.com:443", hello)
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1},
+			{Dialer: d2, Delay: 5 * time.Second},
+			{Dialer: d3, Delay: 6 * time.Second},
+		}, "example.com:443", hello)
 		elapsed := time.Since(start)
 		if err != nil {
 			t.Fatalf("dialAndRaceTLS: %v", err)
@@ -377,7 +470,7 @@ func TestDialAndRaceTLS_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 		}
 	})
 
-	t.Run("zero delay launches all three immediately", func(t *testing.T) {
+	t.Run("zero backup delays launch all three immediately", func(t *testing.T) {
 		var d1Calls, d2Calls atomic.Int32
 		var d1Once, d2Once sync.Once
 		d1Dialed := make(chan struct{})
@@ -406,7 +499,11 @@ func TestDialAndRaceTLS_PrimaryDelayLaunchesBothBackupsConcurrently(t *testing.T
 			return makeZeroRTTPeer(0, []byte("D3"), nil)(ctx, n, a)
 		})
 
-		win, err := dialAndRaceTLS(context.Background(), []*dialer.Dialer{d1, d2, d3}, 0, "example.com:443", hello)
+		win, err := dialAndRaceTLS(context.Background(), []outbound.RaceCandidate{
+			{Dialer: d1, Delay: 5 * time.Second},
+			{Dialer: d2, Delay: 0},
+			{Dialer: d3, Delay: 0},
+		}, "example.com:443", hello)
 		if err != nil {
 			t.Fatalf("dialAndRaceTLS: %v", err)
 		}
