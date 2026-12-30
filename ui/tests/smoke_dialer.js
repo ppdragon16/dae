@@ -529,6 +529,16 @@ setTimeout(async () => {
      true);
 }
 
+// ---- 取消所有选中的 dialer 后清空趋势图并销毁 hover 几何状态 ----
+{
+  mod.picked.add('us\u0000ddo_us_any_v6');
+  await mod.refreshTrend();
+  eq('选中 dialer 后趋势图有 hover 几何状态', Boolean(gid['trend-chart']._chGeom), true);
+  mod.picked.clear();
+  mod.renderTrend();
+  eq('取消全部 dialer 后清空趋势图与 hover 状态', [gid['trend-chart'].children.length, gid['trend-chart']._chGeom], [0, null]);
+}
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 }, 20);

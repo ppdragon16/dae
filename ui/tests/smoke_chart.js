@@ -613,6 +613,31 @@ eq('latClass 阈值', [CHART.latClass(0), CHART.latClass(99), CHART.latClass(100
   eq('拉伸后 hover 仍落在 t=1030', Math.abs(guideX - 178) < 1.5, true);
 })();
 
+// ---- 清空画布: CHART.clear 与空画布兜底都不能再弹出旧 hover 浮窗 ----
+(function () {
+  const svg = el('svg');
+  svg._width = 400;
+  svg._height = 120;
+  const pts = [{ t: 1000, v: 10 }, { t: 1030, v: 20 }, { t: 1060, v: 30 }];
+  CHART.line(svg, [{ points: pts, color: 'blue', label: 'sg' }], { fmtY: v => v + 'ms' });
+  svg._handlers.pointermove({ clientX: 178, clientY: 60 });
+  const tip = svg._chTip;
+  eq('清空前 hover 浮窗显示', tip.style.display, 'block');
+
+  CHART.clear(svg);
+  eq('CHART.clear 清空子节点与几何状态', [svg.children.length, svg._chGeom, tip.style.display], [0, null, 'none']);
+  svg._handlers.pointermove({ clientX: 178, clientY: 60 });
+  eq('CHART.clear 后再 hover 不弹出浮窗', tip.style.display, 'none');
+
+  // 兜底: 调用方绕过 CHART.clear 直接写 svg.innerHTML = ''
+  CHART.line(svg, [{ points: pts, color: 'blue', label: 'sg' }], { fmtY: v => v + 'ms' });
+  svg._handlers.pointermove({ clientX: 178, clientY: 60 });
+  eq('重画后 hover 正常显示', tip.style.display, 'block');
+  svg.innerHTML = '';
+  svg._handlers.pointermove({ clientX: 178, clientY: 60 });
+  eq('绕过 clear 清空画布后 hover 收起并清掉旧状态', [svg._chGeom, tip.style.display], [null, 'none']);
+})();
+
 // 偏好: 默认对数, 可关闭, 记在 localStorage
 eq('默认用对数', [CHART.logPref('traffic'), CHART.logPref('latency')], [true, true]);
 CHART.setLogPref('traffic', false);

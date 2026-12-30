@@ -534,7 +534,7 @@
 
       if (!names.length) {
         CHART.legend(legend, []);
-        svg.innerHTML = '';
+        CHART.clear(svg);
         now.textContent = '';
         hint.textContent = t('traffic.rankEmpty');
         return;
@@ -572,7 +572,7 @@
       now.textContent = visible ? CHART.fmtRate(lastTotal) : '';
 
       if (!visible) {
-        svg.innerHTML = ''; // 全隐藏: 清空画布, 图例仍可点回来
+        CHART.clear(svg); // 全隐藏: 清空画布, 图例仍可点回来
         return;
       }
       // 纵轴只统计可见线: 隐藏掉一条大流量的线后, 其余线会自动放大
@@ -693,7 +693,7 @@
         renderDialerRank(lastBlocks);
       } catch (err) {
         const svg = document.getElementById('rate-chart');
-        if (svg) svg.innerHTML = '';
+        if (svg) CHART.clear(svg);
         console.debug('traffic history unavailable:', err.message);
       } finally {
         historyBusy = false;

@@ -1041,7 +1041,7 @@
       const seriesOf = name => HIST.fillTail(per.get(name), times);
 
       if (!names.length && !allPoints.length) {
-        svg.innerHTML = '';
+        CHART.clear(svg);
         legend.innerHTML = '';
         return;
       }

@@ -702,7 +702,7 @@
       if (!rows.length) {
         // 空窗口: 图例也别留两条没有数值的项
         CHART.legend(document.getElementById('hit-legend'), []);
-        svg.innerHTML = '';
+        CHART.clear(svg);
         empty.hidden = false;
         empty.textContent = t('dns.noSamples');
         setText('hit-now', '');

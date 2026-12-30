@@ -463,6 +463,9 @@
       if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
       var g = svg._chGeom;
       if (!g) return;
+      // 兜底: 若调用方直接清空了 svg.innerHTML 而未走 CHART.clear(svg), 悬停时
+      // 不要用残留的 _chGeom/_chSeries 在空白画布上弹出旧浮窗。
+      if (svg.children && svg.children.length === 0) { clearHover(svg); return; }
       var rect = svg.getBoundingClientRect();
       var x = toViewX(ev.clientX, rect);
       if (x < g.padL || x > g.padL + g.plotW) { hide(); return; }
@@ -490,6 +493,7 @@
       if (svg._chGuide) svg._chGuide.style.display = 'none';
       if (svg._chDots) for (var i = 0; i < svg._chDots.length; i++) svg._chDots[i].style.display = 'none';
     };
+    svg._chHide = hide;
     svg.addEventListener('pointermove', function (ev) { show(ev, false); });
     // 触屏: 按下就是 hover, 拖动就是 mousemove (竖向滑动仍能滚页面, 见注入的
     // touch-action: pan-y)
@@ -537,6 +541,24 @@
     return segs;
   }
 
+  function clearHover(svg) {
+    if (!svg) return;
+    svg._chGeom = null;
+    svg._chSeries = null;
+    svg._chMaps = null;
+    svg._chFmt = null;
+    svg._chGuide = null;
+    svg._chDots = null;
+    if (svg._chHide) svg._chHide();
+    else if (svg._chTip) svg._chTip.style.display = 'none';
+  }
+
+  function clear(svg) {
+    if (!svg) return;
+    svg.innerHTML = '';
+    clearHover(svg);
+  }
+
   function line(svg, seriesList, opts) {
     const o = opts || {};
     // 高度以元素真实渲染出来的为准: viewBox 高和 CSS 高不一致时, 浏览器会按
@@ -557,8 +579,7 @@
     const pts = [];
     for (const s of seriesList) for (const p of s.points) if (p.v != null) pts.push(p);
     if (pts.length < 2) {
-      svg._chGeom = null;
-      if (svg._chTip) svg._chTip.style.display = 'none';
+      clearHover(svg);
       return false;
     }
 
@@ -732,6 +753,8 @@
       bindHover(svg, seriesList, tmaps, {
         padL, padT, plotW, plotH, t0, t1, times, x, y,
       }, o);
+    } else {
+      clearHover(svg);
     }
     return true;
   }
@@ -1295,7 +1318,7 @@
     groupDeltas, perLabelDeltas, nameOf, labelOf, groupKey, groupKeyBy,
   };
   global.CHART = {
-    line, donut, legend, pieLegend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm,
+    line, clear, donut, legend, pieLegend, pieColor, fmtBytes, fmtRate, fmtPct, fmtCount, hhmm,
     latClass, logPref, setLogPref,
   };
   global.RANGE = RANGE;

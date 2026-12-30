@@ -684,7 +684,7 @@
 
       if (!picked.size) {
         CHART.legend(legend, []);
-        svg.innerHTML = '';
+        CHART.clear(svg);
         hint.textContent = t('dialer.trendHint');
         return;
       }
