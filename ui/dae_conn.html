@@ -375,11 +375,31 @@
     // 搜索词按空白拆成多个关键字, 全部命中才算匹配 (AND): "tcp deb12 btf"
     // = 协议 tcp 且 src/设备名包含 deb12 且 dialer 包含 btf. 每个关键字仍可在
     // 任意一个字段里命中.
+    const SEARCH_KEY = 'dae.connSearch';
     let searchTerms = [];
     function setSearch(v) {
       searchTerm = v;
       searchTerms = String(v || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
     }
+
+    function restoreSearch() {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      try {
+        const v = localStorage.getItem(SEARCH_KEY);
+        if (typeof v === 'string' && v.trim()) setSearch(v);
+      } catch (_) {}
+    }
+
+    function saveSearch() {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      try {
+        if (searchTerms.length) localStorage.setItem(SEARCH_KEY, searchTerm);
+        else if (localStorage.removeItem) localStorage.removeItem(SEARCH_KEY);
+        else localStorage.setItem(SEARCH_KEY, '');
+      } catch (_) {}
+    }
+
+    restoreSearch();
 
     const matches = c => {
       if (!searchTerms.length) return true;
@@ -480,6 +500,7 @@
           if (bulkArmTimer) { clearTimeout(bulkArmTimer); bulkArmTimer = 0; }
         }
         setSearch(search.value);
+        saveSearch();
         render();
       };
       bar.appendChild(search);

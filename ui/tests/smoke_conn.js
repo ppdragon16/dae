@@ -886,6 +886,41 @@ eq('没有名字时显示原地址', mod.els().tbody.children[0].children[1].tex
      /CLOSE_ARM_MS = 3000/.test(html) && /row\.armUntil/.test(html), true);
 }
 
+// ---- 搜索框过滤内容记住: 刷新/换页回来仍保持原过滤条件 ----
+{
+  const search = mod.els().search;
+  search.value = 'mypc tcp';
+  search.oninput();
+  eq('输入搜索词写入 localStorage', store['dae.connSearch'], 'mypc tcp');
+
+  search.value = '   ';
+  search.oninput();
+  eq('纯空白搜索词清掉偏好', store['dae.connSearch'] === undefined || store['dae.connSearch'] === '', true);
+
+  search.value = 'mypc tcp';
+  search.oninput();
+  search.value = '';
+  search.oninput();
+  eq('清空搜索词清掉偏好', store['dae.connSearch'] === undefined || store['dae.connSearch'] === '', true);
+
+  // 新实例 = 刷新页面: 恢复搜索词并按它过滤、回填输入框和批量关闭按钮
+  store['dae.connSearch'] = 'b.example tcp';
+  const mod2 = fn(...pageArgs);
+  mod2.setConns([
+    { id: 81, network: 'tcp4', src: '192.168.16.10:1001', dst: 'a.example:443', domain: 'a.example',
+      outbound: 'us', dialer: 'd1', up: 0, down: 0, start_unix_ms: 0, mac: '' },
+    { id: 82, network: 'tcp4', src: '192.168.16.10:1002', dst: 'b.example:443', domain: 'b.example',
+      outbound: 'us', dialer: 'd1', up: 0, down: 0, start_unix_ms: 0, mac: '' },
+    { id: 83, network: 'udp4', src: '192.168.16.10:1003', dst: 'b.example:443', domain: 'b.example',
+      outbound: 'us', dialer: 'd1', up: 0, down: 0, start_unix_ms: 0, mac: '' },
+  ]);
+  eq('刷新后按记忆的搜索词过滤', mod2.visibleOrder(), [82]);
+  mod2.render();
+  eq('刷新后回填搜索框', mod2.els().search.value, 'b.example tcp');
+  eq('刷新后批量关闭按钮为关闭筛选', mod2.els().btn.textContent, win.I18N.t('conn.closeFiltered', { n: 1 }));
+  delete store['dae.connSearch'];
+}
+
 console.log(fail ? 'FAIL' : 'ok   全部通过');
   process.exit(fail ? 1 : 0);
 }, 20);
