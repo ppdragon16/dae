@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="expect" href="#page-end" blocking="render">
   <meta name="application-name" content="dae">
   <title data-i18n="title.buffer">dae</title>
   <script src="theme.js"></script>
@@ -613,7 +614,9 @@
     async function load() {
       const main = document.getElementById('main');
       try {
-        render(await apiJSON('/api/buffer'));
+        const data = await apiJSON('/api/buffer');
+        render(data);
+        if (window.UI_SNAP) window.UI_SNAP.write('buffer', data, 128 * 1024);
       } catch (err) {
         main.textContent = '';
         const errDiv = document.createElement('div');
@@ -630,8 +633,11 @@
 
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
+      const cached = window.UI_SNAP && window.UI_SNAP.read('buffer', 120000);
+      if (cached) render(cached);
       load();
     });
   </script>
+  <span id="page-end" hidden></span>
 </body>
 </html>

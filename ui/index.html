@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="expect" href="#page-end" blocking="render">
   <meta name="application-name" content="dae">
   <title data-i18n="title.overview">dae</title>
   <script src="theme.js"></script>
@@ -452,6 +453,88 @@
     const lastTraffic = { up: 0, down: 0, upTotal: 0, downTotal: 0 };
     let lastConnCount = 0;
 
+    // 刷新/切页首屏快照缓存: 仅放 sessionStorage (同标签页内有效), 避免每次点回总览
+    // 先闪一下空骨架再逐段弹出数据与图表。
+    const REALTIME_SNAP_KEY = 'dae.indexRealtime';
+    const REALTIME_SNAP_TTL_MS = 60000;
+    const HISTORY_SNAP_KEY = 'dae.indexHistory';
+    const HISTORY_SNAP_TTL_MS = 120000;
+    const HISTORY_SNAP_MAX_LEN = 512 * 1024;
+
+    function saveRealtimeSnap(rt, up, down) {
+      const ss = window.sessionStorage;
+      if (!ss || !ss.setItem || !rt) return;
+      try {
+        ss.setItem(REALTIME_SNAP_KEY, JSON.stringify({ ts: Date.now(), rt, up, down }));
+      } catch (_) {}
+    }
+
+    function saveHistorySnap(range, blocks) {
+      const ss = window.sessionStorage;
+      if (!ss || !ss.setItem || !Array.isArray(blocks) || !blocks.length) return;
+      try {
+        const json = JSON.stringify({ ts: Date.now(), range, blocks });
+        if (json.length <= HISTORY_SNAP_MAX_LEN) ss.setItem(HISTORY_SNAP_KEY, json);
+      } catch (_) {}
+    }
+
+    function clearIndexSnaps() {
+      const ss = window.sessionStorage;
+      if (!ss) return;
+      try {
+        if (ss.removeItem) {
+          ss.removeItem(REALTIME_SNAP_KEY);
+          ss.removeItem(HISTORY_SNAP_KEY);
+        } else if (ss.setItem) {
+          ss.setItem(REALTIME_SNAP_KEY, '');
+          ss.setItem(HISTORY_SNAP_KEY, '');
+        }
+      } catch (_) {}
+    }
+
+    function hydrateSnapshot() {
+      const ss = window.sessionStorage;
+      if (!ss || !ss.getItem) return;
+      const now = Date.now();
+      try {
+        const rawRt = ss.getItem(REALTIME_SNAP_KEY);
+        if (rawRt) {
+          const snap = JSON.parse(rawRt);
+          const age = snap && typeof snap.ts === 'number' ? now - snap.ts : Infinity;
+          if (snap && snap.rt && age >= -5000 && age <= REALTIME_SNAP_TTL_MS) {
+            const m = parseRealtime(snap.rt);
+            if (Number.isFinite(snap.up)) m.up = snap.up;
+            if (Number.isFinite(snap.down)) m.down = snap.down;
+            if (m.upTotal != null && m.downTotal != null) {
+              prevTrafficSample = { up: m.upTotal, down: m.downTotal, at: m.time > 0 ? m.time : snap.ts };
+            }
+            renderRealtime(m);
+            renderConnPie(m.connByGroup);
+            outboundRows = m.outbound;
+            outboundSelSig = JSON.stringify(outboundRows.map(o => [o.outbound, o.dialer, o.network, o.cover, o.broken]));
+            renderOutbounds(outboundRows, outboundLat);
+          }
+        }
+      } catch (_) {}
+      try {
+        const rawHist = ss.getItem(HISTORY_SNAP_KEY);
+        if (rawHist) {
+          const snap = JSON.parse(rawHist);
+          const age = snap && typeof snap.ts === 'number' ? now - snap.ts : Infinity;
+          if (snap && age >= -5000 && age <= HISTORY_SNAP_TTL_MS &&
+              snap.range === RANGE.current && Array.isArray(snap.blocks) && snap.blocks.length) {
+            trendRows = rowsFromHistory(snap.blocks);
+            renderTrends(trendRows);
+            lastPieBlocks = snap.blocks;
+            renderPie(HIST.groupDeltas(lastPieBlocks, 'dae_traffic_bytes', pieKeyFn()));
+            outLatBlocks = snap.blocks;
+            renderOutLatency();
+            applyHistorySamples(snap.blocks);
+          }
+        }
+      } catch (_) {}
+    }
+
     // 所有容量/速率走 chart.js 的 CHART.fmtBytes / fmtRate (binary 单位),
     // 面板之间不再各写一套 "MB" / "M"。
 
@@ -461,6 +544,8 @@
       const st = e.detail || {};
       if (st.state === 'ok') {
         startLive();
+      } else if (st.state === 'needToken') {
+        clearIndexSnaps();
       } else if (st.state === 'unreachable') {
         const footer = document.getElementById('footer');
         if (footer) footer.textContent = t('footer.apiUnreachable', { msg: st.error });
@@ -609,6 +694,7 @@
         outLatBlocks = blocks;
         renderOutLatency();
         applyHistorySamples(blocks);
+        saveHistorySnap(RANGE.current, blocks);
       } catch (err) {
         // 历史没配置时后端返回 503: 隐藏趋势卡片, 数字部分照常工作
         setTrendsHidden(true);
@@ -1092,6 +1178,7 @@
           outboundSelSig = selSig;
           renderOutLatency();
         }
+        saveRealtimeSnap(rt, lastTraffic.up, lastTraffic.down);
       } catch (err) {
         document.getElementById('liveErr').textContent = t('live.fetchFailed', { msg: err.message });
       } finally {
@@ -1128,8 +1215,11 @@
       initCardDrag();    // 卡片拖动 (抓手 + 恢复顺序)
       initLogToggle();   // 对数开关的初始状态来自共享偏好
       initPieBy();       // 饼图分组: outbound|subtag / outbound|network
+      ensureRange();     // 首屏即画出时间范围控件与副标题
+      hydrateSnapshot(); // 刷新/切页时首屏直接恢复最近一次数据与图表, 避免骨架闪烁
       // 轮询由 nav.js 的 dae-status 事件启动 (见文件上方的监听)
     });
   </script>
+  <span id="page-end" hidden></span>
 </body>
 </html>

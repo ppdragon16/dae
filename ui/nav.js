@@ -14,6 +14,15 @@
 (function (global) {
   'use strict';
 
+  // 尽早应用主题背景色, 避免深色模式下 <body> 解析前闪一下白底;
+  // 不再用异步 nav-ready 隐藏整页 (那会破坏浏览器原生 Paint Holding, 导致刷新时黑屏闪一下)。
+  if (typeof document !== 'undefined' && document.head && document.createElement) {
+    var bgStyle = document.createElement('style');
+    bgStyle.id = 'topnav-bg';
+    bgStyle.textContent = 'html { background-color: var(--bg-color); }';
+    document.head.appendChild(bgStyle);
+  }
+
   // 顺序: 总览 → 配置 → 日志 → 原始日志 → 拨号器 → 流量 → 连接 → 重定向 → 静态 DNS → 缓冲池.
   var NAV = [
     { href: 'index.html',       icon: '🏠', nameKey: 'nav.overview' },
@@ -27,16 +36,93 @@
   ];
 
   var ORDER_KEY = 'dae.navOrder';
+  var UPTIME_HINT_KEY = 'dae.navUptime';
+  var STATUS_CACHE_KEY = 'dae.navStatus';
+  var STATUS_CACHE_TTL_MS = 60000;
   var HEIGHT = 44;
   // 窄屏阈值: 手机竖屏的 CSS 宽度多在 360~430, 620 以下顶栏分两行。
   // 桌面宽度下若导航与右侧控件会撞上, 也分两行 (见 applyNarrow)。
   var NARROW_MAX = 620;
   var navEl = null;
   var navItemsEl = null;
+  var navControlsEl = null;
   var navStatusEl = null;
+  var navDotEl = null;
+  var navStatusTextEl = null;
+  var navUptimeEl = null;
+  var cachedUptimeHint = '';
   var lastNavW = 0;
   var lastStatusW = 0;
+  var lastControlsW = 0;
+  var lastNavH = 0;
   var shellEl = null;   // 承载 #main 的滚动容器 (见 mountShell)
+
+  function readStatusCache() {
+    var ss = global.sessionStorage;
+    if (!ss || !ss.getItem) return null;
+    try {
+      var raw = ss.getItem(STATUS_CACHE_KEY);
+      if (!raw) return null;
+      var d = JSON.parse(raw);
+      if (!d || d.state !== 'ok' || typeof d.ts !== 'number') return null;
+      var age = Date.now() - d.ts;
+      if (age < -5000 || age > STATUS_CACHE_TTL_MS) return null;
+      return {
+        state: 'ok',
+        startedAt: Number(d.startedAt) || 0,
+        logBlocked: !!d.logBlocked
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveStatusCache(started, blocked) {
+    var ss = global.sessionStorage;
+    if (!ss || !ss.setItem) return;
+    try {
+      ss.setItem(STATUS_CACHE_KEY, JSON.stringify({
+        state: 'ok',
+        startedAt: started || 0,
+        logBlocked: !!blocked,
+        ts: Date.now()
+      }));
+    } catch (_) {}
+  }
+
+  function clearStatusCache() {
+    var ss = global.sessionStorage;
+    if (!ss) return;
+    try {
+      if (ss.removeItem) ss.removeItem(STATUS_CACHE_KEY);
+      else if (ss.setItem) ss.setItem(STATUS_CACHE_KEY, '');
+    } catch (_) {}
+  }
+
+  function setStatusText(el, text, key) {
+    if (!el) return;
+    el.textContent = text;
+    if (key && el.setAttribute) el.setAttribute('data-i18n', key);
+    else if (el.removeAttribute) el.removeAttribute('data-i18n');
+  }
+
+  function readUptimeHint() {
+    if (typeof localStorage !== 'undefined' && localStorage && localStorage.getItem) {
+      try {
+        var v = localStorage.getItem(UPTIME_HINT_KEY);
+        if (typeof v === 'string' && v && v.length <= 16) return v;
+      } catch (_) {}
+    }
+    return '23h59m';
+  }
+
+  function saveUptimeHint(txt) {
+    if (!txt || txt === cachedUptimeHint) return;
+    cachedUptimeHint = txt;
+    if (typeof localStorage !== 'undefined' && localStorage && localStorage.setItem) {
+      try { localStorage.setItem(UPTIME_HINT_KEY, txt); } catch (_) {}
+    }
+  }
 
   // 读取保存的顶栏顺序: 只保留已知 href (去重), 新增加的入口自动补在末尾;
   // 不修改默认 NAV 数组, 方便与默认顺序比对和 resetOrder().
@@ -160,17 +246,41 @@
       else if ((c.classList && c.classList.contains && c.classList.contains('nav-controls')) || c.className === 'nav-controls') controls = c;
     }
     // 量导航内容的自然宽度: 单行布局里 .nav-items 是 flex:1 1 auto (会撑满),
-    // 直接读 scrollWidth 拿到的是撑满后的宽度 -> 永远"放不下" -> 永远两行.
-    // 量的时候临时让它不伸缩, 量完恢复.
+    // 两行布局里则是 width:100%, 直接读 scrollWidth 都会拿到容器宽度 -> 误判"放不下".
+    // 量的时候临时让它按内容收缩 (不摘掉 .nav-collide, 避免顶栏瞬间塌回单行闪一下).
     var prevFlex = items && items.style ? items.style.flex : '';
-    if (items && items.style) items.style.flex = '0 0 auto';
+    var prevWidth = items && items.style ? items.style.width : '';
+    var prevAlign = items && items.style ? items.style.alignSelf : '';
+    if (items && items.style) {
+      items.style.flex = '0 0 auto';
+      items.style.width = 'auto';
+      items.style.alignSelf = 'flex-start';
+    }
     var itemsW = (items && items.scrollWidth) || 0;
     var controlsW = (controls && controls.offsetWidth) || 0;
-    if (items && items.style) items.style.flex = prevFlex || '';
+    // 首帧 /api/status 尚未返回时, 先按 "已连接 + 缓存时长(或 23h59m)" 同步量一次宽度再立刻还原,
+    // 让窄桌面在首次渲染就直接进两行, 避免先闪一下单行再重排。
+    if (!startedAt && !lastState && controls && navUptimeEl && navUptimeEl.hidden) {
+      var prevText = navStatusTextEl ? navStatusTextEl.textContent : '';
+      if (navStatusTextEl) navStatusTextEl.textContent = t('status.connected');
+      navUptimeEl.hidden = false;
+      navUptimeEl.textContent = readUptimeHint();
+      var projectedW = controls.offsetWidth || 0;
+      if (projectedW > controlsW) controlsW = projectedW;
+      navUptimeEl.hidden = true;
+      navUptimeEl.textContent = '';
+      if (navStatusTextEl) navStatusTextEl.textContent = prevText;
+    }
+    if (items && items.style) {
+      items.style.flex = prevFlex || '';
+      items.style.width = prevWidth || '';
+      items.style.alignSelf = prevAlign || '';
+    }
     var avail = (navEl.clientWidth || 0) - 20 /* 左右 padding */ - 12 /* 两个 6px gap */;
     return {
       avail: avail,
       needRow: itemsW + controlsW + 6,
+      controlsW: controlsW
     };
   }
 
@@ -178,15 +288,19 @@
   function applyNarrow() {
     if (!navEl) return false;
 
-    // 先摘掉布局类, 按宽屏布局量一次 (否则量到的是当前布局的宽度, 会来回抖)
-    navEl.classList.remove('nav-narrow', 'nav-collide');
-    var m = measureWide();
-
     var narrow = isNarrow();
-    var twoRows = !narrow && m.avail > 0 && m.needRow > m.avail;
-
-    navEl.classList.toggle('nav-narrow', narrow);
-    navEl.classList.toggle('nav-collide', twoRows);
+    var m = null;
+    var twoRows = false;
+    if (narrow) {
+      navEl.classList.toggle('nav-narrow', true);
+      navEl.classList.toggle('nav-collide', false);
+    } else {
+      // 只摘掉 nav-narrow, 保留 nav-collide 并原地测量自然宽度, 避免每次重算都把两行闪回单行
+      navEl.classList.remove('nav-narrow');
+      m = measureWide();
+      twoRows = m.avail > 0 && m.needRow > m.avail;
+      navEl.classList.toggle('nav-collide', twoRows);
+    }
 
     // 固定定位的导航不参与页面流。有 .page-shell 时内容滚在 shell 里, shell 顶端
     // 已经在顶栏下方, 所以只需要 --nav-h (给 shell 的 top 用); 没有 shell 的旧结构
@@ -199,9 +313,13 @@
     } else {
       document.body.style.paddingTop = (h + 12) + 'px';
     }
-    publishNavHeight(h);
+    if (h !== lastNavH) {
+      publishNavHeight(h);
+      lastNavH = h;
+    }
     lastNavW = navEl.clientWidth || 0;
     lastStatusW = (navStatusEl && navStatusEl.offsetWidth) || 0;
+    lastControlsW = (m ? m.controlsW : 0) || ((navControlsEl && navControlsEl.offsetWidth) || 0);
     return rows;
   }
 
@@ -310,7 +428,7 @@
       + '  height: auto; padding: 4px 10px 0; gap: 2px;'
       + '}'
       + '.topnav.nav-collide .nav-controls {'
-      + '  order: -1; justify-content: flex-end; width: 100%;'
+      + '  order: -1; align-self: flex-end;'
       + '}'
       + '.topnav.nav-collide .nav-items { width: 100%; justify-content: safe center; padding-bottom: 2px; }'
       + '.nav-seg { display: inline-flex; border: 1px solid var(--divider-color); border-radius: 7px; overflow: hidden; }'
@@ -451,6 +569,9 @@
     box.appendChild(text);
     box.appendChild(up);
     navStatusEl = box;
+    navDotEl = dot;
+    navStatusTextEl = text;
+    navUptimeEl = up;
     return box;
   }
 
@@ -503,8 +624,13 @@
 
   function emitStatus(detail) {
     lastState = (detail && detail.state) || '';
-    // 状态文案切换 (如 "检查中..." -> "已连接" / "API 不可达") 会改变右侧控件宽度
-    if (navEl) onResize();
+    // 仅在顶栏或状态簇宽度真实变化时才重算布局, 避免无意义重排
+    if (navEl) {
+      var nw = navEl.clientWidth || 0;
+      var sw = (navStatusEl && navStatusEl.offsetWidth) || 0;
+      var cw = (navControlsEl && navControlsEl.offsetWidth) || 0;
+      if (nw !== lastNavW || sw !== lastStatusW || cw !== lastControlsW) onResize();
+    }
     if (typeof global.CustomEvent !== 'function') return;
     try {
       document.dispatchEvent(new global.CustomEvent('dae-status', { detail: detail }));
@@ -540,19 +666,24 @@
     global.fetch('/api/status').then(function (resp) {
       if (resp.ok) {
         if (els.dot) els.dot.className = 'dot ok';
-        if (els.text) els.text.textContent = t('status.connected');
+        if (els.text) setStatusText(els.text, t('status.connected'), 'status.connected');
         var started = 0;
         return Promise.resolve(resp.json ? resp.json() : null).then(function (st) {
           if (st && st.started_at) started = st.started_at;
+          var blocked = !!(st && st.log_events_blocked);
           setStartedAt(started);
-          markLogBlocked(!!(st && st.log_events_blocked));
+          markLogBlocked(blocked);
+          saveStatusCache(started, blocked);
+          if (typeof global.markSessionOk === 'function') global.markSessionOk();
           emitStatus({ state: 'ok' });
         });
       }
       if (resp.status === 401) {
+        clearStatusCache();
+        if (global.UI_SNAP && global.UI_SNAP.clearAll) global.UI_SNAP.clearAll();
         setStartedAt(0);
         if (els.dot) els.dot.className = 'dot';
-        if (els.text) els.text.textContent = t('status.needToken');
+        if (els.text) setStatusText(els.text, t('status.needToken'), 'status.needToken');
         // 新浏览器: 直接弹 token 输入框; 只重试一次, 登录后仍 401 就停在提示上
         if (!retried && typeof global.ensureSession === 'function') {
           // 强制重新探测/登录: 顶栏自己收到 401 说明缓存的会话已失效
@@ -566,12 +697,14 @@
         emitStatus({ state: 'needToken' });
         return;
       }
+      clearStatusCache();
       if (els.dot) els.dot.className = 'dot bad';
-      if (els.text) els.text.textContent = t('status.apiError', { status: resp.status });
+      if (els.text) setStatusText(els.text, t('status.apiError', { status: resp.status }));
       emitStatus({ state: 'apiError', status: resp.status });
     }).catch(function (err) {
+      clearStatusCache();
       if (els.dot) els.dot.className = 'dot bad';
-      if (els.text) els.text.textContent = t('status.unreachable');
+      if (els.text) setStatusText(els.text, t('status.unreachable'), 'status.unreachable');
       setStartedAt(0);
       emitStatus({ state: 'unreachable', error: err && err.message ? err.message : String(err) });
     });
@@ -731,6 +864,7 @@
       global.THEME.createSwitch(controls);
     }
     controls.appendChild(buildLangSwitch());
+    navControlsEl = controls;
     return controls;
   }
 
@@ -1157,6 +1291,24 @@
     wireNavScroll(items);
     nav.appendChild(buildControls());
 
+    // 刷新/切页时同步恢复最近一次 /api/status 状态, 首帧就有准确宽度与内容,
+    // 不必等异步探测完成再跳变。lastState 保持为空, 仍由 probeStatus() 实时校验。
+    var cached = readStatusCache();
+    if (cached) {
+      if (typeof global.markSessionOk === 'function') global.markSessionOk();
+      if (navDotEl) navDotEl.className = 'dot ok';
+      if (navStatusTextEl) setStatusText(navStatusTextEl, t('status.connected'), 'status.connected');
+      markLogBlocked(cached.logBlocked);
+      if (cached.startedAt > 0) {
+        startedAt = cached.startedAt;
+        if (navUptimeEl) {
+          navUptimeEl.hidden = false;
+          navUptimeEl.textContent = fmtUptime(Math.max(0, Math.floor(Date.now() / 1000) - startedAt));
+          navUptimeEl.title = t('status.startedAt', { time: new Date(startedAt * 1000).toLocaleString() });
+        }
+        if (!uptimeTimer && typeof setInterval === 'function') uptimeTimer = setInterval(syncUptime, 30000);
+      }
+    }
 
     navEl = nav;
     navItemsEl = items;
@@ -1181,8 +1333,8 @@
     // 固定定位的导航条不参与页面流, 用内联 padding 给内容让位
     // (两行模式的真实高度由 applyNarrow 量出来)
 
-    // 窄屏: 把当前项滚到可见区域中央
-    if (currentLink && currentLink.scrollIntoView) {
+    // 窄屏且溢出时: 把当前项滚到可见区域中央
+    if (currentLink && currentLink.scrollIntoView && navItemsEl && navItemsEl.scrollWidth > navItemsEl.clientWidth) {
       try {
         currentLink.scrollIntoView({ inline: 'center', block: 'nearest' });
       } catch (_) {
@@ -1199,12 +1351,16 @@
     resizeQueued = true;
     var run = function () {
       resizeQueued = false;
+      var prevNarrow = !!(navEl && navEl.classList && navEl.classList.contains && navEl.classList.contains('nav-narrow'));
+      var prevCollide = !!(navEl && navEl.classList && navEl.classList.contains && navEl.classList.contains('nav-collide'));
       applyNarrow();
       syncShellHeight();
-      // 两行模式下重新把当前项滚进视野: 行高变了, 滚动位置可能偏了
-      if (navEl && navEl.classList && navEl.classList.contains &&
-          (navEl.classList.contains('nav-narrow') || navEl.classList.contains('nav-collide')) &&
-          navEl.querySelector) {
+      var nowNarrow = !!(navEl && navEl.classList && navEl.classList.contains && navEl.classList.contains('nav-narrow'));
+      var nowCollide = !!(navEl && navEl.classList && navEl.classList.contains && navEl.classList.contains('nav-collide'));
+      // 两行模式下仅在布局切换或确有横向溢出时把当前项滚进视野
+      if ((nowNarrow || nowCollide) && navEl && navEl.querySelector &&
+          (prevNarrow !== nowNarrow || prevCollide !== nowCollide ||
+           (navItemsEl && navItemsEl.scrollWidth > navItemsEl.clientWidth))) {
         var cur = navEl.querySelector('[aria-current="page"]');
         if (cur && cur.scrollIntoView) {
           try { cur.scrollIntoView({ inline: 'center', block: 'nearest' }); } catch (_) {}
@@ -1263,7 +1419,7 @@
   }
 
   function syncUptime() {
-    var el = document.getElementById('navUptime');
+    var el = document.getElementById('navUptime') || navUptimeEl;
     if (!el) return;
     var prevHidden = el.hidden;
     var prevText = el.textContent;
@@ -1275,6 +1431,7 @@
       el.hidden = false;
       el.textContent = fmtUptime(sec);
       el.title = t('status.startedAt', { time: new Date(startedAt * 1000).toLocaleString() });
+      saveUptimeHint(el.textContent);
     }
     // 运行时长从隐藏变为显示或位数变长时, 右侧控件变宽 -> 重算是否需要拆两行
     if (navEl && (el.hidden !== prevHidden || el.textContent !== prevText)) onResize();

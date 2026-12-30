@@ -1,6 +1,150 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // ---- dae control API helpers (shared by all pages) ----
+// 刷新/切页首屏快照缓存: 统一挂在 sessionStorage (同标签页内有效),
+// 始终通过 window.sessionStorage 访问以兼容 Node 测试桩。
+const SNAP_PREFIX = 'dae.snap.';
+const SNAP_DEFAULT_MAX_LEN = 512 * 1024;
+const SNAP_KNOWN_KEYS = [
+  'dae.navStatus',
+  'dae.indexRealtime',
+  'dae.indexHistory',
+  SNAP_PREFIX + 'clients',
+  SNAP_PREFIX + 'buffer',
+  SNAP_PREFIX + 'trafficLive',
+  SNAP_PREFIX + 'trafficHistory',
+  SNAP_PREFIX + 'dnsHistory',
+  SNAP_PREFIX + 'dnsStatic',
+  SNAP_PREFIX + 'dnsTop',
+  SNAP_PREFIX + 'dialerList',
+  SNAP_PREFIX + 'dialerLat',
+  SNAP_PREFIX + 'dialerRetired',
+  SNAP_PREFIX + 'dialerRedirects',
+  SNAP_PREFIX + 'dialerTrend',
+  SNAP_PREFIX + 'connList',
+  SNAP_PREFIX + 'connTrend',
+  SNAP_PREFIX + 'confFiles',
+  SNAP_PREFIX + 'confFile',
+  SNAP_PREFIX + 'logTable',
+  SNAP_PREFIX + 'logRaw',
+];
+
+function snapStorage() {
+  try {
+    return (typeof window !== 'undefined' && window && window.sessionStorage) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function snapReadEntry(key, ttlMs) {
+  const ss = snapStorage();
+  if (!ss || !ss.getItem) return null;
+  try {
+    const raw = ss.getItem(SNAP_PREFIX + key);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj.ts !== 'number') return null;
+    const age = Date.now() - obj.ts;
+    if (age < -5000) return null;
+    if (typeof ttlMs === 'number' && age > ttlMs) return null;
+    return obj;
+  } catch (_) {
+    return null;
+  }
+}
+
+function snapRead(key, ttlMs) {
+  const entry = snapReadEntry(key, ttlMs);
+  return entry ? entry.data : null;
+}
+
+function snapRemoveRaw(ss, fullKey) {
+  try {
+    if (ss.removeItem) ss.removeItem(fullKey);
+    else if (ss.setItem) ss.setItem(fullKey, '');
+  } catch (_) {}
+}
+
+function snapWrite(key, data, maxLen) {
+  const ss = snapStorage();
+  if (!ss || !ss.setItem) return false;
+  const fullKey = SNAP_PREFIX + key;
+  const limit = maxLen || SNAP_DEFAULT_MAX_LEN;
+  let json;
+  try {
+    json = JSON.stringify({ ts: Date.now(), data });
+  } catch (_) {
+    return false;
+  }
+  if (!json || json.length > limit) return false;
+  try {
+    ss.setItem(fullKey, json);
+    return true;
+  } catch (_) {
+    // QuotaExceededError: 淘汰最旧的其他 dae.snap.* 条目后再试一次
+    try {
+      let oldestKey = null;
+      let oldestTs = Infinity;
+      const len = typeof ss.length === 'number' ? ss.length : 0;
+      if (ss.key && len > 0) {
+        for (let i = 0; i < len; i++) {
+          const k = ss.key(i);
+          if (!k || k === fullKey || k.indexOf(SNAP_PREFIX) !== 0) continue;
+          let ts = 0;
+          try {
+            const parsed = JSON.parse(ss.getItem(k) || 'null');
+            if (parsed && typeof parsed.ts === 'number') ts = parsed.ts;
+          } catch (_) {}
+          if (ts < oldestTs) { oldestTs = ts; oldestKey = k; }
+        }
+      }
+      if (oldestKey) {
+        snapRemoveRaw(ss, oldestKey);
+        ss.setItem(fullKey, json);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+}
+
+function snapRemove(key) {
+  const ss = snapStorage();
+  if (!ss) return;
+  snapRemoveRaw(ss, SNAP_PREFIX + key);
+}
+
+function snapClearAll() {
+  const ss = snapStorage();
+  if (!ss) return;
+  const keys = new Set(SNAP_KNOWN_KEYS);
+  try {
+    const len = typeof ss.length === 'number' ? ss.length : 0;
+    if (ss.key && len > 0) {
+      for (let i = 0; i < len; i++) {
+        const k = ss.key(i);
+        if (k && (k.indexOf(SNAP_PREFIX) === 0 ||
+            k === 'dae.navStatus' ||
+            k === 'dae.indexRealtime' ||
+            k === 'dae.indexHistory')) {
+          keys.add(k);
+        }
+      }
+    }
+  } catch (_) {}
+  keys.forEach(k => snapRemoveRaw(ss, k));
+}
+
+const UI_SNAP = {
+  read: snapRead,
+  readEntry: snapReadEntry,
+  write: snapWrite,
+  remove: snapRemove,
+  clearAll: snapClearAll,
+};
+if (typeof window !== 'undefined' && window) window.UI_SNAP = UI_SNAP;
+
 // 认证走 cookie 会话: 第一次调用时若还没有会话, 用输入的 token 调
 // POST /api/auth/login 换一个 HttpOnly cookie; 之后浏览器对每个 /api 请求
 // 自动附带, 脚本本身不再接触 token (HttpOnly 也读不到)。
@@ -25,6 +169,11 @@ async function apiErrorMessage(resp) {
 
 // 多个调用方同时发现"没有会话"时只登录一次: 顶栏的状态探测和页面第一次 api()
 // 会在加载时几乎同时触发, 否则会连着弹两个输入框。
+function markSessionOk() {
+  sessionOk = true;
+  promptSuppressed = false;
+}
+
 async function ensureSession(force = false) {
   if (sessionOk && !force) return;
   if (sessionPending) return sessionPending;
@@ -81,6 +230,10 @@ async function api(path, opts = {}) {
     // 的 (服务重启/代理抖动), 删了之后连本来有效的会话也回不来了; 下次探测若
     // 仍是 401, 登录流程会用新 cookie 覆盖旧的.
     sessionOk = false;
+    clientsTable = null;
+    clientsLoadedAt = 0;
+    macNameIndex = null;
+    snapClearAll();
     throw new Error('会话已失效，刷新页面重新登录');
   }
   notifyApiOk();
@@ -110,7 +263,13 @@ function apiStream(path, handlers) {
     try {
       await ensureSession();
       const resp = await fetch(path, { signal: ctrl.signal });
-      if (resp.status === 401) sessionOk = false;
+      if (resp.status === 401) {
+        sessionOk = false;
+        clientsTable = null;
+        clientsLoadedAt = 0;
+        macNameIndex = null;
+        snapClearAll();
+      }
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       notifyApiOk();
       const reader = resp.body.getReader();
@@ -162,6 +321,14 @@ let clientsLoadedAt = 0;
 // 名字表 5 分钟刷一次: 长期开着的面板也能看到新上线的设备
 const CLIENTS_TTL_MS = 5 * 60 * 1000;
 
+(function hydrateClients() {
+  const entry = snapReadEntry('clients', CLIENTS_TTL_MS);
+  if (entry && entry.data && typeof entry.data === 'object') {
+    clientsTable = entry.data;
+    clientsLoadedAt = entry.ts;
+  }
+})();
+
 async function loadClients() {
   if (clientsTable && Date.now() - clientsLoadedAt < CLIENTS_TTL_MS) return clientsTable;
   if (!clientsLoading) {
@@ -170,6 +337,7 @@ async function loadClients() {
         clientsTable = (d && d.clients) || {};
         clientsLoadedAt = Date.now();
         macNameIndex = null;
+        snapWrite('clients', clientsTable, 128 * 1024);
         return clientsTable;
       })
       .catch(() => (clientsTable = clientsTable || {}))

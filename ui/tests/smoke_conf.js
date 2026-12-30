@@ -329,7 +329,7 @@ const opts = () => gid['fileSelect'].children;
     eq('裁剪交给外层 editor-wrap', /\.editor-wrap\s*\{[^}]*overflow:\s*hidden/.test(src), true);
     // 文件列表加载失败时不能打出 "name is required": 空名字不请求, 下拉空值不触发,
     // 且没打开过文件时会自动重试 (已打开过则保持原样)
-    eq('空名字不发请求', /async function loadFile\(name\)\s*\{\s*(?:\/\/[^\n]*\n\s*)*if \(!name\) return;/.test(src), true);
+    eq('空名字不发请求', /async function loadFile\(name(?:,\s*opts)?\)\s*\{\s*(?:\/\/[^\n]*\n\s*)*if \(!name\) return;/.test(src), true);
     eq('下拉空值不触发加载', /fileSelect\.addEventListener\('change', \(\) => \{\s*if \(fileSelect\.value\) loadFile\(fileSelect\.value\);/.test(src), true);
     eq('列表失败自动重试', /function scheduleFilesRetry\(\)/.test(src) &&
        /filesRetryTimer = setTimeout\(\(\) => \{[\s\S]*?loadFiles\(\);/.test(src), true);

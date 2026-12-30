@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="expect" href="#page-end" blocking="render">
   <meta name="application-name" content="dae">
   <title data-i18n="title.dialer">dae</title>
   <script src="theme.js"></script>
@@ -878,6 +879,9 @@
       try {
         trendBlocks = await histClient.poll();
         renderTrend();
+        if (window.UI_SNAP && Array.isArray(trendBlocks) && trendBlocks.length) {
+          window.UI_SNAP.write('dialerTrend', { range: RANGE.current, blocks: trendBlocks }, 256 * 1024);
+        }
       } catch (err) {
         console.debug('dialer history unavailable:', err.message);
       } finally {
@@ -1727,7 +1731,10 @@
       if (btn) btn.disabled = true;
       try {
         const list = await apiJSON('/api/redirects');
-        if (Array.isArray(list)) redirects = list;
+        if (Array.isArray(list)) {
+          redirects = list;
+          if (window.UI_SNAP) window.UI_SNAP.write('dialerRedirects', list, 32 * 1024);
+        }
         // 手动刷新 = 回到服务器的状态: 未保存的改动一起丢掉
         redirDirty.clear();
         redirDataSig = null;   // 数据没变也要重绘 (把下拉和"待保存"条复位)
@@ -1745,6 +1752,7 @@
       try {
         const priorities = await apiJSON('/api/dialers');
         lastDialerData = priorities;
+        if (window.UI_SNAP && Array.isArray(priorities)) window.UI_SNAP.write('dialerList', priorities, 128 * 1024);
         render(priorities, lastLatency);
         syncRedirCard();
       } catch (err) {
@@ -1760,7 +1768,10 @@
     async function loadRetired() {
       try {
         const retired = await apiJSON('/api/dialers/retired');
-        if (retired) renderRetired(retired);
+        if (retired) {
+          if (window.UI_SNAP) window.UI_SNAP.write('dialerRetired', retired, 64 * 1024);
+          renderRetired(retired);
+        }
       } catch (err) {
         // 瞬时失败保留上一份
       }
@@ -1776,6 +1787,12 @@
         if (gen !== latReqGen) return;
         latSchemaHint = parsed._nextHint;
         lastLatency = parsed;
+        if (window.UI_SNAP) {
+          window.UI_SNAP.write('dialerLat', {
+            current: [...parsed.current.entries()],
+            moving: [...parsed.moving.entries()],
+          }, 64 * 1024);
+        }
         if (lastDialerData) render(lastDialerData, lastLatency);
       } catch (err) {
         // 瞬时失败保留上一份时延, 下一轮再试
@@ -1799,16 +1816,49 @@
       if (!redirDirty.size) refreshRedirects();
     }
 
+    function hydrateSnapshot() {
+      if (!window.UI_SNAP) return;
+      const list = window.UI_SNAP.read('dialerList', 120000);
+      const lat = window.UI_SNAP.read('dialerLat', 120000);
+      const redirs = window.UI_SNAP.read('dialerRedirects', 120000);
+      const retired = window.UI_SNAP.read('dialerRetired', 120000);
+      const trend = window.UI_SNAP.read('dialerTrend', 120000);
+      if (lat && Array.isArray(lat.current) && Array.isArray(lat.moving)) {
+        lastLatency = { current: new Map(lat.current), moving: new Map(lat.moving) };
+      }
+      if (Array.isArray(redirs)) redirects = redirs;
+      if (!list && !trend && !retired) return;
+      ensureLayout();
+      if (!trendStarted) {
+        trendStarted = true;
+        RANGE.init('rangeWindow', () => { renderTrend(); refreshTrend(); });
+      }
+      if (trend && trend.range === RANGE.current && Array.isArray(trend.blocks) && trend.blocks.length) {
+        trendBlocks = trend.blocks;
+      }
+      if (Array.isArray(list)) {
+        lastDialerData = list;
+        render(list, lastLatency);
+      } else if (trendBlocks) {
+        renderTrend();
+      }
+      if (Array.isArray(redirs)) syncRedirCard();
+      if (retired) renderRetired(retired);
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
+      hydrateSnapshot();
       load();
       loadLatencies();
       loadRetired();
       refreshRedirects();
+      if (trendStarted) refreshTrend();
       startTimers();
       // 切回页面: 立刻取一次列表/时延/趋势, 再重建定时器 (不等被节流的旧 timer)
       onPageVisible(() => { load(); loadLatencies(); loadRetired(); refreshRedirectsIfClean(); refreshTrend(); startTimers(); });
     });
   </script>
+  <span id="page-end" hidden></span>
 </body>
 </html>

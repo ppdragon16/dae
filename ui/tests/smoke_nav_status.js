@@ -30,9 +30,17 @@ function load(statuses, opts) {
   const events = [];
   const calls = { fetch: [], ensure: 0 };
   const queue = statuses.slice();
+  const htmlClasses = new Set();
   const doc = {
     hidden: false, head: el('head'), body: el('body'),
-    documentElement: { style: {}, setAttribute() {}, classList: { add() {}, remove() {} } },
+    documentElement: {
+      style: {}, setAttribute() {},
+      classList: {
+        add(c) { htmlClasses.add(c); },
+        remove(c) { htmlClasses.delete(c); },
+        contains(c) { return htmlClasses.has(c); },
+      },
+    },
     getElementById: id => (docs[id] = docs[id] || el('div')),
     createElement: el, createElementNS: (_, t) => el(t),
     addEventListener(ev, fn) { doc._handlers = doc._handlers || {}; doc._handlers[ev] = fn; },
@@ -231,6 +239,162 @@ const wait = () => new Promise(r => setTimeout(r, 20));
     eq('nav.js 监听 online / visibilitychange / dae-api-ok',
        /addEventListener\('online'/.test(navSrc) && /'visibilitychange'/.test(navSrc) && /'dae-api-ok'/.test(navSrc), true);
     eq('api.js 成功请求派发 dae-api-ok', /new CE\('dae-api-ok'\)/.test(apiSrc) && /notifyApiOk\(\);/.test(apiSrc), true);
+  }
+
+  // ---- 状态缓存与免门控首屏: 不隐藏 body, 200 写 sessionStorage 并通知 markSessionOk, 刷新时同步恢复 ----
+  {
+    const sessionData = {};
+    const mkSession = (data) => ({
+      getItem: k => (k in data ? data[k] : null),
+      setItem: (k, v) => { data[k] = String(v); },
+      removeItem: k => { delete data[k]; },
+    });
+    function loadWithSession(statuses, data, opts) {
+      opts = opts || {};
+      const docs = {};
+      const calls = { fetch: 0, markSessionOk: 0, clearAll: 0 };
+      const queue = statuses.slice();
+      const htmlClasses = new Set();
+      const doc = {
+        hidden: false, head: el('head'), body: el('body'),
+        documentElement: {
+          style: {}, setAttribute() {},
+          classList: {
+            add(c) { htmlClasses.add(c); },
+            remove(c) { htmlClasses.delete(c); },
+            contains(c) { return htmlClasses.has(c); },
+          },
+        },
+        getElementById: id => (docs[id] = docs[id] || el('div')),
+        createElement: el, createElementNS: (_, t) => el(t),
+        addEventListener(ev, fn) { doc._handlers = doc._handlers || {}; doc._handlers[ev] = fn; },
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          if (sel === '[data-i18n],[data-i18n-placeholder],[data-i18n-title]') {
+            const out = [];
+            const walk = (n) => {
+              if (!n) return;
+              if (n.attrs && (n.attrs['data-i18n'] || n.attrs['data-i18n-placeholder'] || n.attrs['data-i18n-title'])) {
+                out.push(n);
+              }
+              for (const c of n.children || []) walk(c);
+            };
+            walk(doc.body);
+            return out;
+          }
+          return [];
+        },
+        dispatchEvent() { return true; },
+      };
+      // 补齐 i18n.js applyI18n 依赖的 closest/hasAttribute
+      const origCreate = doc.createElement;
+      doc.createElement = (tag) => {
+        const n = origCreate(tag);
+        n.closest = () => null;
+        n.hasAttribute = (k) => k in n.attrs;
+        return n;
+      };
+      const store = {};
+      const win = {
+        document: doc,
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init && init.detail; } },
+        localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
+        sessionStorage: mkSession(data),
+        location: { pathname: '/ui/dae_conn.html', search: '', href: '', reload() {} },
+        navigator: { languages: ['zh-CN'] },
+        matchMedia: () => ({ matches: false, addEventListener() {} }),
+        history: { replaceState() {} },
+        URLSearchParams, URL,
+        markSessionOk() { calls.markSessionOk++; },
+        UI_SNAP: { clearAll() { calls.clearAll++; } },
+        fetch: () => {
+          calls.fetch++;
+          if (opts.hang) return new Promise(() => {});
+          const code = queue.length > 1 ? queue.shift() : queue[0];
+          if (code === 'err') return Promise.reject(new Error('offline'));
+          if (code === 200) {
+            return Promise.resolve({
+              ok: true, status: 200,
+              json: async () => Object.assign({ started_at: Math.floor(Date.now() / 1000) - 3600 }, opts.statusBody || {}),
+            });
+          }
+          return Promise.resolve({ ok: false, status: code, json: async () => ({}) });
+        },
+        addEventListener() {}, removeEventListener() {}, setInterval: () => 0,
+      };
+      win.window = win;
+      for (const f of ['theme.js', 'i18n.js', 'nav.js']) {
+        new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+          fs.readFileSync(UI + '/' + f, 'utf8'))(
+          win, doc, win.navigator, win.localStorage, win.location, win.history, URL, URLSearchParams, win.matchMedia);
+      }
+      doc._handlers.DOMContentLoaded();
+      return { win, doc, docs, calls, htmlClasses };
+    }
+
+    // 1. #topnav-bg 只设置主题底色, 不再用 nav-ready 隐藏 body
+    const env1 = loadWithSession([200], sessionData);
+    const bgStyle = env1.doc.head.children.find(c => c.id === 'topnav-bg');
+    const oldGate = env1.doc.head.children.find(c => c.id === 'topnav-gate');
+    eq('注入 #topnav-bg 设置背景色且无 #topnav-gate 隐藏 body',
+       [!!bgStyle, /visibility:\s*hidden/.test(bgStyle ? bgStyle.textContent : ''), !!oldGate],
+       [true, false, false]);
+    await wait();
+    const cached1 = JSON.parse(sessionData['dae.navStatus'] || 'null');
+    eq('200 OK 写入 sessionStorage 并调用 markSessionOk',
+       [cached1 && cached1.state, cached1 && cached1.startedAt > 0, env1.calls.markSessionOk],
+       ['ok', true, 1]);
+
+    // 2. 刷新页面 (fetch 挂起未返回): 同步恢复 dot/文案/uptime/两行布局, 同步调用 markSessionOk, 且 I18N.apply 不覆盖回 checking
+    const env2 = loadWithSession([200], sessionData, { hang: true });
+    eq('缓存有效时同步调用 markSessionOk 跳过重复探针', env2.calls.markSessionOk, 1);
+    const nav2 = env2.win.NAV.nav();
+    const controls2 = nav2.children.find(c => c.className === 'nav-controls');
+    const status2 = controls2.children.find(c => c.className === 'nav-status');
+    const dot2 = status2.children.find(c => c.id === 'dot');
+    const text2 = status2.children.find(c => c.id === 'statusText');
+    const up2 = status2.children.find(c => c.id === 'navUptime');
+    eq('刷新首帧同步恢复 dot ok / 已连接 / data-i18n / uptime',
+       [dot2.className, text2.textContent, text2.attrs['data-i18n'], up2.hidden, /1h/.test(up2.textContent)],
+       ['dot ok', '已连接', 'status.connected', false, true]);
+    env2.win.I18N.apply(env2.doc);
+    eq('I18N.apply 不会把已连接覆盖回检查中', text2.textContent, '已连接');
+
+    // 验证窄桌面宽度下首帧即按缓存 status 进入两行
+    const env2b = loadWithSession([200], sessionData, { hang: true });
+    const nav2b = env2b.win.NAV.nav();
+    const items2b = nav2b.children.find(c => c.className === 'nav-items');
+    const controls2b = nav2b.children.find(c => c.className === 'nav-controls');
+    nav2b._width = 980;
+    items2b.scrollWidth = 700;
+    Object.defineProperty(controls2b, 'offsetWidth', { configurable: true, get: () => 290 });
+    env2b.win.NAV.applyNarrow();
+    eq('缓存状态下窄桌面直接判为两行', nav2b.classList.contains('nav-collide'), true);
+
+    // 3. 过期缓存 (>60s) 被忽略
+    const staleData = { 'dae.navStatus': JSON.stringify({ state: 'ok', startedAt: 1000, logBlocked: false, ts: Date.now() - 61000 }) };
+    const env3 = loadWithSession([200], staleData, { hang: true });
+    const nav3 = env3.win.NAV.nav();
+    const text3 = nav3.children.find(c => c.className === 'nav-controls').children.find(c => c.className === 'nav-status').children.find(c => c.id === 'statusText');
+    const up3 = nav3.children.find(c => c.className === 'nav-controls').children.find(c => c.className === 'nav-status').children.find(c => c.id === 'navUptime');
+    eq('过期缓存被忽略', [text3.textContent, up3.hidden], [env3.win.I18N.t('status.checking'), true]);
+
+    // 4. 401 / 500 / 网络错误清除 sessionStorage 缓存
+    const s401 = Object.assign({}, sessionData);
+    const env401 = loadWithSession([401], s401);
+    await wait();
+    eq('401 清除 sessionStorage 缓存并调用 UI_SNAP.clearAll',
+       ['dae.navStatus' in s401, env401.calls.clearAll], [false, 1]);
+
+    const s500 = Object.assign({}, sessionData);
+    loadWithSession([500], s500);
+    await wait();
+    eq('500 清除 sessionStorage 缓存', 'dae.navStatus' in s500, false);
+
+    const sErr = Object.assign({}, sessionData);
+    loadWithSession(['err'], sErr);
+    await wait();
+    eq('网络异常清除 sessionStorage 缓存', 'dae.navStatus' in sErr, false);
   }
 
   console.log(fail ? 'FAIL' : 'ok   全部通过');

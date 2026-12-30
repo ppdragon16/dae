@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="expect" href="#page-end" blocking="render">
   <meta name="application-name" content="dae">
   <title data-i18n="title.conn">dae</title>
   <script src="theme.js"></script>
@@ -1101,6 +1102,9 @@
       try {
         trendBlocks = await histClient.poll();
         renderTrend();
+        if (window.UI_SNAP && Array.isArray(trendBlocks) && trendBlocks.length) {
+          window.UI_SNAP.write('connTrend', { range: RANGE.current, blocks: trendBlocks }, 256 * 1024);
+        }
       } catch (err) {
         console.debug('connections history unavailable:', err.message);
       } finally {
@@ -1215,6 +1219,60 @@
       }
     }
 
+    let lastConnSnapAt = 0;
+    function saveConnSnap(force) {
+      if (!window.UI_SNAP || !streamReady) return;
+      const now = Date.now();
+      if (!force && now - lastConnSnapAt < 2000) return;
+      lastConnSnapAt = now;
+      const closed = [];
+      for (const [, v] of closedConns) {
+        if (v && v.c && v.expireAt > now) closed.push(v);
+      }
+      if (!window.UI_SNAP.write('connList', {
+        connections: allConnections.slice(0, 600),
+        closed: closed.slice(0, 100),
+      }, 256 * 1024)) {
+        window.UI_SNAP.write('connList', {
+          connections: allConnections.slice(0, 200),
+          closed: closed.slice(0, 50),
+        }, 256 * 1024);
+      }
+    }
+
+    function hydrateSnapshot() {
+      if (!window.UI_SNAP) return;
+      const list = window.UI_SNAP.read('connList', 60000);
+      const trend = window.UI_SNAP.read('connTrend', 120000);
+      if (!list && !trend) return;
+      ensureLayout();
+      if (!trendStarted) {
+        trendStarted = true;
+        RANGE.init('rangeWindow', () => { renderTrend(); refreshTrend(); });
+      }
+      if (trend && trend.range === RANGE.current && Array.isArray(trend.blocks) && trend.blocks.length) {
+        trendBlocks = trend.blocks;
+      }
+      if (list && Array.isArray(list.connections)) {
+        const now = Date.now();
+        if (Array.isArray(list.closed)) {
+          for (const v of list.closed) {
+            if (v && v.c && v.c.id != null && v.expireAt > now) closedConns.set(v.c.id, v);
+          }
+        }
+        allConnections = list.connections;
+        render();
+        if (trendBlocks) renderTrend();
+      } else {
+        initFold();
+        if (!cardsReady) {
+          cardsReady = true;
+          if (window.CARDS) window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.conn', title: t('card.dragTitle') });
+        }
+        if (trendBlocks) renderTrend();
+      }
+    }
+
     // 把一条 delta 应用到当前表上; 只有真的变了才重画
     function applyDelta(msg) {
       const now = Date.now();
@@ -1254,7 +1312,10 @@
         if (now >= v.expireAt) { closedConns.delete(id); dirty = true; }
       }
       prevConns = new Map(allConnections.map(c => [c.id, c]));
-      if (dirty) render();
+      if (dirty) {
+        render();
+        saveConnSnap(false);
+      }
     }
 
     function showConnLoadError(err) {
@@ -1280,6 +1341,7 @@
             trackClosed(next);
             allConnections = next;
             render();
+            saveConnSnap(true);
             return;
           }
           if (msg.type === 'delta') applyDelta(msg);
@@ -1312,8 +1374,11 @@
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);   // 静态文案先换
       restoreShowClosed();
+      hydrateSnapshot();
       load();
+      if (trendStarted) refreshTrend();
       startTimers();
+      if (window.addEventListener) window.addEventListener('pagehide', () => saveConnSnap(true));
       // 视口变化 (转屏、地址栏收起、窗口缩放、拖卡片改宽度) 要重算列表高度
       window.addEventListener('resize', fitScroll);
       // 折线图也按新宽度重画 (viewBox 是画的时候的尺寸)
@@ -1335,5 +1400,6 @@
       });
     });
   </script>
+  <span id="page-end" hidden></span>
 </body>
 </html>

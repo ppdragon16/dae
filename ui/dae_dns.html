@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="expect" href="#page-end" blocking="render">
   <meta name="application-name" content="dae">
   <title data-i18n="title.dns">dae</title>
   <script src="theme.js"></script>
@@ -904,6 +905,9 @@
         blocks = await histClient.poll();
         renderLiveFromBlocks(blocks);
         renderAll();
+        if (window.UI_SNAP && Array.isArray(blocks) && blocks.length) {
+          window.UI_SNAP.write('dnsHistory', { range: RANGE.current, blocks }, 256 * 1024);
+        }
       } catch (err) {
         console.debug('dns history unavailable:', err.message);
       } finally {
@@ -986,11 +990,14 @@
         const resp = await api('/api/dns?window=' + topWindow + '&top=' + TOP_N);
         if (resp.status === 503) {
           // 服务端没配置 api.dns_top_dir: 说清楚, 不然看起来像坏了
+          if (window.UI_SNAP) window.UI_SNAP.remove('dnsTop');
           renderTopMessage(t('dns.topDisabled'));
           return;
         }
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        renderTop(await resp.json());
+        const report = await resp.json();
+        renderTop(report);
+        if (window.UI_SNAP) window.UI_SNAP.write('dnsTop', { window: topWindow, report }, 64 * 1024);
       } catch (err) {
         renderTopMessage(t('dns.topError', { msg: err.message }));
       } finally {
@@ -1040,6 +1047,10 @@
           if (w && w !== topWindow) setTopWindow(w);
         });
       }
+      if (window.UI_SNAP) {
+        const cached = window.UI_SNAP.read('dnsTop', 120000);
+        if (cached && cached.window === topWindow && cached.report) renderTop(cached.report);
+      }
       refreshTop();
     }
 
@@ -1072,6 +1083,7 @@
     let staticOpen = false;
     try { staticOpen = localStorage.getItem(STATIC_OPEN_KEY) === '1'; } catch (_) {}
     let staticLoadedAt = 0;
+    let lastStaticSig = '';
 
     const expanded = new Set();       // 展开中的条目名 (NEW_KEY = 新建表单)
     const NEW_KEY = '\u0000new';
@@ -1085,13 +1097,28 @@
       body.hidden = !staticOpen;
     }
 
+    function hydrateStatic() {
+      if (!window.UI_SNAP) return;
+      const cached = window.UI_SNAP.read('dnsStatic', 120000);
+      if (!cached || typeof cached !== 'object') return;
+      lastStaticSig = JSON.stringify(cached);
+      renderStatic(cached);
+      syncStaticOpen();
+    }
+
     async function loadStatic() {
       const root = staticRoot();
       if (!root) return;
       try {
         const data = await apiJSON('/api/static');
+        const entries = data || {};
         staticLoadedAt = Date.now();
-        renderStatic(data || {});
+        if (window.UI_SNAP) window.UI_SNAP.write('dnsStatic', entries, 64 * 1024);
+        const sig = JSON.stringify(entries);
+        if (sig !== lastStaticSig) {
+          lastStaticSig = sig;
+          renderStatic(entries);
+        }
       } catch (err) {
         root.textContent = '';
         const errDiv = document.createElement('div');
@@ -1135,6 +1162,8 @@
             from: persist ? (from || {}) : undefined
           })
         });
+        if (window.UI_SNAP) window.UI_SNAP.remove('dnsStatic');
+        lastStaticSig = '';
         if (!res.created) {
           const syncTarget = obj => {
             obj.a = next.a;
@@ -1203,6 +1232,8 @@
           url += '?persist=true&from=' + encodeURIComponent(JSON.stringify(from || {}));
         }
         await apiJSON(url, {method: 'DELETE'});
+        if (window.UI_SNAP) window.UI_SNAP.remove('dnsStatic');
+        lastStaticSig = '';
         alert(t('static.cleared', {name: name}));
         loadStatic();
       } catch (err) {
@@ -1453,6 +1484,14 @@
       RANGE.init('rangeWindow', () => refreshHistory(), {
         windows: RANGE.windows.filter(w => w !== '48h'),
       });
+      if (window.UI_SNAP) {
+        const cached = window.UI_SNAP.read('dnsHistory', 120000);
+        if (cached && cached.range === RANGE.current && Array.isArray(cached.blocks) && cached.blocks.length) {
+          blocks = cached.blocks;
+          renderLiveFromBlocks(blocks);
+          renderAll();
+        }
+      }
       refreshHistory();
       // 历史 15s 一次 (增量 2m + schema hash); 页面隐藏时跳过
       setInterval(() => { if (!document.hidden) refreshHistory(); }, 15000);
@@ -1464,6 +1503,7 @@
       if (window.CARDS) window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.dns', title: t('card.dragTitle') });
       initLogToggle();
       initStaticCard();
+      hydrateStatic();
       loadStatic();
       startHistory();
       initTop();
@@ -1478,5 +1518,6 @@
       });
     });
   </script>
+  <span id="page-end" hidden></span>
 </body>
 </html>

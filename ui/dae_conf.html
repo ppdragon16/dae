@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="expect" href="#page-end" blocking="render">
   <meta name="application-name" content="dae">
   <title data-i18n="title.conf">dae</title>
   <script src="theme.js"></script>
@@ -517,6 +518,35 @@
       let lastWidth = 0;
       let files = [];        // [{name, kind, included, size}]
       let current = null;    // 当前编辑的文件名
+      let userDirty = false;
+      let hydratedFromCache = false;
+
+      function saveConfFilesSnap() {
+        if (!window.UI_SNAP || !files.length) return;
+        window.UI_SNAP.write('confFiles', { files, current }, 32 * 1024);
+      }
+
+      function saveConfFileSnap(name, content) {
+        if (!window.UI_SNAP || !name || typeof content !== 'string') return;
+        window.UI_SNAP.write('confFile', { name, content }, 256 * 1024);
+      }
+
+      function hydrateSnapshot() {
+        if (!window.UI_SNAP) return;
+        const cf = window.UI_SNAP.read('confFiles', 120000);
+        const cfile = window.UI_SNAP.read('confFile', 120000);
+        if (cf && Array.isArray(cf.files) && cf.files.length) {
+          files = cf.files;
+          if (cfile && cfile.name && typeof cfile.content === 'string' && files.some(f => f.name === cfile.name)) {
+            current = cfile.name;
+            contentArea.value = cfile.content;
+            editingName.textContent = current;
+            hydratedFromCache = true;
+          }
+          renderFiles();
+          if (current) refreshEditor();
+        }
+      }
 
       // 超过这个行数就不自动长高 (退回固定高度 + 内部滚动)
 
@@ -786,14 +816,17 @@
         if (!current) showStatus(t('conf.loadingFiles'), 'info');
         try {
           const data = await apiJSON('/api/config/files');
-          files = data.files || [];
+          const nextFiles = data.files || [];
+          const filesChanged = JSON.stringify(files) !== JSON.stringify(nextFiles);
+          files = nextFiles;
           if (filesRetryTimer) { clearTimeout(filesRetryTimer); filesRetryTimer = null; }
-          renderFiles();
+          saveConfFilesSnap();
+          if (!current || filesChanged) renderFiles();
           // 默认打开入口配置; 没有入口时退回第一个; 已经打开过的文件不重置
           const first = files.find(f => f.name === current) ||
             files.find(f => f.kind === 'entry') || files[0];
           if (first && first.name !== current) await loadFile(first.name);
-          else if (first && !contentArea.value) await loadFile(first.name);
+          else if (first && (!contentArea.value || hydratedFromCache)) await loadFile(first.name, { silent: hydratedFromCache });
         } catch (err) {
           if (!current) {
             showStatus(t('common.loadFailed') + ': ' + err.message, 'error');
@@ -803,20 +836,33 @@
         }
       }
 
-      async function loadFile(name) {
+      async function loadFile(name, opts) {
         // 空名字: 文件列表没加载出来时下拉是空的, 此时不该去请求 file?name=
         // (服务端只会回 "name is required", 面板上就变成一句莫名其妙的报错)
         if (!name) return;
-        showStatus(t('conf.loadingFile', {name: name}), 'info');
+        const silent = !!(opts && opts.silent);
+        if (!silent) showStatus(t('conf.loadingFile', {name: name}), 'info');
         try {
           const data = await apiJSON('/api/config/file?name=' + encodeURIComponent(name));
+          saveConfFileSnap(name, data.content);
+          if (silent && userDirty && current === name) {
+            hydratedFromCache = false;
+            return;
+          }
+          const changed = current !== name || contentArea.value !== data.content;
+          hydratedFromCache = false;
+          userDirty = false;
           current = name;
-          contentArea.value = data.content;
-          editingName.textContent = name;
-          renderFiles();
-          refreshEditor();
-          showStatus(t('conf.loaded', {name: name}), 'success');
+          saveConfFilesSnap();
+          if (changed || !silent) {
+            contentArea.value = data.content;
+            editingName.textContent = name;
+            renderFiles();
+            refreshEditor();
+          }
+          if (!silent) showStatus(t('conf.loaded', {name: name}), 'success');
         } catch (err) {
+          hydratedFromCache = false;
           showStatus(t('conf.loadFileFailed', {name: name, msg: err.message}), 'error');
         }
       }
@@ -851,6 +897,8 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ content })
           });
+          userDirty = false;
+          saveConfFileSnap(current, content);
           showStatus(t('conf.saved', {name: current}), 'success');
         } catch (err) {
           showStatus(t('conf.saveFailed', {msg: err.message}), 'error');
@@ -860,7 +908,10 @@
         }
       });
 
-      contentArea.addEventListener('input', scheduleRefresh);
+      contentArea.addEventListener('input', () => {
+        userDirty = true;
+        scheduleRefresh();
+      });
       // 键盘是否真的弹起。光有焦点不等于键盘开着 —— 用户按键盘上的"收起"时焦点
       // 仍在编辑框里, 文件卡不该一直藏着。
       // 两个信号取或:
@@ -980,11 +1031,13 @@
         }
       });
 
+      hydrateSnapshot();
       loadFiles();
       if (typeof onPageVisible === 'function') {
         onPageVisible(() => { if (!files.length) loadFiles(); });
       }
     });
   </script>
+  <span id="page-end" hidden></span>
 </body>
 </html>

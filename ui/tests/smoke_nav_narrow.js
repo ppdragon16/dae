@@ -212,7 +212,28 @@ const eq = (label, got, want) => {
   // 量导航自然宽度时要临时取消 flex 伸缩 (否则 flex:1 撑满会被当成"放不下")
   eq('量宽时临时不伸缩', /items\.style\.flex = '0 0 auto'/.test(require('fs').readFileSync(require('path').join(__dirname, '..', 'nav.js'), 'utf8')), true);
   eq('桌面两行也有控件置顶', /\.topnav\.nav-collide \.nav-controls\s*\{[^}]*order:\s*-1/.test(css), true);
+  eq('桌面两行控件靠右自对齐 (无 width:100% 强制重排)',
+     /\.topnav\.nav-collide \.nav-controls\s*\{[^}]*align-self:\s*flex-end/.test(css) &&
+     !/\.topnav\.nav-collide \.nav-controls\s*\{[^}]*width:\s*100%/.test(css), true);
   eq('桌面两行保持图标内联', /\.topnav\.nav-collide \.nav-items a\s*\{[^}]*flex-direction:\s*column/.test(css), false);
+}
+
+// 原地测量: 已处于 nav-collide 时再次 applyNarrow() 不得先 remove('nav-collide')
+{
+  const { env, nav } = run(940, 84);
+  const items = nav.children.find(c => c.className === 'nav-items');
+  const controls = nav.children.find(c => c.className === 'nav-controls');
+  items.scrollWidth = 700;
+  controls.offsetWidth = 240;
+  env_apply(nav, 940);
+  eq('前置条件: 已处于 nav-collide', nav.classList.contains('nav-collide'), true);
+  const removed = [];
+  const origRemove = nav.classList.remove.bind(nav.classList);
+  nav.classList.remove = (c) => { removed.push(c); return origRemove(c); };
+  env_apply(nav, 940);
+  eq('原地测量时不移除 nav-collide', removed.includes('nav-collide'), false);
+  eq('测量后仍保持 nav-collide', nav.classList.contains('nav-collide'), true);
+  nav.classList.remove = origRemove;
 }
 
 // 当前项在两行模式下仍会滚入视野
@@ -370,6 +391,65 @@ const eq = (label, got, want) => {
   eq('status 变宽时 ResizeObserver 触发重算并切两行',
      [rafCalls, nav.classList.contains('nav-collide')], [1, true]);
   env.win.requestAnimationFrame = origRaf;
+}
+
+{
+  // 首帧防闪烁: /api/status 尚未返回时按 "已连接 + 缓存/占位时长" 预估宽度,
+  // 首次 applyNarrow() 直接进两行, 并还原 statusText/navUptime 初始状态。
+  const store = {};
+  const env = makeEnv(980);
+  env.win.localStorage = {
+    getItem: k => (k in store ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+  };
+  for (const f of ['theme.js', 'i18n.js', 'nav.js']) {
+    new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia','setInterval','clearInterval',
+      fs.readFileSync(UI + '/' + f, 'utf8'))(
+      env.win, env.document, env.win.navigator, env.win.localStorage, env.win.location,
+      env.win.history, URL, URLSearchParams, env.win.matchMedia, setInterval, clearInterval);
+  }
+  env.document._ready();
+  const nav = env.win.NAV.nav();
+  const items = nav.children.find(c => c.className === 'nav-items');
+  const controls = nav.children.find(c => c.className === 'nav-controls');
+  const status = controls.children.find(c => c.className === 'nav-status');
+  const statusText = status.children.find(c => c.id === 'statusText');
+  const up = status.children.find(c => c.className === 'nav-uptime');
+  const origGet = env.document.getElementById;
+  env.document.getElementById = (id) => (id === 'navUptime' ? up : origGet(id));
+
+  const seenUptimeTexts = [];
+  items.scrollWidth = 700;
+  nav.clientWidth = 980;   // avail=948; 未显示时长时 700+240+6=946 (单行), 预估时长时 700+290+6=996 (两行)
+  Object.defineProperty(controls, 'offsetWidth', {
+    configurable: true,
+    get() {
+      if (!up.hidden) {
+        seenUptimeTexts.push(up.textContent);
+        return up.textContent === '12d4h' ? 310 : 290;
+      }
+      return 240;
+    },
+  });
+
+  env.win.NAV.applyNarrow();
+  eq('首帧未返回 status 时直接判为两行 (无单行闪烁)', nav.classList.contains('nav-collide'), true);
+  eq('首帧预估使用默认占位时长 23h59m', seenUptimeTexts[0], '23h59m');
+  eq('测量后立刻还原 uptime 隐藏与状态文案',
+     [up.hidden, up.textContent, statusText.textContent],
+     [true, '', env.win.I18N.t('status.checking')]);
+
+  // 预存缓存时长时, 首帧预估优先使用缓存值
+  seenUptimeTexts.length = 0;
+  store['dae.navUptime'] = '12d4h';
+  env.win.NAV.applyNarrow();
+  eq('有缓存时长时首帧预估使用缓存值', seenUptimeTexts[0], '12d4h');
+  eq('缓存时长预估后仍为两行', nav.classList.contains('nav-collide'), true);
+
+  // setStartedAt 会把真实 uptime 写入缓存并保持两行
+  env.win.NAV.setStartedAt(Math.floor(Date.now() / 1000) - (3 * 3600 + 25 * 60));
+  eq('setStartedAt 持久化时长提示', store['dae.navUptime'], '3h25m');
+  eq('状态返回后仍保持两行不回抖', nav.classList.contains('nav-collide'), true);
 }
 
 console.log(fail ? 'FAIL' : 'ok   全部通过');

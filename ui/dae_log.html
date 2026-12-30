@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="expect" href="#page-end" blocking="render">
   <meta name="application-name" content="dae">
   <title data-i18n="title.log">dae</title>
   <script src="theme.js"></script>
@@ -645,6 +646,7 @@
         // 搜索词只影响"追加的行要不要显示", 不影响要不要跟随 —— 新行进来后按
         // 同一个谓词重新过滤即可 (以前这里要求搜索框为空, 打字跟随就静默停了)。
         return logMode === 'table' &&
+          tableLoaded &&
           followToggle.checked &&
           currentPage === 1 &&
           !document.hidden &&
@@ -675,8 +677,10 @@
         if (allData.length > MAX_ROWS) allData = allData.slice(-MAX_ROWS);
         applySearchFilter();
         logMetaSpan.textContent = t('log.matched', {n: allData.length});
+        lastTableTotal = Math.max(lastTableTotal + trimmed.length, allData.length);
         updateTable();
         showTable();
+        saveLogTableSnap(false);
       }
 
       function startFollow() {
@@ -714,21 +718,75 @@
 
       let tableLoaded = false;
       let tableLoadingNow = false;
+      let lastTableTotal = 0;
+      let lastLogTableSnapAt = 0;
+      let lastLogRawSnapAt = 0;
+
+      function saveLogTableSnap(force) {
+        if (!window.UI_SNAP || !tableLoaded || !rawLogLines.length) return;
+        const now = Date.now();
+        if (!force && now - lastLogTableSnapAt < 2000) return;
+        lastLogTableSnapAt = now;
+        const total = Math.max(lastTableTotal, rawLogLines.length);
+        if (!window.UI_SNAP.write('logTable', { total, lines: rawLogLines.slice(-600) }, 256 * 1024)) {
+          window.UI_SNAP.write('logTable', { total, lines: rawLogLines.slice(-200) }, 256 * 1024);
+        }
+      }
+
+      function saveLogRawSnap(force) {
+        if (!window.UI_SNAP || !rawLoaded || !rawLines.length) return;
+        const now = Date.now();
+        if (!force && now - lastLogRawSnapAt < 2000) return;
+        lastLogRawSnapAt = now;
+        if (!window.UI_SNAP.write('logRaw', { totalCount: rawLines.length, lines: rawLines.slice(-400) }, 192 * 1024)) {
+          window.UI_SNAP.write('logRaw', { totalCount: rawLines.length, lines: rawLines.slice(-150) }, 192 * 1024);
+        }
+      }
+
+      function hydrateTable() {
+        if (!window.UI_SNAP || tableLoaded || allData.length) return;
+        const snap = window.UI_SNAP.read('logTable', 60000);
+        if (!snap || !Array.isArray(snap.lines) || !snap.lines.length) return;
+        const total = Number(snap.total) || snap.lines.length;
+        lastTableTotal = total;
+        logMetaSpan.textContent = total > snap.lines.length
+          ? t('log.matchedLoaded', {total: total, loaded: snap.lines.length})
+          : t('log.matched', {n: total});
+        hideError();
+        showLoading(false);
+        processData(snap.lines.join('\n'));
+      }
+
+      function hydrateRaw() {
+        if (!window.UI_SNAP || rawLoaded || rawLines.length) return;
+        const snap = window.UI_SNAP.read('logRaw', 60000);
+        if (!snap || !Array.isArray(snap.lines) || !snap.lines.length) return;
+        rawLines = snap.lines.slice();
+        rawMeta.textContent = t('raw.metaCount', {n: snap.totalCount || rawLines.length});
+        rawLoadingSection.classList.add('hidden');
+        scrollAfterRender = rawFollowToggle.checked;
+        render();
+      }
 
       async function fetchData() {
         tableLoadingNow = true;
+        const hadRows = allData.length > 0;
         try {
-          showLoading(true);
+          if (!hadRows) {
+            showLoading(true);
+            hideTable();
+          }
           hideError();
-          hideTable();
 
           const { total, lines } = await fetchAllMatched();
           tableLoaded = true;
+          lastTableTotal = total;
           logMetaSpan.textContent = total > lines.length
             ? t('log.matchedLoaded', {total: total, loaded: lines.length})
             : t('log.matched', {n: total});
 
           processData(lines.join('\n'));
+          saveLogTableSnap(true);
           // 名字表到了要"重新过滤"再画: 按设备名搜索时, 首屏过滤跑在名字表之前,
           // filteredData 会是空的 (刷新后搜索框里的词还在但结果为空就是这个)。
           loadClients().then(() => {
@@ -737,6 +795,10 @@
             updateTable();
           }).catch(() => {});
         } catch (error) {
+          if (!tableLoaded) {
+            hideTable();
+            if (window.UI_SNAP) window.UI_SNAP.remove('logTable');
+          }
           showError(t('log.fetchFailed', {msg: error.message}));
         } finally {
           tableLoadingNow = false;
@@ -1352,9 +1414,12 @@
 
         if (rawLoadingNow) return false;
         rawLoadingNow = true;
-        rawLoadingSection.classList.remove('hidden');
-        rawLoadingText.textContent = t('raw.loading');
-        logView.classList.add('hidden');
+        const hadRaw = rawLines.length > 0;
+        if (!hadRaw) {
+          rawLoadingSection.classList.remove('hidden');
+          rawLoadingText.textContent = t('raw.loading');
+          logView.classList.add('hidden');
+        }
         let rendering = false;
 
         try {
@@ -1367,6 +1432,7 @@
 
           rawMeta.textContent = t('raw.metaCount', {n: rawLines.length});
           rawLoaded = true;
+          saveLogRawSnap(true);
 
           scrollAfterRender = rawFollowToggle.checked;
           rendering = true;
@@ -1376,6 +1442,10 @@
           });
           return true;
         } catch (err) {
+          if (!rawLoaded) {
+            logView.classList.add('hidden');
+            if (window.UI_SNAP) window.UI_SNAP.remove('logRaw');
+          }
           rawErrorSection.textContent = t('raw.loadFailed', {msg: err.message});
           rawErrorSection.classList.remove('hidden');
           return false;
@@ -1443,6 +1513,7 @@
         }
         rawMeta.textContent = t('raw.metaCount', {n: rawLines.length});
         if (stick) scrollToBottom();
+        saveLogRawSnap(false);
       }
 
       async function resyncTail() {
@@ -1498,11 +1569,13 @@
       // ---- 模式切换 ----
       function ensureRawLoaded() {
         if (rawLoaded || rawLoadingNow) return Promise.resolve();
+        hydrateRaw();
         return loadRaw().then(() => {});
       }
 
       function ensureTableLoaded() {
         if (tableLoaded || tableLoadingNow) return Promise.resolve();
+        hydrateTable();
         return fetchData();
       }
 
@@ -1578,6 +1651,9 @@
         fetchData().then(syncFollow);
       });
 
+      if (window.addEventListener) {
+        window.addEventListener('pagehide', () => { saveLogTableSnap(true); saveLogRawSnap(true); });
+      }
       // 首屏模式: hash 里 mode=raw 优先 (刷新/分享); 否则用上次选的那个 (记住)
       let savedMode = 'table';
       try {
@@ -1596,5 +1672,6 @@
       }
     })();
   </script>
+  <span id="page-end" hidden></span>
 </body>
 </html>

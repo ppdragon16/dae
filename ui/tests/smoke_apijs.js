@@ -30,7 +30,7 @@ const fetchStub = (url) => {
   return Promise.resolve(resp(st));
 };
 const fn = new Function('window', 'document', 'fetch', 'prompt', 'AbortController', 'TextDecoder', 'console',
-  src + `return { api, apiJSON, apiText, ensureSession };`);
+  src + `return { api, apiJSON, apiText, ensureSession, markSessionOk };`);
 let promptAnswer = 'tok';   // prompt() 的返回值 (null = 用户取消)
 const mod = fn({}, {}, fetchStub, () => { prompts++; return promptAnswer; }, AbortController, TextDecoder, console);
 
@@ -97,6 +97,20 @@ const probes = () => calls.filter(u => u === '/api/status').length;
   await mod.ensureSession(true);
   eq('ensureSession(true) 强制探测', probes(), before + 1);
 
+  // markSessionOk() 标记会话有效后, 后续 api() 跳过冗余 /api/status 探测; 401 仍会重置
+  {
+    apiSeq = [401];
+    try { await mod.apiJSON('/api/traffic'); } catch (e) {}
+    const pStart = probes();
+    mod.markSessionOk();
+    await mod.apiJSON('/api/traffic');
+    eq('markSessionOk 后跳过 /api/status 探测', probes(), pStart);
+    apiSeq = [401];
+    try { await mod.apiJSON('/api/traffic'); } catch (e) {}
+    await mod.apiJSON('/api/traffic');
+    eq('markSessionOk 后遇 401 仍会重新探测', probes(), pStart + 1);
+  }
+
   // 用户取消 token 框后, 本页不再自动弹 (刷新页面才算), 顶栏会显示"需要 Token"
   {
     apiSeq = [401];
@@ -113,6 +127,79 @@ const probes = () => calls.filter(u => u === '/api/status').length;
     eq('取消后不再自动弹', prompts, 0);
     eq('取消后也不再反复探测 /api/status', probes() - p0, 0);
     promptAnswer = 'tok';
+  }
+
+  // ---- UI_SNAP + clientsTable 同步水合 + 401 清理 ----
+  {
+    const makeSS = (quotaFailOnce) => {
+      const m = {};
+      let thrown = false;
+      return {
+        data: m,
+        get length() { return Object.keys(m).length; },
+        key: i => Object.keys(m)[i] || null,
+        getItem: k => (k in m ? m[k] : null),
+        setItem: (k, v) => {
+          if (quotaFailOnce && !thrown) {
+            thrown = true;
+            throw new Error('QuotaExceededError');
+          }
+          m[k] = String(v);
+        },
+        removeItem: k => { delete m[k]; },
+      };
+    };
+
+    const ss = makeSS(false);
+    const snapWin = { sessionStorage: ss };
+    const snapCalls = [];
+    const snapFetch = async (url) => {
+      snapCalls.push(String(url));
+      if (String(url) === '/api/status') return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (String(url) === '/api/clients') return { ok: true, status: 200, json: async () => ({ clients: { '10.0.0.1': { name: 'box' } } }) };
+      if (String(url) === '/api/fail401') return { ok: false, status: 401, json: async () => ({}) };
+      return resp(200);
+    };
+    const makeMod = (w) => new Function('window', 'document', 'fetch', 'prompt', 'AbortController', 'TextDecoder', 'console',
+      src + 'return { UI_SNAP, loadClients, clientLabel, apiJSON, markSessionOk };')(
+      w, {}, snapFetch, () => 'tok', AbortController, TextDecoder, console);
+
+    const m1 = makeMod(snapWin);
+    eq('UI_SNAP 挂载到 window', snapWin.UI_SNAP === m1.UI_SNAP, true);
+    eq('UI_SNAP write/read 正常', [m1.UI_SNAP.write('buffer', { ok: 1 }, 1024), m1.UI_SNAP.read('buffer', 60000)], [true, { ok: 1 }]);
+    eq('UI_SNAP 超过 maxLen 跳过写入', m1.UI_SNAP.write('big', 'x'.repeat(200), 100), false);
+    ss.setItem('dae.snap.stale', JSON.stringify({ ts: Date.now() - 10000, data: 'old' }));
+    eq('UI_SNAP TTL 过期返回 null', m1.UI_SNAP.read('stale', 1000), null);
+
+    // 首次 loadClients() 写入 sessionStorage; 新模块实例同步水合跳过 /api/clients 请求
+    await m1.loadClients();
+    eq('loadClients 写入 dae.snap.clients', !!ss.getItem('dae.snap.clients'), true);
+    const beforeClients = snapCalls.filter(u => u === '/api/clients').length;
+    const m2 = makeMod(snapWin);
+    eq('新实例同步水合 clientsTable', m2.clientLabel('10.0.0.1:443'), 'box');
+    await m2.loadClients();
+    eq('水合命中 TTL 跳过 /api/clients 请求', snapCalls.filter(u => u === '/api/clients').length, beforeClients);
+
+    // QuotaExceededError 淘汰最旧条目并重试成功
+    const ssQ = makeSS(true);
+    ssQ.data['dae.snap.oldest'] = JSON.stringify({ ts: Date.now() - 50000, data: 'a' });
+    ssQ.data['dae.snap.newer'] = JSON.stringify({ ts: Date.now() - 1000, data: 'b' });
+    const mq = makeMod({ sessionStorage: ssQ });
+    eq('QuotaExceeded 淘汰最旧条目后重试成功',
+      [mq.UI_SNAP.write('connList', { x: 1 }, 1024), 'dae.snap.oldest' in ssQ.data, 'dae.snap.newer' in ssQ.data, 'dae.snap.connList' in ssQ.data],
+      [true, false, true, true]);
+
+    // 401 清空全部快照 (含 navStatus / indexRealtime / indexHistory / dae.snap.*) 和内存 clientsTable
+    ss.setItem('dae.navStatus', JSON.stringify({ state: 'ok', ts: Date.now() }));
+    ss.setItem('dae.indexRealtime', '{}');
+    ss.setItem('dae.indexHistory', '{}');
+    ss.setItem('dae.snap.custom', JSON.stringify({ ts: Date.now(), data: 1 }));
+    m2.markSessionOk();
+    let e401 = null;
+    try { await m2.apiJSON('/api/fail401'); } catch (ex) { e401 = ex; }
+    eq('401 抛会话失效并清掉全部快照与 clientsTable',
+      [!!e401, Object.keys(ss.data).length, m2.clientLabel('10.0.0.1:443')],
+      [true, 0, '']);
   }
 
   if (fail) { console.log('FAIL'); process.exit(1); }

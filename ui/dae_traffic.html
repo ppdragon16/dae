@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="manifest" href="manifest.webmanifest">
+  <link rel="expect" href="#page-end" blocking="render">
   <meta name="application-name" content="dae">
   <title data-i18n="title.traffic">dae</title>
   <script src="theme.js"></script>
@@ -391,12 +392,7 @@
       return { up, down, upTotal, downTotal };
     }
 
-    function render(sample) {
-      const rate = ratesFromTotals(sample);
-      history.up.push(rate.up);
-      history.down.push(rate.down);
-      if (history.up.length > MAX_POINTS) { history.up.shift(); history.down.shift(); }
-
+    function ensureLayout() {
       let chart = document.getElementById('chart');
       if (!chart) {
         const main = document.getElementById('main');
@@ -470,12 +466,30 @@
         // 卡片可拖动排序 (抓手按住拖, 松手交换/插入); 顺序记在 dae.cardOrder.traffic
         if (window.CARDS) window.CARDS.init({ container: '#main', orderKey: 'dae.cardOrder.traffic', title: t('card.dragTitle') });
       }
+      return chart;
+    }
+
+    function render(sample) {
+      const rate = ratesFromTotals(sample);
+      history.up.push(rate.up);
+      history.down.push(rate.down);
+      if (history.up.length > MAX_POINTS) { history.up.shift(); history.down.shift(); }
+
+      const chart = ensureLayout();
       document.getElementById('v-up').textContent = fmtRate(rate.up);
       document.getElementById('v-down').textContent = fmtRate(rate.down);
       document.getElementById('totalsText').textContent =
         t('traffic.totals', {up: fmtBytes(rate.upTotal), down: fmtBytes(rate.downTotal)});
       drawChart(chart);
       startHistory();
+      if (window.UI_SNAP) {
+        window.UI_SNAP.write('trafficLive', {
+          up: history.up.slice(-MAX_POINTS),
+          down: history.down.slice(-MAX_POINTS),
+          rate: rate,
+          prev: prev,
+        }, 32 * 1024);
+      }
     }
 
     // ---- 历史部分: 速率趋势 / 出站流量分布 / dialer 排行 ----
@@ -691,6 +705,9 @@
         renderRateChart(lastBlocks);
         renderTrafficPie(lastBlocks);
         renderDialerRank(lastBlocks);
+        if (window.UI_SNAP && Array.isArray(lastBlocks) && lastBlocks.length) {
+          window.UI_SNAP.write('trafficHistory', { range: RANGE.current, blocks: lastBlocks }, 256 * 1024);
+        }
       } catch (err) {
         const svg = document.getElementById('rate-chart');
         if (svg) CHART.clear(svg);
@@ -757,12 +774,44 @@
       }, 150);
     });
 
+    function hydrateSnapshot() {
+      if (!window.UI_SNAP) return;
+      const live = window.UI_SNAP.read('trafficLive', 60000);
+      const hist = window.UI_SNAP.read('trafficHistory', 120000);
+      if (!live && !hist) return;
+      const chart = ensureLayout();
+      if (!historyStarted) {
+        historyStarted = true;
+        RANGE.init('rangeWindow', () => refreshHistory());
+      }
+      if (live && live.rate) {
+        if (Array.isArray(live.up)) history.up.splice(0, history.up.length, ...live.up.slice(-MAX_POINTS));
+        if (Array.isArray(live.down)) history.down.splice(0, history.down.length, ...live.down.slice(-MAX_POINTS));
+        if (live.prev && typeof live.prev.at === 'number') prev = live.prev;
+        document.getElementById('v-up').textContent = fmtRate(live.rate.up);
+        document.getElementById('v-down').textContent = fmtRate(live.rate.down);
+        document.getElementById('totalsText').textContent =
+          t('traffic.totals', {up: fmtBytes(live.rate.upTotal), down: fmtBytes(live.rate.downTotal)});
+        if (chart) drawChart(chart);
+      }
+      if (hist && hist.range === RANGE.current && Array.isArray(hist.blocks) && hist.blocks.length) {
+        lastBlocks = hist.blocks;
+        renderHistoryLabels();
+        renderRateChart(lastBlocks);
+        renderTrafficPie(lastBlocks);
+        renderDialerRank(lastBlocks);
+      }
+    }
+
     document.addEventListener('DOMContentLoaded', () => {
       I18N.apply(document);
+      hydrateSnapshot();
       poll();
+      if (historyStarted) refreshHistory();
       startTimers();
       onPageVisible(() => { poll(); refreshHistory(); startTimers(); });
     });
   </script>
+  <span id="page-end" hidden></span>
 </body>
 </html>
