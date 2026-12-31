@@ -308,20 +308,27 @@ const opts = () => gid['fileSelect'].children;
     fileHandler = null;
   }
 
-  // ---- 保存期间锁定目标文件与编辑区, 切文件被忽略 ----
+  // ---- 保存期间锁定目标文件与编辑区, 取消在途切文件且后续切文件被忽略 ----
   {
+    let resolveStaleLoad;
     let resolvePut;
+    fileHandler = () => new Promise(r => { resolveStaleLoad = r; });
     putHandler = () => new Promise(r => { resolvePut = r; });
+    gid['fileSelect'].value = 'config.d/dns.dae';
+    fire(gid['fileSelect'], 'change');
     gid['contentArea'].value = 'route edited';
     fire(gid['saveBtn'], 'click');
     eq('保存期间编辑器只读且禁用保存', [gid['contentArea'].readOnly, gid['saveBtn'].disabled], [true, true]);
+    eq('保存开始时回退下拉为目标文件', gid['fileSelect'].value, 'config.d/route.dae');
+    resolveStaleLoad({ content: 'dns mid-save stale', sha256: 'sha-dns-mid' });
     gid['fileSelect'].value = 'config.dae';
     fire(gid['fileSelect'], 'change');
     await new Promise(r => setTimeout(r, 20));
-    eq('保存期间切换文件被回退', gid['editingName'].textContent, 'config.d/route.dae');
+    eq('保存期间在途与新建切换都不覆盖目标文件', [gid['editingName'].textContent, gid['contentArea'].value], ['config.d/route.dae', 'route edited']);
     resolvePut({ name: 'config.d/route.dae', status: 'saved', sha256: 'sha-route-2' });
     await new Promise(r => setTimeout(r, 20));
     eq('保存完成后恢复编辑', [gid['contentArea'].readOnly, gid['saveBtn'].disabled], [false, false]);
+    fileHandler = null;
     putHandler = null;
   }
 

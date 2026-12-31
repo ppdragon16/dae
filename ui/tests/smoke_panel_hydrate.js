@@ -357,6 +357,26 @@ const flush = () => new Promise(r => setTimeout(r, 25));
       [env.byId['errLine'].classList.contains('on'), env.byId['filesHint'].textContent, env.byId['contentArea'].readOnly, env.byId['saveBtn'].disabled, retries],
       [true, env.win.I18N.t('conf.loadFilesFailed'), true, true, 1]);
   }
+  {
+    const ss = makeSS();
+    seed(ss, 'confFiles', { files: [{ name: 'config.dae', kind: 'entry', included: true, size: 20 }], current: 'config.dae' });
+    seed(ss, 'confFile', { name: 'config.dae', content: 'stale content' });
+    const env = makeEnv('/ui/dae_conf.html', ss);
+    let retries = 0;
+    const apiJSON = async (url) => {
+      if (String(url).includes('/api/config/files')) return { files: [{ name: 'config.dae', kind: 'entry', included: true, size: 20 }] };
+      throw new Error('timeout');
+    };
+    new Function('document','window','t','I18N','CHART','api','apiJSON','setTimeout','clearTimeout','setInterval','clearInterval','console','localStorage',
+      inlineOf('dae_conf.html'))(
+      env.doc, env.win, env.win.I18N.t, env.win.I18N, env.win.CHART, () => new Promise(() => {}), apiJSON,
+      (_fn, ms) => { if (ms === 5000) retries++; return retries; }, () => {}, () => 0, () => {}, console, env.localStorage);
+    env.doc._ev.DOMContentLoaded();
+    await flush();
+    eq('dae_conf: 列表成功但首读文件失败时保持只读并调度重试',
+      [env.byId['errLine'].classList.contains('on'), env.byId['contentArea'].readOnly, env.byId['saveBtn'].disabled, retries],
+      [true, true, true, 1]);
+  }
 
   // ---- 8. dae_log.html 同步水合 (表格模式 & raw 模式) ----
   {

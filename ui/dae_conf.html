@@ -884,6 +884,7 @@
           if (current) fileSelect.value = current;
           syncEditLock();
           showStatus(t('conf.loadFileFailed', {name: name, msg: err.message}), 'error');
+          if (!verified) scheduleFilesRetry();
         }
       }
 
@@ -912,6 +913,8 @@
         const targetSha = currentSha;
         const payload = targetSha ? { content, expect_sha256: targetSha } : { content };
         const original = saveBtn.textContent;
+        loadSeq++;
+        fileSelect.value = targetName;
         saving = true;
         syncEditLock();
         saveBtn.textContent = t('conf.state.busy');
