@@ -62,7 +62,7 @@ func protocolTransportMask(protocol string) transportOptionMask {
 		case "anytls", "vmess", "vless", "trojan", "trojan-go", "shadowsocks", "ss", "ws", "wss", "https":
 			partMask = transportAllowInsecure | transportTLSImplementation |
 				transportUtlsImitate | transportTLSFragment | transportECHDNS
-		case "http", "socks", "socks5", "shadowsocksr", "ssr":
+		case "http", "socks", "socks5", "shadowsocksr", "ssr", "smux", "h2mux", "yamux":
 			partMask = 0
 		default:
 			partMask = transportAll

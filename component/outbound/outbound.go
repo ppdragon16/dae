@@ -33,5 +33,6 @@ import (
 	_ "github.com/daeuniverse/outbound/protocol/vless"
 	_ "github.com/daeuniverse/outbound/protocol/vmess"
 	_ "github.com/daeuniverse/outbound/transport/shadowtls"
+	_ "github.com/daeuniverse/outbound/transport/smux"
 	_ "github.com/daeuniverse/outbound/transport/ws"
 )
