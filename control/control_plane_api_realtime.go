@@ -22,17 +22,11 @@ import (
 type realtimeScratch struct {
 	buf   []byte
 	conns []realtimeConn // (outbound, subtag) -> connections, sorted & merged
-	rtts  []realtimeRTT  // (outbound, dialer, dialer_id) -> ms
 }
 
 type realtimeConn struct {
 	out, sub string
 	n        int64
-}
-
-type realtimeRTT struct {
-	out, dialer, id string
-	ms              int64
 }
 
 var realtimeScratchPool = sync.Pool{New: func() any { return new(realtimeScratch) }}
@@ -142,10 +136,6 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 	})
 	sc.conns = mergeConns(sc.conns)
 
-	// ConnRTTMs samples are loaded lazily only when at least one outbound has no
-	// recent real connection RTT and falls back to its selected dialer.
-	rttsLoaded := false
-
 	upRate, downRate, totUp, totDown := trafficRates()
 
 	now := time.Now()
@@ -188,9 +178,9 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 				continue
 			}
 			broken := false
-			var brokenNames []string
+			var dialers []*dialer.Dialer
 			if sel == nil {
-				dialers := dg.DialersSnapshot()
+				dialers = dg.DialersSnapshot()
 				allBuiltin := len(dialers) > 0
 				anyAlive := false
 				for _, d := range dialers {
@@ -205,10 +195,6 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 					continue
 				}
 				broken = true
-				brokenNames = make([]string, 0, len(dialers))
-				for _, d := range dialers {
-					brokenNames = append(brokenNames, d.Name)
-				}
 			}
 
 			// Connection count + subtag breakdown from the merged slice.
@@ -235,19 +221,12 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 			if !broken {
 				rtt := dg.LastConnRTT(realtimeConnRTTMaxAge)
 				if rtt == 0 {
-					if !rttsLoaded {
-						sc.rtts = sc.rtts[:0]
-						common.Metrics.ConnRTTMs.Visit(func(labels [5]string, v int64) {
-							sc.rtts = append(sc.rtts, realtimeRTT{out: labels[0], dialer: labels[2], id: labels[3], ms: v})
-						})
-						rttsLoaded = true
+					sub := ""
+					if sel.Property != nil {
+						sub = sel.Property.SubscriptionTag
 					}
-					for i := range sc.rtts {
-						r := &sc.rtts[i]
-						if r.out == dg.Name && r.dialer == sel.Name && r.id == sel.MetricID() {
-							rtt = r.ms
-							break
-						}
+					if v, ok := common.Metrics.ConnRTTMs.Value4([4]string{dg.Name, sub, sel.Name, sel.MetricID()}); ok {
+						rtt = v
 					}
 				}
 				if rtt > 0 {
@@ -277,11 +256,11 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 			}
 			if broken {
 				sc.buf = append(sc.buf, `,"broken":true,"dialers":[`...)
-				for i, name := range brokenNames {
+				for i, d := range dialers {
 					if i > 0 {
 						sc.buf = append(sc.buf, ',')
 					}
-					sc.buf = appendJSONString(sc.buf, name)
+					sc.buf = appendJSONString(sc.buf, d.Name)
 				}
 				sc.buf = append(sc.buf, ']')
 			}
@@ -323,9 +302,9 @@ func (c *ControlPlane) WriteRealtime(w io.Writer) error {
 	if err == nil && n < len(sc.buf) {
 		err = io.ErrShortWrite
 	}
+	clear(sc.conns)
 	sc.buf = sc.buf[:0]
 	sc.conns = sc.conns[:0]
-	sc.rtts = sc.rtts[:0]
 	realtimeScratchPool.Put(sc)
 	return err
 }

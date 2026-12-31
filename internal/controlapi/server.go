@@ -632,7 +632,11 @@ func withNoStore(next http.Handler) http.Handler {
 // withPrettyFlag wraps the API handlers so writeJSON can see the request's choice.
 func withPrettyFlag(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(&prettyResponseWriter{ResponseWriter: w, pretty: wantsPrettyJSON(r)}, r)
+		if !wantsPrettyJSON(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(&prettyResponseWriter{ResponseWriter: w, pretty: true}, r)
 	})
 }
 

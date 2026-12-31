@@ -35,17 +35,14 @@ type paddedInt64 struct {
 	_ [56]byte
 }
 
-// Series 存储预格式化的标签前缀和原子数值，独立缓存行避免跨指标伪共享
+// Series 存储预格式化的指标标识和原子数值
 type Series struct {
-	prefix []byte // 预生成的 "metric_name{label1="v1",...} "
-	// ident is prefix without the trailing space: the column name the metrics
-	// history stores once per file. Computed at creation so a sample (every 30s)
-	// does not copy a string per series.
+	// ident is the formatted "metric_name{label1=\"v1\",...}" string without a
+	// trailing space, reused by both GatherTo and metrics history.
 	ident   string
 	labels  [5]string    // all label values; labels[0] also prunes stale labeled series
 	value   atomic.Int64 // 原子操作，确保高频更新无锁
 	stripes *[seriesStripeCount]paddedInt64
-	_       [8]byte
 }
 
 // Gauge 核心结构
@@ -303,8 +300,8 @@ func (g *Gauge) createSlow(vals [5]string) *Series {
 	}
 
 	// 2. 慢路径：创建新 Series (仅在每个标签组合第一次出现时运行)
-	// 预估容量：指标名 + 4对标签键值 + 标点符号，128字节通常足够
-	buf := make([]byte, 0, 128)
+	var stackBuf [256]byte
+	buf := stackBuf[:0]
 	buf = append(buf, g.name...)
 
 	numKeys := min(len(g.labelKeys), 5)
@@ -334,12 +331,8 @@ func (g *Gauge) createSlow(vals [5]string) *Series {
 		buf = append(buf, '}')
 	}
 
-	// 标准 Prometheus 格式：指标名与数值之间必须有一个空格
-	buf = append(buf, ' ')
-
 	newS := &Series{
-		prefix: buf,
-		ident:  strings.TrimSuffix(string(buf), " "),
+		ident:  string(buf),
 		labels: vals,
 	}
 	if g.striped {
@@ -356,6 +349,23 @@ func (g *Gauge) createSlow(vals [5]string) *Series {
 		g.zero.Store(newS)
 	}
 	return newS
+}
+
+// Value4 returns the current value of the series identified by vals without
+// creating a new series on miss.
+func (g *Gauge) Value4(vals [4]string) (int64, bool) {
+	if g == nil {
+		return 0, false
+	}
+	m := g.series.Load()
+	if m == nil {
+		return 0, false
+	}
+	s, ok := (*m)[[5]string{vals[0], vals[1], vals[2], vals[3]}]
+	if !ok {
+		return 0, false
+	}
+	return s.Load(), true
 }
 
 // --- Series 数值操作：绝对无锁 ---
@@ -432,7 +442,8 @@ func (g *Gauge) GatherTo(w io.Writer, lineBuf []byte) error {
 		for _, s := range *m {
 			// 复用传入的 lineBuf
 			l := lineBuf[:0]
-			l = append(l, s.prefix...)
+			l = append(l, s.ident...)
+			l = append(l, ' ')
 			l = strconv.AppendInt(l, s.Load(), 10)
 			l = append(l, '\n')
 
