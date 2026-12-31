@@ -98,11 +98,27 @@ type respVerdictClientKey struct {
 
 const maxClientVerdicts = 16
 
+// dnsCacheEpoch anchors monotonic timestamps stored in dnsCache.fetchedNano so
+// each cache entry saves 16 bytes compared to time.Time without truncation drift.
+var dnsCacheEpoch = time.Now()
+
+func (e *dnsCache) elapsedSec(now time.Time) uint32 {
+	diff := now.Sub(dnsCacheEpoch).Nanoseconds() - e.fetchedNano
+	if diff <= 0 {
+		return 0
+	}
+	return uint32(diff / int64(time.Second))
+}
+
+func (e *dnsCache) setFetchedAt(t time.Time) {
+	e.fetchedNano = t.Sub(dnsCacheEpoch).Nanoseconds()
+}
+
 type dnsCache struct {
 	Data          []byte
 	TTLOffsets    []uint16
 	ttlOffsetsBuf [4]uint16
-	FetchedAt     time.Time
+	fetchedNano   int64
 	MinRawTTL     uint32 // minimum raw TTL across TTLOffsets for O(1) isExpired
 	IsNew         int32
 
@@ -234,7 +250,7 @@ func (e *dnsCache) isExpired(now time.Time) bool {
 	if len(e.TTLOffsets) == 0 {
 		return false
 	}
-	elapsed := uint32(max(int64(now.Sub(e.FetchedAt)/time.Second), 0))
+	elapsed := e.elapsedSec(now)
 	if e.MinRawTTL <= elapsed {
 		return true
 	}
@@ -427,7 +443,7 @@ func copyResponseFromCacheAt(cache *dnsCache, now time.Time) ([]byte, bool) {
 	respData := getDnsRespBuf(len(cache.Data))
 	copy(respData, cache.Data)
 
-	elapsed := uint32(max(int64(now.Sub(cache.FetchedAt)/time.Second), 0))
+	elapsed := cache.elapsedSec(now)
 	expired := false
 	for _, offset := range cache.TTLOffsets {
 		rawTtl := binary.BigEndian.Uint32(respData[offset : offset+4])
@@ -529,12 +545,13 @@ func (c *commonDnsCache) saveEntry(key HashKey, data []byte, opt dnsCacheSaveOpt
 		newCache.TTLOffsets = heapOffsets
 	}
 	newCache.MinRawTTL = minTTL
-	newCache.FetchedAt = time.Now()
+	newCache.setFetchedAt(time.Now())
 	atomic.StoreInt32(&newCache.IsNew, 1)
 
 	// Only take direct ownership when the slice doesn't pin significant slack
-	// capacity (e.g. a 1500B read buffer holding a 90B reply).
-	if opt.DirectSave && cap(data) <= len(data)+64 {
+	// capacity (e.g. a 1500B read buffer holding a 90B reply) and never steals
+	// a buffer belonging to dnsRespBufPool.
+	if opt.DirectSave && cap(data) <= len(data)+64 && cap(data) != dnsRespSmallCap {
 		newCache.Data = data
 	} else {
 		dataCopy := make([]byte, len(data))

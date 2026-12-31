@@ -367,7 +367,7 @@ func TestRaceGroupCacheHitZeroCopyAndOrder(t *testing.T) {
 	if !ok {
 		t.Fatalf("entryA missing")
 	}
-	entryA.FetchedAt = time.Now().Add(-time.Hour)
+	entryA.setFetchedAt(time.Now().Add(-time.Hour))
 	now := time.Now()
 	stateA, ok := entryA.tryStartRefresh(upA, now)
 	if !ok {

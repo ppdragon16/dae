@@ -779,7 +779,10 @@ func (s *Dns) upstreamOrRaceGroup(idx uint8) (upstream *Upstream, err error) {
 	}
 	r := s.upstream[idx]
 	if r.raceGroup != nil {
-		if upstream = s.raceGroupUpstream(idx); upstream == nil {
+		if upstream = r.raceGroup.readyUpstream.Load(); upstream == nil {
+			upstream = s.raceGroupUpstream(idx)
+		}
+		if upstream == nil {
 			return nil, fmt.Errorf("race group at index %d has no usable member", idx)
 		}
 		return upstream, nil

@@ -159,7 +159,7 @@ func TestDnsCacheLookupCounters(t *testing.T) {
 	if !ok {
 		t.Fatal("entry missing right after Save")
 	}
-	entry.FetchedAt = time.Now().Add(-time.Hour)
+	entry.setFetchedAt(time.Now().Add(-time.Hour))
 	c.dnsCache.PostponeRefresh(key, time.Now())
 	if _, err := c.forwardDNSSingle(query, &dnsRequest{}, qi, nil, &dnsResponseData{}, dialArg); err != nil {
 		t.Fatalf("forwardDNSSingle(stale): %v", err)

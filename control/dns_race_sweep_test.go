@@ -222,7 +222,7 @@ func TestRaceExpiredEntriesFallThroughToRacingRefresh(t *testing.T) {
 	// Age both entries past their TTL so the sweep sees them as expired.
 	for _, key := range []HashKey{keyA, keyB} {
 		if e, ok := c.dnsCache.cache.Get(key); ok {
-			e.FetchedAt = time.Now().Add(-2 * time.Hour)
+			e.setFetchedAt(time.Now().Add(-2 * time.Hour))
 		}
 	}
 	// Consume the IsNew flag of both entries: the "new answer" epilogue in

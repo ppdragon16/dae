@@ -134,7 +134,8 @@ func TestDnsECHConfigLists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pack: %v", err)
 	}
-	lists := dnsECHConfigLists(data)
+	var lists [][]byte
+	forEachDnsECHConfigList(data, func(v []byte) { lists = append(lists, v) })
 	if len(lists) != 1 {
 		t.Fatalf("got %d ech lists, want 1", len(lists))
 	}
@@ -149,7 +150,9 @@ func TestDnsECHConfigLists(t *testing.T) {
 
 	// Answers without SVCB/HTTPS records contribute nothing.
 	plain := raceTestAnswer(t, "www.example.com", netip.MustParseAddr("203.0.113.7"))
-	if lists := dnsECHConfigLists(plain); len(lists) != 0 {
+	lists = lists[:0]
+	forEachDnsECHConfigList(plain, func(v []byte) { lists = append(lists, v) })
+	if len(lists) != 0 {
 		t.Fatalf("plain A answer yielded %d ech lists", len(lists))
 	}
 }

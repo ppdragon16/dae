@@ -135,7 +135,7 @@ func TestNoOptimisticCacheSkipsStaleServing(t *testing.T) {
 		t.Fatal("entry missing right after Save")
 	}
 	// Age the entry past its record TTL.
-	entry.FetchedAt = time.Now().Add(-time.Hour)
+	entry.setFetchedAt(time.Now().Add(-time.Hour))
 
 	msg := new(dnstest.Msg)
 	msg.SetQuestion(strictQ, dnswire.TypeA)

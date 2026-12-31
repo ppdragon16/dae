@@ -198,6 +198,9 @@ type DnsController struct {
 	staticSeenMu sync.Mutex
 	staticSeen   map[staticSeenKey]staticSeenVal
 
+	asIsUpstreamsMu sync.RWMutex
+	asIsUpstreams   map[netip.AddrPort]*dns.Upstream
+
 	singleFlightGroup common.SingleFlight[HashKey, singleFlightResult, singleFlightParam] // Key: Hash by qname + ip + *outbound
 }
 
@@ -432,7 +435,9 @@ var dialArgumentPool = sync.Pool{
 }
 
 type singleFlightParam struct {
-	dnsForwarderKey
+	key          dnsForwarderKey
+	upstream     *dns.Upstream
+	dialArg      *dialArgument
 	c            *DnsController
 	data         []byte
 	qi           queryInfo
@@ -440,8 +445,47 @@ type singleFlightParam struct {
 }
 
 type dnsForwarderKey struct {
-	upstream     dns.Upstream
-	dialArgument dialArgument
+	scheme      dns.UpstreamScheme
+	hostname    string
+	path        string
+	networkType *common.NetworkType
+	dialer      *dialer.Dialer
+	target      netip.AddrPort
+}
+
+const maxAsIsUpstreams = 64
+
+func (c *DnsController) getAsIsUpstream(dst netip.AddrPort) *dns.Upstream {
+	c.asIsUpstreamsMu.RLock()
+	up := c.asIsUpstreams[dst]
+	c.asIsUpstreamsMu.RUnlock()
+	if up != nil {
+		return up
+	}
+	up = &dns.Upstream{
+		Scheme:   "udp",
+		Hostname: dst.Addr().String(),
+		Port:     dst.Port(),
+		Ip46:     netutils.FromAddr(dst.Addr()),
+		IsAsIs:   true,
+		Outbound: consts.OutboundLogicalAnd,
+		// Every client-chosen resolver collapses into one series.
+		Label: dnsAsIsMetricLabel,
+	}
+	c.asIsUpstreamsMu.Lock()
+	if c.asIsUpstreams == nil {
+		c.asIsUpstreams = make(map[netip.AddrPort]*dns.Upstream)
+	}
+	if existing, ok := c.asIsUpstreams[dst]; ok {
+		c.asIsUpstreamsMu.Unlock()
+		return existing
+	}
+	if len(c.asIsUpstreams) >= maxAsIsUpstreams {
+		clear(c.asIsUpstreams)
+	}
+	c.asIsUpstreams[dst] = up
+	c.asIsUpstreamsMu.Unlock()
+	return up
 }
 
 type queryInfo struct {
@@ -543,8 +587,8 @@ func QnameIpHash(qhash HashKey, ip netip.Addr) HashKey {
 	return HashKey(h1)
 }
 
-func (c *DnsController) hashKeyForDnsRequest(qname string, qtype uint16, srcMac [6]byte, srcIp netip.Addr) HashKey {
-	h1 := uint64(c.GetHashKey(qname, qtype, nil, nil))
+func (c *DnsController) hashKeyForDnsRequestWithQHash(qhash HashKey, qtype uint16, srcMac [6]byte, srcIp netip.Addr) HashKey {
+	h1 := uint64(c.getHashKeyWithQHash(qhash, qtype, nil, nil))
 	if !c.routing.HasClientRequestRules() {
 		return HashKey(h1)
 	}
@@ -559,6 +603,10 @@ func (c *DnsController) hashKeyForDnsRequest(qname string, qtype uint16, srcMac 
 		h1 ^= binary.LittleEndian.Uint64(addr[8:16])
 	}
 	return HashKey(h1)
+}
+
+func (c *DnsController) hashKeyForDnsRequest(qname string, qtype uint16, srcMac [6]byte, srcIp netip.Addr) HashKey {
+	return c.hashKeyForDnsRequestWithQHash(c.QnameHash(qname), qtype, srcMac, srcIp)
 }
 
 func dnsQueryInfoInto(data []byte, buf *[256]byte) (queryInfo queryInfo) {
@@ -924,7 +972,8 @@ func (c *DnsController) resolveQuery(
 // answer using only cached routing/response entries, avoiding spawning a
 // goroutine, channel, and query buffer copy on hot cache hits.
 func (c *DnsController) tryPreferFastPath(req *dnsRequest, queryInfo queryInfo, altQtype uint16) (decided, hasAnswer bool) {
-	hashKey := c.hashKeyForDnsRequest(queryInfo.qname, altQtype, req.routingResult.Mac, req.Src.Addr())
+	qhash := c.qhashForQuery(queryInfo)
+	hashKey := c.hashKeyForDnsRequestWithQHash(qhash, altQtype, req.routingResult.Mac, req.Src.Addr())
 	reqIdx, ok := c.requestSelectCache.Get(hashKey)
 	if !ok {
 		return false, false
@@ -951,7 +1000,7 @@ func (c *DnsController) tryPreferFastPath(req *dnsRequest, queryInfo queryInfo, 
 		return true, false
 	}
 	now := time.Now()
-	key := c.getHashKeyWithQHash(c.qhashForQuery(queryInfo), altQtype, altDialArg.Outbound, altDialArg.Dialer)
+	key := c.getHashKeyWithQHash(qhash, altQtype, altDialArg.Outbound, altDialArg.Dialer)
 	entry, expired, ok := c.dnsCache.PeekEntry(key, now)
 	if !ok || expired || atomic.LoadInt32(&entry.IsNew) != 0 {
 		return false, false
@@ -989,7 +1038,7 @@ func (c *DnsController) handleDNSRequest(
 	incDnsQueryMetric(queryInfo.qtype)
 
 	// Route Request.
-	hashKey := c.hashKeyForDnsRequest(queryInfo.qname, queryInfo.qtype, req.routingResult.Mac, req.Src.Addr())
+	hashKey := c.hashKeyForDnsRequestWithQHash(c.qhashForQuery(queryInfo), queryInfo.qtype, req.routingResult.Mac, req.Src.Addr())
 	RequestIndex, ok := c.requestSelectCache.Get(hashKey)
 	if !ok {
 		var err error
@@ -1017,16 +1066,7 @@ func (c *DnsController) handleDNSRequest(
 	// group upstream (members attached); handleDNSRequestByUpstream expands it.
 	var upstream *dns.Upstream
 	if RequestIndex == consts.DnsRequestOutboundIndex_AsIs {
-		upstream = &dns.Upstream{
-			Scheme:   "udp",
-			Hostname: req.Dst.Addr().String(),
-			Port:     req.Dst.Port(),
-			Ip46:     netutils.FromAddr(req.Dst.Addr()),
-			IsAsIs:   true,
-			Outbound: consts.OutboundLogicalAnd,
-			// Every client-chosen resolver collapses into one series.
-			Label: dnsAsIsMetricLabel,
-		}
+		upstream = c.getAsIsUpstream(req.Dst)
 	} else {
 		var err error
 		upstream, err = c.routing.GetUpstream(RequestIndex)
@@ -1130,9 +1170,7 @@ Dial:
 				if dnsResp.isNew && dnsResp.cacheEntry != nil {
 					dnsResp.cacheEntry.echRegisteredAt.Store(time.Now().Unix())
 				}
-				for _, list := range dnsECHConfigLists(dnsResp.respData) {
-					sniffing.RegisterECHConfigList(list)
-				}
+				forEachDnsECHConfigList(dnsResp.respData, sniffing.RegisterECHConfigList)
 			}
 		}
 		upstream = winner
@@ -1242,7 +1280,7 @@ Dial:
 				// re-validates the route instead of pinning it for an hour.
 				if invokingDepth > 1 && !c.routing.HasClientResponseRules() && shouldCacheDomainName(queryInfo.qname) {
 					ttl := min(max(time.Duration(finalTtl)*time.Second, minLearnedRouteTTL), maxLearnedRouteTTL)
-					hashKey := c.hashKeyForDnsRequest(queryInfo.qname, queryInfo.qtype, req.routingResult.Mac, req.Src.Addr())
+					hashKey := c.hashKeyForDnsRequestWithQHash(c.qhashForQuery(queryInfo), queryInfo.qtype, req.routingResult.Mac, req.Src.Addr())
 					c.requestSelectCache.SaveWithTTL(hashKey, learnedIdx, ttl)
 				}
 				break Dial
@@ -1291,7 +1329,8 @@ Dial:
 		// empty. Both proceed with the zero values — the same results the
 		// eager parse of the no-response-rules path would have produced.
 		ips, ttl := finalIps, finalTtl
-		c.saveSniffDomainCache(queryInfo.qname, ips, ttl)
+		qhash := c.qhashForQuery(queryInfo)
+		c.saveSniffDomainCacheWithQHash(qhash, ips, ttl)
 		// Update eBPF lookup cache. Always register the domain — even when its
 		// bitmap is all zero — so domainStates[ip].total counts every cached
 		// domain and the domain_routing_map invariant (matched[i] == total)
@@ -1299,7 +1338,7 @@ Dial:
 		domainBitmap := common.ObtainDomainBitmap()
 		defer common.RecycleDomainBitmap(domainBitmap)
 		c.matchBitmap(queryInfo.qname, domainBitmap)
-		err = c.updateLookupCache(queryInfo.qname, domainBitmap, ips, time.Duration(ttl)*time.Second)
+		err = c.updateLookupCacheWithQHash(qhash, domainBitmap, ips, time.Duration(ttl)*time.Second)
 	}
 	return err
 }
@@ -1876,7 +1915,10 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 			entry.postponeRefresh(upstream, token, time.Now())
 			return
 		}
-		_, saved, _, leader, _, err := c.singleFlightForwardDNSWithSaved(p.qi, p.data, p.upstream, &p.dialArg, true)
+		r, saved, _, leader, shared, err := c.singleFlightForwardDNSWithSaved(p.qi, p.data, p.upstream, &p.dialArg, true)
+		if r != nil && !shared && cap(r) == dnsRespSmallCap {
+			putDnsRespBuf(r)
+		}
 		if err != nil || !saved {
 			// Only the singleflight leader postpones: shared callers observed
 			// the same failure/uncacheable reply and would double-count the attempt.
@@ -1934,11 +1976,17 @@ func (c *DnsController) forwardError(err error, dialArg *dialArgument, queryInfo
 // saveSniffDomainCache populates sniffDomainCache for qname/ips under the
 // active sniff_verify_mode.
 func (c *DnsController) saveSniffDomainCache(qname string, ips []netip.Addr, ttl uint32) {
+	if len(ips) == 0 || c.getSniffVerifyMode() == consts.SniffVerifyMode_None {
+		return
+	}
+	c.saveSniffDomainCacheWithQHash(c.QnameHash(qname), ips, ttl)
+}
+
+func (c *DnsController) saveSniffDomainCacheWithQHash(qHash HashKey, ips []netip.Addr, ttl uint32) {
 	sniffVerifyMode := c.getSniffVerifyMode()
 	if len(ips) == 0 || sniffVerifyMode == consts.SniffVerifyMode_None {
 		return
 	}
-	qHash := c.QnameHash(qname)
 	lookupTTL := max(time.Duration(ttl)*time.Second, c.minSniffingTtl)
 	switch sniffVerifyMode {
 	case consts.SniffVerifyMode_Loose:
@@ -2090,6 +2138,13 @@ func (c *DnsController) updateLookupCache(qname string, domainBitmap []uint32, i
 	if len(ips) == 0 {
 		return nil
 	}
+	return c.updateLookupCacheWithQHash(c.QnameHash(qname), domainBitmap, ips, ttl)
+}
+
+func (c *DnsController) updateLookupCacheWithQHash(qHash HashKey, domainBitmap []uint32, ips []netip.Addr, ttl time.Duration) error {
+	if len(ips) == 0 {
+		return nil
+	}
 	if c.domainStateTransferred.Load() || c.coreIpDomainCache == nil {
 		// The controller is being torn down or already transferred its domain
 		// state to a successor (update-dns); skip caching and eBPF adds so
@@ -2104,8 +2159,6 @@ func (c *DnsController) updateLookupCache(qname string, domainBitmap []uint32, i
 	lookupTTL := max(ttl, c.minSniffingTtl)
 	// Avoid caching bytes from pool.
 	var bitmapToCache *[32]uint32
-
-	qHash := c.QnameHash(qname)
 
 	for _, ip := range ips {
 		hashKey := QnameIpHash(qHash, ip)
@@ -2462,7 +2515,7 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 	if respData != nil {
 		if !shared {
 			dnsResp.respData = respData
-			dnsResp.fromPool = false
+			dnsResp.fromPool = cap(respData) == dnsRespSmallCap
 		} else {
 			// Each dns handler goroutine should NOT share the same response data.
 			dnsResp.respData = getDnsRespBuf(len(respData))
@@ -2503,16 +2556,25 @@ func (c *DnsController) singleFlightForwardDNSWithSaved(
 	qi queryInfo, data []byte, upstream *dns.Upstream, dialArgument *dialArgument, isBackground bool) (r []byte, saved bool, cacheEntry *dnsCache, leader bool, shared bool, err error) {
 	hashKey := c.singleFlightKey(qi, upstream, dialArgument)
 	param := singleFlightParam{
-		dnsForwarderKey: dnsForwarderKey{upstream: *upstream, dialArgument: *dialArgument},
-		c:               c,
-		data:            data,
-		qi:              qi,
-		isBackground:    isBackground,
+		key: dnsForwarderKey{
+			scheme:      upstream.Scheme,
+			hostname:    upstream.Hostname,
+			path:        upstream.Path,
+			networkType: dialArgument.networkType,
+			dialer:      dialArgument.Dialer,
+			target:      dialArgument.Target,
+		},
+		upstream:     upstream,
+		dialArg:      dialArgument,
+		c:            c,
+		data:         data,
+		qi:           qi,
+		isBackground: isBackground,
 	}
 	res, err, leader, shared := c.singleFlightGroup.Do(hashKey, param, func(p singleFlightParam) (singleFlightResult, error) {
-		forwarderKey := p.dnsForwarderKey
-		upstream := forwarderKey.upstream
-		dialArgument := forwarderKey.dialArgument
+		forwarderKey := p.key
+		upstream := *p.upstream
+		dialArgument := *p.dialArg
 		c := p.c
 		data := p.data
 		qname := p.qi.qname
@@ -2696,7 +2758,7 @@ func (c *DnsController) LookupDomainsByIP(ip netip.Addr) []IpDomainLookupResult 
 		if !ok {
 			return true
 		}
-		elapsed := uint32(time.Since(cache.FetchedAt).Seconds())
+		elapsed := cache.elapsedSec(time.Now())
 
 		it, iterOK := newDNSRRIterator(cache.Data)
 		if !iterOK {

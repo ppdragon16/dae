@@ -95,8 +95,15 @@ func (m *DnsManager) read() (data []byte, err error) {
 			return nil, err
 		}
 		msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		data = make([]byte, msgLen)
+		if msgLen <= dnsRespSmallCap {
+			data = getDnsRespBuf(msgLen)
+		} else {
+			data = make([]byte, msgLen)
+		}
 		if _, err = io.ReadFull(m.conn, data); err != nil {
+			if cap(data) == dnsRespSmallCap {
+				putDnsRespBuf(data)
+			}
 			return nil, err
 		}
 	} else {
@@ -111,7 +118,11 @@ func (m *DnsManager) read() (data []byte, err error) {
 		if n, err = m.conn.Read(buf); err != nil {
 			return nil, err
 		}
-		data = make([]byte, n)
+		if n <= dnsRespSmallCap {
+			data = getDnsRespBuf(n)
+		} else {
+			data = make([]byte, n)
+		}
 		copy(data, buf[:n])
 	}
 	return data, nil
@@ -120,6 +131,9 @@ func (m *DnsManager) read() (data []byte, err error) {
 func (m *DnsManager) feed(data []byte) {
 	if len(data) < 12 {
 		log.Errorf("Wrong DNS response: length %d too short, data: %v", len(data), data)
+		if cap(data) == dnsRespSmallCap {
+			putDnsRespBuf(data)
+		}
 		return
 	}
 	id := dnsId(data)
@@ -138,6 +152,9 @@ func (m *DnsManager) feed(data []byte) {
 		if log.IsLevelEnabled(log.DebugLevel) {
 			log.Debugf("Unknown dns resp msg, stream: %v, id: %v", m.stream, id)
 		}
+		if cap(data) == dnsRespSmallCap {
+			putDnsRespBuf(data)
+		}
 		// Ignore message from unknown session
 		return
 	}
@@ -148,6 +165,9 @@ func (m *DnsManager) feed(data []byte) {
 	default:
 		if log.IsLevelEnabled(log.DebugLevel) {
 			log.Debugf("Drop dns resp msg, stream: %v, id: %v", m.stream, id)
+		}
+		if cap(data) == dnsRespSmallCap {
+			putDnsRespBuf(data)
 		}
 		// Channel full, drop the message
 	}
@@ -292,7 +312,10 @@ func (m *DnsManager) Resolve(ctx context.Context, data []byte) (resp []byte, err
 		}
 		// Cleanup recvCh
 		select {
-		case <-recvCh:
+		case dropped := <-recvCh:
+			if cap(dropped) == dnsRespSmallCap {
+				putDnsRespBuf(dropped)
+			}
 		default:
 		}
 		recvChannelPool.Put(recvCh)

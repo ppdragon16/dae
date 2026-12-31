@@ -389,13 +389,14 @@ func dnsSVCBHints(rdata []byte, ips []netip.Addr) []netip.Addr {
 	return ips
 }
 
-// dnsECHConfigLists returns the raw ECHConfigList of every ech SvcParam (key 5)
-// carried by the SVCB/HTTPS answers of a response. The returned slices point
-// into data; the caller must consume them before the buffer is recycled.
-func dnsECHConfigLists(data []byte) (lists [][]byte) {
+// forEachDnsECHConfigList invokes fn for the raw ECHConfigList of every ech
+// SvcParam (key 5) carried by the SVCB/HTTPS answers of a response without
+// allocating an intermediate slice. The passed slices point into data; fn must
+// consume them before the buffer is recycled.
+func forEachDnsECHConfigList(data []byte, fn func([]byte)) {
 	it, ok := newDNSRRIterator(data)
 	if !ok {
-		return nil
+		return
 	}
 	for off, ok := it.Next(); ok; off, ok = it.Next() {
 		rtype := binary.BigEndian.Uint16(data[off : off+2])
@@ -409,11 +410,10 @@ func dnsECHConfigLists(data []byte) (lists [][]byte) {
 		}
 		walkSVCBParams(data[rdataOff:rdataOff+rdLen], func(key uint16, value []byte) {
 			if key == 5 && len(value) > 0 { // ech
-				lists = append(lists, value)
+				fn(value)
 			}
 		})
 	}
-	return lists
 }
 
 func dnsAnswers(data []byte) (ips []netip.Addr, minTTL uint32) {

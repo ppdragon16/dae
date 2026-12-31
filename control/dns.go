@@ -507,11 +507,21 @@ func (d *DoTLS) createNewConn(ctx context.Context) (*utls.Conn, error) {
 }
 
 func (d *DoTLS) getConn(ctx context.Context) (*utls.Conn, error) {
-	conn, _, err := d.getConnWithReuse(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		conn, _, err := d.getConnWithReuse(deadline)
+		return conn, err
+	}
+	conn, _, err := d.getConnWithReuse(time.Now().Add(dnsForwardTimeout))
 	return conn, err
 }
 
-func (d *DoTLS) getConnWithReuse(ctx context.Context) (*utls.Conn, bool, error) {
+func (d *DoTLS) createNewConnWithDeadline(deadline time.Time) (*utls.Conn, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	return d.createNewConn(ctx)
+}
+
+func (d *DoTLS) getConnWithReuse(deadline time.Time) (*utls.Conn, bool, error) {
 	d.mu.Lock()
 	if n := len(d.pool); n > 0 {
 		conn := d.pool[n-1]
@@ -525,7 +535,7 @@ func (d *DoTLS) getConnWithReuse(ctx context.Context) (*utls.Conn, bool, error) 
 	if closed {
 		return nil, false, net.ErrClosed
 	}
-	conn, err := d.createNewConn(ctx)
+	conn, err := d.createNewConnWithDeadline(deadline)
 	return conn, false, err
 }
 
@@ -542,15 +552,13 @@ func (d *DoTLS) putConn(conn *utls.Conn) {
 
 func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
 	deadline := time.Now().Add(dnsForwardTimeout)
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
 
 	var firstErr error
 	for attempt := range 2 {
 		var conn *utls.Conn
 		var reused bool
 		if attempt == 0 {
-			conn, reused, err = d.getConnWithReuse(ctx)
+			conn, reused, err = d.getConnWithReuse(deadline)
 		} else {
 			d.mu.Lock()
 			closed := d.closed
@@ -558,7 +566,7 @@ func (d *DoTLS) ForwardDNS(data []byte) (resp []byte, err error) {
 			if closed || time.Until(deadline) <= 0 {
 				return nil, firstErr
 			}
-			conn, err = d.createNewConn(ctx)
+			conn, err = d.createNewConnWithDeadline(deadline)
 		}
 		if err != nil {
 			if attempt > 0 {
@@ -635,21 +643,26 @@ func NewUdpForwarder(dialArg dialArgument) *DoTcpOrUdp {
 }
 
 func (d *DoTcpOrUdp) ForwardDNS(data []byte) (resp []byte, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), dnsForwardTimeout)
-	defer cancel()
-	return d.forwardWithRetry(ctx, data)
+	return d.forwardWithRetry(nil, time.Now().Add(dnsForwardTimeout), data)
 }
 
 // forwardWithRetry executes one DNS exchange and retries once on net.ErrClosed
 // (which can occur when a pooled DnsManager closes concurrently with Resolve).
-func (d *DoTcpOrUdp) forwardWithRetry(ctx context.Context, data []byte) (resp []byte, err error) {
+func (d *DoTcpOrUdp) forwardWithRetry(ctx context.Context, deadline time.Time, data []byte) (resp []byte, err error) {
 	const maxRetries = 1
 	for i := 0; i <= maxRetries; i++ {
 		if d.closed.Load() {
 			return nil, net.ErrClosed
 		}
-		resp, err = d.forwardDnsWithContext(ctx, data)
-		if !errors.Is(err, net.ErrClosed) || d.closed.Load() || ctx.Err() != nil {
+		resp, err = d.forwardDnsWithContext(ctx, deadline, data)
+		if !errors.Is(err, net.ErrClosed) || d.closed.Load() {
+			break
+		}
+		if ctx != nil {
+			if ctx.Err() != nil {
+				break
+			}
+		} else if time.Until(deadline) <= 0 {
 			break
 		}
 	}
@@ -680,7 +693,7 @@ func (d *DoTcpOrUdp) ensureIdleTimer() {
 	}
 }
 
-func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]byte, error) {
+func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, deadline time.Time, data []byte) ([]byte, error) {
 	if d.closed.Load() {
 		return nil, net.ErrClosed
 	}
@@ -702,7 +715,13 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 		created := false
 		mgr = d.dnsManager[index].Load()
 		if mgr == nil || mgr.IsClosed() {
-			conn, err := d.dialArgument.Dialer.DialContext(ctx, d.network, d.dialArgument.Target.String())
+			dialCtx := ctx
+			var cancel context.CancelFunc
+			if dialCtx == nil {
+				dialCtx, cancel = context.WithDeadline(context.Background(), deadline)
+				defer cancel()
+			}
+			conn, err := d.dialArgument.Dialer.DialContext(dialCtx, d.network, d.dialArgument.Target.String())
 			if err != nil {
 				d.mu[index].Unlock()
 				return nil, err
@@ -725,7 +744,11 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, data []byte) ([]
 		}
 	}
 
-	resp, err := mgr.Resolve(ctx, data)
+	resolveCtx := ctx
+	if resolveCtx == nil {
+		resolveCtx = context.Background()
+	}
+	resp, err := mgr.Resolve(resolveCtx, data)
 	isNetError, isClosed, isTimeout, _ := GetNetErrorInfo(err)
 	if isClosed {
 		mgr.Close()
@@ -816,14 +839,22 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 	tcpCtx, tcpCancel := context.WithTimeout(context.Background(), dnsForwardTimeout)
 	defer tcpCancel()
 
+	var winnerClaimed atomic.Bool
 	// Copy data synchronously before spawning either goroutine: whichever leg
 	// wins first lets our caller recycle data immediately, while the losing leg
 	// may still be dialing or writing.
+	tcpDeadline := time.Now().Add(dnsForwardTimeout)
 	tcpData := pool.GetBuffer(len(data))
 	copy(tcpData, data)
 	go func() {
 		defer pool.PutBuffer(tcpData)
-		r, err := d.doTcp.forwardWithRetry(tcpCtx, tcpData)
+		r, err := d.doTcp.forwardWithRetry(tcpCtx, tcpDeadline, tcpData)
+		if err == nil && winnerClaimed.Load() {
+			if cap(r) == dnsRespSmallCap {
+				putDnsRespBuf(r)
+			}
+			r = nil
+		}
 		resCh <- dnsResult{true, r, err}
 	}()
 
@@ -839,6 +870,12 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 			}
 		} else {
 			d.maybeReviveUdp()
+			if winnerClaimed.Load() {
+				if cap(r) == dnsRespSmallCap {
+					putDnsRespBuf(r)
+				}
+				r = nil
+			}
 		}
 		resCh <- dnsResult{false, r, e}
 	}()
@@ -848,6 +885,12 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 	for i := 0; i < 2; i++ {
 		res := <-resCh
 		if res.err == nil {
+			if !winnerClaimed.CompareAndSwap(false, true) || res.respData == nil {
+				if cap(res.respData) == dnsRespSmallCap {
+					putDnsRespBuf(res.respData)
+				}
+				continue
+			}
 			// Cancel only the TCP goroutine (see above).
 			tcpCancel()
 			respData = res.respData

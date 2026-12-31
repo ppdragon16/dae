@@ -120,14 +120,17 @@ func (c *ControlPlane) handleTcpDns(
 	} else if dc == nil {
 		log.Errorln("Failed to handle tcp dns request: dns controller not initialized")
 		servFail()
-	} else if err = dc.resolveQuery(data, dq, queryInfo, respData); err != nil {
-		log.Errorf("Failed to handle tcp dns request: %v", err)
-		servFail()
-	} else if respData.respData == nil || !dnsResponse(respData.respData) || len(respData.respData) > consts.DnsMaxMessageSize {
-		log.Warnln("tcp dns lookup produced no usable answer; answered SERVFAIL")
-		servFail()
 	} else {
-		dataToWrite = respData.respData
+		queryInfo.qhash = dc.QnameHash(queryInfo.qname)
+		if err = dc.resolveQuery(data, dq, queryInfo, respData); err != nil {
+			log.Errorf("Failed to handle tcp dns request: %v", err)
+			servFail()
+		} else if respData.respData == nil || !dnsResponse(respData.respData) || len(respData.respData) > consts.DnsMaxMessageSize {
+			log.Warnln("tcp dns lookup produced no usable answer; answered SERVFAIL")
+			servFail()
+		} else {
+			dataToWrite = respData.respData
+		}
 	}
 	RecycleDnsRequest(dq)
 	if len(dataToWrite) == 0 {

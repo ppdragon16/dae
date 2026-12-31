@@ -320,7 +320,7 @@ func TestCacheAgesEveryRecordInACNAMEChain(t *testing.T) {
 
 	// Age the entry by 100s: each record loses its own elapsed seconds, and the
 	// ones whose remaining TTL would go negative are clamped to 5s.
-	entry.FetchedAt = time.Now().Add(-100 * time.Second)
+	entry.setFetchedAt(time.Now().Add(-100 * time.Second))
 	resp, expired, _ := c.Get(key)
 	if resp == nil {
 		t.Fatal("no answer from the cache")
