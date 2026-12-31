@@ -323,6 +323,15 @@ func (s *Sniffer) IsDrained() bool {
 	return drained
 }
 
+// HasBufferedData reports whether Read will return buffered bytes or a saved
+// read error without blocking on the underlying reader.
+func (s *Sniffer) HasBufferedData() bool {
+	s.readMu.Lock()
+	has := (s.buf != nil && s.buf.Len() > 0) || s.dataError != nil
+	s.readMu.Unlock()
+	return has
+}
+
 func (s *Sniffer) IsClosed() bool {
 	if s == nil {
 		return true

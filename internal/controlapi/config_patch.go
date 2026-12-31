@@ -166,6 +166,9 @@ func findNamedBlockRange(s string, from int, name string) (start, end int, found
 		}
 		wordStart := pos
 		for pos < len(s) && isWordChar(s[pos]) {
+			if s[pos] == '/' && pos+1 < len(s) && s[pos+1] == '*' {
+				break
+			}
 			pos++
 		}
 		if pos == wordStart {

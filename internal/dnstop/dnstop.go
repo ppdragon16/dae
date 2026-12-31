@@ -295,7 +295,7 @@ type Recorder struct {
 	rejectWake        chan struct{}
 	rejectWakePending atomic.Bool
 	dropped           atomic.Int64
-	drainCursor       int // owned exclusively by aggregator goroutine / drain()
+	drainCursor       atomic.Uint32
 
 	// The aggregator goroutine is the only writer of the table; readers of the
 	// API take RLock. Nothing here is reached from the query path.
@@ -761,8 +761,7 @@ func (r *Recorder) sumLocked(key string, from, cur int64) Count {
 
 func (r *Recorder) swapNextDoneShard(dst []byte) []byte {
 	for range len(r.doneQueues) {
-		idx := r.drainCursor
-		r.drainCursor = (r.drainCursor + 1) & (doneShards - 1)
+		idx := (r.drainCursor.Add(1) - 1) & (doneShards - 1)
 		out := r.doneQueues[idx].swapInto(dst)
 		if len(out) > 0 {
 			return out

@@ -54,7 +54,7 @@ func NewConnSniffer(conn net.Conn) ConnSnifferInterface {
 // bytes or a saved read error.
 func (s *ConnSniffer) HasBufferedSniffData() bool {
 	sn := s.sniffer.Load()
-	return sn != nil && !sn.IsDrained()
+	return sn != nil && sn.HasBufferedData()
 }
 
 func (s *ConnSniffer) SniffTcp() (string, error) {

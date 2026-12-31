@@ -73,7 +73,17 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result sniff
 		if !sniffing.IsLikelyQuicInitialPacket(data) {
 			return sniffingResult{}, true, nil
 		}
-		local := sniffing.NewPacketSnifferInPlace(data)
+		// Copy data into a stack buffer before in-place QUIC header decryption
+		// so sniffQuicBlock never mutates a caller-owned or shared slice.
+		var sniffBuf [consts.EthernetMtu]byte
+		var scratch []byte
+		if len(data) <= len(sniffBuf) {
+			scratch = sniffBuf[:len(data)]
+			copy(scratch, data)
+		} else {
+			scratch = slices.Clone(data)
+		}
+		local := sniffing.NewPacketSnifferInPlace(scratch)
 		domain, err = local.SniffUdp()
 		if err != nil && !sniffing.IsSniffingError(err) {
 			local.Close()

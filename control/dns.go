@@ -875,8 +875,8 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 	var firstErr error
 	for i := 0; i < 2; i++ {
 		res := <-resCh
-		if res.err == nil {
-			if !winnerClaimed.CompareAndSwap(false, true) || res.respData == nil {
+		if res.err == nil && res.respData != nil {
+			if !winnerClaimed.CompareAndSwap(false, true) {
 				if cap(res.respData) == dnsRespSmallCap {
 					putDnsRespBuf(res.respData)
 				}

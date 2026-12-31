@@ -631,8 +631,8 @@ func TestFindSectionFilePreferChildSplitDNS(t *testing.T) {
 func TestFindNamedBlockRangeSkipsBlockComments(t *testing.T) {
 	cfg := `
 /* group { fake { a: 1 } } */
-group {
-  /* decoy { } */
+group/* { fake_hdr } */{
+  /* inner_comment { } */
   real {
     policy: min
   }
@@ -643,7 +643,7 @@ group {
 		t.Fatalf("findNamedBlockRange(group): found=%v err=%v", found, err)
 	}
 	body := cfg[s:e]
-	if !strings.Contains(body, "real {") || strings.Contains(body, "fake {") {
+	if !strings.Contains(body, "real {") || !strings.Contains(body, "inner_comment") || strings.Contains(body, "fake") {
 		t.Fatalf("unexpected group body: %q", body)
 	}
 }
