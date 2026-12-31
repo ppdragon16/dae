@@ -1605,22 +1605,26 @@ func (c *DnsController) forwardCandidatesRace(
 			cand := &candidates[res.idx]
 			if res.win {
 				if res.idx >= primaryCount {
-					// Drain already-queued failures so a primary that errored
-					// concurrently with its backup's win still gets demoted.
-				drain:
-					for {
-						select {
-						case f := <-results:
-							if f.idx < primaryCount && f.demote {
-								primaryDemote[f.idx] = true
-							}
-						default:
-							break drain
-						}
-					}
-					if pIdx := cand.parentIdx; pIdx >= 0 && pIdx < primaryCount && primaryDemote[pIdx] {
+					if pIdx := cand.parentIdx; pIdx >= 0 && pIdx < primaryCount {
 						if pd := candidates[pIdx].dialArg.Dialer; pd != nil && pd != cand.dialArg.Dialer {
-							pd.ReportUnavailable()
+							demotePrimary := primaryDemote[pIdx]
+							// Drain already-queued results if pIdx hasn't failed yet so
+							// a concurrent primary error still triggers demotion.
+						drain:
+							for !demotePrimary {
+								select {
+								case f := <-results:
+									if f.idx == pIdx && f.demote {
+										demotePrimary = true
+										break drain
+									}
+								default:
+									break drain
+								}
+							}
+							if demotePrimary {
+								pd.ReportUnavailable()
+							}
 						}
 					}
 				}
