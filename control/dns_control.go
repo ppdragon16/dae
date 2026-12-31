@@ -604,10 +604,6 @@ func (c *DnsController) hashKeyForDnsRequestWithQHash(qhash HashKey, qtype uint1
 	return HashKey(h1)
 }
 
-func (c *DnsController) hashKeyForDnsRequest(qname string, qtype uint16, srcMac [6]byte, srcIp netip.Addr) HashKey {
-	return c.hashKeyForDnsRequestWithQHash(c.QnameHash(qname), qtype, srcMac, srcIp)
-}
-
 func dnsQueryInfoInto(data []byte, buf *[256]byte) (queryInfo queryInfo) {
 	qname, qtype, ok := dnsQuestionInto(data, buf)
 	if !ok {

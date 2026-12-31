@@ -634,7 +634,7 @@ func NewUdpForwarder(dialArg dialArgument) *DoTcpOrUdp {
 }
 
 func (d *DoTcpOrUdp) ForwardDNS(data []byte) (resp []byte, err error) {
-	return d.forwardWithRetry(nil, time.Now().Add(dnsForwardTimeout), data)
+	return d.forwardWithRetry(context.Background(), time.Now().Add(dnsForwardTimeout), data)
 }
 
 // forwardWithRetry executes one DNS exchange and retries once on net.ErrClosed
@@ -649,11 +649,7 @@ func (d *DoTcpOrUdp) forwardWithRetry(ctx context.Context, deadline time.Time, d
 		if !errors.Is(err, net.ErrClosed) || d.closed.Load() {
 			break
 		}
-		if ctx != nil {
-			if ctx.Err() != nil {
-				break
-			}
-		} else if time.Until(deadline) <= 0 {
+		if ctx.Err() != nil || time.Until(deadline) <= 0 {
 			break
 		}
 	}
@@ -708,8 +704,8 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, deadline time.Ti
 		if mgr == nil || mgr.IsClosed() {
 			dialCtx := ctx
 			var cancel context.CancelFunc
-			if dialCtx == nil {
-				dialCtx, cancel = context.WithDeadline(context.Background(), deadline)
+			if _, hasDeadline := dialCtx.Deadline(); !hasDeadline {
+				dialCtx, cancel = context.WithDeadline(dialCtx, deadline)
 				defer cancel()
 			}
 			conn, err := d.dialArgument.Dialer.DialContext(dialCtx, d.network, d.dialArgument.Target.String())
@@ -735,11 +731,7 @@ func (d *DoTcpOrUdp) forwardDnsWithContext(ctx context.Context, deadline time.Ti
 		}
 	}
 
-	resolveCtx := ctx
-	if resolveCtx == nil {
-		resolveCtx = context.Background()
-	}
-	resp, err := mgr.Resolve(resolveCtx, data)
+	resp, err := mgr.Resolve(ctx, data)
 	isNetError, isClosed, isTimeout, _ := GetNetErrorInfo(err)
 	if isClosed {
 		mgr.Close()
