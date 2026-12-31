@@ -289,8 +289,8 @@ func TestWriteRawReportsErrorsThrottledAndRecovers(t *testing.T) {
 	stderrOut = selfFail
 	l.SetOutput(selfFail)
 	l.WriteRaw([]byte("line 5\n"))
-	if l.writeErrAtNano != 0 {
-		t.Fatalf("writeErrAtNano = %d when out == stderrOut, want 0", l.writeErrAtNano)
+	if !l.writeErrAt.IsZero() {
+		t.Fatalf("writeErrAt = %v when out == stderrOut, want zero", l.writeErrAt)
 	}
 }
 
