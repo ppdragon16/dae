@@ -186,6 +186,12 @@ func validateTransportGlobals(g *config.Global) error {
 	}
 	switch g.TlsImplementation {
 	case "", "tls":
+		// ShadowTLS and REALITY consume utls_imitate even under default tls_implementation.
+		if g.UtlsImitate != "" {
+			if _, err := outboundtls.NameToUtlsClientHelloID(g.UtlsImitate); err != nil {
+				return fmt.Errorf("invalid utls_imitate %q: %w", g.UtlsImitate, err)
+			}
+		}
 	case "utls":
 		if _, err := outboundtls.NameToUtlsClientHelloID(g.UtlsImitate); err != nil {
 			return fmt.Errorf("invalid utls_imitate %q: %w", g.UtlsImitate, err)

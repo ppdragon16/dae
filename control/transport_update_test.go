@@ -77,6 +77,20 @@ func TestTransportOptionKeyUsesProtocolCapabilities(t *testing.T) {
 	}
 }
 
+func TestValidateTransportGlobalsChecksUtlsImitateUnderTLS(t *testing.T) {
+	for _, impl := range []string{"", "tls"} {
+		if err := validateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: ""}); err != nil {
+			t.Fatalf("empty utls_imitate with impl=%q failed: %v", impl, err)
+		}
+		if err := validateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: "chrome_133"}); err != nil {
+			t.Fatalf("valid utls_imitate with impl=%q failed: %v", impl, err)
+		}
+		if err := validateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: "no_such_fp"}); err == nil {
+			t.Fatalf("expected invalid utls_imitate with impl=%q to fail", impl)
+		}
+	}
+}
+
 func TestTransportUpdateOnlyRebuildsAffectedProtocols(t *testing.T) {
 	links := map[string][]string{"sub": {
 		"socks5://127.0.0.1:1081#socks",
