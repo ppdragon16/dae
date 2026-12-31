@@ -1453,3 +1453,169 @@ func TestDNSDialerRaceStaggeredBackupDelaysAndBackupFailIsolation(t *testing.T) 
 		t.Fatalf("expected d3 to launch at ~90ms relative to t=0 (not prematurely on d2 failure), took %v", elapsed)
 	}
 }
+
+func setTestDialerNeedAliveState(t *testing.T, d *dialer.Dialer, v bool) {
+	t.Helper()
+	elem := reflect.ValueOf(d).Elem()
+	f := elem.FieldByName("needAliveState")
+	if !f.IsValid() {
+		t.Fatal("needAliveState field not found")
+	}
+	*(*bool)(unsafe.Pointer(f.UnsafeAddr())) = v
+	if v {
+		sup := elem.FieldByName("supported")
+		if !sup.IsValid() {
+			t.Fatal("supported field not found")
+		}
+		(*atomic.Uint32)(unsafe.Pointer(sup.UnsafeAddr())).Store(0xffffffff)
+	}
+}
+
+func TestDNSDialerRaceBackupRescueDemotesPrimary(t *testing.T) {
+	ipOK := netip.MustParseAddr("203.0.113.155")
+	netErr := &net.OpError{Op: "dial", Net: "udp", Err: errors.New("broken route")}
+
+	t.Run("primary net error rescued by backup demotes primary only", func(t *testing.T) {
+		p1 := newDNSMockProxy("primary-err", 0, netip.Addr{}, netErr)
+		p2 := newDNSMockProxy("backup-ok", 5*time.Millisecond, ipOK, nil)
+		c, _, dialers, up := newDNSDialerRaceFixture(t,
+			[]*dnsMockProxy{p1, p2},
+			[]*dialer.Annotation{
+				{RaceTag: "sg", RaceDelay: 500 * time.Millisecond, HasRaceDelay: true},
+				{RaceTag: "sg", RaceDelay: 500 * time.Millisecond, HasRaceDelay: true},
+			},
+		)
+		for _, d := range dialers {
+			setTestDialerNeedAliveState(t, d, true)
+		}
+		const qname = "dns-rescue-demote.example.com"
+		data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+		req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+		defer RecycleDnsRequest(req)
+
+		out := &dialArgument{}
+		dnsResp := &dnsResponseData{}
+		if _, err := c.forwardDNSSingle(data, req, queryInfo{qname: qname, qtype: dnswire.TypeA}, up, dnsResp, out); err != nil {
+			t.Fatalf("forwardDNSSingle: %v", err)
+		}
+		if dnsResp.respData != nil && dnsResp.fromPool {
+			putDnsRespBuf(dnsResp.respData)
+		}
+		if out.Dialer != dialers[1] {
+			t.Fatalf("expected backup to win, got %v", out.Dialer.Name)
+		}
+		if got := dialerCheckNotified(t, dialers[0]); got != 1 {
+			t.Fatalf("primary ReportUnavailable notifications = %d, want 1", got)
+		}
+		if got := dialerCheckNotified(t, dialers[1]); got != 0 {
+			t.Fatalf("backup ReportUnavailable notifications = %d, want 0", got)
+		}
+	})
+
+	t.Run("slow primary beaten by backup does not demote primary", func(t *testing.T) {
+		p1 := newDNSMockProxy("primary-slow", 300*time.Millisecond, ipOK, nil)
+		p2 := newDNSMockProxy("backup-fast", 5*time.Millisecond, ipOK, nil)
+		c, _, dialers, up := newDNSDialerRaceFixture(t,
+			[]*dnsMockProxy{p1, p2},
+			[]*dialer.Annotation{
+				{RaceTag: "sg", RaceDelay: 20 * time.Millisecond, HasRaceDelay: true},
+				{RaceTag: "sg", RaceDelay: 20 * time.Millisecond, HasRaceDelay: true},
+			},
+		)
+		for _, d := range dialers {
+			setTestDialerNeedAliveState(t, d, true)
+		}
+		const qname = "dns-slow-no-demote.example.com"
+		data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+		req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+		defer RecycleDnsRequest(req)
+
+		out := &dialArgument{}
+		dnsResp := &dnsResponseData{}
+		if _, err := c.forwardDNSSingle(data, req, queryInfo{qname: qname, qtype: dnswire.TypeA}, up, dnsResp, out); err != nil {
+			t.Fatalf("forwardDNSSingle: %v", err)
+		}
+		if dnsResp.respData != nil && dnsResp.fromPool {
+			putDnsRespBuf(dnsResp.respData)
+		}
+		if out.Dialer != dialers[1] {
+			t.Fatalf("expected backup to win, got %v", out.Dialer.Name)
+		}
+		if got := dialerCheckNotified(t, dialers[0]); got != 0 {
+			t.Fatalf("slow healthy primary ReportUnavailable notifications = %d, want 0", got)
+		}
+		if got := dialerCheckNotified(t, dialers[1]); got != 0 {
+			t.Fatalf("backup ReportUnavailable notifications = %d, want 0", got)
+		}
+	})
+
+	t.Run("race group peer upstream win does not demote failed primary of another upstream", func(t *testing.T) {
+		common.InitMetrics()
+		opt := &dialer.GlobalOption{
+			CheckOptionsProvider: dialer.NewStaticCheckOptionsProvider(dialer.CheckOptions{
+				UdpCheckDns:   []string{"1.1.1.1:53"},
+				CheckInterval: time.Hour,
+			}),
+		}
+		p1 := newDNSMockProxy("up1-err", 0, netip.Addr{}, netErr)
+		p2 := newDNSMockProxy("up2-ok", 20*time.Millisecond, ipOK, nil)
+		d1 := dialer.NewDialer(p1, opt, &dialer.Property{Property: D.Property{Name: p1.name}}, false)
+		d2 := dialer.NewDialer(p2, opt, &dialer.Property{Property: D.Property{Name: p2.name}}, false)
+		setTestDialerNeedAliveState(t, d1, true)
+		setTestDialerNeedAliveState(t, d2, true)
+		grp1 := outbound.NewDialerGroup(opt, "grp1", []*dialer.Dialer{d1}, []*dialer.Annotation{{}},
+			dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0}, func(bool, *common.NetworkType) {})
+		grp2 := outbound.NewDialerGroup(opt, "grp2", []*dialer.Dialer{d2}, []*dialer.Annotation{{}},
+			dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0}, func(bool, *common.NetworkType) {})
+		up1 := &dns.Upstream{Scheme: dns.UpstreamScheme_UDP, Hostname: "8.8.8.8", Port: 53, Ip4: netip.MustParseAddr("8.8.8.8")}
+		up2 := &dns.Upstream{Scheme: dns.UpstreamScheme_UDP, Hostname: "1.1.1.1", Port: 53, Ip4: netip.MustParseAddr("1.1.1.1")}
+		c := &DnsController{
+			enableCache:      true,
+			dnsCache:         NewCommonDnsCache(),
+			dnsCacheHashSeed: maphash.MakeSeed(),
+			routing:          &dns.Dns{},
+			matchBitmap:      func(string, []uint32) {},
+			bestDialerChooser: func(_ *dnsRequest, upstream *dns.Upstream, outArg *dialArgument) error {
+				if upstream == up1 {
+					outArg.Outbound, outArg.Dialer = grp1, d1
+				} else {
+					outArg.Outbound, outArg.Dialer = grp2, d2
+				}
+				outArg.networkType = common.NETWORK_UDP4
+				outArg.Target = netip.AddrPortFrom(upstream.Ip4, upstream.Port)
+				return nil
+			},
+		}
+		t.Cleanup(func() {
+			p1.close()
+			p2.close()
+			_ = c.Close()
+			_ = d1.Close()
+			_ = d2.Close()
+		})
+
+		const qname = "dns-peer-win-no-demote.example.com"
+		data := buildRaceDNSQuery(t, qname, dnswire.TypeA)
+		req := ObtainDnsRequest(netip.MustParseAddrPort("192.168.1.10:50000"), netip.MustParseAddrPort("8.8.8.8:53"), &bpfRoutingResult{}, false)
+		defer RecycleDnsRequest(req)
+
+		out := &dialArgument{}
+		dnsResp := &dnsResponseData{}
+		winUp, err := c.forwardDNSRaceGroup(data, req, queryInfo{qname: qname, qtype: dnswire.TypeA}, []*dns.Upstream{up1, up2}, dnsResp, out)
+		if err != nil {
+			t.Fatalf("forwardDNSRaceGroup: %v", err)
+		}
+		if dnsResp.respData != nil && dnsResp.fromPool {
+			putDnsRespBuf(dnsResp.respData)
+		}
+		if winUp != up2 || out.Dialer != d2 {
+			t.Fatalf("expected up2/d2 to win, got up=%v dialer=%v", winUp, out.Dialer.Name)
+		}
+		if got := dialerCheckNotified(t, d1); got != 0 {
+			t.Fatalf("peer upstream win demoted d1 (%d times), want 0", got)
+		}
+		if got := dialerCheckNotified(t, d2); got != 0 {
+			t.Fatalf("winning d2 demoted (%d times), want 0", got)
+		}
+	})
+}

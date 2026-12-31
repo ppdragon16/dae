@@ -1583,44 +1583,47 @@ func (c *DnsController) forwardCandidatesRace(
 		delayTimer.arm(initNowNs, primaryCount)
 	}
 
-	var (
-		failed          int
-		primaryErr      error
-		primaryArg      dialArgument
-		hasPrimaryErr   bool
-		demotePrimaries [8]*dialer.Dialer
-		demoteCount     int
-		demoteOverflow  []*dialer.Dialer
-		firstErr        error
-		firstFailedArg  dialArgument
-		hasFirstFailed  bool
-	)
-	recordPrimaryDemote := func(d *dialer.Dialer) {
-		if d == nil {
-			return
-		}
-		for i := range demoteCount {
-			if demotePrimaries[i] == d {
-				return
-			}
-		}
-		for _, prev := range demoteOverflow {
-			if prev == d {
-				return
-			}
-		}
-		if demoteCount < len(demotePrimaries) {
-			demotePrimaries[demoteCount] = d
-			demoteCount++
-			return
-		}
-		demoteOverflow = append(demoteOverflow, d)
+	var primaryDemoteBuf [8]bool
+	var primaryDemote []bool
+	if primaryCount <= len(primaryDemoteBuf) {
+		primaryDemote = primaryDemoteBuf[:primaryCount]
+	} else {
+		primaryDemote = make([]bool, primaryCount)
 	}
+	var (
+		failed         int
+		primaryErr     error
+		primaryArg     dialArgument
+		hasPrimaryErr  bool
+		firstErr       error
+		firstFailedArg dialArgument
+		hasFirstFailed bool
+	)
 	for {
 		select {
 		case res := <-results:
 			cand := &candidates[res.idx]
 			if res.win {
+				if res.idx >= primaryCount {
+					// Drain already-queued failures so a primary that errored
+					// concurrently with its backup's win still gets demoted.
+				drain:
+					for {
+						select {
+						case f := <-results:
+							if f.idx < primaryCount && f.demote {
+								primaryDemote[f.idx] = true
+							}
+						default:
+							break drain
+						}
+					}
+					if pIdx := cand.parentIdx; pIdx >= 0 && pIdx < primaryCount && primaryDemote[pIdx] {
+						if pd := candidates[pIdx].dialArg.Dialer; pd != nil && pd != cand.dialArg.Dialer {
+							pd.ReportUnavailable()
+						}
+					}
+				}
 				*out = cand.dialArg
 				*dnsResp = res.resp
 				return cand.upstream, nil
@@ -1641,7 +1644,7 @@ func (c *DnsController) forwardCandidatesRace(
 					hasPrimaryErr = true
 				}
 				if res.idx < primaryCount && res.demote {
-					recordPrimaryDemote(cand.dialArg.Dialer)
+					primaryDemote[res.idx] = true
 				}
 				if firstErr == nil {
 					firstErr = res.err
@@ -1668,11 +1671,24 @@ func (c *DnsController) forwardCandidatesRace(
 				} else if hasFirstFailed {
 					common.Metrics.ErrorCount.With5(dnsDialErrorLabels(&firstFailedArg)).Inc()
 				}
-				for i := range demoteCount {
-					demotePrimaries[i].ReportUnavailable()
-				}
-				for _, d := range demoteOverflow {
-					d.ReportUnavailable()
+				for i := range primaryCount {
+					if !primaryDemote[i] {
+						continue
+					}
+					d := candidates[i].dialArg.Dialer
+					if d == nil {
+						continue
+					}
+					dup := false
+					for j := range i {
+						if primaryDemote[j] && candidates[j].dialArg.Dialer == d {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						d.ReportUnavailable()
+					}
 				}
 				return nil, fmt.Errorf("all %d race candidates failed: %w", len(candidates), firstErr)
 			}
@@ -1902,9 +1918,9 @@ func dnsDialErrorLabels(dialArg *dialArgument) [5]string {
 // routing context and report whether the failure indicates a broken route (in
 // which case the dialer should be marked unavailable).
 //
-// Marking the dialer unavailable is left to the caller: only it knows whether a
-// race sibling absorbed the failure, and an absorbed failure must not move the
-// dialer away.
+// Marking the dialer unavailable is left to the caller: forwardOne calls it
+// on fatal single-upstream failure, and forwardCandidatesRace calls it when no
+// candidate answers or when a race_tag backup rescues its failed primary.
 func (c *DnsController) forwardError(err error, dialArg *dialArgument, queryInfo queryInfo) (error, bool) {
 	isNetError, isClosed, isTimeout, isTemporary := GetNetErrorInfo(err)
 	err = common.
@@ -1917,10 +1933,9 @@ func (c *DnsController) forwardError(err error, dialArg *dialArgument, queryInfo
 		With("Outbound", dialArg.Outbound.Name).
 		With("Dialer", dialArg.Dialer.Name).
 		Wrapf(err, "DNS dialSend error")
-	// Counting is deliberately NOT done here: this function cannot know
-	// whether a race sibling will absorb the failure. The callers that do
-	// know count it -- forwardOne for a fatal single-upstream failure, and
-	// the race loop only when no member answered at all.
+	// ErrorCount is deliberately NOT incremented here: forwardOne counts fatal
+	// single-upstream failures, and forwardCandidatesRace counts only when no
+	// candidate answered at all.
 	demote := isNetError && !isClosed && !isTimeout && dialArg.Dialer.NeedAliveState()
 	return err, demote
 }
