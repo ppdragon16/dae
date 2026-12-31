@@ -979,6 +979,13 @@ func forwardStaticDNS(routing *dns.Dns, name string, data []byte, pooled bool) (
 	if !ok {
 		return nil, fmt.Errorf("failed to get static entry")
 	}
+	return forwardCompiledStaticDNS(entry, data, pooled)
+}
+
+func forwardCompiledStaticDNS(entry *dns.CompiledStaticEntry, data []byte, pooled bool) ([]byte, error) {
+	if entry == nil {
+		return nil, fmt.Errorf("failed to get static entry")
+	}
 
 	if len(data) < 12 {
 		return nil, fmt.Errorf("failed to unpack DNS request: truncated header")

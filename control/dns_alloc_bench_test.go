@@ -353,3 +353,42 @@ func BenchmarkDNSRequestStatic(b *testing.B) {
 		*dnsResp = dnsResponseData{}
 	}
 }
+
+func BenchmarkDNSRequestStaticEndToEnd(b *testing.B) {
+	c, _, _, _, staticUp, _ := newTestStaticController(b, config.DnsStaticEntry{
+		A:   []string{"192.0.2.55"},
+		TTL: 60,
+	})
+	c.matchBitmap = func(string, []uint32) {}
+	c.newLookupCache = func(netip.Addr, *[32]uint32) error { return nil }
+	c.lookupCacheTimeout = func(netip.Addr, *[32]uint32) error { return nil }
+	const qname = "static.example.com"
+	data := buildRaceDNSQuery(b, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(
+		netip.MustParseAddrPort("192.168.16.129:44081"),
+		netip.MustParseAddrPort("8.8.8.8:53"),
+		&bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	dnsResp := &dnsResponseData{}
+	if err := c.handleDNSRequestByUpstream(data, req, qi, staticUp, dnsResp); err != nil {
+		b.Fatal(err)
+	}
+	if dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	*dnsResp = dnsResponseData{}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := c.handleDNSRequestByUpstream(data, req, qi, staticUp, dnsResp); err != nil {
+			b.Fatal(err)
+		}
+		if dnsResp.fromPool {
+			putDnsRespBuf(dnsResp.respData)
+		}
+		*dnsResp = dnsResponseData{}
+	}
+}

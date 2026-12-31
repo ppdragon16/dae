@@ -58,18 +58,80 @@ type Dns struct {
 var dnsExplainGeneration atomic.Uint32
 
 // CompiledStaticEntry holds a cloned static DNS entry alongside its pre-encoded
-// wire answer blocks. All answer RRs live sequentially (A, AAAA, TXT) inside
-// AnyWire, and AWire/AAAAWire/TXTWire are sub-slices of it so any single-type
-// or ANY reply is built with a single copy.
+// wire answer blocks, pre-parsed IP slices, and cached metric series. All
+// answer RRs live sequentially (A, AAAA, TXT) inside AnyWire, and
+// AWire/AAAAWire/TXTWire are sub-slices of it so any single-type or ANY reply
+// is built with a single copy.
 type CompiledStaticEntry struct {
-	Entry    *config.DnsStaticEntry
-	AnyWire  []byte
-	AWire    []byte
-	AAAAWire []byte
-	TXTWire  []byte
-	NA       int
-	NAAAA    int
-	NTXT     int
+	Entry        *config.DnsStaticEntry
+	AnyWire      []byte
+	AWire        []byte
+	AAAAWire     []byte
+	TXTWire      []byte
+	AnyIps       []netip.Addr
+	AIps         []netip.Addr
+	AAAAIps      []netip.Addr
+	EffectiveTTL uint32
+	NA           int
+	NAAAA        int
+	NTXT         int
+
+	MetricLabel  string
+	reqOkSeries  atomic.Pointer[common.Series]
+	reqErrSeries atomic.Pointer[common.Series]
+	usSeries     atomic.Pointer[common.Series]
+}
+
+// IPsForQtype returns the pre-parsed IP addresses answered for qtype without
+// re-parsing wire bytes.
+func (c *CompiledStaticEntry) IPsForQtype(qtype uint16) []netip.Addr {
+	switch qtype {
+	case dnswire.TypeA:
+		return c.AIps
+	case dnswire.TypeAAAA:
+		return c.AAAAIps
+	case dnswire.TypeANY:
+		return c.AnyIps
+	default:
+		return nil
+	}
+}
+
+// RecordMetricOk records a successful static DNS response using cached metric
+// series when label matches c.MetricLabel (the common NewUpstream path).
+func (c *CompiledStaticEntry) RecordMetricOk(label string, us int64) {
+	if c != nil && label == c.MetricLabel {
+		sOk := c.reqOkSeries.Load()
+		if sOk == nil {
+			sOk = common.Metrics.DnsUpstreamReqs.With2([2]string{label, "ok"})
+			c.reqOkSeries.Store(sOk)
+		}
+		sOk.Inc()
+		sUs := c.usSeries.Load()
+		if sUs == nil {
+			sUs = common.Metrics.DnsUpstreamUs.With1(label)
+			c.usSeries.Store(sUs)
+		}
+		sUs.Set(us)
+		return
+	}
+	common.Metrics.DnsUpstreamReqs.With2([2]string{label, "ok"}).Inc()
+	common.Metrics.DnsUpstreamUs.With1(label).Set(us)
+}
+
+// RecordMetricErr records a failed static DNS response using cached metric
+// series when label matches c.MetricLabel.
+func (c *CompiledStaticEntry) RecordMetricErr(label string) {
+	if c != nil && label == c.MetricLabel {
+		sErr := c.reqErrSeries.Load()
+		if sErr == nil {
+			sErr = common.Metrics.DnsUpstreamReqs.With2([2]string{label, "error"})
+			c.reqErrSeries.Store(sErr)
+		}
+		sErr.Inc()
+		return
+	}
+	common.Metrics.DnsUpstreamReqs.With2([2]string{label, "error"}).Inc()
 }
 
 type staticEntrySlot struct {
@@ -102,13 +164,22 @@ func compileStaticEntry(name string, entry config.DnsStaticEntry) *CompiledStati
 	if wireCap > 0 {
 		wire = make([]byte, 0, wireCap)
 	}
-	c := &CompiledStaticEntry{Entry: &cloned}
+	c := &CompiledStaticEntry{
+		Entry:        &cloned,
+		EffectiveTTL: ttl,
+		MetricLabel:  string(UpstreamScheme_Static) + "://" + name + ":0",
+	}
+	var allIps []netip.Addr
+	if ipCap := len(cloned.A) + len(cloned.AAAA); ipCap > 0 {
+		allIps = make([]netip.Addr, 0, ipCap)
+	}
 
 	aStart := len(wire)
 	for _, ip := range cloned.A {
 		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
 			ip4 := addr.As4()
 			wire = appendStaticRR(wire, dnswire.TypeA, ttl, ip4[:])
+			allIps = append(allIps, addr)
 			c.NA++
 		}
 	}
@@ -119,10 +190,21 @@ func compileStaticEntry(name string, entry config.DnsStaticEntry) *CompiledStati
 		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() {
 			ip6 := addr.As16()
 			wire = appendStaticRR(wire, dnswire.TypeAAAA, ttl, ip6[:])
+			allIps = append(allIps, addr)
 			c.NAAAA++
 		}
 	}
 	aaaaEnd := len(wire)
+
+	if len(allIps) > 0 {
+		c.AnyIps = allIps
+		if c.NA > 0 {
+			c.AIps = allIps[:c.NA]
+		}
+		if c.NAAAA > 0 {
+			c.AAAAIps = allIps[c.NA:]
+		}
+	}
 
 	txtStart := len(wire)
 	for _, txt := range cloned.TXT {

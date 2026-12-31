@@ -113,6 +113,18 @@ type coreIpDomainCacheValue struct {
 	bitmap *[32]uint32
 }
 
+type staticSeenKey struct {
+	qhash HashKey
+	qtype uint16
+}
+
+type staticSeenVal struct {
+	entry     *dns.CompiledStaticEntry
+	refreshAt int64
+}
+
+const maxStaticSeenEntries = 4096
+
 type singleFlightResult struct {
 	data       []byte
 	saved      bool
@@ -182,6 +194,9 @@ type DnsController struct {
 	lookupOpClosed         bool
 	lookupOpWake           chan struct{}
 	lookupOpDone           chan struct{}
+
+	staticSeenMu sync.Mutex
+	staticSeen   map[staticSeenKey]staticSeenVal
 
 	singleFlightGroup common.SingleFlight[HashKey, singleFlightResult, singleFlightParam] // Key: Hash by qname + ip + *outbound
 }
@@ -446,6 +461,7 @@ type dnsResponseData struct {
 
 	upstreamFrom *dns.Upstream
 	cacheEntry   *dnsCache
+	staticEntry  *dns.CompiledStaticEntry
 }
 
 var dnsResponseDataPool = sync.Pool{
@@ -839,6 +855,18 @@ func (c *DnsController) resolveQuery(
 			err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
 		} else {
 			// Non-preferred qtype: check whether the preferred qtype has an answer.
+			altQtype := dnswire.TypeAAAA
+			if queryInfo.qtype == dnswire.TypeAAAA {
+				altQtype = dnswire.TypeA
+			}
+			if decided, hasAnswer := c.tryPreferFastPath(req, queryInfo, altQtype); decided {
+				err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
+				if err == nil && hasAnswer && dnsResp.respData != nil {
+					dnsResp.rejected = true
+					dnsResp.respData = c.reject(dnsResp.respData)
+				}
+				break
+			}
 			// Copy data synchronously before spawning the goroutine so any concurrent
 			// handling on the main goroutine never races with reading data.
 			type alternateResult struct {
@@ -849,28 +877,22 @@ func (c *DnsController) resolveQuery(
 			copy(data2, data)
 			resultCh := make(chan alternateResult, 1)
 			go func() {
-				dnsResp2 := dnsResponseDataPool.Get().(*dnsResponseData)
+				var dnsResp2 dnsResponseData
 				defer func() {
 					putDnsRespBuf(data2)
 					if dnsResp2.respData != nil && dnsResp2.fromPool {
 						putDnsRespBuf(dnsResp2.respData)
 					}
-					*dnsResp2 = dnsResponseData{}
-					dnsResponseDataPool.Put(dnsResp2)
 				}()
 				if !dnsSwitchQtype(data2) {
 					// Malformed after the switch; treat as no answer.
 					resultCh <- alternateResult{err: common.Errf("alternate query malformed")}
 					return
 				}
-				altQtype := dnswire.TypeAAAA
-				if queryInfo.qtype == dnswire.TypeAAAA {
-					altQtype = dnswire.TypeA
-				}
 				queryInfo2 := queryInfo
 				queryInfo2.qname = strings.Clone(queryInfo.qname)
 				queryInfo2.qtype = altQtype
-				err := c.handleDNSRequest(data2, req, queryInfo2, dnsResp2)
+				err := c.handleDNSRequest(data2, req, queryInfo2, &dnsResp2)
 				if err != nil {
 					resultCh <- alternateResult{err: err}
 					return
@@ -896,6 +918,64 @@ func (c *DnsController) resolveQuery(
 		err = c.handleDNSRequest(data, req, queryInfo, dnsResp)
 	}
 	return err
+}
+
+// tryPreferFastPath synchronously decides whether the preferred qtype has an
+// answer using only cached routing/response entries, avoiding spawning a
+// goroutine, channel, and query buffer copy on hot cache hits.
+func (c *DnsController) tryPreferFastPath(req *dnsRequest, queryInfo queryInfo, altQtype uint16) (decided, hasAnswer bool) {
+	hashKey := c.hashKeyForDnsRequest(queryInfo.qname, altQtype, req.routingResult.Mac, req.Src.Addr())
+	reqIdx, ok := c.requestSelectCache.Get(hashKey)
+	if !ok {
+		return false, false
+	}
+	if reqIdx == consts.DnsRequestOutboundIndex_Reject {
+		incDnsQueryMetric(altQtype)
+		common.Metrics.DnsRejects.With1("routing").Inc()
+		return true, false
+	}
+	if !c.enableCache || reqIdx == consts.DnsRequestOutboundIndex_AsIs {
+		return false, false
+	}
+	altUpstream, err := c.routing.GetUpstream(reqIdx)
+	if err != nil || altUpstream == nil || altUpstream.IsAsIs || altUpstream.IsRaceGroup() || altUpstream.Scheme == dns.UpstreamScheme_Static {
+		return false, false
+	}
+	var altDialArg dialArgument
+	if err := c.bestDialerChooser(req, altUpstream, &altDialArg); err != nil {
+		return false, false
+	}
+	if rejectAAAAQuery(altUpstream, altDialArg.Dialer, altQtype) {
+		incDnsQueryMetric(altQtype)
+		common.Metrics.DnsRejects.With1("aaaa").Inc()
+		return true, false
+	}
+	now := time.Now()
+	key := c.getHashKeyWithQHash(c.qhashForQuery(queryInfo), altQtype, altDialArg.Outbound, altDialArg.Dialer)
+	entry, expired, ok := c.dnsCache.PeekEntry(key, now)
+	if !ok || expired || atomic.LoadInt32(&entry.IsNew) != 0 {
+		return false, false
+	}
+	if c.routing.HasResponseRules() {
+		var v *cachedRespVerdict
+		if c.routing.HasClientResponseRules() {
+			v = entry.loadClientVerdict(respVerdictClientKey{
+				mac:          req.routingResult.Mac,
+				srcIP:        req.Src.Addr(),
+				fromUpstream: altUpstream,
+			})
+		} else {
+			v = entry.respVerdict.Load()
+		}
+		if v == nil || v.routing != c.routing || v.fromUpstream != altUpstream || v.index != consts.DnsResponseOutboundIndex_Accept {
+			return false, false
+		}
+	}
+	incDnsQueryMetric(altQtype)
+	countCacheLookup(false)
+	var altIPs [8]netip.Addr
+	ips, _ := dnsAnswersInto(entry.Data, altIPs[:0])
+	return true, len(ips) > 0
 }
 
 func (c *DnsController) handleDNSRequest(
@@ -1063,7 +1143,9 @@ Dial:
 				// Parse here under the same guard the lookup-cache update
 				// applies after the loop, so the post-loop code never has to
 				// re-parse.
-				if isDnsResponseValid(dnsResp.respData) {
+				if dnsResp.staticEntry != nil {
+					finalIps, finalTtl = dnsResp.staticEntry.IPsForQtype(queryInfo.qtype), dnsResp.staticEntry.EffectiveTTL
+				} else if isDnsResponseValid(dnsResp.respData) {
 					finalIps, finalTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
 				}
 			}
@@ -1102,7 +1184,11 @@ Dial:
 		if !verdictHit {
 			// Parse the answer once per round: ResponseSelect, the upgrade log
 			// and the post-loop cache update all work on this same respData.
-			ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+			if dnsResp.staticEntry != nil {
+				ips, answerTtl = dnsResp.staticEntry.IPsForQtype(queryInfo.qtype), dnsResp.staticEntry.EffectiveTTL
+			} else {
+				ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+			}
 			parsedAnswers = true
 			// Route response.
 			ResponseIndex, nextUpstream, err = c.routing.ResponseSelect(queryInfo.qname, queryInfo.qtype, ips, uint16(dnsRcode(dnsResp.respData)), upstream, req.routingResult.Mac, req.Src.Addr())
@@ -1141,7 +1227,11 @@ Dial:
 				break Dial
 			case consts.DnsResponseOutboundIndex_Accept:
 				if invokingDepth > 1 && !parsedAnswers {
-					ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+					if dnsResp.staticEntry != nil {
+						ips, answerTtl = dnsResp.staticEntry.IPsForQtype(queryInfo.qtype), dnsResp.staticEntry.EffectiveTTL
+					} else {
+						ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+					}
 				}
 				finalIps, finalTtl = ips, answerTtl
 				// The answer was reached through at least one upgrade: the
@@ -1171,7 +1261,11 @@ Dial:
 		// response rule sending it to race_dns.
 		if fastlog.Enabled() {
 			if !parsedAnswers {
-				ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+				if dnsResp.staticEntry != nil {
+					ips, answerTtl = dnsResp.staticEntry.IPsForQtype(queryInfo.qtype), dnsResp.staticEntry.EffectiveTTL
+				} else {
+					ips, answerTtl = dnsAnswersInto(dnsResp.respData, ipBuf[:0])
+				}
 			}
 			fastlog.LogDnsUpgrade(req.Src, queryInfo.qname, queryInfo.qtype,
 				uint32(invokingDepth), dnsRcode(dnsResp.respData),
@@ -1188,6 +1282,7 @@ Dial:
 		// also be dropped so a failed next round never observes stale bytes.
 		dnsResp.respData = nil
 		dnsResp.fromPool = false
+		dnsResp.staticEntry = nil
 	}
 
 	if dnsResp.isNew && isDnsResponseValid(dnsResp.respData) {
@@ -1848,11 +1943,11 @@ func (c *DnsController) saveSniffDomainCache(qname string, ips []netip.Addr, ttl
 	switch sniffVerifyMode {
 	case consts.SniffVerifyMode_Loose:
 		// Loose mode: key by qname only; existence signals "was resolved".
-		c.sniffDomainCache.SaveWithTTL(qHash, struct{}{}, lookupTTL)
+		c.sniffDomainCache.RefreshOrSaveWithTTL(qHash, lookupTTL, func() struct{} { return struct{}{} })
 	case consts.SniffVerifyMode_Strict:
 		// Strict mode: key by qname+ip for per-IP exact matching.
 		for _, ip := range ips {
-			c.sniffDomainCache.SaveWithTTL(QnameIpHash(qHash, ip), struct{}{}, lookupTTL)
+			c.sniffDomainCache.RefreshOrSaveWithTTL(QnameIpHash(qHash, ip), lookupTTL, func() struct{} { return struct{}{} })
 		}
 	}
 }
@@ -2240,23 +2335,55 @@ func forwarderOverwritesDnsID(scheme dns.UpstreamScheme) bool {
 // dialSendStatic answers a static DNS upstream directly in-process using
 // pre-encoded wire answers and a pooled response buffer, bypassing query
 // rewrites, singleflight, and dnsForwarderCache.
+func (c *DnsController) markStaticSeen(entry *dns.CompiledStaticEntry, queryInfo queryInfo) bool {
+	key := staticSeenKey{
+		qhash: c.qhashForQuery(queryInfo),
+		qtype: queryInfo.qtype,
+	}
+	nowSec := time.Now().Unix()
+	refreshAfter := max(int64(1), int64(entry.EffectiveTTL)/2)
+	c.staticSeenMu.Lock()
+	if c.staticSeen == nil {
+		c.staticSeen = make(map[staticSeenKey]staticSeenVal)
+	}
+	if prev, ok := c.staticSeen[key]; ok && prev.entry == entry && nowSec < prev.refreshAt {
+		c.staticSeenMu.Unlock()
+		return false
+	}
+	if len(c.staticSeen) >= maxStaticSeenEntries {
+		clear(c.staticSeen)
+	}
+	c.staticSeen[key] = staticSeenVal{
+		entry:     entry,
+		refreshAt: nowSec + refreshAfter,
+	}
+	c.staticSeenMu.Unlock()
+	return true
+}
+
 func (c *DnsController) dialSendStatic(data []byte, upstream *dns.Upstream, queryInfo queryInfo, dnsResp *dnsResponseData) error {
 	start := time.Now()
 	var (
-		resp []byte
-		err  error
+		entry *dns.CompiledStaticEntry
+		resp  []byte
+		err   error
 	)
 	if c.dnsForwardersClosed.Load() {
 		err = ErrDnsForwardersClosed
 	} else {
-		resp, err = forwardStaticDNS(c.routing, upstream.Hostname, data, true)
+		var ok bool
+		entry, ok = c.routing.GetCompiledStaticEntry(upstream.Hostname)
+		if !ok {
+			err = fmt.Errorf("failed to get static entry")
+		} else {
+			resp, err = forwardCompiledStaticDNS(entry, data, true)
+		}
 	}
 	label := dnsUpstreamLabel(upstream)
 	if err != nil {
-		common.Metrics.DnsUpstreamReqs.With2([2]string{label, "error"}).Inc()
+		entry.RecordMetricErr(label)
 	} else {
-		common.Metrics.DnsUpstreamReqs.With2([2]string{label, "ok"}).Inc()
-		common.Metrics.DnsUpstreamUs.With1(label).Set(time.Since(start).Microseconds())
+		entry.RecordMetricOk(label, time.Since(start).Microseconds())
 		if log.IsLevelEnabled(log.DebugLevel) {
 			log.WithFields(log.Fields{
 				"qname": queryInfo.qname,
@@ -2266,9 +2393,14 @@ func (c *DnsController) dialSendStatic(data []byte, upstream *dns.Upstream, quer
 			}).Debugf("Got DNS response")
 		}
 	}
-	dnsResp.isNew = true
+	isNew := true
+	if err == nil && entry != nil {
+		isNew = c.markStaticSeen(entry, queryInfo)
+	}
+	dnsResp.isNew = isNew
 	dnsResp.upstreamFrom = upstream
 	dnsResp.cacheEntry = nil
+	dnsResp.staticEntry = entry
 	dnsResp.respData = resp
 	dnsResp.fromPool = resp != nil
 	return err
