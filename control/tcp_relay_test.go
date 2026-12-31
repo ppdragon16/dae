@@ -196,10 +196,16 @@ func (c *closeRecorder) Close() error {
 // "close called for canceled stream" from the dialer side counts as success
 // (the stream is already dead).
 func TestTCPRelayConnClose(t *testing.T) {
+	closePair := func(client, remote net.Conn) error {
+		var e connectionEntry
+		e.setCloser(client, remote)
+		_, err := e.closeConn()
+		return err
+	}
 	t.Run("both halves", func(t *testing.T) {
 		client := &closeRecorder{}
 		remote := &closeRecorder{}
-		if err := (&tcpRelayConn{client: client, remote: remote}).Close(); err != nil {
+		if err := closePair(client, remote); err != nil {
 			t.Fatalf("Close() = %v, want nil", err)
 		}
 		if !client.closed || !remote.closed {
@@ -208,19 +214,19 @@ func TestTCPRelayConnClose(t *testing.T) {
 	})
 	t.Run("canceled QUIC stream is not an error", func(t *testing.T) {
 		remote := &closeRecorder{err: errors.New("close called for canceled stream 448")}
-		if err := (&tcpRelayConn{client: &closeRecorder{}, remote: remote}).Close(); err != nil {
+		if err := closePair(&closeRecorder{}, remote); err != nil {
 			t.Fatalf("Close() = %v, want nil for an already-canceled stream", err)
 		}
 	})
 	t.Run("real error surfaces", func(t *testing.T) {
 		remote := &closeRecorder{err: errors.New("boom")}
-		if err := (&tcpRelayConn{client: &closeRecorder{}, remote: remote}).Close(); err == nil {
+		if err := closePair(&closeRecorder{}, remote); err == nil {
 			t.Fatal("Close() = nil, want the remote error")
 		}
 	})
 	t.Run("client already closed", func(t *testing.T) {
 		client := &closeRecorder{err: net.ErrClosed}
-		if err := (&tcpRelayConn{client: client, remote: &closeRecorder{}}).Close(); err != nil {
+		if err := closePair(client, &closeRecorder{}); err != nil {
 			t.Fatalf("Close() = %v, want nil for an already-closed client", err)
 		}
 	})
@@ -229,7 +235,7 @@ func TestTCPRelayConnClose(t *testing.T) {
 		// side is already gone that is io.ErrClosedPipe. The connection is
 		// closed, so DELETE /api/connections/<id> must not report a failure.
 		remote := &closeRecorder{err: io.ErrClosedPipe}
-		if err := (&tcpRelayConn{client: &closeRecorder{}, remote: remote}).Close(); err != nil {
+		if err := closePair(&closeRecorder{}, remote); err != nil {
 			t.Fatalf("Close() = %v, want nil for an already-closed pipe", err)
 		}
 	})

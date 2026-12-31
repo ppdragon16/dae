@@ -29,7 +29,7 @@ type ConnSniffer struct {
 }
 
 type ConnSnifferCloseWriter struct {
-	*ConnSniffer
+	ConnSniffer
 }
 
 func (c *ConnSnifferCloseWriter) CloseWrite() error {
@@ -37,16 +37,24 @@ func (c *ConnSnifferCloseWriter) CloseWrite() error {
 }
 
 func NewConnSniffer(conn net.Conn) ConnSnifferInterface {
-	s := &ConnSniffer{
-		Conn: conn,
-	}
-	s.sniffer.Store(NewStreamSniffer(conn))
+	sn := NewStreamSniffer(conn)
 	if _, ok := conn.(netproxy.CloseWriter); ok {
-		return &ConnSnifferCloseWriter{
-			ConnSniffer: s,
+		c := &ConnSnifferCloseWriter{
+			ConnSniffer: ConnSniffer{Conn: conn},
 		}
+		c.sniffer.Store(sn)
+		return c
 	}
+	s := &ConnSniffer{Conn: conn}
+	s.sniffer.Store(sn)
 	return s
+}
+
+// HasBufferedSniffData reports whether the sniffer still holds unread buffered
+// bytes or a saved read error.
+func (s *ConnSniffer) HasBufferedSniffData() bool {
+	sn := s.sniffer.Load()
+	return sn != nil && !sn.IsDrained()
 }
 
 func (s *ConnSniffer) SniffTcp() (string, error) {
@@ -93,7 +101,7 @@ type WatchOnlyConnSnifferInterface interface {
 }
 
 type WatchOnlyConnSnifferCloseWriter struct {
-	*WatchOnlyConnSniffer
+	WatchOnlyConnSniffer
 }
 
 func (c *WatchOnlyConnSnifferCloseWriter) CloseWrite() error {
@@ -119,19 +127,18 @@ type WatchOnlyConnSniffer struct {
 // half-close, the returned conn keeps that capability (a wrapper that faked
 // CloseWrite would tell the relay the peer received a FIN it never got).
 func NewWatchOnlyConnSniffer(conn net.Conn, onDomain func(domain string)) WatchOnlyConnSnifferInterface {
-	w := &WatchOnlyConnSniffer{
+	if _, ok := conn.(netproxy.CloseWriter); ok {
+		return &WatchOnlyConnSnifferCloseWriter{
+			WatchOnlyConnSniffer: WatchOnlyConnSniffer{
+				Conn:     conn,
+				onDomain: onDomain,
+			},
+		}
+	}
+	return &WatchOnlyConnSniffer{
 		Conn:     conn,
 		onDomain: onDomain,
 	}
-	if w.onDomain == nil {
-		w.onDomain = func(string) {}
-	}
-	if _, ok := conn.(netproxy.CloseWriter); ok {
-		return &WatchOnlyConnSnifferCloseWriter{
-			WatchOnlyConnSniffer: w,
-		}
-	}
-	return w
 }
 
 func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
@@ -149,6 +156,7 @@ func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 		serr    error
 		decided bool
 		buf     *pool.PooledBuffer
+		cb      func(string)
 	)
 	if w.buf == nil {
 		// Fast path: classify the first read directly in place without
@@ -157,6 +165,8 @@ func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 		d, serr = sniffTcpBuffer(p[:n])
 		decided = !errors.Is(serr, ErrNeedMore) || n >= sniffHTTPMaxBufferedSize
 		if decided {
+			cb = w.onDomain
+			w.onDomain = nil
 			w.decided.Store(true)
 		} else {
 			w.buf = pool.NewPooledBuffer()
@@ -172,6 +182,8 @@ func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 		if decided {
 			buf = w.buf
 			w.buf = nil
+			cb = w.onDomain
+			w.onDomain = nil
 			w.decided.Store(true)
 		}
 	}
@@ -179,7 +191,9 @@ func (w *WatchOnlyConnSniffer) Read(p []byte) (n int, err error) {
 	if decided {
 		// The verdict is final: report it once and release any lazily-allocated
 		// pooled buffer.
-		w.onDomain(d) // empty on a terminal verdict
+		if cb != nil {
+			cb(d) // empty on a terminal verdict
+		}
 		if buf != nil {
 			buf.Reset()
 		}
@@ -195,6 +209,7 @@ func (w *WatchOnlyConnSniffer) Release() {
 	w.mu.Lock()
 	buf := w.buf
 	w.buf = nil
+	w.onDomain = nil
 	w.decided.Store(true)
 	w.mu.Unlock()
 	if buf != nil {
@@ -209,9 +224,11 @@ func (w *WatchOnlyConnSniffer) Finish() {
 	decided := w.decided.Swap(true)
 	buf := w.buf
 	w.buf = nil
+	cb := w.onDomain
+	w.onDomain = nil
 	w.mu.Unlock()
-	if !decided {
-		w.onDomain("")
+	if !decided && cb != nil {
+		cb("")
 	}
 	if buf != nil {
 		buf.Reset()

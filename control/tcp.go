@@ -23,6 +23,7 @@ import (
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/sniffing"
 	log "github.com/daeuniverse/dae/pkg/logger"
+	"github.com/daeuniverse/dae/pkg/logger/fastlog"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/pool"
 
@@ -465,16 +466,20 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 
 	// Dial
 	if watchOnly {
-		snap := *routingResult
-		dialOptSnap := *dialOption
-		w := sniffing.NewWatchOnlyConnSniffer(lConnRelay, func(domain string) {
-			LogDial(src, dst, domain, &dialOptSnap, networkType, &snap)
-			// The connection table learned nothing about the domain on this
-			// path: the entry was registered at accept time and the dial
-			// started before the peer spoke. Publish it now so the table
-			// matches what the log line reports.
-			connEntry.setDomain(domain)
-		})
+		var onDomain func(string)
+		if fastlog.Enabled() {
+			snap := *routingResult
+			dialOptSnap := *dialOption
+			onDomain = func(domain string) {
+				LogDial(src, dst, domain, &dialOptSnap, networkType, &snap)
+				connEntry.setDomain(domain)
+			}
+		} else {
+			onDomain = func(domain string) {
+				connEntry.setDomain(domain)
+			}
+		}
+		w := sniffing.NewWatchOnlyConnSniffer(lConnRelay, onDomain)
 		lConnRelay = w
 		watchSniffer = w
 		// Cover early returns before RelayTCP starts (dial failure); once the
@@ -513,11 +518,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	dialOption.Dialer.RegisterConn(lConnRelay, rConn)
 	defer dialOption.Dialer.UnregisterConn(rConn)
 	// Make the registry entry closable: from here on, DELETE /api/connections/
-	// {id} closes both halves of the relay (see tcpRelayConn). Storing before
-	// the not-alive bail-out below keeps "connection exists but nothing to
-	// close" window as short as possible.
+	// {id} closes both halves of the relay. Storing before the not-alive
+	// bail-out below keeps the "connection exists but nothing to close" window
+	// as short as possible.
 	if connEntry != nil {
-		connEntry.conn.Store(&ConnRef{Conn: &tcpRelayConn{client: lConn, remote: rConn}})
+		connEntry.setCloser(lConn, rConn)
 	}
 
 	// Defensive: if the dialer flipped to not-alive between Select() and
@@ -838,35 +843,6 @@ func relayDirectionWithBuf(dst, src net.Conn, readIdle *atomic.Int64, initBufSiz
 // immune to wall-clock NTP/RTC jumps.
 func relayMonotonicNano() int64 {
 	return time.Since(relayClockBase).Nanoseconds() + 1
-}
-
-// tcpRelayConn is what DELETE /api/connections/<id> closes for a proxied TCP
-// connection: both halves of the relay. Closing only the dialer-side conn is
-// not enough: once the upstream direction has ended cleanly (EOF), the relay
-// goroutine blocked reading the client keeps waiting for its idle deadline
-// (DefaultTCPIdleTimeout = 60 minutes), so the row would stay in the table and
-// the connection would look un-closeable. Closing the client side unblocks
-// that read, the relay returns and the registry entry is removed.
-type tcpRelayConn struct {
-	// client is the accepted socket. The relay may read it through a sniff
-	// wrapper, but those delegate their Read to this socket, so closing it
-	// unblocks the relay without triggering the wrapper's own Close side
-	// effects (the watch-only wrapper logs a dial with an empty domain when
-	// closed before the peer spoke).
-	client net.Conn
-	remote net.Conn // dialer side
-}
-
-func (c *tcpRelayConn) Close() error {
-	cerr := c.client.Close()
-	rerr := c.remote.Close()
-	if !closeErrIgnorable(cerr) {
-		return cerr
-	}
-	if !closeErrIgnorable(rerr) {
-		return rerr
-	}
-	return nil
 }
 
 // closeErrIgnorable reports whether a net.Conn.Close error only says the

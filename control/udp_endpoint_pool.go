@@ -27,47 +27,44 @@ import (
 )
 
 type UdpEndpoint struct {
+	// Pointer-bearing fields grouped ahead of scalars/bools to cut padding and
+	// GC pointer scan area.
+	conn           net.PacketConn
+	writeAddrPort  PacketConnAddrPort // cached at Create time; avoids per-packet type assertion in WriteTo
+	af             *Anyfrom
+	afPool         *AnyfromPool
+	outbound       *outbound.DialerGroup
+	dialer         *dialer.Dialer
+	counterTraffic *common.Series
+	sniffedDomain  string
+	labels         [5]string
+	// connEntry is embedded by value so creating a UDP flow saves one heap
+	// allocation; registered in the control API connection table by pointer.
+	connEntry connectionEntry
+
 	UdpEndpointKey
-	conn          net.PacketConn
-	writeAddrPort PacketConnAddrPort // cached at Create time; avoids per-packet type assertion in WriteTo
-
-	af     *Anyfrom
-	afPool *AnyfromPool
-
 	natTimeout time.Duration
 	// lastTrafficNano is the monotonic instant (udpNatNowNano) of the last
 	// tick that saw traffic in its window; the endpoint closes once it is
 	// natTimeout in the past. It is only moved by natTick, not by packets.
 	lastTrafficNano atomic.Int64
-	// sawTraffic is set by any datagram in either direction and consumed by
-	// the next tick: read-before-write atomic bool avoids per-packet
-	// cross-core MESI cache-line invalidation on full-duplex flows.
-	sawTraffic atomic.Bool
-
-	closed atomic.Bool
-
-	outbound       *outbound.DialerGroup
-	dialer         *dialer.Dialer
-	labels         [5]string
-	counterTraffic *common.Series
-	sniffedDomain  string
-	receivedReply  bool
-
-	// connEntry is this endpoint's row in the control API connection table,
-	// so a UDP flow shows up (and can be closed) next to the TCP ones.
-	connEntry *connectionEntry
-
 	// firstWriteNano is the instant of the first client datagram sent upstream;
 	// rttReported guards the one-shot round-trip sample (first write -> first
 	// reply) stored on connEntry.rttMS, mirroring the TCP relay's rttConn.
 	firstWriteNano atomic.Int64
-	rttReported    atomic.Bool
-
+	connID         uint64
 	// Teardown state: cleans up dialer + connection-registry registrations
 	// when the endpoint terminates, avoiding both a dedicated per-endpoint
 	// watcher goroutine and a per-endpoint closure allocation.
-	onCloseOnce        sync.Once
-	connID             uint64
+	onCloseOnce sync.Once
+	// sawTraffic is set by any datagram in either direction and consumed by
+	// the next tick: read-before-write atomic bool avoids per-packet
+	// cross-core MESI cache-line invalidation on full-duplex flows.
+	sawTraffic         atomic.Bool
+	closed             atomic.Bool
+	rttReported        atomic.Bool
+	pooled             atomic.Bool
+	receivedReply      bool
 	registeredOnDialer bool
 }
 
@@ -134,41 +131,38 @@ func (ue *UdpEndpoint) recordRTT(d time.Duration) {
 }
 
 func (ue *UdpEndpoint) run() {
-	var timerMu sync.Mutex
-	var timerStopped bool
-	var deadlineTimer *time.Timer
-	timerMu.Lock()
-	deadlineTimer = time.AfterFunc(udpNatTickInterval, func() {
-		if ue.natTick(udpNatNowNano()) {
-			timerMu.Lock()
-			if !timerStopped {
-				deadlineTimer.Reset(udpNatTickInterval)
-			}
-			timerMu.Unlock()
-		}
-	})
-	timerMu.Unlock()
-	defer func() {
+	if !ue.pooled.Load() {
+		// Standalone (unpooled) endpoint used by unit tests: keep a per-endpoint
+		// NAT timer. Pooled endpoints are swept by UdpEndpointPool's shared ticker.
+		var timerMu sync.Mutex
+		var timerStopped bool
+		var deadlineTimer *time.Timer
 		timerMu.Lock()
-		timerStopped = true
-		deadlineTimer.Stop()
+		deadlineTimer = time.AfterFunc(udpNatTickInterval, func() {
+			if ue.natTick(udpNatNowNano()) {
+				timerMu.Lock()
+				if !timerStopped {
+					deadlineTimer.Reset(udpNatTickInterval)
+				}
+				timerMu.Unlock()
+			}
+		})
 		timerMu.Unlock()
-	}()
+		defer func() {
+			timerMu.Lock()
+			timerStopped = true
+			deadlineTimer.Stop()
+			timerMu.Unlock()
+		}()
+	}
 
 	activeConnectionCounter := common.Metrics.ActiveConnections.With5(ue.labels)
 	activeConnectionCounter.Inc()
 	defer activeConnectionCounter.Dec()
 	defer ue.runOnClose()
-	var readFunc ReadPacketFunc
-	if ue.writeAddrPort != nil {
-		readFunc = ue.writeAddrPort.ReadFromAddrPort
-	} else if pc, ok := ue.conn.(PacketConnAddrPort); ok {
-		readFunc = pc.ReadFromAddrPort
-	} else {
-		readFunc = func(buf []byte) (int, netip.AddrPort, error) {
-			n, from, err := ue.conn.ReadFrom(buf)
-			return n, ToAddrPort(from), err
-		}
+	pcAP := ue.writeAddrPort
+	if pcAP == nil {
+		pcAP, _ = ue.conn.(PacketConnAddrPort)
 	}
 	var readErr error
 	// QUIC (443) uses the batching writer, which takes ownership of each
@@ -176,15 +170,7 @@ func (ue *UdpEndpoint) run() {
 	// gets a fresh pooled buffer and the batch path needs no copy. Other
 	// traffic is written synchronously and keeps reusing one long-lived
 	// buffer.
-	var writeFunc func(buf []byte, dst netip.AddrPort) (int, error)
 	ownsBuf := ue.Dst.Port() == 443
-	if ownsBuf {
-		// QUIC: auto direct for sparse flows, batch for heavy.
-		writeFunc = ue.af.WriteToAddrPort
-	} else {
-		// non-QUIC (e.g. Games): always direct, no batching for latency.
-		writeFunc = ue.af.WriteToUDPAddrPort
-	}
 	// readSize tracks the largest reply this flow has recently needed: it grows
 	// a step per oversized drop and shrinks a step after a run of small replies.
 	readSize := udpReadSize
@@ -211,7 +197,18 @@ func (ue *UdpEndpoint) run() {
 		if ownsBuf {
 			buf = pool.GetBuffer(readSize)
 		}
-		n, from, e := readFunc(buf)
+		var (
+			n    int
+			from netip.AddrPort
+			e    error
+		)
+		if pcAP != nil {
+			n, from, e = pcAP.ReadFromAddrPort(buf)
+		} else {
+			var addr net.Addr
+			n, addr, e = ue.conn.ReadFrom(buf)
+			from = ToAddrPort(addr)
+		}
 		if e != nil {
 			if ownsBuf {
 				pool.PutBuffer(buf)
@@ -241,7 +238,7 @@ func (ue *UdpEndpoint) run() {
 			readErr = common.Wrap(e, "failed to ReadFromAddrPort")
 			break
 		}
-		if ue.connEntry != nil {
+		if ue.connEntry.ID != 0 {
 			ue.counterTraffic.AddStripe(int64(n), ue.connEntry.ID)
 			recordTrafficStripe(false, int64(n), ue.connEntry.ID)
 			ue.connEntry.Down.Add(int64(n))
@@ -257,12 +254,19 @@ func (ue *UdpEndpoint) run() {
 
 		// The flow's first round trip (client's first datagram -> this reply),
 		// reported once, same semantics as the TCP relay's rttConn sample.
-		if ue.connEntry != nil && !ue.rttReported.Load() {
+		if !ue.rttReported.Load() {
 			if w := ue.firstWriteNano.Load(); w > 0 && ue.rttReported.CompareAndSwap(false, true) {
 				ue.recordRTT(time.Duration(relayMonotonicNano() - w))
 			}
 		}
-		_, writeErr := writeFunc(buf[:n], ue.Src)
+		var writeErr error
+		if ownsBuf {
+			// QUIC: auto direct for sparse flows, batch for heavy.
+			_, writeErr = ue.af.WriteToAddrPort(buf[:n], ue.Src)
+		} else {
+			// non-QUIC (e.g. Games): always direct, no batching for latency.
+			_, writeErr = ue.af.WriteToUDPAddrPort(buf[:n], ue.Src)
+		}
 		// A reply that fits inside the next smaller buffer step and uses less
 		// than half of the current buffer does not need this size; release the
 		// buffer a past large datagram made the flow hold, one step at a time
@@ -360,7 +364,7 @@ func (ue *UdpEndpoint) IsClosed() bool {
 // ue.run() starts reading subsequent replies (preserving reply order while
 // leaving firstReply buffer ownership with the caller).
 func (ue *UdpEndpoint) recordRacedInitialExchange(upBytes, downBytes int64, rtt time.Duration, from netip.AddrPort, firstReply []byte) {
-	if ue.connEntry != nil {
+	if ue.connEntry.ID != 0 {
 		if upBytes > 0 {
 			ue.counterTraffic.AddStripe(upBytes, ue.connEntry.ID)
 			recordTrafficStripe(true, upBytes, ue.connEntry.ID)
@@ -385,7 +389,7 @@ func (ue *UdpEndpoint) recordRacedInitialExchange(upBytes, downBytes int64, rtt 
 	if !ue.receivedReply {
 		fastlog.LogUdpReply(ue.Src, from)
 	}
-	if ue.connEntry != nil && ue.rttReported.CompareAndSwap(false, true) {
+	if ue.rttReported.CompareAndSwap(false, true) {
 		ue.recordRTT(rtt)
 	}
 	if _, werr := ue.af.WriteToUDPAddrPort(firstReply, ue.Src); werr == nil {
@@ -413,7 +417,7 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 	}
 	if n > 0 {
 		n64 := int64(n)
-		if ue.connEntry != nil {
+		if ue.connEntry.ID != 0 {
 			ue.counterTraffic.AddStripe(n64, ue.connEntry.ID)
 			recordTrafficStripe(true, n64, ue.connEntry.ID)
 			ue.connEntry.Up.Add(n64)
@@ -468,6 +472,28 @@ func (s *udpEndpointShard) publishLocked() {
 type UdpEndpointPool struct {
 	shards               [udpEndpointPoolShards]udpEndpointShard
 	UdpEndpointKeyLocker *common.ShardedKeyLocker[UdpEndpointKey]
+	sweeperOnce          sync.Once
+}
+
+func (p *UdpEndpointPool) startSweeper() {
+	p.sweeperOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(udpNatTickInterval)
+			defer ticker.Stop()
+			for range ticker.C {
+				now := udpNatNowNano()
+				for i := range p.shards {
+					m := p.shards[i].snap.Load()
+					if m == nil {
+						continue
+					}
+					for _, ue := range *m {
+						ue.natTick(now)
+					}
+				}
+			}
+		}()
+	})
 }
 
 var DefaultUdpEndpointPool = UdpEndpointPool{
@@ -519,6 +545,8 @@ func (p *UdpEndpointPool) Get(key UdpEndpointKey) (udpEndpoint *UdpEndpoint, ok 
 }
 
 func (p *UdpEndpointPool) store(key UdpEndpointKey, ue *UdpEndpoint) {
+	ue.pooled.Store(true)
+	p.startSweeper()
 	s := p.shardFor(key)
 	s.mu.Lock()
 	if s.m == nil {

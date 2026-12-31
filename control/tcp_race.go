@@ -36,13 +36,14 @@ const (
 // underlying net.Conn, preserving netproxy.CloseWriter when supported.
 type prefixConn struct {
 	net.Conn
-	mu     sync.Mutex
-	prefix []byte
-	off    int
+	mu      sync.Mutex
+	prefix  []byte
+	off     int
+	drained atomic.Bool
 }
 
 type prefixConnCloseWriter struct {
-	*prefixConn
+	prefixConn
 }
 
 func (c *prefixConnCloseWriter) CloseWrite() error {
@@ -53,17 +54,24 @@ func newPrefixConn(conn net.Conn, prefix []byte) net.Conn {
 	if len(prefix) == 0 {
 		return conn
 	}
-	pc := &prefixConn{
+	if _, ok := conn.(netproxy.CloseWriter); ok {
+		return &prefixConnCloseWriter{
+			prefixConn: prefixConn{
+				Conn:   conn,
+				prefix: prefix,
+			},
+		}
+	}
+	return &prefixConn{
 		Conn:   conn,
 		prefix: prefix,
 	}
-	if _, ok := conn.(netproxy.CloseWriter); ok {
-		return &prefixConnCloseWriter{prefixConn: pc}
-	}
-	return pc
 }
 
 func (c *prefixConn) Read(p []byte) (int, error) {
+	if c.drained.Load() {
+		return c.Conn.Read(p)
+	}
 	c.mu.Lock()
 	if c.off < len(c.prefix) {
 		n := copy(p, c.prefix[c.off:])
@@ -71,10 +79,12 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 		if c.off >= len(c.prefix) {
 			c.prefix = nil
 			c.off = 0
+			c.drained.Store(true)
 		}
 		c.mu.Unlock()
 		return n, nil
 	}
+	c.drained.Store(true)
 	c.mu.Unlock()
 	return c.Conn.Read(p)
 }
@@ -87,7 +97,7 @@ type eofReadConn struct {
 }
 
 type eofReadConnCloseWriter struct {
-	*eofReadConn
+	eofReadConn
 }
 
 func (c *eofReadConnCloseWriter) CloseWrite() error {
@@ -95,11 +105,10 @@ func (c *eofReadConnCloseWriter) CloseWrite() error {
 }
 
 func newEOFReadConn(conn net.Conn) net.Conn {
-	ec := &eofReadConn{Conn: conn}
 	if _, ok := conn.(netproxy.CloseWriter); ok {
-		return &eofReadConnCloseWriter{eofReadConn: ec}
+		return &eofReadConnCloseWriter{eofReadConn: eofReadConn{Conn: conn}}
 	}
-	return ec
+	return &eofReadConn{Conn: conn}
 }
 
 func (c *eofReadConn) Read([]byte) (int, error) {
@@ -119,19 +128,34 @@ func readRaceClientHello(conn net.Conn, timeout time.Duration, alreadyTimedOut b
 	if timeout <= 0 {
 		timeout = defaultRaceReadTimeout
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	defer func() {
-		_ = conn.SetReadDeadline(time.Time{})
-	}()
-
 	chunk := pool.GetBuffer(2048)
 	defer pool.PutBuffer(chunk)
+
+	type bufferedSniffConn interface {
+		HasBufferedSniffData() bool
+	}
+	bsc, hasBufferedCheck := conn.(bufferedSniffConn)
+	deadlineArmed := false
+	armDeadline := func() {
+		if !deadlineArmed {
+			deadlineArmed = true
+			_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		}
+	}
+	defer func() {
+		if deadlineArmed {
+			_ = conn.SetReadDeadline(time.Time{})
+		}
+	}()
 
 	var buf []byte
 	for {
 		rem := sniffing.TlsRaceMaxBufferedSize - len(buf)
 		if rem <= 0 {
 			return nil, buf, false, false
+		}
+		if !hasBufferedCheck || !bsc.HasBufferedSniffData() {
+			armDeadline()
 		}
 		readCap := min(len(chunk), rem)
 		n, rerr := conn.Read(chunk[:readCap])

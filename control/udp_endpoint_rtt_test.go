@@ -16,7 +16,7 @@ import (
 func TestUdpEndpointReportsRTT(t *testing.T) {
 	conn := &scriptedReplyConn{steps: []replyStep{{payload: []byte("pong")}}}
 	ue := newReplyTestEndpoint(t, conn)
-	ue.connEntry = &connectionEntry{}
+	ue.connEntry = connectionEntry{}
 	if _, err := ue.WriteTo([]byte("ping"), ue.Src); err != nil {
 		t.Fatalf("WriteTo: %v", err)
 	}

@@ -156,8 +156,8 @@ func TestHandlePktFastPathSkipsKeyLockerAndIsRaceFree(t *testing.T) {
 		labels:         [5]string{"out", "sub", "fastpath", "udp4", "test"},
 		counterTraffic: common.Metrics.TrafficBytes.With5([5]string{"out", "sub", "fastpath", "udp4", "test"}),
 	}
-	ue.connEntry = newTestEntry("udp", src.String(), dst.String(), "out", "fastpath", "", [6]uint8{})
-	connID := registerConnection(ue.connEntry)
+	ue.connEntry = *newTestEntry("udp", src.String(), dst.String(), "out", "fastpath", "", [6]uint8{})
+	connID := registerConnection(&ue.connEntry)
 	defer unregisterConnection(connID)
 	DefaultUdpEndpointPool.store(key, ue)
 	defer DefaultUdpEndpointPool.RemoveIfMatch(key, ue)

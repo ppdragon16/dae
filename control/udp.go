@@ -73,7 +73,7 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result sniff
 		if !sniffing.IsLikelyQuicInitialPacket(data) {
 			return sniffingResult{}, true, nil
 		}
-		local := sniffing.NewPacketSniffer(data)
+		local := sniffing.NewPacketSnifferInPlace(data)
 		domain, err = local.SniffUdp()
 		if err != nil && !sniffing.IsSniffingError(err) {
 			local.Close()
@@ -90,6 +90,7 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result sniff
 			local.Close()
 			return sniffingResult{domain: domain, quicRaceReady: quicRaceReady}, true, nil
 		}
+		local.Materialize()
 		DefaultPacketSnifferSessionMgr.Register(key, local, nil)
 		return sniffingResult{}, false, nil
 	}
@@ -113,14 +114,13 @@ func (c *ControlPlane) sniffPkt(key PacketSnifferKey, data []byte) (result sniff
 		// datagram written by handlePkt) into caller-owned pooled buffers
 		// before reclaiming the sniffer, so sniffer.Close() cannot return the
 		// backing buffer while pending still aliases it.
-		if all := sniffer.Data(); len(all) > 1 {
-			middle := all[:len(all)-1]
-			pending = make([][]byte, len(middle))
-			for i, pkt := range middle {
+		if np := sniffer.PendingLen(); np > 0 {
+			pending = make([][]byte, 0, np)
+			sniffer.ForEachPending(func(pkt []byte) {
 				cp := pool.GetBuffer(len(pkt))
 				copy(cp, pkt)
-				pending[i] = cp
-			}
+				pending = append(pending, cp)
+			})
 		}
 		result = sniffingResult{
 			domain:        domain,
@@ -318,10 +318,8 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	ue.sniffedDomain = sniffingResult.domain
 
 	// Expose the flow in the control API's connection table (same row type as
-	// TCP, so listing, filtering and closing work uniformly). The endpoint is
-	// closable through the registry because UdpEndpoint.Close satisfies the
-	// ConnRef interface.
-	ue.connEntry = &connectionEntry{
+	// TCP, so listing, filtering and closing work uniformly).
+	ue.connEntry = connectionEntry{
 		Start:      time.Now().UnixMilli(),
 		network:    "udp",
 		srcAddr:    ueKey.Src,
@@ -334,8 +332,8 @@ func (c *ControlPlane) createUdpEndpoint(ueKey UdpEndpointKey, data []byte) (ue 
 	ue.connEntry.routed.Store(true)
 	ue.connEntry.dialer.Store(dialOption.Dialer)
 	ue.connEntry.setDomain(sniffingResult.domain)
-	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
-	ue.connID = registerConnection(ue.connEntry)
+	ue.connEntry.setCloser(ue, nil)
+	ue.connID = registerConnection(&ue.connEntry)
 
 	LogDial(src, dst, ue.sniffedDomain, dialOption, networkType, routingResult)
 

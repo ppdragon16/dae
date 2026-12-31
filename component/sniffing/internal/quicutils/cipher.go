@@ -37,6 +37,8 @@ type Keys struct {
 	aead                cipher.AEAD
 	block               cipher.Block
 	nonce               []byte
+	nonceBuf            [12]byte
+	dcidBuf             [20]byte
 }
 
 // Close scrubs the derived key material. The secret/key/header-protection
@@ -63,7 +65,12 @@ func NewKeys(clientDstConnectionId []byte, version Version, newAead func(key []b
 	keys = &Keys{
 		clientInitialSecret: clientInitialSecret,
 		version:             version,
-		dcid:                append([]byte(nil), clientDstConnectionId...),
+	}
+	if len(clientDstConnectionId) <= len(keys.dcidBuf) {
+		n := copy(keys.dcidBuf[:], clientDstConnectionId)
+		keys.dcid = keys.dcidBuf[:n]
+	} else {
+		keys.dcid = append([]byte(nil), clientDstConnectionId...)
 	}
 	if err = keys.deriveKeys(newAead); err != nil {
 		keys.Close()
@@ -82,7 +89,11 @@ func (k *Keys) deriveKeys(newAead func(key []byte) (cipher.AEAD, error)) (err er
 	if k.aead, err = newAead(k.key); err != nil {
 		return err
 	}
-	k.nonce = make([]byte, len(k.iv))
+	if len(k.iv) <= len(k.nonceBuf) {
+		k.nonce = k.nonceBuf[:len(k.iv)]
+	} else {
+		k.nonce = make([]byte, len(k.iv))
+	}
 	if k.block, err = aes.NewCipher(k.headerProtectionKey); err != nil {
 		return err
 	}

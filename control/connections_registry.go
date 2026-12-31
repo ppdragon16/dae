@@ -4,6 +4,7 @@ package control
 
 import (
 	"cmp"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -21,14 +22,20 @@ import (
 // accept/routing hot path performs zero string formatting or intermediate
 // detail struct allocations; formatting happens lazily only when the API polls.
 type connectionEntry struct {
-	conn atomic.Pointer[ConnRef] // set after dial; Close targets this
 	// dialer is the wrapper this connection was dialed through, published once
 	// RouteDialOption resolves. The API reads its retired flag so a row can be
 	// marked while the wrapper is only draining.
 	dialer atomic.Pointer[dialer.Dialer]
-	// domain holds the sniffed domain once learned (blocking or watch-only
-	// sniff), published atomically so concurrent API reads stay race-free.
-	domain atomic.Pointer[string]
+
+	// mu guards domain and closeA/closeB (cold control-API / sniff-completion
+	// paths). Embedding both closers directly eliminates ConnRef and
+	// tcpRelayConn heap allocations, and storing domain by value avoids a
+	// per-sniff *string heap box.
+	mu       sync.Mutex
+	domain   string
+	closeA   io.Closer
+	closeB   io.Closer
+	closable atomic.Bool
 
 	// Immutable accept-time fields (written before registerConnection).
 	ID      uint64 `json:"id"`
@@ -84,11 +91,55 @@ func (e *connectionEntry) setDomain(domain string) {
 	if e == nil || domain == "" {
 		return
 	}
-	if cur := e.domain.Load(); cur != nil && *cur == domain {
+	e.mu.Lock()
+	e.domain = domain
+	e.mu.Unlock()
+}
+
+func (e *connectionEntry) domainString() string {
+	e.mu.Lock()
+	d := e.domain
+	e.mu.Unlock()
+	return d
+}
+
+// setCloser registers the one or two halves (e.g. UdpEndpoint, or TCP client
+// and remote sockets) that DELETE /api/connections/<id> should close.
+func (e *connectionEntry) setCloser(a, b io.Closer) {
+	if e == nil {
 		return
 	}
-	d := domain
-	e.domain.Store(&d)
+	e.mu.Lock()
+	e.closeA = a
+	e.closeB = b
+	e.closable.Store(a != nil || b != nil)
+	e.mu.Unlock()
+}
+
+func (e *connectionEntry) closeConn() (bool, error) {
+	if !e.closable.Load() {
+		return false, nil
+	}
+	e.mu.Lock()
+	a, b := e.closeA, e.closeB
+	e.mu.Unlock()
+	if a == nil && b == nil {
+		return false, nil
+	}
+	var errA, errB error
+	if a != nil {
+		errA = a.Close()
+	}
+	if b != nil {
+		errB = b.Close()
+	}
+	if !closeErrIgnorable(errA) {
+		return true, errA
+	}
+	if !closeErrIgnorable(errB) {
+		return true, errB
+	}
+	return true, nil
 }
 
 func (e *connectionEntry) networkString() string {
@@ -113,14 +164,6 @@ func (e *connectionEntry) dstString(routed bool) string {
 		return e.dstAddr.String()
 	}
 	return e.dstStr
-}
-
-// ConnRef wraps whatever DELETE /api/connections/<id> should close for one
-// registry entry: the UDP endpoint, or for TCP a tcpRelayConn closing both
-// halves of the relay. The API closes through this without knowing the
-// registry internals.
-type ConnRef struct {
-	Conn interface{ Close() error }
 }
 
 const (
@@ -195,8 +238,8 @@ func closeConnection(id uint64) (controlapi.CloseStatus, error) {
 	if !ok {
 		return controlapi.CloseNotFound, nil
 	}
-	if ref := entry.conn.Load(); ref != nil && ref.Conn != nil {
-		return controlapi.CloseOK, ref.Conn.Close()
+	if ok, err := entry.closeConn(); ok {
+		return controlapi.CloseOK, err
 	}
 	// Not dialed yet (still sniffing): the listener side is not reachable from
 	// here, so the connection exists but has nothing to close.
@@ -214,7 +257,7 @@ type connectionDifferRow struct {
 	dialerRetired bool
 	rtt           int64
 	routed        bool
-	domain        *string
+	domain        string
 }
 
 type connectionDiffer struct {
@@ -237,7 +280,7 @@ func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
 	entries := connectionsSnapshot()
 	out := make([]controlapi.ConnectionEntry, 0, len(entries))
 	for _, e := range entries {
-		row, routed, domainPtr := apiConnectionEntryState(e)
+		row, routed, domain := apiConnectionEntryState(e)
 		out = append(out, row)
 		d.prev[e.ID] = connectionDifferRow{
 			up:            row.Up,
@@ -245,7 +288,7 @@ func (d *connectionDiffer) Snapshot() []controlapi.ConnectionEntry {
 			dialerRetired: row.DialerRetired,
 			rtt:           row.RTTMs,
 			routed:        routed,
-			domain:        domainPtr,
+			domain:        domain,
 		}
 	}
 	return out
@@ -261,21 +304,18 @@ func apiConnectionEntry(e *connectionEntry) controlapi.ConnectionEntry {
 // apiConnectionEntryState converts e to a ConnectionEntry while also returning
 // the exact routed flag and domain pointer snapshot it observed, so
 // connectionDiffer cannot miss a concurrent post-accept metadata update.
-func apiConnectionEntryState(e *connectionEntry) (row controlapi.ConnectionEntry, routed bool, domainPtr *string) {
+func apiConnectionEntryState(e *connectionEntry) (row controlapi.ConnectionEntry, routed bool, domain string) {
 	routed = e.routed.Load()
-	domainPtr = e.domain.Load()
+	domain = e.domainString()
 	dialerRetired := false
 	if w := e.dialer.Load(); w != nil && w.Retired() {
 		dialerRetired = true
 	}
-	var mac, outbound, dialerName, domain string
+	var mac, outbound, dialerName string
 	if routed {
 		mac = formatClientMac(e.mac)
 		outbound = e.outbound
 		dialerName = e.dialerName
-	}
-	if domainPtr != nil {
-		domain = *domainPtr
 	}
 	row = controlapi.ConnectionEntry{
 		ID:            e.ID,
@@ -292,7 +332,7 @@ func apiConnectionEntryState(e *connectionEntry) (row controlapi.ConnectionEntry
 		Down:          e.Down.Load(),
 		Start:         e.Start,
 	}
-	return row, routed, domainPtr
+	return row, routed, domain
 }
 
 // connectionEntries converts registry entries to the API's row shape. The plain
@@ -319,8 +359,8 @@ func (d *connectionDiffer) Next(changes []controlapi.ConnectionUpdate, added []c
 		d.seen[e.ID] = struct{}{}
 		prev, known := d.prev[e.ID]
 		routed := e.routed.Load()
-		domainPtr := e.domain.Load()
-		if !known || prev.routed != routed || prev.domain != domainPtr {
+		domain := e.domainString()
+		if !known || prev.routed != routed || prev.domain != domain {
 			// 新连接，或后置元数据（routed/outbound/dialer/mac/dst 或 sniffed domain）已就绪：
 			// 下发完整的一行，客户端按 id 插入或原地覆盖更新。
 			row, rowRouted, rowDomain := apiConnectionEntryState(e)

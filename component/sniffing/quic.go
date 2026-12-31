@@ -190,7 +190,8 @@ func (s *Sniffer) IsQuicRaceReady() bool {
 }
 
 func (s *Sniffer) SniffQuic() (d string, err error) {
-	nextBlock := s.buf.Bytes()[s.quicNextRead:]
+	raw := s.rawBytes()
+	nextBlock := raw[s.quicNextRead:]
 
 	// Consume as many consecutive QUIC blocks as we can find.
 	for len(nextBlock) > 0 {
@@ -217,7 +218,7 @@ func (s *Sniffer) SniffQuic() (d string, err error) {
 	}
 
 	// Is quic.
-	s.quicNextRead = s.buf.Len()
+	s.quicNextRead = len(raw)
 	// Fast path: single CRYPTO frame starting at offset 0 needs no LinearLocator.
 	var sni string
 	var ech bool

@@ -255,7 +255,11 @@ func chooseDialTarget(dst netip.AddrPort, domain string, override bool) (dialTar
 			return dst.String(), true
 		}
 	}
-	dialTarget = domain + ":" + strconv.Itoa(int(dst.Port()))
+	var targetBuf [264]byte
+	b := append(targetBuf[:0], domain...)
+	b = append(b, ':')
+	b = strconv.AppendUint(b, uint64(dst.Port()), 10)
+	dialTarget = string(b)
 	if log.IsLevelEnabled(log.DebugLevel) {
 		log.WithFields(log.Fields{
 			"from": dst.String(),
@@ -308,6 +312,8 @@ func (tc *TrafficLogConn) recordRTT(d time.Duration) {
 	ms := max(d.Milliseconds(), 1)
 	common.Metrics.ConnRTTMs.With4(tc.rttLabels).Set(ms)
 	tc.rttOutbound.RecordConnRTT(ms)
+	tc.rttOutbound = nil
+	tc.rttLabels = [4]string{}
 	if tc.connEntry != nil {
 		tc.connEntry.rttMS.Store(ms)
 	}

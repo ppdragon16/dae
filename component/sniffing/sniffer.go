@@ -17,37 +17,28 @@ import (
 )
 
 type Sniffer struct {
-	// Stream
-	r         io.Reader
-	dataError error
-	readMu    sync.Mutex
+	// Stream / pointer-bearing fields first to minimize padding and GC scan area.
+	r                io.Reader
+	dataError        error
+	sniffed          string
+	buf              *pool.PooledBuffer
+	borrowed         []byte
+	pktLens          []int
+	quicCryptos      []*quicutils.CryptoFrameOffset
+	quicLocator      *quicutils.LinearLocator
+	quicKeys         *quicutils.Keys
+	plaintextBufs    [][]byte
+	readMu           sync.Mutex
+	quicNextRead     int
+	pktLensBuf       [4]int
+	quicCryptosBuf   [4]*quicutils.CryptoFrameOffset
+	plaintextBufsBuf [4][]byte
 	// stream marks a byte-stream source (bytes still arriving) as opposed to a
 	// single datagram. Only a stream can complete a prefix that arrived split
 	// across reads, so only a stream may answer ErrNeedMore for one.
-	stream bool
-
-	// Common
-	closed  bool
-	sniffed string
-	buf     *pool.PooledBuffer
-
-	// Packet
-	pktLens      []int
-	needMore     bool
-	quicNextRead int
-	quicCryptos  []*quicutils.CryptoFrameOffset
-	// quicLocator is reused across SniffQuic calls to avoid allocating a new
-	// LinearLocator each time. It is Reset (not reallocated) on reuse.
-	quicLocator *quicutils.LinearLocator
-	// quicKeys caches the derived QUIC Initial keys (and their AES/GCM
-	// ciphers) for the connection's destination connection id, so repeated
-	// Initial packets of the same connection reuse them instead of
-	// re-deriving per packet.
-	quicKeys *quicutils.Keys
-	// plaintextBufs tracks the pooled plaintext buffers returned by
-	// PayloadDecrypt. The crypto frames slice these buffers, so they must stay
-	// alive until the sniffer is done and are released in Close.
-	plaintextBufs [][]byte
+	stream   bool
+	closed   bool
+	needMore bool
 	// quicRaceUnsafe records that at least one datagram fed into this sniffer
 	// failed IsRaceSafeQuicInitialDatagram (e.g. coalesced 0-RTT/Handshake or
 	// non-Initial packet) or failed decryption/closed, disallowing replay.
@@ -72,12 +63,48 @@ func NewPacketSniffer(data []byte) *Sniffer {
 	buffer := pool.NewPooledBuffer()
 	buffer.Write(data)
 	s := &Sniffer{
-		r:              nil,
 		buf:            buffer,
-		pktLens:        []int{len(data)},
 		quicRaceUnsafe: !IsRaceSafeQuicInitialDatagram(data),
 	}
+	s.pktLensBuf[0] = len(data)
+	s.pktLens = s.pktLensBuf[:1]
+	s.quicCryptos = s.quicCryptosBuf[:0]
+	s.plaintextBufs = s.plaintextBufsBuf[:0]
 	return s
+}
+
+// NewPacketSnifferInPlace constructs a Sniffer that inspects data without
+// borrowing a PooledBuffer or copying. Callers that retain the Sniffer past
+// the lifetime of data (e.g. when NeedMore() is true) must call Materialize().
+func NewPacketSnifferInPlace(data []byte) *Sniffer {
+	s := &Sniffer{
+		borrowed:       data,
+		quicRaceUnsafe: !IsRaceSafeQuicInitialDatagram(data),
+	}
+	s.pktLensBuf[0] = len(data)
+	s.pktLens = s.pktLensBuf[:1]
+	s.quicCryptos = s.quicCryptosBuf[:0]
+	s.plaintextBufs = s.plaintextBufsBuf[:0]
+	return s
+}
+
+func (s *Sniffer) rawBytes() []byte {
+	if s.buf != nil {
+		return s.buf.Bytes()
+	}
+	return s.borrowed
+}
+
+// Materialize copies a borrowed datagram into an owned PooledBuffer so the
+// Sniffer can safely outlive the caller's packet buffer.
+func (s *Sniffer) Materialize() {
+	if s.buf != nil || len(s.borrowed) == 0 {
+		return
+	}
+	buf := pool.NewPooledBuffer()
+	buf.Write(s.borrowed)
+	s.buf = buf
+	s.borrowed = nil
 }
 
 // sniffHeadBytes bounds the leading-bytes snapshot SniffProgress returns.
@@ -175,7 +202,8 @@ func (s *Sniffer) SniffTcp() (d string, err error) {
 }
 
 func (s *Sniffer) SniffUdp() (d string, err error) {
-	if s.buf == nil {
+	raw := s.rawBytes()
+	if s.buf == nil && s.borrowed == nil {
 		return "", ErrNotApplicable
 	}
 	if s.sniffed != "" {
@@ -187,7 +215,7 @@ func (s *Sniffer) SniffUdp() (d string, err error) {
 		}
 	}()
 
-	if s.buf.Len() == 0 {
+	if len(raw) == 0 {
 		return "", ErrNotApplicable
 	}
 
@@ -203,7 +231,10 @@ func (s *Sniffer) SniffUdp() (d string, err error) {
 
 func (s *Sniffer) AppendData(data []byte) {
 	if s.buf == nil {
-		return
+		if len(s.borrowed) == 0 {
+			return
+		}
+		s.Materialize()
 	}
 	s.needMore = false
 	if !IsRaceSafeQuicInitialDatagram(data) {
@@ -218,10 +249,10 @@ func (s *Sniffer) AppendData(data []byte) {
 // backing array. Callers must not retain the returned slices past the next
 // AppendData or Close.
 func (s *Sniffer) Data() [][]byte {
-	if s.buf == nil || len(s.pktLens) == 0 {
+	raw := s.rawBytes()
+	if len(raw) == 0 || len(s.pktLens) == 0 {
 		return nil
 	}
-	raw := s.buf.Bytes()
 	out := make([][]byte, len(s.pktLens))
 	off := 0
 	for i, n := range s.pktLens {
@@ -229,6 +260,28 @@ func (s *Sniffer) Data() [][]byte {
 		off += n
 	}
 	return out
+}
+
+// PendingLen returns the number of accumulated datagrams excluding the latest one.
+func (s *Sniffer) PendingLen() int {
+	if len(s.pktLens) <= 1 {
+		return 0
+	}
+	return len(s.pktLens) - 1
+}
+
+// ForEachPending invokes fn for each accumulated datagram except the latest one
+// without allocating a [][]byte slice header.
+func (s *Sniffer) ForEachPending(fn func(pkt []byte)) {
+	raw := s.rawBytes()
+	if len(raw) == 0 || len(s.pktLens) <= 1 {
+		return
+	}
+	off := 0
+	for _, n := range s.pktLens[:len(s.pktLens)-1] {
+		fn(raw[off : off+n])
+		off += n
+	}
 }
 
 func (s *Sniffer) NeedMore() bool {
@@ -289,6 +342,7 @@ func (s *Sniffer) Close() (err error) {
 		s.buf.Reset()
 		s.buf = nil
 	}
+	s.borrowed = nil
 	s.pktLens = nil
 	if s.quicKeys != nil {
 		s.quicKeys.Close()

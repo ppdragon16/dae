@@ -178,7 +178,7 @@ func TestCloseConnectionsFilters(t *testing.T) {
 		t.Fatalf("fixture not registered: target=%v notClosable=%v untouched=%v", target, notClosable, untouched)
 	}
 	closer := &fakeCloser{}
-	target.conn.Store(&ConnRef{Conn: closer})
+	target.setCloser(closer, nil)
 	defer func() {
 		unregisterConnection(target.ID)
 		unregisterConnection(notClosable.ID)
@@ -212,7 +212,7 @@ func TestConnectionEntryConcurrentReads(t *testing.T) {
 		srcAddr: netip.MustParseAddrPort("10.0.0.1:1"),
 		dstAddr: netip.MustParseAddrPort("1.2.3.4:443"),
 	}
-	entry.conn.Store(&ConnRef{Conn: &fakeCloser{}})
+	entry.setCloser(&fakeCloser{}, nil)
 
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -273,15 +273,15 @@ func TestUDPFlowIsTrackedAndClosable(t *testing.T) {
 		conn:           pc,
 		counterTraffic: common.Metrics.TrafficBytes.With5([5]string{"udpout", "sub", "dns", "udp", "test"}),
 	}
-	ue.connEntry = newTestEntry("udp", "10.7.7.7:5353", "8.8.8.8:53", "udpout", "dns", "", [6]uint8{})
-	ue.connEntry.conn.Store(&ConnRef{Conn: ue})
-	connID := registerConnection(ue.connEntry)
+	ue.connEntry = *newTestEntry("udp", "10.7.7.7:5353", "8.8.8.8:53", "udpout", "dns", "", [6]uint8{})
+	ue.connEntry.setCloser(ue, nil)
+	connID := registerConnection(&ue.connEntry)
 	defer unregisterConnection(connID)
 
-	if !filterMatches(controlapi.ConnectionCloseFilter{Network: "udp"}, ue.connEntry) {
+	if !filterMatches(controlapi.ConnectionCloseFilter{Network: "udp"}, &ue.connEntry) {
 		t.Fatal("network=udp did not select a UDP row")
 	}
-	if filterMatches(controlapi.ConnectionCloseFilter{Network: "tcp"}, ue.connEntry) {
+	if filterMatches(controlapi.ConnectionCloseFilter{Network: "tcp"}, &ue.connEntry) {
 		t.Fatal("network=tcp selected a UDP row")
 	}
 
@@ -327,7 +327,7 @@ func TestCloseConnectionsByIDs(t *testing.T) {
 	mk := func(network string) (*connectionEntry, *fakeCloser) {
 		e := newTestEntry(network, "10.9.9.9:1", "x:1", "", "", "", [6]uint8{})
 		closer := &fakeCloser{}
-		e.conn.Store(&ConnRef{Conn: closer})
+		e.setCloser(closer, nil)
 		registerConnection(e)
 		return e, closer
 	}
