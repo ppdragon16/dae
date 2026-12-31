@@ -518,8 +518,15 @@
       let lastWidth = 0;
       let files = [];        // [{name, kind, included, size}]
       let current = null;    // 当前编辑的文件名
-      let userDirty = false;
-      let hydratedFromCache = false;
+      let currentSha = '';   // 服务端返回的内容 sha256 (用于保存 CAS)
+      let verified = false;  // 内容是否已由服务端校验 (缓存预览期间保持只读)
+      let saving = false;    // 保存请求在途
+      let loadSeq = 0;       // loadFile 代次, 防止旧响应覆盖新切换的文件
+
+      function syncEditLock() {
+        contentArea.readOnly = !verified || saving;
+        saveBtn.disabled = !verified || saving || !current;
+      }
 
       function saveConfFilesSnap() {
         if (!window.UI_SNAP || !files.length) return;
@@ -541,7 +548,6 @@
             current = cfile.name;
             contentArea.value = cfile.content;
             editingName.textContent = current;
-            hydratedFromCache = true;
           }
           renderFiles();
           if (current) refreshEditor();
@@ -801,10 +807,10 @@
       }
 
       // 列表加载失败时 (dae 正在重启、网络抖动) 不要停在"空下拉 + 一句 name is
-      // required": 已经打开过文件就保持原样, 什么都没打开就隔几秒再试一次.
+      // required": 内容尚未被服务端校验前保持只读并隔几秒重试.
       let filesRetryTimer = null;
       function scheduleFilesRetry() {
-        if (filesRetryTimer || current) return;
+        if (filesRetryTimer || verified) return;
         filesRetryTimer = setTimeout(() => {
           filesRetryTimer = null;
           if (document.hidden) return;   // 回来时 onPageVisible 会再调
@@ -814,6 +820,7 @@
 
       async function loadFiles() {
         if (!current) showStatus(t('conf.loadingFiles'), 'info');
+        const seqBefore = loadSeq;
         try {
           const data = await apiJSON('/api/config/files');
           const nextFiles = data.files || [];
@@ -822,15 +829,23 @@
           if (filesRetryTimer) { clearTimeout(filesRetryTimer); filesRetryTimer = null; }
           saveConfFilesSnap();
           if (!current || filesChanged) renderFiles();
-          // 默认打开入口配置; 没有入口时退回第一个; 已经打开过的文件不重置
+          if (loadSeq !== seqBefore) return;
+          // 默认打开入口配置; 没有入口时退回第一个; 已经校验过的文件不重置
           const first = files.find(f => f.name === current) ||
             files.find(f => f.kind === 'entry') || files[0];
           if (first && first.name !== current) await loadFile(first.name);
-          else if (first && (!contentArea.value || hydratedFromCache)) await loadFile(first.name, { silent: hydratedFromCache });
+          else if (first && !verified) await loadFile(first.name, { silent: !!contentArea.value });
+          else if (!first) {
+            current = null;
+            currentSha = '';
+            verified = false;
+            syncEditLock();
+          }
         } catch (err) {
-          if (!current) {
+          if (!verified) {
             showStatus(t('common.loadFailed') + ': ' + err.message, 'error');
             filesHint.textContent = t('conf.loadFilesFailed');
+            syncEditLock();
             scheduleFilesRetry();
           }
         }
@@ -840,20 +855,23 @@
         // 空名字: 文件列表没加载出来时下拉是空的, 此时不该去请求 file?name=
         // (服务端只会回 "name is required", 面板上就变成一句莫名其妙的报错)
         if (!name) return;
+        if (saving) {
+          if (current) fileSelect.value = current;
+          return;
+        }
+        const seq = ++loadSeq;
         const silent = !!(opts && opts.silent);
         if (!silent) showStatus(t('conf.loadingFile', {name: name}), 'info');
         try {
           const data = await apiJSON('/api/config/file?name=' + encodeURIComponent(name));
-          saveConfFileSnap(name, data.content);
-          if (silent && userDirty && current === name) {
-            hydratedFromCache = false;
-            return;
-          }
+          if (seq !== loadSeq) return;
           const changed = current !== name || contentArea.value !== data.content;
-          hydratedFromCache = false;
-          userDirty = false;
           current = name;
+          currentSha = data.sha256 || '';
+          verified = true;
           saveConfFilesSnap();
+          saveConfFileSnap(name, data.content);
+          syncEditLock();
           if (changed || !silent) {
             contentArea.value = data.content;
             editingName.textContent = name;
@@ -862,7 +880,9 @@
           }
           if (!silent) showStatus(t('conf.loaded', {name: name}), 'success');
         } catch (err) {
-          hydratedFromCache = false;
+          if (seq !== loadSeq) return;
+          if (current) fileSelect.value = current;
+          syncEditLock();
           showStatus(t('conf.loadFileFailed', {name: name, msg: err.message}), 'error');
         }
       }
@@ -878,6 +898,7 @@
       });
 
       saveBtn.addEventListener('click', async () => {
+        if (!verified || saving) return;
         if (!current) {
           showStatus(t('conf.noFile'), 'warning');
           return;
@@ -887,29 +908,35 @@
           showStatus(t('common.emptyContent'), 'warning');
           return;
         }
+        const targetName = current;
+        const targetSha = currentSha;
+        const payload = targetSha ? { content, expect_sha256: targetSha } : { content };
         const original = saveBtn.textContent;
-        saveBtn.disabled = true;
+        saving = true;
+        syncEditLock();
         saveBtn.textContent = t('conf.state.busy');
-        showStatus(t('conf.saving', {name: current}), 'info');
+        showStatus(t('conf.saving', {name: targetName}), 'info');
         try {
-          await apiJSON('/api/config/file?name=' + encodeURIComponent(current), {
+          const res = await apiJSON('/api/config/file?name=' + encodeURIComponent(targetName), {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content })
+            body: JSON.stringify(payload)
           });
-          userDirty = false;
-          saveConfFileSnap(current, content);
-          showStatus(t('conf.saved', {name: current}), 'success');
+          if (current === targetName && res && typeof res.sha256 === 'string') {
+            currentSha = res.sha256;
+          }
+          saveConfFileSnap(targetName, content);
+          showStatus(t('conf.saved', {name: targetName}), 'success');
         } catch (err) {
           showStatus(t('conf.saveFailed', {msg: err.message}), 'error');
         } finally {
-          saveBtn.disabled = false;
+          saving = false;
           saveBtn.textContent = original;
+          syncEditLock();
         }
       });
 
       contentArea.addEventListener('input', () => {
-        userDirty = true;
         scheduleRefresh();
       });
       // 键盘是否真的弹起。光有焦点不等于键盘开着 —— 用户按键盘上的"收起"时焦点
@@ -1032,9 +1059,10 @@
       });
 
       hydrateSnapshot();
+      syncEditLock();
       loadFiles();
       if (typeof onPageVisible === 'function') {
-        onPageVisible(() => { if (!files.length) loadFiles(); });
+        onPageVisible(() => { if (!verified) loadFiles(); });
       }
     });
   </script>

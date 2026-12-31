@@ -93,15 +93,21 @@ const FILES = {
     { name: 'config.d/old.dae', kind: 'dir', included: false, size: 300 },
   ],
 };
-const CONTENT = { content: 'global {\n  log_level: info\n}\n\nrouting {\n  fallback: proxy\n}\n' };
+const CONTENT = { content: 'global {\n  log_level: info\n}\n\nrouting {\n  fallback: proxy\n}\n', sha256: 'sha-init' };
 const calls = [];
+const putBodies = [];
+let fileHandler = null;
+let putHandler = null;
 const apiJSON = async (url, o) => {
   if (o && o.method) {
     calls.push([String(url), o.method]);
+    putBodies.push(o.body ? JSON.parse(o.body) : null);
+    if (putHandler) return putHandler(url, o);
     throw new Error('HTTP 400 validation failed'); // 保存失败: 校验状态与错误条
   }
   calls.push(String(url));
   if (String(url).includes('/api/config/files')) return FILES;
+  if (fileHandler) return fileHandler(url, o);
   return CONTENT;
 };
 const api = async () => {
@@ -282,8 +288,42 @@ const opts = () => gid['fileSelect'].children;
   await new Promise(r => setTimeout(r, 20));
   eq('保存 PUT 到当前文件', calls.filter(c => Array.isArray(c)).map(c => c[0].split('?')[0]), ['/api/config/file']);
   eq('保存的是带目录的完整名字', /name=config\.d%2Fdns\.dae/.test(calls.filter(c => Array.isArray(c))[0][0]), true);
+  eq('保存携带 expect_sha256', putBodies[0] && putBodies[0].expect_sha256, 'sha-init');
   eq('保存失败时状态是失败', gid['confStatusText'].textContent, t('conf.state.failed'));
   eq('错误条显示原因', gid['errLine'].classList.contains('on') && /HTTP 400/.test(gid['errLine'].textContent), true);
+
+  // ---- 并发切换: 旧文件响应晚到不覆盖新切换的文件 ----
+  {
+    const pending = {};
+    fileHandler = (url) => new Promise(r => { pending[String(url)] = r; });
+    gid['fileSelect'].value = 'config.d/dns.dae';
+    fire(gid['fileSelect'], 'change');
+    gid['fileSelect'].value = 'config.d/route.dae';
+    fire(gid['fileSelect'], 'change');
+    pending['/api/config/file?name=config.d%2Froute.dae']({ content: 'route new', sha256: 'sha-route' });
+    await new Promise(r => setTimeout(r, 20));
+    pending['/api/config/file?name=config.d%2Fdns.dae']({ content: 'dns stale', sha256: 'sha-dns' });
+    await new Promise(r => setTimeout(r, 20));
+    eq('乱序响应不覆盖当前文件', [gid['editingName'].textContent, gid['contentArea'].value], ['config.d/route.dae', 'route new']);
+    fileHandler = null;
+  }
+
+  // ---- 保存期间锁定目标文件与编辑区, 切文件被忽略 ----
+  {
+    let resolvePut;
+    putHandler = () => new Promise(r => { resolvePut = r; });
+    gid['contentArea'].value = 'route edited';
+    fire(gid['saveBtn'], 'click');
+    eq('保存期间编辑器只读且禁用保存', [gid['contentArea'].readOnly, gid['saveBtn'].disabled], [true, true]);
+    gid['fileSelect'].value = 'config.dae';
+    fire(gid['fileSelect'], 'change');
+    await new Promise(r => setTimeout(r, 20));
+    eq('保存期间切换文件被回退', gid['editingName'].textContent, 'config.d/route.dae');
+    resolvePut({ name: 'config.d/route.dae', status: 'saved', sha256: 'sha-route-2' });
+    await new Promise(r => setTimeout(r, 20));
+    eq('保存完成后恢复编辑', [gid['contentArea'].readOnly, gid['saveBtn'].disabled], [false, false]);
+    putHandler = null;
+  }
 
   // ---- 布局: 宽屏时文件栏分两级加宽, 让文件名尽量不被截断 ----
   {

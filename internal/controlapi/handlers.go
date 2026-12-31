@@ -323,7 +323,11 @@ func (s *Server) handleConfigFileGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"name": name, "content": string(content)})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":    name,
+		"content": string(content),
+		"sha256":  configContentSHA256(content),
+	})
 }
 
 func (s *Server) handleConfigFilePut(w http.ResponseWriter, r *http.Request) {
@@ -333,17 +337,35 @@ func (s *Server) handleConfigFilePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Content string `json:"content"`
+		Content      string `json:"content"`
+		ExpectSHA256 string `json:"expect_sha256,omitempty"`
 	}
 	if err := readJSONBody(r, &body, 4<<20); err != nil {
 		badJSON(w, err)
 		return
 	}
-	if err := s.files.WriteConfigFile(name, []byte(body.Content)); err != nil {
+	raw := []byte(body.Content)
+	var err error
+	if cw, ok := s.files.(interface {
+		WriteConfigFileCAS(name string, content []byte, expectSHA256 string) error
+	}); ok {
+		err = cw.WriteConfigFileCAS(name, raw, strings.TrimSpace(body.ExpectSHA256))
+	} else {
+		err = s.files.WriteConfigFile(name, raw)
+	}
+	if err != nil {
+		if errors.Is(err, ErrConfigConflict) {
+			writeErr(w, http.StatusConflict, "conflict", err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"name": name, "status": "saved"})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":   name,
+		"status": "saved",
+		"sha256": configContentSHA256(raw),
+	})
 }
 
 func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {

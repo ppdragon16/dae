@@ -1343,6 +1343,91 @@ func TestConfigFileWriteRollsBackUnloadableFragment(t *testing.T) {
 	}
 }
 
+func TestConfigFileWriteCAS(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.dae")
+	log := filepath.Join(dir, "dae.log")
+	entryV1 := "include {\n  config.d/*.dae\n}\nglobal {\n  log_level: info\n}\n"
+	entryV2 := "include {\n  config.d/*.dae\n}\nglobal {\n  log_level: debug\n}\n"
+	fragV1 := "dns {\n  upstream {\n    a: 'udp://1.1.1.1:53'\n  }\n}\n"
+	fragV2 := "dns {\n  upstream {\n    b: 'udp://8.8.8.8:53'\n  }\n}\n"
+	_ = os.WriteFile(cfg, []byte(entryV1), 0640)
+	_ = os.WriteFile(log, nil, 0640)
+	if err := os.MkdirAll(filepath.Join(dir, "config.d"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	frag := filepath.Join(dir, "config.d", "dns.dae")
+	_ = os.WriteFile(frag, []byte(fragV1), 0640)
+
+	s, _, _ := newTestServerWithFiles(t, "k", NewFilesImpl(cfg, log, nil))
+
+	for _, tc := range []struct {
+		name string
+		path string
+		v1   string
+		v2   string
+	}{
+		{name: "config.dae", path: cfg, v1: entryV1, v2: entryV2},
+		{name: "config.d/dns.dae", path: frag, v1: fragV1, v2: fragV2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := do(t, s, "GET", "/api/config/file?name="+url.QueryEscape(tc.name), "k", "")
+			if rec.Code != 200 {
+				t.Fatalf("GET: %d %s", rec.Code, rec.Body.String())
+			}
+			var got struct {
+				SHA256 string `json:"sha256"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.SHA256 != configContentSHA256([]byte(tc.v1)) {
+				t.Fatalf("GET sha256 = %q, want %q", got.SHA256, configContentSHA256([]byte(tc.v1)))
+			}
+
+			// Matching expect_sha256 succeeds and returns the new digest.
+			payload, _ := json.Marshal(map[string]string{
+				"content":       tc.v2,
+				"expect_sha256": got.SHA256,
+			})
+			rec = do(t, s, "PUT", "/api/config/file?name="+url.QueryEscape(tc.name), "k", string(payload))
+			if rec.Code != 200 {
+				t.Fatalf("PUT matching CAS: %d %s", rec.Code, rec.Body.String())
+			}
+			var saved struct {
+				SHA256 string `json:"sha256"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &saved); err != nil {
+				t.Fatal(err)
+			}
+			if saved.SHA256 != configContentSHA256([]byte(tc.v2)) {
+				t.Fatalf("PUT sha256 = %q, want %q", saved.SHA256, configContentSHA256([]byte(tc.v2)))
+			}
+
+			// Stale expect_sha256 returns 409 without overwriting disk.
+			stalePayload, _ := json.Marshal(map[string]string{
+				"content":       tc.v1,
+				"expect_sha256": got.SHA256,
+			})
+			rec = do(t, s, "PUT", "/api/config/file?name="+url.QueryEscape(tc.name), "k", string(stalePayload))
+			if rec.Code != 409 {
+				t.Fatalf("PUT stale CAS = %d %s, want 409", rec.Code, rec.Body.String())
+			}
+			disk, _ := os.ReadFile(tc.path)
+			if string(disk) != tc.v2 {
+				t.Fatalf("stale CAS modified disk: %q", disk)
+			}
+
+			// Omitting expect_sha256 remains backward-compatible.
+			compatPayload, _ := json.Marshal(map[string]string{"content": tc.v1})
+			rec = do(t, s, "PUT", "/api/config/file?name="+url.QueryEscape(tc.name), "k", string(compatPayload))
+			if rec.Code != 200 {
+				t.Fatalf("PUT without CAS: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 // TestPriorityPersistWritesOwningAnnotationLine covers the API contract the panel
 // relies on: persist=true rewrites the owning filter line, and the response says
 // where it landed and how many dialers share that line.

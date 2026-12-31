@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -960,21 +962,46 @@ func (f *FilesImpl) ReadConfigFile(name string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// ErrConfigConflict is returned by WriteConfigFileCAS when the file on disk
+// no longer matches the caller's expected SHA-256 digest.
+var ErrConfigConflict = errors.New("config file changed on disk; reload and retry")
+
+func configContentSHA256(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
 // WriteConfigFile saves one listed config file. An include file cannot be
 // validated on its own (a fragment has no global section), so the candidate is
 // installed first and the entry config is then re-validated as a whole: the
 // merger sees the new fragment and any error rolls the file back. The previous
 // content is also kept next to it as .bak.
 func (f *FilesImpl) WriteConfigFile(name string, content []byte) error {
-	f.writeMu.Lock()
-	defer f.writeMu.Unlock()
-	return f.writeConfigFileLocked(name, content)
+	return f.WriteConfigFileCAS(name, content, "")
 }
 
-func (f *FilesImpl) writeConfigFileLocked(name string, content []byte) error {
+// WriteConfigFileCAS saves one listed config file only if its current on-disk
+// SHA-256 matches expectSHA256 (when non-empty). Both the check and write run
+// under writeMu so concurrent saves cannot clobber each other.
+func (f *FilesImpl) WriteConfigFileCAS(name string, content []byte, expectSHA256 string) error {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	return f.writeConfigFileLocked(name, content, expectSHA256)
+}
+
+func (f *FilesImpl) writeConfigFileLocked(name string, content []byte, expectSHA256 string) error {
 	path, cf, err := f.resolveConfigFile(name)
 	if err != nil {
 		return err
+	}
+	if expectSHA256 != "" {
+		cur, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(configContentSHA256(cur), expectSHA256) {
+			return ErrConfigConflict
+		}
 	}
 	if cf.Kind == "entry" {
 		return f.writeConfigLocked(content) // validation + backup + atomic replace
@@ -1111,7 +1138,7 @@ func (f *FilesImpl) PatchConfigFile(name string, edit func(content string) (stri
 	if patched == string(old) {
 		return nil
 	}
-	return f.writeConfigFileLocked(name, []byte(patched))
+	return f.writeConfigFileLocked(name, []byte(patched), "")
 }
 
 // installConfigFile atomically replaces path: a temp file in the same directory,

@@ -27,7 +27,7 @@ function makeSS() {
 function makeEl(tag, byId) {
   const n = {
     tagName: tag, children: [], attrs: {}, style: {}, textContent: '', className: '', _id: '',
-    hidden: false, checked: false, disabled: false, value: '', selectionStart: 0,
+    hidden: false, checked: false, disabled: false, readOnly: false, value: '', selectionStart: 0,
     scrollTop: 0, scrollHeight: 0, clientHeight: 150, clientWidth: 600, dataset: {},
     _parent: null, _html: '', _handlers: {},
     get parentNode() { return this._parent; },
@@ -310,14 +310,16 @@ const flush = () => new Promise(r => setTimeout(r, 25));
     eq('dae_conn: 首份真实 snapshot 不伪造已关闭条目', /已关闭/.test(env.byId['body'].querySelector('#connMeta').textContent), false);
   }
 
-  // ---- 7. dae_conf.html 同步水合 (静默刷新 + 不覆盖用户输入) ----
+  // ---- 7. dae_conf.html 同步水合 (只读预览直到服务端校验, 防止旧缓存覆盖) ----
   {
     const ss = makeSS();
     seed(ss, 'confFiles', { files: [{ name: 'config.dae', kind: 'entry', included: true, size: 20 }], current: 'config.dae' });
     seed(ss, 'confFile', { name: 'config.dae', content: 'old content' });
     const env = makeEnv('/ui/dae_conf.html', ss);
     let resolveFile;
-    const apiJSON = async (url) => {
+    let puts = 0;
+    const apiJSON = async (url, opt) => {
+      if (opt && opt.method === 'PUT') { puts++; return { status: 'saved', sha256: 'sha-v2' }; }
       if (String(url).includes('/api/config/files')) return { files: [{ name: 'config.dae', kind: 'entry', included: true, size: 25 }] };
       return new Promise(r => { resolveFile = r; });
     };
@@ -326,15 +328,34 @@ const flush = () => new Promise(r => setTimeout(r, 25));
       env.doc, env.win, env.win.I18N.t, env.win.I18N, env.win.CHART, () => new Promise(() => {}), apiJSON,
       () => 0, () => {}, () => 0, () => {}, console, env.localStorage);
     env.doc._ev.DOMContentLoaded();
-    eq('dae_conf: 首帧同步水合编辑内容与文件名',
-      [env.byId['contentArea'].value, env.byId['editingName'].textContent], ['old content', 'config.dae']);
-    // 模拟用户在后台校验返回前已经输入
-    env.byId['contentArea'].value = 'user typing';
-    (env.byId['contentArea']._handlers.input || []).forEach(fn => fn());
+    eq('dae_conf: 首帧同步水合且保持只读与禁用保存',
+      [env.byId['contentArea'].value, env.byId['editingName'].textContent, env.byId['contentArea'].readOnly, env.byId['saveBtn'].disabled],
+      ['old content', 'config.dae', true, true]);
+    (env.byId['saveBtn']._handlers.click || []).forEach(fn => fn());
     await flush();
-    resolveFile({ content: 'server content' });
+    eq('dae_conf: 未校验前点击保存不发 PUT', puts, 0);
+    resolveFile({ content: 'server content', sha256: 'sha-v1' });
     await flush();
-    eq('dae_conf: 静默重验不覆盖用户输入', env.byId['contentArea'].value, 'user typing');
+    eq('dae_conf: 服务端校验后更新内容并解锁编辑',
+      [env.byId['contentArea'].value, env.byId['contentArea'].readOnly, env.byId['saveBtn'].disabled],
+      ['server content', false, false]);
+  }
+  {
+    const ss = makeSS();
+    seed(ss, 'confFiles', { files: [{ name: 'config.dae', kind: 'entry', included: true, size: 20 }], current: 'config.dae' });
+    seed(ss, 'confFile', { name: 'config.dae', content: 'stale content' });
+    const env = makeEnv('/ui/dae_conf.html', ss);
+    let retries = 0;
+    const apiJSON = async () => { throw new Error('offline'); };
+    new Function('document','window','t','I18N','CHART','api','apiJSON','setTimeout','clearTimeout','setInterval','clearInterval','console','localStorage',
+      inlineOf('dae_conf.html'))(
+      env.doc, env.win, env.win.I18N.t, env.win.I18N, env.win.CHART, () => new Promise(() => {}), apiJSON,
+      (_fn, ms) => { if (ms === 5000) retries++; return retries; }, () => {}, () => 0, () => {}, console, env.localStorage);
+    env.doc._ev.DOMContentLoaded();
+    await flush();
+    eq('dae_conf: 缓存水合期间列表失败不吞错并保持只读且重试',
+      [env.byId['errLine'].classList.contains('on'), env.byId['filesHint'].textContent, env.byId['contentArea'].readOnly, env.byId['saveBtn'].disabled, retries],
+      [true, env.win.I18N.t('conf.loadFilesFailed'), true, true, 1]);
   }
 
   // ---- 8. dae_log.html 同步水合 (表格模式 & raw 模式) ----
