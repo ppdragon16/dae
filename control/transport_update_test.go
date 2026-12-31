@@ -61,6 +61,20 @@ func TestTransportOptionKeyUsesProtocolCapabilities(t *testing.T) {
 	if key("vless", dialer.NewGlobalOption(fragOld)) == key("vless", dialer.NewGlobalOption(&fragNew)) {
 		t.Fatal("fragment length did not affect enabled fragmentation")
 	}
+
+	// ech_dns affects TLS/QUIC protocols but not plain socks5/http.
+	echOld := &config.GlobalTrimmed{EchDns: "https://1.1.1.1/dns-query"}
+	echNew := &config.GlobalTrimmed{EchDns: "https://8.8.8.8/dns-query"}
+	for _, proto := range []string{"vless", "trojan", "https", "anytls", "hysteria2", "tuic", "juicity", "masque"} {
+		if key(proto, dialer.NewGlobalOption(echOld)) == key(proto, dialer.NewGlobalOption(echNew)) {
+			t.Fatalf("ech_dns change did not affect %s", proto)
+		}
+	}
+	for _, proto := range []string{"socks5", "http"} {
+		if key(proto, dialer.NewGlobalOption(echOld)) != key(proto, dialer.NewGlobalOption(echNew)) {
+			t.Fatalf("ech_dns change affected %s", proto)
+		}
+	}
 }
 
 func TestTransportUpdateOnlyRebuildsAffectedProtocols(t *testing.T) {
@@ -237,6 +251,7 @@ func TestUpdateGlobalRejectsInvalidTransportDefaults(t *testing.T) {
 		{"bandwidth", "bandwidth_max_rx: not-a-rate", "bandwidth_max_rx"},
 		{"fragment", "tls_fragment: true\n  tls_fragment_length: bad", "tls_fragment_length"},
 		{"utls", "tls_implementation: utls\n  utls_imitate: definitely_not_a_fingerprint", "utls_imitate"},
+		{"ech_dns", "ech_dns: not-a-valid-dns", "ech_dns"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

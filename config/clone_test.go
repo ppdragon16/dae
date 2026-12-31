@@ -124,6 +124,7 @@ func TestConfigCloneDeepAndIndependent(t *testing.T) {
 			TlsFragment:                    true,
 			TlsFragmentLength:              "50-100",
 			TlsFragmentInterval:            "10-20",
+			EchDns:                         "https://1.1.1.1/dns-query",
 			PprofPort:                      8888,
 			Mptcp:                          true,
 			FallbackResolver:               "8.8.8.8:53",

@@ -311,6 +311,7 @@ func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
 			TlsFragment:         global.TlsFragment,
 			TlsFragmentLength:   global.TlsFragmentLength,
 			TlsFragmentInterval: global.TlsFragmentInterval,
+			ECHDNS:              global.EchDns,
 			UDPHopInterval:      global.UDPHopInterval,
 		},
 	}

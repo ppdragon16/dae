@@ -13,6 +13,7 @@ import (
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/outbound/common/bandwidth"
+	"github.com/daeuniverse/outbound/common/ech"
 	outboundtls "github.com/daeuniverse/outbound/transport/tls"
 )
 
@@ -30,10 +31,12 @@ const (
 	transportBandwidthMaxRx
 	transportBandwidthRTT
 	transportUDPHopInterval
+	transportECHDNS
 
 	transportAll = transportAllowInsecure | transportTLSImplementation |
 		transportUtlsImitate | transportTLSFragment | transportBandwidthMaxTx |
-		transportBandwidthMaxRx | transportBandwidthRTT | transportUDPHopInterval
+		transportBandwidthMaxRx | transportBandwidthRTT | transportUDPHopInterval |
+		transportECHDNS
 )
 
 func protocolTransportMask(protocol string) transportOptionMask {
@@ -47,14 +50,16 @@ func protocolTransportMask(protocol string) transportOptionMask {
 		switch part {
 		case "hysteria2", "hy2":
 			partMask = transportAllowInsecure | transportBandwidthMaxTx |
-				transportBandwidthMaxRx | transportBandwidthRTT | transportUDPHopInterval
+				transportBandwidthMaxRx | transportBandwidthRTT | transportUDPHopInterval |
+				transportECHDNS
 		case "tuic", "juicity":
-			partMask = transportAllowInsecure | transportBandwidthMaxRx | transportBandwidthRTT
+			partMask = transportAllowInsecure | transportBandwidthMaxRx |
+				transportBandwidthRTT | transportECHDNS
 		case "masque", "anytls":
-			partMask = transportAllowInsecure
+			partMask = transportAllowInsecure | transportECHDNS
 		case "vmess", "vless", "trojan", "trojan-go", "shadowsocks", "ss", "ws", "wss", "https":
 			partMask = transportAllowInsecure | transportTLSImplementation |
-				transportUtlsImitate | transportTLSFragment
+				transportUtlsImitate | transportTLSFragment | transportECHDNS
 		case "http", "socks", "socks5", "shadowsocksr", "ssr":
 			partMask = 0
 		default:
@@ -105,6 +110,9 @@ func transportOptionKey(property *dialer.Property, option *dialer.GlobalOption) 
 	if mask&transportUDPHopInterval != 0 {
 		fmt.Fprintf(&b, "udphop_interval=%s;", option.UDPHopInterval)
 	}
+	if mask&transportECHDNS != 0 {
+		fmt.Fprintf(&b, "ech_dns=%q;", option.ECHDNS)
+	}
 	return b.String()
 }
 
@@ -141,6 +149,9 @@ func changedTransportOptions(old, new *config.Global) transportOptionMask {
 	if old.UDPHopInterval != new.UDPHopInterval {
 		mask |= transportUDPHopInterval
 	}
+	if old.EchDns != new.EchDns {
+		mask |= transportECHDNS
+	}
 	return mask
 }
 
@@ -164,6 +175,11 @@ func validateTransportGlobals(g *config.Global) error {
 	if g.BandwidthMaxRx != "" {
 		if _, err := bandwidth.Parse(g.BandwidthMaxRx); err != nil {
 			return fmt.Errorf("invalid bandwidth_max_rx %q: %w", g.BandwidthMaxRx, err)
+		}
+	}
+	if g.EchDns != "" {
+		if err := ech.ValidateDNS(g.EchDns); err != nil {
+			return fmt.Errorf("invalid ech_dns %q: %w", g.EchDns, err)
 		}
 	}
 	switch g.TlsImplementation {

@@ -50,11 +50,15 @@ type Global struct {
 	TlsFragment                    bool                   `mapstructure:"tls_fragment" default:"false"`
 	TlsFragmentLength              string                 `mapstructure:"tls_fragment_length" default:"50-100"`
 	TlsFragmentInterval            string                 `mapstructure:"tls_fragment_interval" default:"10-20"`
-	PprofPort                      uint16                 `mapstructure:"pprof_port" default:"0"`
-	Mptcp                          bool                   `mapstructure:"mptcp" default:"false"`
-	FallbackResolver               string                 `mapstructure:"fallback_resolver" default:"8.8.8.8:53"`
-	BandwidthMaxTx                 string                 `mapstructure:"bandwidth_max_tx" default:"0"`
-	BandwidthMaxRx                 string                 `mapstructure:"bandwidth_max_rx" default:"0"`
+	// EchDns sets the default DNS/DoH server (e.g. "https://1.1.1.1/dns-query"
+	// or "1.1.1.1:53") used for outbound ECH HTTPS RR queries; per-link
+	// ?ech_dns= overrides it.
+	EchDns           string `mapstructure:"ech_dns"`
+	PprofPort        uint16 `mapstructure:"pprof_port" default:"0"`
+	Mptcp            bool   `mapstructure:"mptcp" default:"false"`
+	FallbackResolver string `mapstructure:"fallback_resolver" default:"8.8.8.8:53"`
+	BandwidthMaxTx   string `mapstructure:"bandwidth_max_tx" default:"0"`
+	BandwidthMaxRx   string `mapstructure:"bandwidth_max_rx" default:"0"`
 	// BandwidthRTT is the RTT assumption used to convert bandwidth_max_rx
 	// into QUIC receive-window maxima (window ~= rate * RTT). It only affects
 	// QUIC outbounds (tuic/juicity/hysteria2); per-link ?rtt= overrides it.
@@ -350,6 +354,7 @@ type GlobalTrimmed struct {
 	TlsFragment         bool
 	TlsFragmentLength   string
 	TlsFragmentInterval string
+	EchDns              string
 	BandwidthMaxTx      string
 	BandwidthMaxRx      string
 	BandwidthRTT        time.Duration
@@ -365,6 +370,7 @@ func (g *Global) Trim() *GlobalTrimmed {
 		TlsFragment:         g.TlsFragment,
 		TlsFragmentLength:   g.TlsFragmentLength,
 		TlsFragmentInterval: g.TlsFragmentInterval,
+		EchDns:              g.EchDns,
 		BandwidthMaxTx:      g.BandwidthMaxTx,
 		BandwidthMaxRx:      g.BandwidthMaxRx,
 		BandwidthRTT:        g.BandwidthRTT,
