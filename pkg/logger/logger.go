@@ -507,16 +507,22 @@ type Logger struct {
 	tsCache  atomic.Pointer[tsEntry]
 	tsMu     sync.Mutex
 
-	mu       sync.Mutex
-	out      io.Writer
-	exitFunc func(int)
+	mu             sync.Mutex
+	out            io.Writer
+	writeErrAtNano int64
+	exitFunc       func(int)
 }
 
-var bufPool = sync.Pool{
-	New: func() any {
-		return new([512]byte)
-	},
-}
+const writeErrReportInterval = 60 * time.Second
+
+var (
+	stderrOut io.Writer = os.Stderr
+	bufPool             = sync.Pool{
+		New: func() any {
+			return new([512]byte)
+		},
+	}
+)
 
 var (
 	stdLogger   = New()
@@ -597,6 +603,7 @@ func (l *Logger) SetOutput(w io.Writer) {
 	tty := isTerminal(w)
 	l.mu.Lock()
 	l.out = w
+	l.writeErrAtNano = 0
 	cfg := *l.fmtCfg.Load()
 	cfg.isTTY = tty
 	l.fmtCfg.Store(&cfg)
@@ -671,8 +678,26 @@ func (l *Logger) CachedTimestamp() []byte {
 func (l *Logger) WriteRaw(p []byte) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.out != nil {
-		_, _ = l.out.Write(p)
+	if l.out == nil {
+		return
+	}
+	if _, err := l.out.Write(p); err != nil {
+		l.reportWriteErrLocked(err)
+		return
+	}
+	if l.writeErrAtNano != 0 {
+		l.writeErrAtNano = 0
+	}
+}
+
+func (l *Logger) reportWriteErrLocked(err error) {
+	if l.out == os.Stderr || l.out == stderrOut || stderrOut == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	if l.writeErrAtNano == 0 || now-l.writeErrAtNano >= int64(writeErrReportInterval) {
+		l.writeErrAtNano = now
+		_, _ = fmt.Fprintf(stderrOut, "Failed to write to log: %v\n", err)
 	}
 }
 

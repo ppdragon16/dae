@@ -245,6 +245,55 @@ func TestOutboundKVInterface(t *testing.T) {
 	}
 }
 
+type failToggleWriter struct {
+	fail bool
+	err  error
+}
+
+func (w *failToggleWriter) Write(p []byte) (int, error) {
+	if w.fail {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestWriteRawReportsErrorsThrottledAndRecovers(t *testing.T) {
+	origStderr := stderrOut
+	var errBuf bytes.Buffer
+	stderrOut = &errBuf
+	t.Cleanup(func() { stderrOut = origStderr })
+
+	out := &failToggleWriter{fail: true, err: errors.New("disk full")}
+	l := New()
+	l.SetOutput(out)
+
+	// Consecutive errors are throttled to a single report.
+	l.WriteRaw([]byte("line 1\n"))
+	l.WriteRaw([]byte("line 2\n"))
+	if got := strings.Count(errBuf.String(), "disk full"); got != 1 {
+		t.Fatalf("got %d stderr reports during burst failure, want 1: %q", got, errBuf.String())
+	}
+
+	// A successful write resets the throttle so a later failure reports again.
+	out.fail = false
+	l.WriteRaw([]byte("line 3\n"))
+	out.fail = true
+	l.WriteRaw([]byte("line 4\n"))
+	if got := strings.Count(errBuf.String(), "disk full"); got != 2 {
+		t.Fatalf("got %d stderr reports after recovery+failure, want 2: %q", got, errBuf.String())
+	}
+
+	// When output IS stderrOut itself, failing writes must not recurse/duplicate.
+	errBuf.Reset()
+	selfFail := &failToggleWriter{fail: true, err: errors.New("broken pipe")}
+	stderrOut = selfFail
+	l.SetOutput(selfFail)
+	l.WriteRaw([]byte("line 5\n"))
+	if l.writeErrAtNano != 0 {
+		t.Fatalf("writeErrAtNano = %d when out == stderrOut, want 0", l.writeErrAtNano)
+	}
+}
+
 func BenchmarkLoggerInfo(b *testing.B) {
 	l := New()
 	l.SetOutput(io.Discard)
