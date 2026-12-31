@@ -1888,6 +1888,8 @@ func (c *DnsController) refreshDNSInBackground(data []byte, queryInfo queryInfo,
 			return
 		}
 		r, saved, _, leader, shared, err := c.singleFlightForwardDNSWithSaved(p.qi, p.data, p.upstream, &p.dialArg, true)
+		// When shared == true, concurrent singleflight waiters copy from the
+		// leader's buffer after wg.Done(); leave it to GC to avoid UAF/refcount overhead.
 		if r != nil && !shared && cap(r) == dnsRespSmallCap {
 			putDnsRespBuf(r)
 		}
@@ -2487,6 +2489,7 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 			dnsResp.fromPool = cap(respData) == dnsRespSmallCap
 		} else {
 			// Each dns handler goroutine should NOT share the same response data.
+			// The leader's buffer stays read-only for concurrent waiters and is left to GC.
 			dnsResp.respData = getDnsRespBuf(len(respData))
 			copy(dnsResp.respData, respData)
 			dnsResp.fromPool = true
@@ -2673,6 +2676,9 @@ func (c *DnsController) singleFlightForwardDNSWithSaved(
 		return nil, false, nil, leader, shared, err
 	}
 	if !dnsResponse(res.data) {
+		if !shared && cap(res.data) == dnsRespSmallCap {
+			putDnsRespBuf(res.data)
+		}
 		return nil, false, nil, leader, shared, common.Errf("DNS message response flag is unset")
 	}
 	return res.data, res.saved, res.cacheEntry, leader, shared, err

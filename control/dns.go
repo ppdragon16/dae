@@ -832,7 +832,7 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 	go func() {
 		defer pool.PutBuffer(tcpData)
 		r, err := d.doTcp.forwardWithRetry(tcpCtx, tcpDeadline, tcpData)
-		if err == nil && winnerClaimed.Load() {
+		if err == nil && r != nil && !winnerClaimed.CompareAndSwap(false, true) {
 			if cap(r) == dnsRespSmallCap {
 				putDnsRespBuf(r)
 			}
@@ -853,7 +853,7 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 			}
 		} else {
 			d.maybeReviveUdp()
-			if winnerClaimed.Load() {
+			if r != nil && !winnerClaimed.CompareAndSwap(false, true) {
 				if cap(r) == dnsRespSmallCap {
 					putDnsRespBuf(r)
 				}
@@ -863,30 +863,24 @@ func (d *DoTcpAndUdp) ForwardDNS(data []byte) ([]byte, error) {
 		resCh <- dnsResult{false, r, e}
 	}()
 
-	var respData []byte
 	var firstErr error
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		res := <-resCh
 		if res.err == nil && res.respData != nil {
-			if !winnerClaimed.CompareAndSwap(false, true) {
-				if cap(res.respData) == dnsRespSmallCap {
-					putDnsRespBuf(res.respData)
-				}
-				continue
-			}
 			// Cancel only the TCP goroutine (see above).
 			tcpCancel()
-			respData = res.respData
 			if log.IsLevelEnabled(log.DebugLevel) {
 				qInfo := dnsQueryInfo(data)
 				log.Debugf("tcp+udp dns resp, tcp: %v, qname: %v, qtype: %v", res.tcp, qInfo.qname, qInfo.qtype)
 			}
-			return respData, nil
+			return res.respData, nil
 		}
-		firstErr = res.err
+		if res.err != nil && firstErr == nil {
+			firstErr = res.err
+		}
 	}
 
-	return respData, firstErr
+	return nil, firstErr
 }
 
 func (d *DoTcpAndUdp) maybeSuspendUdp() {

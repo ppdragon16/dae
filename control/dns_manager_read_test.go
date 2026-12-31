@@ -275,6 +275,86 @@ func TestDoTcpAndUdpDoesNotRaceCallerData(t *testing.T) {
 	}
 }
 
+func TestDoTcpAndUdpReturnsLoserRespBufWhenBothSucceedConcurrently(t *testing.T) {
+	serveEcho := func(conn net.Conn, stream bool) {
+		defer conn.Close()
+		buf := make([]byte, 256)
+		for {
+			var msg []byte
+			if stream {
+				var lenBuf [2]byte
+				if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+					return
+				}
+				n := int(binary.BigEndian.Uint16(lenBuf[:]))
+				msg = make([]byte, n)
+				if _, err := io.ReadFull(conn, msg); err != nil {
+					return
+				}
+			} else {
+				n, err := conn.Read(buf)
+				if err != nil {
+					return
+				}
+				msg = append([]byte(nil), buf[:n]...)
+			}
+			msg[2] |= 0x80
+			if stream {
+				out := make([]byte, 2+len(msg))
+				binary.BigEndian.PutUint16(out[:2], uint16(len(msg)))
+				copy(out[2:], msg)
+				if _, err := conn.Write(out); err != nil {
+					return
+				}
+			} else {
+				if _, err := conn.Write(msg); err != nil {
+					return
+				}
+			}
+		}
+	}
+
+	tcpC, tcpS := net.Pipe()
+	udpC, udpS := net.Pipe()
+	go serveEcho(tcpS, true)
+	go serveEcho(udpS, false)
+
+	doTcp := &DoTcpOrUdp{
+		network:    "tcp",
+		ttl:        time.Minute,
+		mu:         make([]sync.Mutex, 1),
+		dnsManager: make([]atomic.Pointer[DnsManager], 1),
+	}
+	doTcp.dnsManager[0].Store(NewDnsManager(tcpC, true, "tcp"))
+	doUdp := &DoTcpOrUdp{
+		network:    "udp",
+		ttl:        time.Minute,
+		mu:         make([]sync.Mutex, 1),
+		dnsManager: make([]atomic.Pointer[DnsManager], 1),
+	}
+	doUdp.dnsManager[0].Store(NewDnsManager(udpC, false, "udp"))
+	defer doTcp.Close()
+	defer doUdp.Close()
+
+	fwd := &DoTcpAndUdp{doTcp: doTcp, doUdp: doUdp}
+	q := make([]byte, 24)
+	binary.BigEndian.PutUint16(q[:2], 0x5656)
+	copy(q[2:], "0123456789abcdef012345")
+
+	for range 64 {
+		resp, err := fwd.ForwardDNS(q)
+		if err != nil {
+			t.Fatalf("ForwardDNS: %v", err)
+		}
+		if len(resp) != 24 {
+			t.Fatalf("resp len = %d, want 24", len(resp))
+		}
+		if cap(resp) == dnsRespSmallCap {
+			putDnsRespBuf(resp)
+		}
+	}
+}
+
 func TestDnsManagerStreamTimeoutLiveness(t *testing.T) {
 	makeQuery := func(tag byte) []byte {
 		q := make([]byte, 24)
