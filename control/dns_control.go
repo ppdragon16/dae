@@ -545,6 +545,16 @@ func (c *DnsController) hashKeyForDnsRequest(qname string, qtype uint16, srcMac 
 	return HashKey(h1)
 }
 
+func dnsQueryInfoInto(data []byte, buf *[256]byte) (queryInfo queryInfo) {
+	qname, qtype, ok := dnsQuestionInto(data, buf)
+	if !ok {
+		return queryInfo
+	}
+	queryInfo.qname = qname
+	queryInfo.qtype = qtype
+	return queryInfo
+}
+
 func dnsQueryInfo(data []byte) (queryInfo queryInfo) {
 	qname, qtype, ok := dnsQuestion(data)
 	if !ok {
@@ -701,7 +711,8 @@ func (c *DnsController) Handle(data []byte, req *dnsRequest) bool {
 		return false
 	}
 
-	queryInfo := dnsQueryInfo(data)
+	var qnameBuf [256]byte
+	queryInfo := dnsQueryInfoInto(data, &qnameBuf)
 	if log.IsLevelEnabled(log.TraceLevel) {
 		log.Tracef("Received UDP(DNS) %v <-> %v: %v %v",
 			RefineSourceToShow(req.Src, req.Dst.Addr()), req.Dst.String(), queryInfo.qname, queryInfo.qtype)
@@ -857,6 +868,7 @@ func (c *DnsController) resolveQuery(
 					altQtype = dnswire.TypeA
 				}
 				queryInfo2 := queryInfo
+				queryInfo2.qname = strings.Clone(queryInfo.qname)
 				queryInfo2.qtype = altQtype
 				err := c.handleDNSRequest(data2, req, queryInfo2, dnsResp2)
 				if err != nil {
@@ -1418,6 +1430,8 @@ func (c *DnsController) forwardCandidatesRace(
 	dnsResp *dnsResponseData,
 	out *dialArgument,
 ) (*dns.Upstream, error) {
+	// Losing candidate goroutines may outlive the caller's stack-backed qname buffer.
+	queryInfo.qname = strings.Clone(queryInfo.qname)
 	var winnerFlag atomic.Bool
 	results := make(chan dnsForwardResult, len(candidates))
 	var (
@@ -1809,7 +1823,7 @@ func (c *DnsController) forwardError(err error, dialArg *dialArgument, queryInfo
 		With("Is NetError", isNetError).
 		With("Is Temporary", isTemporary).
 		With("Is Timeout", isTimeout).
-		With("qname", queryInfo.qname).
+		With("qname", strings.Clone(queryInfo.qname)).
 		With("qtype", queryInfo.qtype).
 		With("Outbound", dialArg.Outbound.Name).
 		With("Dialer", dialArg.Dialer.Name).
@@ -2149,6 +2163,7 @@ func obtainDnsRefreshParam(data []byte, owned bool, qi queryInfo, upstream *dns.
 		p.data = dataCopy
 	}
 	p.qi = qi
+	p.qi.qname = strings.Clone(qi.qname)
 	p.upstream = upstream
 	p.dialArg = *dialArg
 	return p

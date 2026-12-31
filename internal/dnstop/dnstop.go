@@ -47,6 +47,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	log "github.com/daeuniverse/dae/pkg/logger"
 	"golang.org/x/net/publicsuffix"
@@ -75,10 +76,12 @@ const (
 	// never blocks: when a queue is full the name is dropped and counted, because
 	// making a DNS answer wait for a dashboard table is not a trade one makes on
 	// a router. Rejects are far rarer, so their queue is smaller.
-	doneBuffer      = 1024
-	doneShards      = 16
-	doneShardBuffer = doneBuffer / doneShards
-	rejectBuffer    = 256
+	doneBuffer        = 1024
+	doneShards        = 16
+	doneShardBuffer   = doneBuffer / doneShards
+	doneShardBufBytes = 1024
+	rejectBuffer      = 256
+	rejectBufBytes    = 8192
 	// batchSize is how many queued names the aggregator folds before taking the
 	// table lock: one lock per batch instead of one per query.
 	batchSize = 256
@@ -239,6 +242,42 @@ func releaseEntry(e *entry) {
 	entryPool.Put(e)
 }
 
+// nameQueue packs length-prefixed query names ([1B len][bytes]) into a byte
+// slice under a short mutex so producers copy stack-backed qname strings with
+// zero heap allocations and zero GC-scanned pointers.
+type nameQueue struct {
+	mu       sync.Mutex
+	buf      []byte
+	capBytes int
+}
+
+func (q *nameQueue) enqueue(qname string) bool {
+	if len(qname) == 0 || len(qname) > 255 {
+		return false
+	}
+	q.mu.Lock()
+	if len(q.buf)+1+len(qname) > q.capBytes {
+		q.mu.Unlock()
+		return false
+	}
+	q.buf = append(q.buf, byte(len(qname)))
+	q.buf = append(q.buf, qname...)
+	q.mu.Unlock()
+	return true
+}
+
+func (q *nameQueue) swapInto(dst []byte) []byte {
+	q.mu.Lock()
+	if len(q.buf) == 0 {
+		q.mu.Unlock()
+		return dst[:0]
+	}
+	out := q.buf
+	q.buf = dst[:0]
+	q.mu.Unlock()
+	return out
+}
+
 // Recorder aggregates DNS queries into hourly buckets and persists them.
 type Recorder struct {
 	// path is the table and tmpPath the file it is built in: both are fixed at
@@ -246,14 +285,17 @@ type Recorder struct {
 	path    string
 	tmpPath string
 
-	// The queues are the only thing the DNS path touches: a non-blocking send of
-	// a bare name. doneQueues is sharded across doneShards channels so high-QPS
-	// DNS workers do not serialize on a single hchan.lock.
-	doneQueues      [doneShards]chan string
-	doneWake        chan struct{}
-	doneWakePending atomic.Bool
-	rejectQueue     chan string
-	dropped         atomic.Int64
+	// The queues are the only thing the DNS path touches: a non-blocking copy of
+	// a bare name into a byte slice. doneQueues is sharded across doneShards
+	// queues so high-QPS DNS workers do not contend on a single mutex.
+	doneQueues        [doneShards]nameQueue
+	doneWake          chan struct{}
+	doneWakePending   atomic.Bool
+	rejectQueue       nameQueue
+	rejectWake        chan struct{}
+	rejectWakePending atomic.Bool
+	dropped           atomic.Int64
+	drainCursor       int // owned exclusively by aggregator goroutine / drain()
 
 	// The aggregator goroutine is the only writer of the table; readers of the
 	// API take RLock. Nothing here is reached from the query path.
@@ -317,7 +359,8 @@ func newRecorder(dir string) (*Recorder, error) {
 		path:        filepath.Join(dir, fileName),
 		tmpPath:     filepath.Join(dir, fileName+".tmp"),
 		doneWake:    make(chan struct{}, 1),
-		rejectQueue: make(chan string, rejectBuffer),
+		rejectWake:  make(chan struct{}, 1),
+		rejectQueue: nameQueue{buf: make([]byte, 0, rejectBufBytes), capBytes: rejectBufBytes},
 		entries:     make(map[string]*entry, MaxDomains),
 		rollup:      make(map[string]string, rollupCacheMax),
 		slot:        slotStart(time.Now()),
@@ -325,7 +368,7 @@ func newRecorder(dir string) (*Recorder, error) {
 		done:        make(chan struct{}),
 	}
 	for i := range r.doneQueues {
-		r.doneQueues[i] = make(chan string, doneShardBuffer)
+		r.doneQueues[i] = nameQueue{buf: make([]byte, 0, doneShardBufBytes), capBytes: doneShardBufBytes}
 	}
 	if err := r.load(); err != nil {
 		log.Warnf("dns top: %v", err)
@@ -376,34 +419,66 @@ func ObserveDone(qname string) {
 // those that were blocked.
 func ObserveReject(qname string) {
 	if r := current.Load(); r != nil {
-		r.enqueue(r.rejectQueue, qname)
+		r.enqueueReject(qname)
 	}
 }
 
 func (r *Recorder) enqueueDone(qname string) {
 	// math/rand/v2 uses per-M thread-local state (no shared atomics or locks),
-	// spreading 128+ DNS workers evenly across doneShards channels even when
+	// spreading 128+ DNS workers evenly across doneShards queues even when
 	// all workers query the exact same domain.
 	shard := rand.Uint64() & (doneShards - 1)
-	select {
-	case r.doneQueues[shard] <- qname:
+	if r.doneQueues[shard].enqueue(qname) {
 		if !r.doneWakePending.Load() && r.doneWakePending.CompareAndSwap(false, true) {
 			select {
 			case r.doneWake <- struct{}{}:
 			default:
 			}
 		}
-	default:
-		r.dropped.Add(1)
+		return
 	}
+	r.dropped.Add(1)
 }
 
-func (r *Recorder) enqueue(q chan string, qname string) {
-	select {
-	case q <- qname:
-	default:
-		r.dropped.Add(1)
+func (r *Recorder) enqueueReject(qname string) {
+	if r.rejectQueue.enqueue(qname) {
+		if !r.rejectWakePending.Load() && r.rejectWakePending.CompareAndSwap(false, true) {
+			select {
+			case r.rejectWake <- struct{}{}:
+			default:
+			}
+		}
+		return
 	}
+	r.dropped.Add(1)
+}
+
+// applyBytes folds one length-prefixed byte buffer of names into the table.
+func (r *Recorder) applyBytes(raw []byte, rejected bool, at time.Time) {
+	if len(raw) == 0 {
+		return
+	}
+	slot := slotStart(at)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if slot != r.slot {
+		r.advanceLocked(slot)
+	}
+	var rej int64
+	if rejected {
+		rej = 1
+	}
+	for off := 0; off < len(raw); {
+		n := int(raw[off])
+		off++
+		if off+n > len(raw) {
+			break
+		}
+		qname := unsafe.String(&raw[off], n)
+		off += n
+		r.countLocked(r.keyLocked(qname), slot, 1, rej)
+	}
+	r.version++
 }
 
 // apply folds one batch of names into the table. Only the aggregator goroutine
@@ -535,7 +610,7 @@ func (r *Recorder) keyLocked(qname string) string {
 	if len(r.rollup) >= rollupCacheMax {
 		clear(r.rollup)
 	}
-	r.rollup[qname] = key
+	r.rollup[strings.Clone(qname)] = strings.Clone(key)
 	return key
 }
 
@@ -684,37 +759,37 @@ func (r *Recorder) sumLocked(key string, from, cur int64) Count {
 
 // --- persistence ---
 
-func (r *Recorder) drainDoneShards(buf []string) []string {
-	for i := range r.doneQueues {
-		buf = r.take(r.doneQueues[i], buf)
-		if len(buf) >= cap(buf) {
-			return buf
+func (r *Recorder) swapNextDoneShard(dst []byte) []byte {
+	for range len(r.doneQueues) {
+		idx := r.drainCursor
+		r.drainCursor = (r.drainCursor + 1) & (doneShards - 1)
+		out := r.doneQueues[idx].swapInto(dst)
+		if len(out) > 0 {
+			return out
 		}
 	}
-	return buf
+	return dst[:0]
 }
 
 func (r *Recorder) run() {
 	defer close(r.done)
 	ticker := time.NewTicker(flushEvery)
 	defer ticker.Stop()
-	doneBuf := make([]string, 0, batchSize)
-	rejBuf := make([]string, 0, batchSize)
+	doneBuf := make([]byte, 0, doneShardBufBytes)
+	rejBuf := make([]byte, 0, rejectBufBytes)
 	for {
 		select {
 		case <-r.stop:
 			// Fold what the DNS path already queued before the last write.
 			for {
-				doneBuf = r.drainDoneShards(doneBuf[:0])
-				rejBuf = r.take(r.rejectQueue, rejBuf[:0])
+				doneBuf = r.swapNextDoneShard(doneBuf)
+				rejBuf = r.rejectQueue.swapInto(rejBuf)
 				if len(doneBuf) == 0 && len(rejBuf) == 0 {
 					break
 				}
 				now := time.Now()
-				r.apply(doneBuf, false, now)
-				r.apply(rejBuf, true, now)
-				clear(doneBuf)
-				clear(rejBuf)
+				r.applyBytes(doneBuf, false, now)
+				r.applyBytes(rejBuf, true, now)
 			}
 			if err := r.flush(); err != nil {
 				log.Warnf("dns top: %v", err)
@@ -727,18 +802,17 @@ func (r *Recorder) run() {
 		case <-r.doneWake:
 			// Cap the work per turn so sustained DNS QPS cannot starve
 			// rejectQueue, the periodic flush ticker, or shutdown.
-			const maxDoneBatchesPerTurn = 4
+			const maxDoneShardsPerTurn = 4
 			r.doneWakePending.Store(false)
 			more := false
-			for range maxDoneBatchesPerTurn {
-				doneBuf = r.drainDoneShards(doneBuf[:0])
+			for range maxDoneShardsPerTurn {
+				doneBuf = r.swapNextDoneShard(doneBuf)
 				if len(doneBuf) == 0 {
 					more = false
 					break
 				}
 				more = true
-				r.apply(doneBuf, false, time.Now())
-				clear(doneBuf)
+				r.applyBytes(doneBuf, false, time.Now())
 			}
 			if more && r.doneWakePending.CompareAndSwap(false, true) {
 				select {
@@ -746,43 +820,30 @@ func (r *Recorder) run() {
 				default:
 				}
 			}
-		case q := <-r.rejectQueue:
-			rejBuf = append(rejBuf[:0], q)
-			rejBuf = r.take(r.rejectQueue, rejBuf)
-			r.apply(rejBuf, true, time.Now())
-			clear(rejBuf)
+		case <-r.rejectWake:
+			r.rejectWakePending.Store(false)
+			rejBuf = r.rejectQueue.swapInto(rejBuf)
+			if len(rejBuf) > 0 {
+				r.applyBytes(rejBuf, true, time.Now())
+			}
 		}
 	}
-}
-
-// take appends up to the buffer's capacity worth of names from q, without
-// waiting. It never truncates buf: the caller decides where a batch starts.
-func (r *Recorder) take(q chan string, buf []string) []string {
-	for len(buf) < cap(buf) {
-		select {
-		case name := <-q:
-			buf = append(buf, name)
-		default:
-			return buf
-		}
-	}
-	return buf
 }
 
 // drain folds everything currently queued. Tests use it instead of waiting for
 // the aggregator goroutine; the goroutine keeps running.
 func (r *Recorder) drain() {
-	doneBuf := make([]string, 0, batchSize)
-	rejBuf := make([]string, 0, batchSize)
+	doneBuf := make([]byte, 0, doneShardBufBytes)
+	rejBuf := make([]byte, 0, rejectBufBytes)
 	for {
-		doneBuf = r.drainDoneShards(doneBuf[:0])
-		rejBuf = r.take(r.rejectQueue, rejBuf[:0])
+		doneBuf = r.swapNextDoneShard(doneBuf)
+		rejBuf = r.rejectQueue.swapInto(rejBuf)
 		if len(doneBuf) == 0 && len(rejBuf) == 0 {
 			return
 		}
 		now := time.Now()
-		r.apply(doneBuf, false, now)
-		r.apply(rejBuf, true, now)
+		r.applyBytes(doneBuf, false, now)
+		r.applyBytes(rejBuf, true, now)
 	}
 }
 

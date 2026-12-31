@@ -95,7 +95,8 @@ func (c *ControlPlane) handleTcpDns(
 		return nil
 	}
 	id := dnsId(data)
-	queryInfo := dnsQueryInfo(data)
+	var qnameBuf [256]byte
+	queryInfo := dnsQueryInfoInto(data, &qnameBuf)
 	dq := ObtainDnsRequest(src, dst, routingResult, true)
 	respData := dnsResponseDataPool.Get().(*dnsResponseData)
 	defer func() {

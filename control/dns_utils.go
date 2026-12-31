@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"unsafe"
 
 	"github.com/daeuniverse/dae/common/dnswire"
 )
@@ -103,18 +104,18 @@ func QtypeToString(qtype uint16) string {
 	return dnswire.TypeName(qtype)
 }
 
-// dnsDomain 解析 DNS 域名，转为小写并写入 stringBuf，返回写入后的切片和下一个字段的偏移量
-func dnsDomain(data []byte, startOffset int) (qname string, nextOff int, err error) {
-	var stringBuf [256]byte
+// dnsDomainInto parses a DNS domain name starting at startOffset, lowercasing
+// it into buf, and returns the byte length written and next offset.
+func dnsDomainInto(data []byte, startOffset int, buf *[256]byte) (n int, nextOff int, err error) {
 	off := startOffset
 	jumped := false
 	nextOff = 0
 	jumpCount := 0
-	res := stringBuf[:0]
+	res := buf[:0]
 
 	for {
 		if off >= len(data) {
-			return "", 0, errors.New("offset out of range")
+			return 0, 0, errors.New("offset out of range")
 		}
 
 		length := int(data[off])
@@ -122,7 +123,7 @@ func dnsDomain(data []byte, startOffset int) (qname string, nextOff int, err err
 		// 1. 处理指针压缩 (0xC0)
 		if length&0xC0 == 0xC0 {
 			if off+1 >= len(data) {
-				return "", 0, errors.New("invalid pointer")
+				return 0, 0, errors.New("invalid pointer")
 			}
 			pointer := int(length&0x3F)<<8 | int(data[off+1])
 			if !jumped {
@@ -132,12 +133,12 @@ func dnsDomain(data []byte, startOffset int) (qname string, nextOff int, err err
 			off = pointer
 			jumpCount++
 			if jumpCount > maxJumpCount {
-				return "", 0, errors.New("too many DNS compression jumps")
+				return 0, 0, errors.New("too many DNS compression jumps")
 			}
 			continue
 		}
 		if length&0xC0 != 0 {
-			return "", 0, errors.New("invalid DNS label length")
+			return 0, 0, errors.New("invalid DNS label length")
 		}
 
 		// 2. 结束符 (0x00)
@@ -149,10 +150,10 @@ func dnsDomain(data []byte, startOffset int) (qname string, nextOff int, err err
 		// 3. 标签解析，转小写，加圆点
 		off++
 		if off+length > len(data) {
-			return "", 0, errors.New("label length exceeds packet size")
+			return 0, 0, errors.New("label length exceeds packet size")
 		}
 		if len(res)+length+1 > cap(res) {
-			return "", 0, errors.New("qname length exceeds buffer size")
+			return 0, 0, errors.New("qname length exceeds buffer size")
 		}
 
 		for i := range length {
@@ -172,9 +173,44 @@ func dnsDomain(data []byte, startOffset int) (qname string, nextOff int, err err
 
 	// 处理 Root Domain 情况（直接返回 "."）
 	if len(res) == 0 {
+		buf[0] = '.'
+		return 1, nextOff, nil
+	}
+	return len(res), nextOff, nil
+}
+
+// dnsDomain 解析 DNS 域名，转为小写并写入 stringBuf，返回写入后的切片和下一个字段的偏移量
+func dnsDomain(data []byte, startOffset int) (qname string, nextOff int, err error) {
+	var stringBuf [256]byte
+	n, nextOff, err := dnsDomainInto(data, startOffset, &stringBuf)
+	if err != nil {
+		return "", 0, err
+	}
+	if n == 1 && stringBuf[0] == '.' {
 		return ".", nextOff, nil
 	}
-	return string(res), nextOff, nil
+	return string(stringBuf[:n]), nextOff, nil
+}
+
+// dnsQuestionInto parses the first DNS question into buf and returns qname
+// backed by buf (zero heap allocations). Callers MUST NOT retain qname in maps
+// or goroutines past buf's lifetime without strings.Clone.
+func dnsQuestionInto(data []byte, buf *[256]byte) (qname string, qtype uint16, ok bool) {
+	if len(data) < 12 || binary.BigEndian.Uint16(data[4:6]) < 1 {
+		return "", 0, false
+	}
+	n, off, err := dnsDomainInto(data, 12, buf)
+	if err != nil || off+4 > len(data) {
+		return "", 0, false
+	}
+	if binary.BigEndian.Uint16(data[off+2:off+4]) != dnswire.ClassINET {
+		return "", 0, false
+	}
+	qtype = binary.BigEndian.Uint16(data[off : off+2])
+	if n == 1 && buf[0] == '.' {
+		return ".", qtype, true
+	}
+	return unsafe.String(&buf[0], n), qtype, true
 }
 
 func dnsSkipDomain(data []byte, off int) (int, error) {

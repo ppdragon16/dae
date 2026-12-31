@@ -148,7 +148,7 @@ func TestRollupMapClearNoGrow(t *testing.T) {
 // aggregator) before reading a snapshot.
 func (r *Recorder) queueDone(qname string) { r.enqueueDone(qname) }
 
-func (r *Recorder) queueReject(qname string) { r.enqueue(r.rejectQueue, qname) }
+func (r *Recorder) queueReject(qname string) { r.enqueueReject(qname) }
 
 // TestObserveGroupsSubdomains checks the end-to-end path: two generated
 // subdomains of the same site add up under one row.
