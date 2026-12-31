@@ -8,6 +8,7 @@ package control
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,56 +56,163 @@ func shouldReportPrimaryDialErr(idx int, d *dialer.Dialer, failMsg string, err e
 	return reportUnavail
 }
 
-// raceDelayTimer drives single-timer multi-deadline scheduling over a dueAt
-// slice where a non-zero entry marks an unlaunched delayed backup and
-// launching clears dueAt[i] to zero.
+// deadlineCloser is implemented by net.Conn and net.PacketConn so raceDial
+// can interrupt blocked I/O on losing candidates without context.AfterFunc.
+type deadlineCloser interface {
+	SetDeadline(time.Time) error
+	Close() error
+}
+
+// raceConnGuard coordinates cancellation of a single racing candidate's active
+// connection without allocating a per-candidate context.WithCancel or
+// context.AfterFunc closure.
+type raceConnGuard struct {
+	mu        sync.Mutex
+	cancelled bool
+	conn      deadlineCloser
+}
+
+func (g *raceConnGuard) attach(c deadlineCloser) bool {
+	g.mu.Lock()
+	if g.cancelled {
+		g.mu.Unlock()
+		return false
+	}
+	g.conn = c
+	g.mu.Unlock()
+	return true
+}
+
+func (g *raceConnGuard) detach() bool {
+	g.mu.Lock()
+	if g.cancelled {
+		g.mu.Unlock()
+		return false
+	}
+	g.conn = nil
+	g.mu.Unlock()
+	return true
+}
+
+func (g *raceConnGuard) cancel() {
+	g.mu.Lock()
+	g.cancelled = true
+	c := g.conn
+	g.conn = nil
+	g.mu.Unlock()
+	if c != nil {
+		// Unblock any concurrent Read/Write asynchronously so finishWin never
+		// stalls on a slow underlying Close().
+		go func() {
+			_ = c.SetDeadline(time.Now())
+			_ = c.Close()
+		}()
+	}
+}
+
+var raceMonoEpoch = time.Now()
+
+// raceMonoNano returns a strictly positive monotonic timestamp in nanoseconds
+// so 0 cleanly serves as the unset sentinel in raceDelayTimer.dueAt.
+func raceMonoNano() int64 {
+	return time.Since(raceMonoEpoch).Nanoseconds() + 1
+}
+
+var raceDelayTimerPool = sync.Pool{
+	New: func() any {
+		t := time.NewTimer(time.Hour)
+		t.Stop()
+		return t
+	},
+}
+
+// raceDelayTimer drives single-timer multi-deadline scheduling over an inline
+// monotonic int64 dueAt array (with slice fallback for >8 candidates), where 0
+// marks an inactive or already-launched candidate.
 type raceDelayTimer struct {
+	dueAtBuf     [8]int64
+	dueAt        []int64
 	timer        *time.Timer
 	ch           <-chan time.Time
-	nextDeadline time.Time
+	nextDeadline int64
+}
+
+func (t *raceDelayTimer) init(n int) {
+	if n <= len(t.dueAtBuf) {
+		t.dueAt = t.dueAtBuf[:n]
+	} else {
+		t.dueAt = make([]int64, n)
+	}
+}
+
+func (t *raceDelayTimer) schedule(idx int, nowNs int64, delay time.Duration) {
+	due := nowNs + delay.Nanoseconds()
+	if due <= 0 {
+		due = 1
+	}
+	t.dueAt[idx] = due
+}
+
+func (t *raceDelayTimer) clear(idx int) {
+	t.dueAt[idx] = 0
+}
+
+func (t *raceDelayTimer) hasPending(idx int) bool {
+	return t.dueAt[idx] > 0
 }
 
 func (t *raceDelayTimer) stop() {
 	if t.timer != nil {
-		t.timer.Stop()
+		if !t.timer.Stop() {
+			select {
+			case <-t.timer.C:
+			default:
+			}
+		}
+		raceDelayTimerPool.Put(t.timer)
+		t.timer = nil
 	}
 	t.ch = nil
 }
 
-func (t *raceDelayTimer) arm(now time.Time, dueAt []time.Time, start int) {
-	var minDue time.Time
-	for i := start; i < len(dueAt); i++ {
-		if !dueAt[i].IsZero() && (minDue.IsZero() || dueAt[i].Before(minDue)) {
-			minDue = dueAt[i]
+func (t *raceDelayTimer) arm(nowNs int64, start int) {
+	var minDue int64
+	for i := start; i < len(t.dueAt); i++ {
+		if d := t.dueAt[i]; d > 0 && (minDue == 0 || d < minDue) {
+			minDue = d
 		}
 	}
-	if minDue.IsZero() {
+	if minDue == 0 {
 		t.stop()
 		return
 	}
 	t.nextDeadline = minDue
-	wait := max(0, minDue.Sub(now))
+	wait := time.Duration(max(int64(0), minDue-nowNs))
 	if t.timer == nil {
-		t.timer = time.NewTimer(wait)
-	} else {
-		t.timer.Reset(wait)
+		t.timer = raceDelayTimerPool.Get().(*time.Timer)
+	} else if !t.timer.Stop() {
+		select {
+		case <-t.timer.C:
+		default:
+		}
 	}
+	t.timer.Reset(wait)
 	t.ch = t.timer.C
 }
 
-func (t *raceDelayTimer) fire(dueAt []time.Time, start int, launch func(int)) {
+func (t *raceDelayTimer) fire(start int, launch func(int)) {
 	t.ch = nil
-	now := time.Now()
+	nowNs := raceMonoNano()
 	cutoff := t.nextDeadline
-	if now.After(cutoff) {
-		cutoff = now
+	if nowNs > cutoff {
+		cutoff = nowNs
 	}
-	for i := start; i < len(dueAt); i++ {
-		if !dueAt[i].IsZero() && !dueAt[i].After(cutoff) {
+	for i := start; i < len(t.dueAt); i++ {
+		if d := t.dueAt[i]; d > 0 && d <= cutoff {
 			launch(i)
 		}
 	}
-	t.arm(now, dueAt, start)
+	t.arm(nowNs, start)
 }
 
 // raceDial executes probe on candidates[0] (primary) at t=0 and schedules
@@ -116,13 +224,13 @@ func (t *raceDelayTimer) fire(dueAt []time.Time, start int, launch func(int)) {
 // primary's health check is notified once, and an early primary failure
 // launches all unlaunched backups immediately at 0ms.
 //
-// probe must stop any per-candidate cancellation hook before returning ok=true.
+// probe must call guard.detach() before returning ok=true.
 // discard is invoked to release any winning result that cannot be returned
 // (e.g. lost the CAS or parentCtx cancelled).
 func raceDial[W any](
 	parentCtx context.Context,
 	candidates []outbound.RaceCandidate,
-	probe func(idx int, d *dialer.Dialer, candCtx context.Context, raceDeadline time.Time, won *atomic.Bool) (win W, ok bool, err error, reportUnavailable bool),
+	probe func(idx int, d *dialer.Dialer, raceCtx context.Context, raceDeadline time.Time, won *atomic.Bool, guard *raceConnGuard) (win W, ok bool, err error, reportUnavailable bool),
 	discard func(W),
 ) (W, error) {
 	var zero W
@@ -134,30 +242,24 @@ func raceDial[W any](
 	raceDeadline, _ := raceCtx.Deadline()
 
 	var (
-		candCancelsBuf [maxRaceCandidates]context.CancelFunc
-		dueAtBuf       [maxRaceCandidates]time.Time
-		candCancels    []context.CancelFunc
-		dueAt          []time.Time
+		guardsBuf [maxRaceCandidates]raceConnGuard
+		guards    []raceConnGuard
 	)
 	if len(candidates) <= maxRaceCandidates {
-		candCancels = candCancelsBuf[:len(candidates)]
-		dueAt = dueAtBuf[:len(candidates)]
+		guards = guardsBuf[:len(candidates)]
 	} else {
-		candCancels = make([]context.CancelFunc, len(candidates))
-		dueAt = make([]time.Time, len(candidates))
+		guards = make([]raceConnGuard, len(candidates))
 	}
 	cancelOthers := func(winIdx int) {
-		for i, cancel := range candCancels {
-			if i != winIdx && cancel != nil {
-				cancel()
+		for i := range guards {
+			if i != winIdx {
+				guards[i].cancel()
 			}
 		}
 	}
 	cancelAll := func() {
-		for _, cancel := range candCancels {
-			if cancel != nil {
-				cancel()
-			}
+		for i := range guards {
+			guards[i].cancel()
 		}
 	}
 
@@ -165,17 +267,20 @@ func raceDial[W any](
 	winCh := make(chan raceWinSlot[W], 1)
 	errCh := make(chan raceAttemptFail, len(candidates))
 
+	var delayTimer raceDelayTimer
+	delayTimer.init(len(candidates))
+	defer delayTimer.stop()
+
 	launch := func(idx int) {
-		dueAt[idx] = time.Time{}
+		delayTimer.clear(idx)
 		d := candidates[idx].Dialer
-		candCtx, cancel := context.WithCancel(raceCtx)
-		candCancels[idx] = cancel
+		guard := &guards[idx]
 		go func() {
-			if won.Load() || candCtx.Err() != nil {
+			if won.Load() || raceCtx.Err() != nil {
 				errCh <- raceAttemptFail{idx: idx, err: context.Canceled}
 				return
 			}
-			win, ok, err, reportUnavail := probe(idx, d, candCtx, raceDeadline, &won)
+			win, ok, err, reportUnavail := probe(idx, d, raceCtx, raceDeadline, &won, guard)
 			if !ok {
 				errCh <- raceAttemptFail{idx: idx, err: err, reportUnavailable: reportUnavail}
 				return
@@ -241,32 +346,30 @@ func raceDial[W any](
 		return zero, raceCtx.Err()
 	}
 
-	var delayTimer raceDelayTimer
-	defer delayTimer.stop()
 	launchAllRemaining := func() {
 		delayTimer.stop()
 		for i := 1; i < len(candidates); i++ {
-			if !dueAt[i].IsZero() {
+			if delayTimer.hasPending(i) {
 				launch(i)
 			}
 		}
 	}
 
 	launch(0)
-	var initNow time.Time
+	var initNowNs int64
 	for i := 1; i < len(candidates); i++ {
 		d := candidates[i].Delay
 		if d <= 0 {
 			launch(i)
 			continue
 		}
-		if initNow.IsZero() {
-			initNow = time.Now()
+		if initNowNs == 0 {
+			initNowNs = raceMonoNano()
 		}
-		dueAt[i] = initNow.Add(d)
+		delayTimer.schedule(i, initNowNs, d)
 	}
-	if !initNow.IsZero() {
-		delayTimer.arm(initNow, dueAt, 1)
+	if initNowNs != 0 {
+		delayTimer.arm(initNowNs, 1)
 	}
 	for failed < len(candidates) {
 		select {
@@ -282,7 +385,7 @@ func raceDial[W any](
 				delayTimer.stop()
 				continue
 			}
-			delayTimer.fire(dueAt, 1, launch)
+			delayTimer.fire(1, launch)
 		case <-raceCtx.Done():
 			return onRaceDone()
 		}

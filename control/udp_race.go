@@ -77,22 +77,22 @@ func dialAndRaceUDP(
 	initialPkts [][]byte,
 ) (udpRaceWin, error) {
 	return raceDial(parentCtx, candidates,
-		func(idx int, d *dialer.Dialer, candCtx context.Context, raceDeadline time.Time, won *atomic.Bool) (udpRaceWin, bool, error, bool) {
-			conn, err := d.ListenPacket(candCtx, dialTarget)
+		func(idx int, d *dialer.Dialer, raceCtx context.Context, raceDeadline time.Time, won *atomic.Bool, guard *raceConnGuard) (udpRaceWin, bool, error, bool) {
+			conn, err := d.ListenPacket(raceCtx, dialTarget)
 			if err != nil {
-				return udpRaceWin{}, false, err, shouldReportPrimaryDialErr(idx, d, "race_tag candidate ListenPacket failed", err, won, candCtx)
+				return udpRaceWin{}, false, err, shouldReportPrimaryDialErr(idx, d, "race_tag candidate ListenPacket failed", err, won, raceCtx)
 			}
-			if won.Load() || candCtx.Err() != nil {
+			if won.Load() || raceCtx.Err() != nil {
 				_ = conn.Close()
 				return udpRaceWin{}, false, context.Canceled, false
 			}
 
 			// Interrupt a blocked WriteTo or ReadFrom immediately if another
 			// candidate wins or the outer context cancels.
-			stopCancel := context.AfterFunc(candCtx, func() {
-				_ = conn.SetDeadline(time.Now())
+			if !guard.attach(conn) {
 				_ = conn.Close()
-			})
+				return udpRaceWin{}, false, context.Canceled, false
+			}
 			if !raceDeadline.IsZero() {
 				_ = conn.SetDeadline(raceDeadline)
 			}
@@ -118,7 +118,7 @@ func dialAndRaceUDP(
 					if werr == nil {
 						werr = io.ErrShortWrite
 					}
-					stopCancel()
+					guard.detach()
 					_ = conn.Close()
 					return udpRaceWin{}, false, werr, false
 				}
@@ -141,7 +141,7 @@ func dialAndRaceUDP(
 				}
 				if rerr != nil {
 					var dropped *netproxy.ErrDatagramDropped
-					if errors.As(rerr, &dropped) && !won.Load() && candCtx.Err() == nil {
+					if errors.As(rerr, &dropped) && !won.Load() && raceCtx.Err() == nil {
 						if errors.Is(rerr, io.ErrShortBuffer) && readSize < udpMaxReadSize {
 							pool.PutBuffer(firstBuf)
 							readSize = udpReadSizeAfterDrop(readSize)
@@ -152,10 +152,10 @@ func dialAndRaceUDP(
 				}
 				break
 			}
-			// Stop the cancellation hook BEFORE claiming victory. If
-			// stopCancel returns false, cancellation already fired and
-			// closed/deadlined conn, so this PacketConn must be discarded.
-			if !stopCancel() {
+			// Detach the cancellation guard BEFORE claiming victory. If detach
+			// returns false, cancellation already closed/deadlined conn, so
+			// this PacketConn must be discarded.
+			if !guard.detach() {
 				pool.PutBuffer(firstBuf)
 				_ = conn.Close()
 				return udpRaceWin{}, false, context.Canceled, false

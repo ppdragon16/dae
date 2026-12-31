@@ -188,22 +188,22 @@ func dialAndRaceTLS(
 	clientHello []byte,
 ) (tlsRaceWin, error) {
 	return raceDial(parentCtx, candidates,
-		func(idx int, d *dialer.Dialer, candCtx context.Context, raceDeadline time.Time, won *atomic.Bool) (tlsRaceWin, bool, error, bool) {
-			conn, err := d.DialContext(candCtx, "tcp", dialTarget)
+		func(idx int, d *dialer.Dialer, raceCtx context.Context, raceDeadline time.Time, won *atomic.Bool, guard *raceConnGuard) (tlsRaceWin, bool, error, bool) {
+			conn, err := d.DialContext(raceCtx, "tcp", dialTarget)
 			if err != nil {
-				return tlsRaceWin{}, false, err, shouldReportPrimaryDialErr(idx, d, "race_tag candidate DialContext failed", err, won, candCtx)
+				return tlsRaceWin{}, false, err, shouldReportPrimaryDialErr(idx, d, "race_tag candidate DialContext failed", err, won, raceCtx)
 			}
-			if won.Load() || candCtx.Err() != nil {
+			if won.Load() || raceCtx.Err() != nil {
 				_ = conn.Close()
 				return tlsRaceWin{}, false, context.Canceled, false
 			}
 
 			// Interrupt a blocked Write or Read immediately if another
 			// candidate wins or the outer context cancels.
-			stopCancel := context.AfterFunc(candCtx, func() {
-				_ = conn.SetDeadline(time.Now())
+			if !guard.attach(conn) {
 				_ = conn.Close()
-			})
+				return tlsRaceWin{}, false, context.Canceled, false
+			}
 			if !raceDeadline.IsZero() {
 				_ = conn.SetDeadline(raceDeadline)
 			}
@@ -213,17 +213,17 @@ func dialAndRaceTLS(
 				if err == nil {
 					err = io.ErrShortWrite
 				}
-				stopCancel()
+				guard.detach()
 				_ = conn.Close()
 				return tlsRaceWin{}, false, err, false
 			}
 
 			firstBuf := pool.GetBuffer(raceFirstReadBufSize)
 			n, rerr := conn.Read(firstBuf)
-			// Stop the cancellation hook BEFORE claiming victory. If
-			// stopCancel returns false, cancellation already fired and
-			// closed/deadlined conn, so this connection must be discarded.
-			if !stopCancel() {
+			// Detach the cancellation guard BEFORE claiming victory. If detach
+			// returns false, cancellation already closed/deadlined conn, so
+			// this connection must be discarded.
+			if !guard.detach() {
 				pool.PutBuffer(firstBuf)
 				_ = conn.Close()
 				return tlsRaceWin{}, false, context.Canceled, false

@@ -436,8 +436,13 @@ func (g *DialerGroup) AppendRaceCandidates(dst []RaceCandidate, primary *dialer.
 	}
 	var backupsBuf [8]rankedBackup
 	backups := backupsBuf[:0]
-	if n := len(members) - 1; n > len(backupsBuf) {
-		backups = make([]rankedBackup, 0, n)
+	topK := 0
+	if maxCount > 0 && maxCount <= len(backupsBuf)+1 {
+		topK = maxCount - 1
+	} else if maxCount != 1 {
+		if n := len(members) - 1; n > len(backupsBuf) {
+			backups = make([]rankedBackup, 0, n)
+		}
 	}
 	for _, d := range members {
 		if d == primary || d == nil || d.Closed() || !d.Alive() {
@@ -463,17 +468,44 @@ func (g *DialerGroup) AppendRaceCandidates(dst []RaceCandidate, primary *dialer.
 		}
 		effLat := rawLat + addLat
 		pri := priorityForLatency(da, effLat)
-		backups = append(backups, rankedBackup{
+		cand := rankedBackup{
 			d:     d,
 			pri:   pri,
 			lat:   effLat,
 			delay: da.EffectiveRaceDelay(),
-		})
+		}
+		if topK > 0 {
+			// Maintain a stack-only sorted top-K slice, preserving config order
+			// on equal (pri, lat) ties.
+			ins := len(backups)
+			for j := range backups {
+				b := backups[j]
+				if cand.pri > b.pri || (cand.pri == b.pri && cand.lat < b.lat) {
+					ins = j
+					break
+				}
+			}
+			if ins >= topK {
+				continue
+			}
+			if len(backups) < topK {
+				backups = append(backups, cand)
+			}
+			copy(backups[ins+1:], backups[ins:len(backups)-1])
+			backups[ins] = cand
+			continue
+		}
+		if maxCount == 1 {
+			// Only primary is requested, yet at least one backup exists.
+			backups = append(backups, cand)
+			break
+		}
+		backups = append(backups, cand)
 	}
 	if len(backups) == 0 {
 		return dst
 	}
-	if len(backups) > 1 {
+	if topK == 0 && len(backups) > 1 {
 		slices.SortStableFunc(backups, func(a, b rankedBackup) int {
 			if a.pri != b.pri {
 				return cmp.Compare(b.pri, a.pri)

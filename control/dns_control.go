@@ -1428,8 +1428,9 @@ func (c *DnsController) forwardDNSSingle(
 		}
 	}
 	countCacheMiss()
+	var candsBuf [8]dnsForwardCandidate
 	primary := [1]dnsForwardCandidate{{upstream: upstream, dialArg: *dialArg}}
-	cands := expandRaceTagCandidates(primary[:], queryInfo.qtype)
+	cands := appendRaceTagCandidates(candsBuf[:0], primary[:], queryInfo.qtype)
 	if len(cands) == 1 {
 		if err := c.forwardOne(data, upstream, dialArg, queryInfo, dnsResp); err != nil {
 			return nil, err
@@ -1483,14 +1484,11 @@ type dnsForwardCandidate struct {
 	parentIdx int
 }
 
-// expandRaceTagCandidates keeps all primaries at indices 0..len(primaries)-1
+// appendRaceTagCandidates keeps all primaries at indices 0..len(primaries)-1
 // (launched immediately at t=0) and appends up to maxRaceCandidates-1 alive,
-// compatible race_tag backups for each primary. Each backup retains its own
-// EffectiveRaceDelay relative to t=0 (primaries' own race_delay values are
-// ignored) and records parentIdx so an early primary failure triggers only its
-// own backups immediately at 0ms. When no primary has any backup it returns
-// primaries unchanged with zero allocations.
-func expandRaceTagCandidates(primaries []dnsForwardCandidate, qtype uint16) []dnsForwardCandidate {
+// compatible race_tag backups for each primary into dst (returning primaries
+// unchanged with zero work when no primary has a backup).
+func appendRaceTagCandidates(dst []dnsForwardCandidate, primaries []dnsForwardCandidate, qtype uint16) []dnsForwardCandidate {
 	var out []dnsForwardCandidate
 	var rawBuf [8]outbound.RaceCandidate
 	maxFetch := maxRaceCandidates
@@ -1515,8 +1513,7 @@ func expandRaceTagCandidates(primaries []dnsForwardCandidate, qtype uint16) []dn
 				continue
 			}
 			if out == nil {
-				out = make([]dnsForwardCandidate, len(primaries), len(primaries)*maxRaceCandidates)
-				copy(out, primaries)
+				out = append(dst[:0], primaries...)
 			}
 			arg := p.dialArg
 			arg.Dialer = rc.Dialer
@@ -1540,11 +1537,10 @@ func expandRaceTagCandidates(primaries []dnsForwardCandidate, qtype uint16) []dn
 
 // dnsForwardResult is what a member of a concurrent round reports back.
 type dnsForwardResult struct {
-	idx       int
-	candidate dnsForwardCandidate
-	resp      dnsResponseData
-	win       bool
-	err       error
+	idx  int
+	resp dnsResponseData
+	win  bool
+	err  error
 	// demote is the forwarding-failure policy's verdict on marking this
 	// member's dialer unavailable.
 	demote bool
@@ -1568,28 +1564,23 @@ func (c *DnsController) forwardCandidatesRace(
 	queryInfo.qname = strings.Clone(queryInfo.qname)
 	var winnerFlag atomic.Bool
 	results := make(chan dnsForwardResult, len(candidates))
-	var (
-		dueBuf [8]time.Time
-		dueAt  []time.Time
-	)
-	if len(candidates) <= len(dueBuf) {
-		dueAt = dueBuf[:len(candidates)]
-	} else {
-		dueAt = make([]time.Time, len(candidates))
-	}
+
+	var delayTimer raceDelayTimer
+	delayTimer.init(len(candidates))
+	defer delayTimer.stop()
 
 	launch := func(idx int) {
-		dueAt[idx] = time.Time{}
+		delayTimer.clear(idx)
 		cand := candidates[idx]
 		// Snapshot the query synchronously BEFORE spawning: this function returns
 		// as soon as a winner is known, but losing goroutines keep running, and
 		// the caller recycles the request buffer the moment it returns.
-		dataCopy := pool.GetBuffer(len(data))
+		dataCopy := getDnsRespBuf(len(data))
 		copy(dataCopy, data)
 		go func(idx int, cand dnsForwardCandidate, dataCopy []byte) {
-			defer pool.PutBuffer(dataCopy)
-			localResp := dnsResponseDataPool.Get().(*dnsResponseData)
-			err := c.dialSend(dataCopy, cand.upstream, &cand.dialArg, queryInfo, localResp)
+			defer putDnsRespBuf(dataCopy)
+			var localResp dnsResponseData
+			err := c.dialSend(dataCopy, cand.upstream, &cand.dialArg, queryInfo, &localResp)
 			var demote bool
 			if err != nil {
 				err, demote = c.forwardError(err, &cand.dialArg, queryInfo)
@@ -1600,36 +1591,31 @@ func (c *DnsController) forwardCandidatesRace(
 				if localResp.isNew && localResp.cacheEntry != nil {
 					localResp.isNew = localResp.cacheEntry.takeIsNew()
 				}
-				winResp = *localResp
+				winResp = localResp
 			} else if localResp.respData != nil && localResp.fromPool {
 				putDnsRespBuf(localResp.respData)
 			}
-			*localResp = dnsResponseData{}
-			dnsResponseDataPool.Put(localResp)
-			results <- dnsForwardResult{idx: idx, candidate: cand, resp: winResp, win: win, err: err, demote: demote}
+			results <- dnsForwardResult{idx: idx, resp: winResp, win: win, err: err, demote: demote}
 		}(idx, cand, dataCopy)
 	}
-
-	var delayTimer raceDelayTimer
-	defer delayTimer.stop()
 
 	for i := range primaryCount {
 		launch(i)
 	}
-	var initNow time.Time
+	var initNowNs int64
 	for i := primaryCount; i < len(candidates); i++ {
 		d := candidates[i].launchDelay
 		if d <= 0 {
 			launch(i)
 			continue
 		}
-		if initNow.IsZero() {
-			initNow = time.Now()
+		if initNowNs == 0 {
+			initNowNs = raceMonoNano()
 		}
-		dueAt[i] = initNow.Add(d)
+		delayTimer.schedule(i, initNowNs, d)
 	}
-	if !initNow.IsZero() {
-		delayTimer.arm(initNow, dueAt, primaryCount)
+	if initNowNs != 0 {
+		delayTimer.arm(initNowNs, primaryCount)
 	}
 
 	var (
@@ -1668,44 +1654,45 @@ func (c *DnsController) forwardCandidatesRace(
 	for {
 		select {
 		case res := <-results:
+			cand := &candidates[res.idx]
 			if res.win {
-				*out = res.candidate.dialArg
+				*out = cand.dialArg
 				*dnsResp = res.resp
-				return res.candidate.upstream, nil
+				return cand.upstream, nil
 			}
 			failed++
 			if res.err != nil {
 				if log.IsLevelEnabled(log.DebugLevel) {
 					log.WithFields(log.Fields{
-						"upstream": res.candidate.upstream.String(),
-						"dialer":   res.candidate.dialArg.Dialer.Name,
+						"upstream": cand.upstream.String(),
+						"dialer":   cand.dialArg.Dialer.Name,
 						"qname":    queryInfo.qname,
 						"qtype":    queryInfo.qtype,
 					}).WithError(res.err).Debugln("DNS race candidate failed")
 				}
 				if res.idx == 0 {
 					primaryErr = res.err
-					primaryArg = res.candidate.dialArg
+					primaryArg = cand.dialArg
 					hasPrimaryErr = true
 				}
 				if res.idx < primaryCount && res.demote {
-					recordPrimaryDemote(res.candidate.dialArg.Dialer)
+					recordPrimaryDemote(cand.dialArg.Dialer)
 				}
 				if firstErr == nil {
 					firstErr = res.err
-					firstFailedArg = res.candidate.dialArg
+					firstFailedArg = cand.dialArg
 					hasFirstFailed = true
 				}
 				if !winnerFlag.Load() && res.idx < primaryCount {
 					launchedAny := false
 					for i := primaryCount; i < len(candidates); i++ {
-						if !dueAt[i].IsZero() && candidates[i].parentIdx == res.idx {
+						if delayTimer.hasPending(i) && candidates[i].parentIdx == res.idx {
 							launch(i)
 							launchedAny = true
 						}
 					}
 					if launchedAny {
-						delayTimer.arm(time.Now(), dueAt, primaryCount)
+						delayTimer.arm(raceMonoNano(), primaryCount)
 					}
 				}
 			}
@@ -1729,7 +1716,7 @@ func (c *DnsController) forwardCandidatesRace(
 				delayTimer.stop()
 				continue
 			}
-			delayTimer.fire(dueAt, primaryCount, launch)
+			delayTimer.fire(primaryCount, launch)
 		}
 	}
 }
@@ -1857,7 +1844,8 @@ func (c *DnsController) forwardDNSRaceGroup(
 	// Miss: forward. A single candidate sends directly; a race group's members
 	// send concurrently and the first success wins.
 	countCacheMiss()
-	cands := expandRaceTagCandidates(usable, queryInfo.qtype)
+	var candsBuf [8]dnsForwardCandidate
+	cands := appendRaceTagCandidates(candsBuf[:0], usable, queryInfo.qtype)
 	if len(cands) == 1 {
 		// Filtering left exactly one member: same as a plain upstream, only
 		// its dialer was chosen as part of the group.
