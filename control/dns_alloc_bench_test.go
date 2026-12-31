@@ -315,3 +315,41 @@ func BenchmarkAnyfromPoolObtainRecycleParallel(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkDNSRequestStatic(b *testing.B) {
+	c, _, _, _, staticUp, _ := newTestStaticController(b, config.DnsStaticEntry{
+		A:   []string{"192.0.2.55"},
+		TTL: 60,
+	})
+	const qname = "static.example.com"
+	data := buildRaceDNSQuery(b, qname, dnswire.TypeA)
+	qi := queryInfo{qname: qname, qtype: dnswire.TypeA}
+	req := ObtainDnsRequest(
+		netip.MustParseAddrPort("192.168.16.129:44081"),
+		netip.MustParseAddrPort("8.8.8.8:53"),
+		&bpfRoutingResult{}, false)
+	defer RecycleDnsRequest(req)
+
+	out := &dialArgument{}
+	dnsResp := &dnsResponseData{}
+	// Warm up response buffer pool and metric series.
+	if _, err := c.forwardDNSSingle(data, req, qi, staticUp, dnsResp, out); err != nil {
+		b.Fatal(err)
+	}
+	if dnsResp.fromPool {
+		putDnsRespBuf(dnsResp.respData)
+	}
+	*dnsResp = dnsResponseData{}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.forwardDNSSingle(data, req, qi, staticUp, dnsResp, out); err != nil {
+			b.Fatal(err)
+		}
+		if dnsResp.fromPool {
+			putDnsRespBuf(dnsResp.respData)
+		}
+		*dnsResp = dnsResponseData{}
+	}
+}

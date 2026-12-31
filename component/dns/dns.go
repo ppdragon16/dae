@@ -6,8 +6,8 @@
 package dns
 
 import (
+	"encoding/binary"
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
 	"net/url"
@@ -20,9 +20,11 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/common/consts"
+	"github.com/daeuniverse/dae/common/dnswire"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/pkg/config_parser"
+	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
 var ErrBadUpstreamFormat = fmt.Errorf("bad upstream format")
@@ -31,8 +33,8 @@ type Dns struct {
 	upstream         []*UpstreamResolver
 	upstream2IndexMu sync.Mutex
 	upstream2Index   atomic.Pointer[map[*Upstream]int]
-	staticEntries    map[string]*config.DnsStaticEntry
-	staticEntriesMu  sync.RWMutex
+	staticEntriesMu  sync.Mutex
+	staticEntries    map[string]*staticEntrySlot // immutable key set after New
 	reqMatcher       *RequestMatcher
 	respMatcher      *ResponseMatcher
 	hasResponseRules bool
@@ -54,6 +56,98 @@ type Dns struct {
 // dnsExplainGeneration is process-wide monotonic so each DNS reload (which
 // builds a new *Dns) strictly advances /api/explain's Generation.
 var dnsExplainGeneration atomic.Uint32
+
+// CompiledStaticEntry holds a cloned static DNS entry alongside its pre-encoded
+// wire answer blocks. All answer RRs live sequentially (A, AAAA, TXT) inside
+// AnyWire, and AWire/AAAAWire/TXTWire are sub-slices of it so any single-type
+// or ANY reply is built with a single copy.
+type CompiledStaticEntry struct {
+	Entry    *config.DnsStaticEntry
+	AnyWire  []byte
+	AWire    []byte
+	AAAAWire []byte
+	TXTWire  []byte
+	NA       int
+	NAAAA    int
+	NTXT     int
+}
+
+type staticEntrySlot struct {
+	compiled atomic.Pointer[CompiledStaticEntry]
+}
+
+func appendStaticRR(dst []byte, rrType uint16, ttl uint32, rdata []byte) []byte {
+	var hdr [12]byte
+	hdr[0], hdr[1] = 0xc0, 0x0c // compression pointer to QNAME at offset 12
+	binary.BigEndian.PutUint16(hdr[2:4], rrType)
+	binary.BigEndian.PutUint16(hdr[4:6], dnswire.ClassINET)
+	binary.BigEndian.PutUint32(hdr[6:10], ttl)
+	binary.BigEndian.PutUint16(hdr[10:12], uint16(len(rdata)))
+	dst = append(dst, hdr[:]...)
+	return append(dst, rdata...)
+}
+
+func compileStaticEntry(name string, entry config.DnsStaticEntry) *CompiledStaticEntry {
+	cloned := entry.Clone()
+	ttl := cloned.TTL
+	if ttl == 0 {
+		ttl = 300
+	}
+	wireCap := len(cloned.A)*16 + len(cloned.AAAA)*28
+	for _, txt := range cloned.TXT {
+		chunks := max(1, (len(txt)+254)/255)
+		wireCap += 12 + len(txt) + chunks
+	}
+	var wire []byte
+	if wireCap > 0 {
+		wire = make([]byte, 0, wireCap)
+	}
+	c := &CompiledStaticEntry{Entry: &cloned}
+
+	aStart := len(wire)
+	for _, ip := range cloned.A {
+		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
+			ip4 := addr.As4()
+			wire = appendStaticRR(wire, dnswire.TypeA, ttl, ip4[:])
+			c.NA++
+		}
+	}
+	aEnd := len(wire)
+
+	aaaaStart := len(wire)
+	for _, ip := range cloned.AAAA {
+		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() {
+			ip6 := addr.As16()
+			wire = appendStaticRR(wire, dnswire.TypeAAAA, ttl, ip6[:])
+			c.NAAAA++
+		}
+	}
+	aaaaEnd := len(wire)
+
+	txtStart := len(wire)
+	for _, txt := range cloned.TXT {
+		rdata, err := dnswire.EncodeTXTRdata(txt)
+		if err != nil {
+			log.WithError(err).Warnf("static DNS entry %q: skipping invalid TXT record", name)
+			continue
+		}
+		wire = appendStaticRR(wire, dnswire.TypeTXT, ttl, rdata)
+		c.NTXT++
+	}
+	txtEnd := len(wire)
+
+	c.AnyWire = wire
+	if aEnd > aStart {
+		c.AWire = wire[aStart:aEnd]
+	}
+	if aaaaEnd > aaaaStart {
+		c.AAAAWire = wire[aaaaStart:aaaaEnd]
+	}
+	if txtEnd > txtStart {
+		c.TXTWire = wire[txtStart:txtEnd]
+	}
+	return c
+}
 
 // raceGroup is one compiled race group. Tag is the declared name (also the
 // identity of the synthetic upstream, and the base for via-bound shadow group
@@ -99,7 +193,7 @@ type NewOption struct {
 
 func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *Dns, err error) {
 	built := &Dns{
-		staticEntries: make(map[string]*config.DnsStaticEntry, len(dns.Static)),
+		staticEntries: make(map[string]*staticEntrySlot, len(dns.Static)),
 	}
 	initUpstreamIdx := map[*Upstream]int{
 		nil: int(consts.DnsRequestOutboundIndex_AsIs),
@@ -117,10 +211,11 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 	// break equality with a freshly parsed config.
 	requestRouting := dns.Routing.Request
 	responseRouting := dns.Routing.Response
-	// Convert static entries to pointer map
+	// Pre-compile static entries into immutable slots (key set never changes after New).
 	for k, v := range dns.Static {
-		entry := v
-		s.staticEntries[k] = &entry
+		slot := &staticEntrySlot{}
+		slot.compiled.Store(compileStaticEntry(k, v))
+		s.staticEntries[k] = slot
 	}
 	// Collects a set of predefined upstream names for later verification.
 	predefinedUpstreamNames := make(map[string]*url.URL)
@@ -370,9 +465,9 @@ func New(dns *config.Dns, opt *NewOption, outboundName2Id map[string]uint8) (s *
 
 // addRaceGroup compiles an upstream-section race group
 // (race_dns: 'race(udp://1.1.1.1:53,udp://8.8.8.8:53)'). Members may be raw
-// links or the tags of other plain upstreams; nested race groups are
-// rejected. The group placeholder is registered under tag so dns routing
-// rules can reference the whole group by name.
+// links or the tags of other plain non-static upstreams; nested race groups
+// and static upstreams are rejected. The group placeholder is registered under
+// tag so dns routing rules can reference the whole group by name.
 func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, upstreamName2Id map[string]uint8, onReady func(*Upstream)) error {
 	if _, dup := predefined[tag]; dup {
 		return fmt.Errorf("%w: duplicate upstream tag %q", ErrBadUpstreamFormat, tag)
@@ -394,8 +489,12 @@ func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, ups
 			if idx, ok := upstreamName2Id[spec]; ok && s.raceGroups[idx] != nil {
 				return fmt.Errorf("race group %q cannot contain another race group (member %q)", tag, spec)
 			}
-			if _, ok := predefined[spec]; !ok {
+			u, ok := predefined[spec]
+			if !ok {
 				return fmt.Errorf("undefined upstream %q in race group %q", spec, tag)
+			}
+			if u.Scheme == string(UpstreamScheme_Static) {
+				return fmt.Errorf("race group %q cannot contain static upstream %q", tag, spec)
 			}
 		}
 		specs = append(specs, spec)
@@ -409,6 +508,9 @@ func (s *Dns) addRaceGroup(tag, link string, predefined map[string]*url.URL, ups
 		if strings.Contains(spec, "://") {
 			if raw, err = url.Parse(spec); err != nil {
 				return fmt.Errorf("%w: %v", ErrBadUpstreamFormat, err)
+			}
+			if raw.Scheme == string(UpstreamScheme_Static) {
+				return fmt.Errorf("race group %q cannot contain static upstream %q", tag, spec)
 			}
 		} else {
 			raw = predefined[spec]
@@ -673,33 +775,60 @@ func (s *Dns) HasResponseRules() bool {
 }
 
 func (s *Dns) UpdateStaticEntry(name string, entry *config.DnsStaticEntry) error {
+	if s == nil {
+		return fmt.Errorf("the entry '%s' doesn't exist", name)
+	}
+	if entry == nil {
+		return fmt.Errorf("static entry '%s' is nil", name)
+	}
 	s.staticEntriesMu.Lock()
 	defer s.staticEntriesMu.Unlock()
-	if oldEntry, ok := s.staticEntries[name]; ok {
-		// If new TTL is 0, keep the old TTL
-		if entry.TTL == 0 {
-			entry.TTL = oldEntry.TTL
-		}
-		s.staticEntries[name] = entry
-		return nil
+	slot, ok := s.staticEntries[name]
+	if !ok {
+		return fmt.Errorf("the entry '%s' doesn't exist", name)
 	}
-	return fmt.Errorf("the entry '%s' doesn't exist", name)
+	updated := *entry
+	// If new TTL is 0, keep the old TTL.
+	if updated.TTL == 0 {
+		if old := slot.compiled.Load(); old != nil && old.Entry != nil {
+			updated.TTL = old.Entry.TTL
+		}
+	}
+	slot.compiled.Store(compileStaticEntry(name, updated))
+	return nil
 }
 
 func (s *Dns) GetStaticEntries() map[string]*config.DnsStaticEntry {
-	s.staticEntriesMu.RLock()
-	defer s.staticEntriesMu.RUnlock()
-	// Return a copy to avoid race conditions
+	if s == nil || len(s.staticEntries) == 0 {
+		return make(map[string]*config.DnsStaticEntry)
+	}
+	// Return a copy to avoid race conditions.
 	result := make(map[string]*config.DnsStaticEntry, len(s.staticEntries))
-	maps.Copy(result, s.staticEntries)
+	for k, slot := range s.staticEntries {
+		if c := slot.compiled.Load(); c != nil {
+			result[k] = c.Entry
+		}
+	}
 	return result
 }
 
 func (s *Dns) GetStaticEntry(name string) (*config.DnsStaticEntry, bool) {
-	s.staticEntriesMu.RLock()
-	defer s.staticEntriesMu.RUnlock()
-	entry, ok := s.staticEntries[name]
-	return entry, ok
+	if c, ok := s.GetCompiledStaticEntry(name); ok {
+		return c.Entry, true
+	}
+	return nil, false
+}
+
+func (s *Dns) GetCompiledStaticEntry(name string) (*CompiledStaticEntry, bool) {
+	if s == nil {
+		return nil, false
+	}
+	if slot, ok := s.staticEntries[name]; ok {
+		if c := slot.compiled.Load(); c != nil {
+			return c, true
+		}
+	}
+	return nil, false
 }
 
 func (s *Dns) RequestSelect(qname string, qtype uint16, srcMac [6]byte, srcIp netip.Addr) (upstreamIndex consts.DnsRequestOutboundIndex, err error) {

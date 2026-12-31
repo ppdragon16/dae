@@ -1253,6 +1253,12 @@ func (c *DnsController) forwardDNSSingle(
 	if err := c.bestDialerChooser(req, upstream, dialArg); err != nil {
 		return nil, err
 	}
+	if upstream != nil && upstream.Scheme == dns.UpstreamScheme_Static {
+		if err := c.dialSendStatic(data, upstream, queryInfo, dnsResp); err != nil {
+			return nil, err
+		}
+		return upstream, nil
+	}
 	if rejectAAAAQuery(upstream, dialArg.Dialer, queryInfo.qtype) {
 		c.rejectAAAA(queryInfo, data, dnsResp)
 		return nil, nil
@@ -1350,7 +1356,7 @@ func expandRaceTagCandidates(primaries []dnsForwardCandidate, qtype uint16) []dn
 	}
 	for i := range primaries {
 		p := &primaries[i]
-		if p.upstream.Scheme == dns.UpstreamScheme_Static || p.dialArg.Outbound == nil || p.dialArg.Dialer == nil || p.dialArg.networkType == nil {
+		if p.dialArg.Outbound == nil || p.dialArg.Dialer == nil || p.dialArg.networkType == nil {
 			continue
 		}
 		raw := p.dialArg.Outbound.AppendRaceCandidates(rawBuf[:0], p.dialArg.Dialer, p.dialArg.networkType, maxFetch)
@@ -2181,12 +2187,48 @@ func forwarderOverwritesDnsID(scheme dns.UpstreamScheme) bool {
 		dns.UpstreamScheme_TCP_UDP,
 		dns.UpstreamScheme_HTTPS,
 		dns.UpstreamScheme_H3,
-		dns.UpstreamScheme_QUIC,
-		dns.UpstreamScheme_Static:
+		dns.UpstreamScheme_QUIC:
 		return true
 	default:
 		return false
 	}
+}
+
+// dialSendStatic answers a static DNS upstream directly in-process using
+// pre-encoded wire answers and a pooled response buffer, bypassing query
+// rewrites, singleflight, and dnsForwarderCache.
+func (c *DnsController) dialSendStatic(data []byte, upstream *dns.Upstream, queryInfo queryInfo, dnsResp *dnsResponseData) error {
+	start := time.Now()
+	var (
+		resp []byte
+		err  error
+	)
+	if c.dnsForwardersClosed.Load() {
+		err = ErrDnsForwardersClosed
+	} else {
+		resp, err = forwardStaticDNS(c.routing, upstream.Hostname, data, true)
+	}
+	label := dnsUpstreamLabel(upstream)
+	if err != nil {
+		common.Metrics.DnsUpstreamReqs.With2([2]string{label, "error"}).Inc()
+	} else {
+		common.Metrics.DnsUpstreamReqs.With2([2]string{label, "ok"}).Inc()
+		common.Metrics.DnsUpstreamUs.With1(label).Set(time.Since(start).Microseconds())
+		if log.IsLevelEnabled(log.DebugLevel) {
+			log.WithFields(log.Fields{
+				"qname": queryInfo.qname,
+				"qtype": queryInfo.qtype,
+				"rcode": dnsRcode(resp),
+				"ans":   FormatDnsRsc(resp),
+			}).Debugf("Got DNS response")
+		}
+	}
+	dnsResp.isNew = true
+	dnsResp.upstreamFrom = upstream
+	dnsResp.cacheEntry = nil
+	dnsResp.respData = resp
+	dnsResp.fromPool = resp != nil
+	return err
 }
 
 // dialSend forwards one query to one upstream and files the answer in dnsResp.
@@ -2315,19 +2357,12 @@ func (c *DnsController) singleFlightForwardDNSWithSaved(
 			forwarder = cachedEntry.forwarder
 		} else {
 			var err error
-			if upstream.Scheme == dns.UpstreamScheme_Static {
-				forwarder = &StaticForwarder{
-					name:    upstream.Hostname,
-					routing: c.routing,
-				}
-			} else {
-				forwarder, err = newDnsForwarder(&upstream, dialArgument)
-			}
+			forwarder, err = newDnsForwarder(&upstream, dialArgument)
 			if err != nil {
 				return singleFlightResult{}, err
 			}
 			unregister := func() {}
-			if upstream.Scheme != dns.UpstreamScheme_Static && dialArgument.Dialer != nil {
+			if dialArgument.Dialer != nil {
 				var dialerClosed bool
 				unregister, dialerClosed = dialArgument.Dialer.AddCloseListener(func() {
 					c.evictForwarder(forwarderKey)
@@ -2406,7 +2441,7 @@ func (c *DnsController) singleFlightForwardDNSWithSaved(
 					"ans":   FormatDnsRsc(r),
 				}).Debugf("Not a valid DNS response")
 			}
-		} else if c.enableCache && shouldSaveToCache(&upstream, qname) {
+		} else if c.enableCache && shouldCacheDomainName(qname) {
 			if log.IsLevelEnabled(log.DebugLevel) {
 				log.WithFields(log.Fields{
 					"qname":    qname,
@@ -2435,14 +2470,6 @@ func (c *DnsController) singleFlightForwardDNSWithSaved(
 		return nil, false, nil, leader, shared, common.Errf("DNS message response flag is unset")
 	}
 	return res.data, res.saved, res.cacheEntry, leader, shared, err
-}
-
-func shouldSaveToCache(upstream *dns.Upstream, qname string) bool {
-	// Skip cache for static entries to allow dynamic updates
-	if upstream != nil && upstream.Scheme == dns.UpstreamScheme_Static {
-		return false
-	}
-	return shouldCacheDomainName(qname)
 }
 
 func shouldCacheDomainName(qname string) bool {

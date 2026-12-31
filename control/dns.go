@@ -29,7 +29,6 @@ import (
 	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
-	"github.com/daeuniverse/dae/config"
 	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/quic-go"
@@ -889,61 +888,9 @@ func (d *DoTcpAndUdp) Close() error {
 	return errors.Join(d.doTcp.Close(), d.doUdp.Close())
 }
 
-type staticEntryCache struct {
-	entry *config.DnsStaticEntry
-	ttl   uint32
-	a     [][4]byte
-	aaaa  [][16]byte
-	txt   [][]byte
-}
-
 type StaticForwarder struct {
 	name    string
 	routing *dns.Dns
-	parsed  atomic.Pointer[staticEntryCache]
-}
-
-func (s *StaticForwarder) parsedEntry(entry *config.DnsStaticEntry) *staticEntryCache {
-	if p := s.parsed.Load(); p != nil && p.entry == entry {
-		return p
-	}
-	ttl := entry.TTL
-	if ttl == 0 {
-		ttl = 300
-	}
-	p := &staticEntryCache{
-		entry: entry,
-		ttl:   ttl,
-	}
-	if len(entry.A) > 0 {
-		p.a = make([][4]byte, 0, len(entry.A))
-		for _, ip := range entry.A {
-			if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
-				p.a = append(p.a, addr.As4())
-			}
-		}
-	}
-	if len(entry.AAAA) > 0 {
-		p.aaaa = make([][16]byte, 0, len(entry.AAAA))
-		for _, ip := range entry.AAAA {
-			if addr, err := netip.ParseAddr(ip); err == nil && addr.Is6() {
-				p.aaaa = append(p.aaaa, addr.As16())
-			}
-		}
-	}
-	if len(entry.TXT) > 0 {
-		p.txt = make([][]byte, 0, len(entry.TXT))
-		for _, txt := range entry.TXT {
-			rdata, err := dnswire.EncodeTXTRdata(txt)
-			if err != nil {
-				log.WithError(err).Warnf("static DNS entry %q: skipping invalid TXT record", s.name)
-				continue
-			}
-			p.txt = append(p.txt, rdata)
-		}
-	}
-	s.parsed.Store(p)
-	return p
 }
 
 // validateEDNS0TLVs verifies that the RDATA inside an OPT RR consists of
@@ -972,29 +919,26 @@ func validateEDNS0TLVs(optRaw []byte) bool {
 }
 
 // buildStaticWireResponse encodes a static DNS response directly onto the wire
-// (A, AAAA, TXT, ANY, or empty-answer for other query types). When optRaw is
-// non-empty, it is echoed verbatim as the sole additional record so EDNS0
-// UDP payload size, DO bit, and options are preserved.
-func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16, optRaw []byte, p *staticEntryCache) ([]byte, error) {
+// (A, AAAA, TXT, ANY, or empty-answer for other query types) by copying a
+// pre-encoded answer block from p. When optRaw is non-empty, it is echoed
+// verbatim as the sole additional record so EDNS0 UDP payload size, DO bit,
+// and options are preserved. When pooled is true, the returned slice comes from
+// getDnsRespBuf and the caller must return it with putDnsRespBuf.
+func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16, optRaw []byte, p *dns.CompiledStaticEntry, pooled bool) ([]byte, error) {
 	var (
-		nA    int
-		nAAAA int
-		nTXT  int
+		ansWire  []byte
+		ansTotal int
 	)
-	if qtype == dnswire.TypeA || qtype == dnswire.TypeANY {
-		nA = len(p.a)
+	switch qtype {
+	case dnswire.TypeA:
+		ansWire, ansTotal = p.AWire, p.NA
+	case dnswire.TypeAAAA:
+		ansWire, ansTotal = p.AAAAWire, p.NAAAA
+	case dnswire.TypeTXT:
+		ansWire, ansTotal = p.TXTWire, p.NTXT
+	case dnswire.TypeANY:
+		ansWire, ansTotal = p.AnyWire, p.NA+p.NAAAA+p.NTXT
 	}
-	if qtype == dnswire.TypeAAAA || qtype == dnswire.TypeANY {
-		nAAAA = len(p.aaaa)
-	}
-	txtLen := 0
-	if qtype == dnswire.TypeTXT || qtype == dnswire.TypeANY {
-		nTXT = len(p.txt)
-		for _, rdata := range p.txt {
-			txtLen += 12 + len(rdata)
-		}
-	}
-	ansTotal := nA + nAAAA + nTXT
 	if ansTotal > 0xffff {
 		return nil, fmt.Errorf("too many static DNS answers: %d", ansTotal)
 	}
@@ -1002,8 +946,13 @@ func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16
 	if len(optRaw) > 0 {
 		arcount = 1
 	}
-	totalLen := qEnd + nA*16 + nAAAA*28 + txtLen + len(optRaw)
-	resp := make([]byte, qEnd, totalLen)
+	totalLen := qEnd + len(ansWire) + len(optRaw)
+	var resp []byte
+	if pooled {
+		resp = getDnsRespBuf(totalLen)
+	} else {
+		resp = make([]byte, totalLen)
+	}
 	copy(resp, data[:qEnd])
 	// Preserve ID (0..1) and RD/Opcode from flags[2], set QR=1, AA=0, TC=0, RA=1, RCODE=0.
 	resp[2] = (data[2] & 0x79) | 0x80
@@ -1013,44 +962,17 @@ func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], arcount)
 
-	for i := range nA {
-		var rr [16]byte
-		rr[0], rr[1] = 0xc0, 0x0c // compression pointer to QNAME at offset 12
-		binary.BigEndian.PutUint16(rr[2:4], dnswire.TypeA)
-		binary.BigEndian.PutUint16(rr[4:6], dnswire.ClassINET)
-		binary.BigEndian.PutUint32(rr[6:10], p.ttl)
-		binary.BigEndian.PutUint16(rr[10:12], 4)
-		copy(rr[12:16], p.a[i][:])
-		resp = append(resp, rr[:]...)
-	}
-	for i := range nAAAA {
-		var rr [28]byte
-		rr[0], rr[1] = 0xc0, 0x0c
-		binary.BigEndian.PutUint16(rr[2:4], dnswire.TypeAAAA)
-		binary.BigEndian.PutUint16(rr[4:6], dnswire.ClassINET)
-		binary.BigEndian.PutUint32(rr[6:10], p.ttl)
-		binary.BigEndian.PutUint16(rr[10:12], 16)
-		copy(rr[12:28], p.aaaa[i][:])
-		resp = append(resp, rr[:]...)
-	}
-	for i := range nTXT {
-		var hdr [12]byte
-		hdr[0], hdr[1] = 0xc0, 0x0c
-		binary.BigEndian.PutUint16(hdr[2:4], dnswire.TypeTXT)
-		binary.BigEndian.PutUint16(hdr[4:6], dnswire.ClassINET)
-		binary.BigEndian.PutUint32(hdr[6:10], p.ttl)
-		binary.BigEndian.PutUint16(hdr[10:12], uint16(len(p.txt[i])))
-		resp = append(resp, hdr[:]...)
-		resp = append(resp, p.txt[i]...)
-	}
-	if len(optRaw) > 0 {
-		resp = append(resp, optRaw...)
-	}
+	copy(resp[qEnd:], ansWire)
+	copy(resp[qEnd+len(ansWire):], optRaw)
 	return resp, nil
 }
 
 func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
-	entry, ok := s.routing.GetStaticEntry(s.name)
+	return forwardStaticDNS(s.routing, s.name, data, false)
+}
+
+func forwardStaticDNS(routing *dns.Dns, name string, data []byte, pooled bool) ([]byte, error) {
+	entry, ok := routing.GetCompiledStaticEntry(name)
 	if !ok {
 		return nil, fmt.Errorf("failed to get static entry")
 	}
@@ -1118,5 +1040,5 @@ func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
 		}
 		off = rrEnd
 	}
-	return buildStaticWireResponse(data, qdcount, qEnd, q0Type, optRaw, s.parsedEntry(entry))
+	return buildStaticWireResponse(data, qdcount, qEnd, q0Type, optRaw, entry, pooled)
 }

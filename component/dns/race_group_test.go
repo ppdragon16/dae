@@ -361,3 +361,27 @@ func TestSingleMemberRaceGroupNormalizedToPlainUpstream(t *testing.T) {
 		t.Fatalf("got %d resolvers, want the single normalized upstream", len(s.upstream))
 	}
 }
+
+func TestRaceGroupRejectsStaticMember(t *testing.T) {
+	cases := []struct {
+		name     string
+		upstream string
+	}{
+		{"static tag member", "bad:race(local,udp://1.1.1.1:53)"},
+		{"static scheme URL member", "bad:race(static://local,udp://1.1.1.1:53)"},
+		{"single-member static race", "bad:race(local)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(&config.Dns{
+				Static: map[string]config.DnsStaticEntry{
+					"local": {A: []string{"192.0.2.1"}, TTL: 60},
+				},
+				Upstream: []config.KeyableString{config.KeyableString(tc.upstream)},
+			}, &NewOption{UpstreamReadyCallback: func(*Upstream) {}}, map[string]uint8{})
+			if err == nil || !contains(err.Error(), "cannot contain static upstream") {
+				t.Fatalf("error = %v, want static-upstream rejection", err)
+			}
+		})
+	}
+}
