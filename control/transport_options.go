@@ -55,9 +55,11 @@ func protocolTransportMask(protocol string) transportOptionMask {
 		case "tuic", "juicity":
 			partMask = transportAllowInsecure | transportBandwidthMaxRx |
 				transportBandwidthRTT | transportECHDNS
-		case "masque", "anytls":
+		case "masque":
 			partMask = transportAllowInsecure | transportECHDNS
-		case "vmess", "vless", "trojan", "trojan-go", "shadowsocks", "ss", "ws", "wss", "https":
+		case "shadowtls", "shadow-tls":
+			partMask = transportAllowInsecure | transportUtlsImitate | transportTLSFragment
+		case "anytls", "vmess", "vless", "trojan", "trojan-go", "shadowsocks", "ss", "ws", "wss", "https":
 			partMask = transportAllowInsecure | transportTLSImplementation |
 				transportUtlsImitate | transportTLSFragment | transportECHDNS
 		case "http", "socks", "socks5", "shadowsocksr", "ssr":
