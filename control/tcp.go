@@ -122,7 +122,7 @@ func (c *ControlPlane) handleTcpDns(
 	} else if err = dc.resolveQuery(data, dq, queryInfo, respData); err != nil {
 		log.Errorf("Failed to handle tcp dns request: %v", err)
 		servFail()
-	} else if respData.respData == nil || !dnsResponse(respData.respData) {
+	} else if respData.respData == nil || !dnsResponse(respData.respData) || len(respData.respData) > consts.DnsMaxMessageSize {
 		log.Warnln("tcp dns lookup produced no usable answer; answered SERVFAIL")
 		servFail()
 	} else {
@@ -565,7 +565,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// Post-dial round trip for the dashboard is measured inline by TrafficLogConn:
 	// the first client payload written -> the first upstream bytes read back.
 	rLogConn := NewTrafficLogConn(rConnForRelay, common.Metrics.TrafficBytes.With5(labels), connEntry, onTraffic)
-	rLogConn.EnableRTT([4]string{labels[0], labels[1], labels[2], labels[4]}, dialOption.Outbound)
+	var rttOutbound *outbound.DialerGroup
+	if !dialOption.FallbackDialer {
+		rttOutbound = dialOption.Outbound
+	}
+	rLogConn.EnableRTT([4]string{labels[0], labels[1], labels[2], labels[4]}, rttOutbound)
 	rConnOwnedByRelay = true
 	defer rLogConn.Close()
 

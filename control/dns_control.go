@@ -1485,15 +1485,38 @@ func (c *DnsController) forwardCandidatesRace(
 	}
 
 	var (
-		failed         int
-		primaryErr     error
-		primaryArg     dialArgument
-		hasPrimaryErr  bool
-		primaryDemote  bool
-		firstErr       error
-		firstFailedArg dialArgument
-		hasFirstFailed bool
+		failed          int
+		primaryErr      error
+		primaryArg      dialArgument
+		hasPrimaryErr   bool
+		demotePrimaries [8]*dialer.Dialer
+		demoteCount     int
+		demoteOverflow  []*dialer.Dialer
+		firstErr        error
+		firstFailedArg  dialArgument
+		hasFirstFailed  bool
 	)
+	recordPrimaryDemote := func(d *dialer.Dialer) {
+		if d == nil {
+			return
+		}
+		for i := range demoteCount {
+			if demotePrimaries[i] == d {
+				return
+			}
+		}
+		for _, prev := range demoteOverflow {
+			if prev == d {
+				return
+			}
+		}
+		if demoteCount < len(demotePrimaries) {
+			demotePrimaries[demoteCount] = d
+			demoteCount++
+			return
+		}
+		demoteOverflow = append(demoteOverflow, d)
+	}
 	for {
 		select {
 		case res := <-results:
@@ -1516,7 +1539,9 @@ func (c *DnsController) forwardCandidatesRace(
 					primaryErr = res.err
 					primaryArg = res.candidate.dialArg
 					hasPrimaryErr = true
-					primaryDemote = res.demote
+				}
+				if res.idx < primaryCount && res.demote {
+					recordPrimaryDemote(res.candidate.dialArg.Dialer)
 				}
 				if firstErr == nil {
 					firstErr = res.err
@@ -1539,12 +1564,15 @@ func (c *DnsController) forwardCandidatesRace(
 			if failed == len(candidates) {
 				if hasPrimaryErr {
 					common.Metrics.ErrorCount.With5(dnsDialErrorLabels(&primaryArg)).Inc()
-					if primaryDemote {
-						primaryArg.Dialer.ReportUnavailable()
-					}
 					firstErr = primaryErr
 				} else if hasFirstFailed {
 					common.Metrics.ErrorCount.With5(dnsDialErrorLabels(&firstFailedArg)).Inc()
+				}
+				for i := range demoteCount {
+					demotePrimaries[i].ReportUnavailable()
+				}
+				for _, d := range demoteOverflow {
+					d.ReportUnavailable()
 				}
 				return nil, fmt.Errorf("all %d race candidates failed: %w", len(candidates), firstErr)
 			}

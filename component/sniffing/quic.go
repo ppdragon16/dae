@@ -139,7 +139,7 @@ func IsRaceSafeQuicInitialDatagram(buf []byte) bool {
 }
 
 func (s *Sniffer) quicClientHelloStatus() quicRaceStatus {
-	if s.quicRaceUnsafe || len(s.quicCryptos) == 0 {
+	if len(s.quicCryptos) == 0 {
 		return quicRaceUnsupported
 	}
 	var hdr [6]byte
@@ -186,7 +186,7 @@ func (s *Sniffer) quicClientHelloStatus() quicRaceStatus {
 // complete, pure QUIC Initial ClientHello safe for replay (used after SniffUdp
 // without decrypting packets a second time).
 func (s *Sniffer) IsQuicRaceReady() bool {
-	return s != nil && s.quicClientHelloStatus() == quicRaceComplete
+	return s != nil && !s.quicRaceUnsafe && s.quicClientHelloStatus() == quicRaceComplete
 }
 
 func (s *Sniffer) SniffQuic() (d string, err error) {

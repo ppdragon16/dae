@@ -53,7 +53,7 @@ func isKeyChar(c byte) bool {
 		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// skipSpaceAndComments advances past whitespace and #-comments.
+// skipSpaceAndComments advances past whitespace, #-comments, and /* */ blocks.
 func skipSpaceAndComments(s string, i int) int {
 	for i < len(s) {
 		switch s[i] {
@@ -63,6 +63,20 @@ func skipSpaceAndComments(s string, i int) int {
 			for i < len(s) && s[i] != '\n' {
 				i++
 			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '*' {
+				i += 2
+				for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(s) {
+					i += 2
+				} else {
+					i = len(s)
+				}
+				continue
+			}
+			return i
 		default:
 			return i
 		}
@@ -98,6 +112,19 @@ func matchBrace(s string, i int) (int, error) {
 				i++
 			}
 			continue
+		case '/':
+			if i+1 < len(s) && s[i+1] == '*' {
+				i += 2
+				for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(s) {
+					i += 2
+				} else {
+					i = len(s)
+				}
+				continue
+			}
 		case '\'', '"':
 			i = skipQuoted(s, i)
 			continue

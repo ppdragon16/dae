@@ -947,6 +947,9 @@ func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16
 		arcount = 1
 	}
 	totalLen := qEnd + len(ansWire) + len(optRaw)
+	if totalLen > consts.DnsMaxMessageSize {
+		return nil, fmt.Errorf("static DNS response too large: %d bytes", totalLen)
+	}
 	var resp []byte
 	if pooled {
 		resp = getDnsRespBuf(totalLen)
