@@ -38,20 +38,20 @@ routing {
     fallback: direct
 }
 `
-	// findTopBlock must skip substring "my_group" and nested "dns { routing {} }".
-	s, e, err := findTopBlock(cfg, "group")
-	if err != nil {
-		t.Fatalf("findTopBlock(group): %v", err)
+	// findNamedBlockRange must skip substring "my_group" and nested "dns { routing {} }".
+	s, e, found, err := findNamedBlockRange(cfg, 0, "group")
+	if err != nil || !found {
+		t.Fatalf("findNamedBlockRange(group): found=%v err=%v", found, err)
 	}
 	if !strings.Contains(cfg[s:e], "fb {") {
-		t.Fatalf("findTopBlock(group) matched wrong block: %q", cfg[s:e])
+		t.Fatalf("findNamedBlockRange(group) matched wrong block: %q", cfg[s:e])
 	}
-	rs, re, err := findTopBlock(cfg, "routing")
-	if err != nil {
-		t.Fatalf("findTopBlock(routing): %v", err)
+	rs, re, found, err := findNamedBlockRange(cfg, 0, "routing")
+	if err != nil || !found {
+		t.Fatalf("findNamedBlockRange(routing): found=%v err=%v", found, err)
 	}
 	if !strings.Contains(cfg[rs:re], "fallback: direct") {
-		t.Fatalf("findTopBlock(routing) matched nested dns.routing instead of top-level routing: %q", cfg[rs:re])
+		t.Fatalf("findNamedBlockRange(routing) matched nested dns.routing instead of top-level routing: %q", cfg[rs:re])
 	}
 
 	// Clearing an existing redirect must remove the line and keep config valid.
@@ -98,19 +98,19 @@ func TestFindSectionAndGroupFileIgnoreUnincludedBackups(t *testing.T) {
 	}
 
 	files := NewFilesImpl(entry, filepath.Join(dir, "dae.log"), nil)
-	name, _, err := files.FindGroupFile("proxy")
+	name, err := files.FindGroupFile("proxy")
 	if err != nil {
 		t.Fatalf("FindGroupFile failed with unincluded backup present: %v", err)
 	}
 	if name != "config.d/active.dae" {
 		t.Fatalf("FindGroupFile = %q, want config.d/active.dae", name)
 	}
-	secName, _, err := files.FindSectionFile("group")
+	secName, err := files.FindSectionFilePreferChild("group", "proxy")
 	if err != nil {
-		t.Fatalf("FindSectionFile failed with unincluded backup present: %v", err)
+		t.Fatalf("FindSectionFilePreferChild failed with unincluded backup present: %v", err)
 	}
 	if secName != "config.d/active.dae" {
-		t.Fatalf("FindSectionFile = %q, want config.d/active.dae", secName)
+		t.Fatalf("FindSectionFilePreferChild = %q, want config.d/active.dae", secName)
 	}
 }
 

@@ -108,19 +108,6 @@ func appendMac(buf []byte, mac [6]uint8) []byte {
 	return buf
 }
 
-// appendPname appends the process name, trimming trailing null bytes.
-func appendPname(buf []byte, pname [16]uint8) []byte {
-	end := 16
-	for i, b := range pname {
-		if b == 0 {
-			end = i
-			break
-		}
-	}
-	buf = append(buf, pname[:end]...)
-	return buf
-}
-
 // appendAddrPort appends an address:port using netip.AddrPort.AppendTo
 // (IPv4: "1.2.3.4:443", IPv6: "[::1]:443").
 func appendAddrPort(buf []byte, ap netip.AddrPort) []byte {

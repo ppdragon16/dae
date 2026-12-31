@@ -503,9 +503,8 @@ type dnsResponseData struct {
 	// resolved one once, at the end of the request.
 	rejected bool
 
-	upstreamFrom *dns.Upstream
-	cacheEntry   *dnsCache
-	staticEntry  *dns.CompiledStaticEntry
+	cacheEntry  *dnsCache
+	staticEntry *dns.CompiledStaticEntry
 }
 
 var dnsResponseDataPool = sync.Pool{
@@ -649,36 +648,6 @@ var (
 	dnsQuerySeriesSOA   common.SeriesSlot
 	dnsQuerySeriesOther common.SeriesSlot
 )
-
-// dnsQtypeLabel bounds the qtype series to the types a dashboard cares about:
-// every distinct label is a column in the metrics history, and an unknown type
-// from a spray of random qtypes must not add more.
-func dnsQtypeLabel(qtype uint16) string {
-	switch qtype {
-	case dnswire.TypeA:
-		return "A"
-	case dnswire.TypeAAAA:
-		return "AAAA"
-	case dnswire.TypeHTTPS:
-		return "HTTPS"
-	case dnswire.TypePTR:
-		return "PTR"
-	case dnswire.TypeTXT:
-		return "TXT"
-	case dnswire.TypeSRV:
-		return "SRV"
-	case dnswire.TypeCAA:
-		return "CAA"
-	case dnswire.TypeMX:
-		return "MX"
-	case dnswire.TypeNS:
-		return "NS"
-	case dnswire.TypeSOA:
-		return "SOA"
-	default:
-		return "OTHER"
-	}
-}
 
 func incDnsQueryMetric(qtype uint16) {
 	g := common.Metrics.DnsQueries
@@ -1878,7 +1847,6 @@ func (c *DnsController) useCachedResponse(
 	dnsResp.respData = respData
 	dnsResp.fromPool = true
 	dnsResp.isNew = isNew
-	dnsResp.upstreamFrom = upstream
 	dnsResp.cacheEntry = entry
 	dnsIdSet(dnsResp.respData, dnsId(data))
 }
@@ -2417,7 +2385,7 @@ func (c *DnsController) dialSendStatic(data []byte, upstream *dns.Upstream, quer
 		if !ok {
 			err = fmt.Errorf("failed to get static entry")
 		} else {
-			resp, err = forwardCompiledStaticDNS(entry, data, true)
+			resp, err = forwardCompiledStaticDNS(entry, data)
 		}
 	}
 	label := dnsUpstreamLabel(upstream)
@@ -2439,7 +2407,6 @@ func (c *DnsController) dialSendStatic(data []byte, upstream *dns.Upstream, quer
 		isNew = c.markStaticSeen(entry, queryInfo)
 	}
 	dnsResp.isNew = isNew
-	dnsResp.upstreamFrom = upstream
 	dnsResp.cacheEntry = nil
 	dnsResp.staticEntry = entry
 	dnsResp.respData = resp
@@ -2496,7 +2463,6 @@ func (c *DnsController) dialSend(data []byte, upstream *dns.Upstream, dialArg *d
 		}
 	}
 	dnsResp.isNew = leader
-	dnsResp.upstreamFrom = upstream
 	dnsResp.cacheEntry = cacheEntry
 	dnsResp.respData = nil
 	dnsResp.fromPool = false

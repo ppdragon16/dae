@@ -17,28 +17,6 @@ import (
 	"github.com/daeuniverse/dae/component/dns"
 )
 
-// TestDnsQtypeLabels pins the bounded qtype set: every label is a column in the
-// metrics history, so an unknown type must collapse into OTHER instead of adding
-// a series per value.
-func TestDnsQtypeLabels(t *testing.T) {
-	cases := []struct {
-		qtype uint16
-		want  string
-	}{
-		{dnswire.TypeA, "A"},
-		{dnswire.TypeAAAA, "AAAA"},
-		{dnswire.TypeHTTPS, "HTTPS"},
-		{dnswire.TypePTR, "PTR"},
-		{dnswire.TypeTXT, "TXT"},
-		{65400, "OTHER"},
-	}
-	for _, tc := range cases {
-		if got := dnsQtypeLabel(tc.qtype); got != tc.want {
-			t.Errorf("dnsQtypeLabel(%d) = %q, want %q", tc.qtype, got, tc.want)
-		}
-	}
-}
-
 // TestDnsUpstreamLabels pins the metric label of every kind of upstream. The
 // label is precomputed on the Upstream so a per-query gauge update allocates
 // nothing, and it must stay bounded for as-is upstreams (one per client-chosen

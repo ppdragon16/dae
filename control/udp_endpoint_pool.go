@@ -121,6 +121,21 @@ func udpReadSizeAfterShrinkStep(size int) int {
 	return max(size>>1, udpReadSize)
 }
 
+func (ue *UdpEndpoint) recordBytes(up bool, n int64) {
+	if ue.connEntry.ID != 0 {
+		ue.counterTraffic.AddStripe(n, ue.connEntry.ID)
+		recordTrafficStripe(up, n, ue.connEntry.ID)
+		if up {
+			ue.connEntry.Up.Add(n)
+		} else {
+			ue.connEntry.Down.Add(n)
+		}
+		return
+	}
+	ue.counterTraffic.Add(n)
+	recordTraffic(up, n)
+}
+
 func (ue *UdpEndpoint) recordRTT(d time.Duration) {
 	ms := max(d.Milliseconds(), 1)
 	ue.connEntry.rttMS.Store(ms)
@@ -238,14 +253,7 @@ func (ue *UdpEndpoint) run() {
 			readErr = common.Wrap(e, "failed to ReadFromAddrPort")
 			break
 		}
-		if ue.connEntry.ID != 0 {
-			ue.counterTraffic.AddStripe(int64(n), ue.connEntry.ID)
-			recordTrafficStripe(false, int64(n), ue.connEntry.ID)
-			ue.connEntry.Down.Add(int64(n))
-		} else {
-			ue.counterTraffic.Add(int64(n))
-			recordTraffic(false, int64(n))
-		}
+		ue.recordBytes(false, int64(n))
 		ue.markNatTraffic()
 		// Only print routing for new connection to avoid the log exploded (Quic and BT).
 		if !ue.receivedReply {
@@ -364,26 +372,11 @@ func (ue *UdpEndpoint) IsClosed() bool {
 // ue.run() starts reading subsequent replies (preserving reply order while
 // leaving firstReply buffer ownership with the caller).
 func (ue *UdpEndpoint) recordRacedInitialExchange(upBytes, downBytes int64, rtt time.Duration, from netip.AddrPort, firstReply []byte) {
-	if ue.connEntry.ID != 0 {
-		if upBytes > 0 {
-			ue.counterTraffic.AddStripe(upBytes, ue.connEntry.ID)
-			recordTrafficStripe(true, upBytes, ue.connEntry.ID)
-			ue.connEntry.Up.Add(upBytes)
-		}
-		if downBytes > 0 {
-			ue.counterTraffic.AddStripe(downBytes, ue.connEntry.ID)
-			recordTrafficStripe(false, downBytes, ue.connEntry.ID)
-			ue.connEntry.Down.Add(downBytes)
-		}
-	} else {
-		if upBytes > 0 {
-			ue.counterTraffic.Add(upBytes)
-			recordTraffic(true, upBytes)
-		}
-		if downBytes > 0 {
-			ue.counterTraffic.Add(downBytes)
-			recordTraffic(false, downBytes)
-		}
+	if upBytes > 0 {
+		ue.recordBytes(true, upBytes)
+	}
+	if downBytes > 0 {
+		ue.recordBytes(false, downBytes)
 	}
 	ue.markNatTraffic()
 	if !ue.receivedReply {
@@ -416,15 +409,7 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr netip.AddrPort) (n int, err error)
 		ue.firstWriteNano.CompareAndSwap(stamped, 0)
 	}
 	if n > 0 {
-		n64 := int64(n)
-		if ue.connEntry.ID != 0 {
-			ue.counterTraffic.AddStripe(n64, ue.connEntry.ID)
-			recordTrafficStripe(true, n64, ue.connEntry.ID)
-			ue.connEntry.Up.Add(n64)
-		} else {
-			ue.counterTraffic.Add(n64)
-			recordTraffic(true, n64)
-		}
+		ue.recordBytes(true, int64(n))
 		// Client-to-upstream traffic counts toward the NAT window too.
 		ue.markNatTraffic()
 	}

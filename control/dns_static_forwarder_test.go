@@ -22,7 +22,16 @@ import (
 	D "github.com/daeuniverse/outbound/dialer"
 )
 
-func newTestStaticForwarder(t *testing.T) *StaticForwarder {
+type testStaticForwarder struct {
+	name    string
+	routing *dns.Dns
+}
+
+func (s *testStaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
+	return forwardStaticDNS(s.routing, s.name, data)
+}
+
+func newTestStaticForwarder(t *testing.T) *testStaticForwarder {
 	t.Helper()
 	routing, err := dns.New(&config.Dns{
 		Static: map[string]config.DnsStaticEntry{
@@ -45,7 +54,7 @@ func newTestStaticForwarder(t *testing.T) *StaticForwarder {
 	if err != nil {
 		t.Fatalf("dns.New: %v", err)
 	}
-	return &StaticForwarder{
+	return &testStaticForwarder{
 		name:    "local",
 		routing: routing,
 	}
@@ -419,9 +428,9 @@ func TestStaticDNSFastPathZeroAllocAndCacheIsolation(t *testing.T) {
 	if winner != staticUp {
 		t.Fatalf("winner = %v, want %v", winner, staticUp)
 	}
-	if !dnsResp.fromPool || !dnsResp.isNew || dnsResp.cacheEntry != nil || dnsResp.upstreamFrom != staticUp {
-		t.Fatalf("unexpected dnsResp metadata: fromPool=%v isNew=%v cacheEntry=%v upstreamFrom=%v",
-			dnsResp.fromPool, dnsResp.isNew, dnsResp.cacheEntry, dnsResp.upstreamFrom)
+	if !dnsResp.fromPool || !dnsResp.isNew || dnsResp.cacheEntry != nil {
+		t.Fatalf("unexpected dnsResp metadata: fromPool=%v isNew=%v cacheEntry=%v",
+			dnsResp.fromPool, dnsResp.isNew, dnsResp.cacheEntry)
 	}
 	resp := dnstest.MustUnpack(t, dnsResp.respData)
 	if resp.ID != 0x1234 {

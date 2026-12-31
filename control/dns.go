@@ -506,15 +506,6 @@ func (d *DoTLS) createNewConn(ctx context.Context) (*utls.Conn, error) {
 	return tlsConn, nil
 }
 
-func (d *DoTLS) getConn(ctx context.Context) (*utls.Conn, error) {
-	if deadline, ok := ctx.Deadline(); ok {
-		conn, _, err := d.getConnWithReuse(deadline)
-		return conn, err
-	}
-	conn, _, err := d.getConnWithReuse(time.Now().Add(dnsForwardTimeout))
-	return conn, err
-}
-
 func (d *DoTLS) createNewConnWithDeadline(deadline time.Time) (*utls.Conn, error) {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
@@ -931,11 +922,6 @@ func (d *DoTcpAndUdp) Close() error {
 	return errors.Join(d.doTcp.Close(), d.doUdp.Close())
 }
 
-type StaticForwarder struct {
-	name    string
-	routing *dns.Dns
-}
-
 // validateEDNS0TLVs verifies that the RDATA inside an OPT RR consists of
 // complete (code, length, data) TLVs.
 func validateEDNS0TLVs(optRaw []byte) bool {
@@ -965,9 +951,9 @@ func validateEDNS0TLVs(optRaw []byte) bool {
 // (A, AAAA, TXT, ANY, or empty-answer for other query types) by copying a
 // pre-encoded answer block from p. When optRaw is non-empty, it is echoed
 // verbatim as the sole additional record so EDNS0 UDP payload size, DO bit,
-// and options are preserved. When pooled is true, the returned slice comes from
-// getDnsRespBuf and the caller must return it with putDnsRespBuf.
-func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16, optRaw []byte, p *dns.CompiledStaticEntry, pooled bool) ([]byte, error) {
+// and options are preserved. The returned slice comes from getDnsRespBuf and
+// the caller must return it with putDnsRespBuf.
+func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16, optRaw []byte, p *dns.CompiledStaticEntry) ([]byte, error) {
 	var (
 		ansWire  []byte
 		ansTotal int
@@ -993,12 +979,7 @@ func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16
 	if totalLen > consts.DnsMaxMessageSize {
 		return nil, fmt.Errorf("static DNS response too large: %d bytes", totalLen)
 	}
-	var resp []byte
-	if pooled {
-		resp = getDnsRespBuf(totalLen)
-	} else {
-		resp = make([]byte, totalLen)
-	}
+	resp := getDnsRespBuf(totalLen)
 	copy(resp, data[:qEnd])
 	// Preserve ID (0..1) and RD/Opcode from flags[2], set QR=1, AA=0, TC=0, RA=1, RCODE=0.
 	resp[2] = (data[2] & 0x79) | 0x80
@@ -1013,19 +994,15 @@ func buildStaticWireResponse(data []byte, qdcount uint16, qEnd int, qtype uint16
 	return resp, nil
 }
 
-func (s *StaticForwarder) ForwardDNS(data []byte) ([]byte, error) {
-	return forwardStaticDNS(s.routing, s.name, data, false)
-}
-
-func forwardStaticDNS(routing *dns.Dns, name string, data []byte, pooled bool) ([]byte, error) {
+func forwardStaticDNS(routing *dns.Dns, name string, data []byte) ([]byte, error) {
 	entry, ok := routing.GetCompiledStaticEntry(name)
 	if !ok {
 		return nil, fmt.Errorf("failed to get static entry")
 	}
-	return forwardCompiledStaticDNS(entry, data, pooled)
+	return forwardCompiledStaticDNS(entry, data)
 }
 
-func forwardCompiledStaticDNS(entry *dns.CompiledStaticEntry, data []byte, pooled bool) ([]byte, error) {
+func forwardCompiledStaticDNS(entry *dns.CompiledStaticEntry, data []byte) ([]byte, error) {
 	if entry == nil {
 		return nil, fmt.Errorf("failed to get static entry")
 	}
@@ -1093,5 +1070,5 @@ func forwardCompiledStaticDNS(entry *dns.CompiledStaticEntry, data []byte, poole
 		}
 		off = rrEnd
 	}
-	return buildStaticWireResponse(data, qdcount, qEnd, q0Type, optRaw, entry, pooled)
+	return buildStaticWireResponse(data, qdcount, qEnd, q0Type, optRaw, entry)
 }

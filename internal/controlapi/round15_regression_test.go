@@ -160,9 +160,9 @@ func TestFindChildBlockSkipsQuotedBraces(t *testing.T) {
 		a: 1.2.3.4
 	}
 `
-	start, end, err := findChildBlock(body, "target")
-	if err != nil {
-		t.Fatalf("findChildBlock returned error: %v", err)
+	start, end, found, err := findNamedBlockRange(body, 0, "target")
+	if err != nil || !found {
+		t.Fatalf("findNamedBlockRange returned found=%v err=%v", found, err)
 	}
 	got := body[start:end]
 	if got != "\n\t\ta: 1.2.3.4\n\t" {

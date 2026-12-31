@@ -504,23 +504,6 @@ func TestAppendMac(t *testing.T) {
 	}
 }
 
-func TestAppendPname(t *testing.T) {
-	// Normal name
-	pname := makePname("curl")
-	buf := appendPname(nil, pname)
-	if string(buf) != "curl" {
-		t.Errorf("appendPname = %q, want %q", string(buf), "curl")
-	}
-
-	// Name shorter than 16 bytes (null terminated)
-	var pname2 [16]uint8
-	copy(pname2[:], "python")
-	buf2 := appendPname(nil, pname2)
-	if string(buf2) != "python" {
-		t.Errorf("appendPname = %q, want %q", string(buf2), "python")
-	}
-}
-
 func TestAppendAddrPort(t *testing.T) {
 	ap := mustAddrPort("1.2.3.4:443")
 	buf := appendAddrPort(nil, ap)

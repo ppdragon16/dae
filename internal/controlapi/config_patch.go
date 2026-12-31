@@ -190,20 +190,6 @@ func findNamedBlockRange(s string, from int, name string) (start, end int, found
 	return 0, 0, false, nil
 }
 
-// findNamedBlock returns the body range [start, end) of the first `name { ... }`
-// block at the top level of s. Nested blocks and substring identifier matches
-// (such as `my_group {` when searching for `group`) are skipped cleanly.
-func findNamedBlock(s, name, notFoundFmt string) (start, end int, err error) {
-	start, end, found, err := findNamedBlockRange(s, 0, name)
-	if err != nil {
-		return 0, 0, err
-	}
-	if !found {
-		return 0, 0, syntaxErrorf(notFoundFmt, name)
-	}
-	return start, end, nil
-}
-
 // findSectionChild scans top-level `section { ... }` blocks in s without
 // allocating. It records the first matching section body range and, when child
 // is non-empty, returns the absolute byte range of the first `child { ... }`
@@ -234,18 +220,6 @@ func findSectionChild(s, section, child string) (secStart, secEnd, childStart, c
 		pos = sEnd + 1
 	}
 	return secStart, secEnd, 0, 0, hasSection, false, nil
-}
-
-// findTopBlock returns the body range [start, end) of the first top-level
-// `name { ... }` block.
-func findTopBlock(s, name string) (start, end int, err error) {
-	return findNamedBlock(s, name, "%q section not found")
-}
-
-// findChildBlock returns the body range of a `name { ... }` block inside a
-// section body.
-func findChildBlock(body, name string) (start, end int, err error) {
-	return findNamedBlock(body, name, "block %q not found")
 }
 
 // groupBody locates the body of the block named name inside a `group { ... }`

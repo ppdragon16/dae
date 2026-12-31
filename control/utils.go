@@ -40,6 +40,16 @@ type DialOption struct {
 	// Mark          uint32
 }
 
+func (o *DialOption) metricLabels(networkType *common.NetworkType) [5]string {
+	return [5]string{
+		o.Outbound.Name,
+		o.Dialer.Property.SubscriptionTag,
+		o.Dialer.Name,
+		networkType.String(),
+		o.Dialer.MetricID(),
+	}
+}
+
 var dialOptionPool = sync.Pool{New: func() any { return &DialOption{} }}
 
 func ObtainDialOption() *DialOption {
@@ -323,43 +333,41 @@ func (tc *TrafficLogConn) recordRTT(d time.Duration) {
 // upstream-to-client response that already occurred before RelayTCP began
 // (used by TLS first-byte racing). It records upload/download traffic metrics
 // and marks the one-shot post-dial RTT as completed with rtt.
+func (tc *TrafficLogConn) recordBytes(up bool, n int64) {
+	if tc.connEntry != nil {
+		if tc.counter != nil {
+			tc.counter.AddStripe(n, tc.connEntry.ID)
+		}
+		recordTrafficStripe(up, n, tc.connEntry.ID)
+		if up {
+			tc.connEntry.Up.Add(n)
+		} else {
+			tc.connEntry.Down.Add(n)
+		}
+	} else {
+		if tc.counter != nil {
+			tc.counter.Add(n)
+		}
+		recordTraffic(up, n)
+	}
+	if tc.onTraffic != nil {
+		if up {
+			tc.onTraffic("up", n)
+		} else {
+			tc.onTraffic("down", n)
+		}
+	}
+}
+
 func (tc *TrafficLogConn) RecordInitialExchange(upBytes, downBytes int64, rtt time.Duration) {
 	if tc.rttEnabled && tc.rttDone.CompareAndSwap(false, true) {
 		tc.recordRTT(rtt)
 	}
 	if upBytes > 0 {
-		if tc.connEntry != nil {
-			if tc.counter != nil {
-				tc.counter.AddStripe(upBytes, tc.connEntry.ID)
-			}
-			recordTrafficStripe(true, upBytes, tc.connEntry.ID)
-			tc.connEntry.Up.Add(upBytes)
-		} else {
-			if tc.counter != nil {
-				tc.counter.Add(upBytes)
-			}
-			recordTraffic(true, upBytes)
-		}
-		if tc.onTraffic != nil {
-			tc.onTraffic("up", upBytes)
-		}
+		tc.recordBytes(true, upBytes)
 	}
 	if downBytes > 0 {
-		if tc.connEntry != nil {
-			if tc.counter != nil {
-				tc.counter.AddStripe(downBytes, tc.connEntry.ID)
-			}
-			recordTrafficStripe(false, downBytes, tc.connEntry.ID)
-			tc.connEntry.Down.Add(downBytes)
-		} else {
-			if tc.counter != nil {
-				tc.counter.Add(downBytes)
-			}
-			recordTraffic(false, downBytes)
-		}
-		if tc.onTraffic != nil {
-			tc.onTraffic("down", downBytes)
-		}
+		tc.recordBytes(false, downBytes)
 	}
 }
 
@@ -379,22 +387,7 @@ func (tc *TrafficLogConn) Read(p []byte) (int, error) {
 				tc.recordRTT(time.Duration(relayMonotonicNano() - w))
 			}
 		}
-		n64 := int64(n)
-		if tc.connEntry != nil {
-			if tc.counter != nil {
-				tc.counter.AddStripe(n64, tc.connEntry.ID)
-			}
-			recordTrafficStripe(false, n64, tc.connEntry.ID)
-			tc.connEntry.Down.Add(n64)
-		} else {
-			if tc.counter != nil {
-				tc.counter.Add(n64)
-			}
-			recordTraffic(false, n64)
-		}
-		if tc.onTraffic != nil {
-			tc.onTraffic("down", n64)
-		}
+		tc.recordBytes(false, int64(n))
 	}
 	return n, err
 }
@@ -412,22 +405,7 @@ func (tc *TrafficLogConn) Write(p []byte) (int, error) {
 		tc.rttFirstWrite.CompareAndSwap(stamped, 0)
 	}
 	if n > 0 {
-		n64 := int64(n)
-		if tc.connEntry != nil {
-			if tc.counter != nil {
-				tc.counter.AddStripe(n64, tc.connEntry.ID)
-			}
-			recordTrafficStripe(true, n64, tc.connEntry.ID)
-			tc.connEntry.Up.Add(n64)
-		} else {
-			if tc.counter != nil {
-				tc.counter.Add(n64)
-			}
-			recordTraffic(true, n64)
-		}
-		if tc.onTraffic != nil {
-			tc.onTraffic("up", n64)
-		}
+		tc.recordBytes(true, int64(n))
 	}
 	return n, err
 }

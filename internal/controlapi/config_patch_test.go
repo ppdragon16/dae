@@ -175,7 +175,7 @@ func TestPersistRedirectThroughFilesImpl(t *testing.T) {
 	_ = os.WriteFile(groupPath, []byte("group {\n  fb {\n    redirect: mix\n  }\n}\n"), 0640)
 
 	f := NewFilesImpl(cfg, log, func([]byte) error { return nil })
-	name, _, err := f.FindGroupFile("fb")
+	name, err := f.FindGroupFile("fb")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +529,7 @@ func TestFindSectionFilePreferChildSplitDNS(t *testing.T) {
 				"dns.static.bak.dae": "dns {\n  static {\n    nas {\n      a: '10.0.0.1'\n      ttl: 60\n    }\n  }\n}\n",
 			},
 		)
-		name, _, err := f.FindSectionFilePreferChild("dns", "static")
+		name, err := f.FindSectionFilePreferChild("dns", "static")
 		if err != nil {
 			t.Fatalf("FindSectionFilePreferChild: %v", err)
 		}
@@ -556,7 +556,7 @@ func TestFindSectionFilePreferChildSplitDNS(t *testing.T) {
 				"dns.static.dae":   "dns {\n  static {}\n}\n",
 			},
 		)
-		name, _, err := f.FindSectionFilePreferChild("dns", "static")
+		name, err := f.FindSectionFilePreferChild("dns", "static")
 		if err != nil {
 			t.Fatalf("FindSectionFilePreferChild: %v", err)
 		}
@@ -581,7 +581,7 @@ func TestFindSectionFilePreferChildSplitDNS(t *testing.T) {
 				"dns.dae": "dns {\n  ipversion_prefer: 4\n}\n",
 			},
 		)
-		name, _, err := f.FindSectionFilePreferChild("dns", "static")
+		name, err := f.FindSectionFilePreferChild("dns", "static")
 		if err != nil {
 			t.Fatalf("FindSectionFilePreferChild: %v", err)
 		}
@@ -607,7 +607,7 @@ func TestFindSectionFilePreferChildSplitDNS(t *testing.T) {
 				"b.dae": "dns {\n  static {\n    b {}\n  }\n}\n",
 			},
 		)
-		_, _, err := f.FindSectionFilePreferChild("dns", "static")
+		_, err := f.FindSectionFilePreferChild("dns", "static")
 		if err == nil || !strings.Contains(err.Error(), "config.d/a.dae") || !strings.Contains(err.Error(), "config.d/b.dae") {
 			t.Fatalf("expected ambiguity error naming both files, got: %v", err)
 		}
@@ -621,11 +621,31 @@ func TestFindSectionFilePreferChildSplitDNS(t *testing.T) {
 				"dns.upstream.dae": "dns {\n  upstream {\n    alidns: 'udp://223.5.5.5:53'\n  }\n}\n",
 			},
 		)
-		_, _, err := f.FindSectionFilePreferChild("dns", "static")
+		_, err := f.FindSectionFilePreferChild("dns", "static")
 		if err == nil || !strings.Contains(err.Error(), "config.d/dns.dae") || !strings.Contains(err.Error(), "config.d/dns.upstream.dae") {
 			t.Fatalf("expected ambiguity error naming both dns files, got: %v", err)
 		}
 	})
+}
+
+func TestFindNamedBlockRangeSkipsBlockComments(t *testing.T) {
+	cfg := `
+/* group { fake { a: 1 } } */
+group {
+  /* decoy { } */
+  real {
+    policy: min
+  }
+}
+`
+	s, e, found, err := findNamedBlockRange(cfg, 0, "group")
+	if err != nil || !found {
+		t.Fatalf("findNamedBlockRange(group): found=%v err=%v", found, err)
+	}
+	body := cfg[s:e]
+	if !strings.Contains(body, "real {") || strings.Contains(body, "fake {") {
+		t.Fatalf("unexpected group body: %q", body)
+	}
 }
 
 func TestPatchStaticEntryMultipleDNSBlocksInSameFile(t *testing.T) {

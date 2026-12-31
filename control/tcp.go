@@ -405,13 +405,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 				if c.ctx != nil && c.ctx.Err() != nil {
 					return nil
 				}
-				labels := [...]string{
-					dialOption.Outbound.Name,
-					dialOption.Dialer.Property.SubscriptionTag,
-					dialOption.Dialer.Name,
-					networkType.String(),
-					dialOption.Dialer.MetricID(),
-				}
+				labels := dialOption.metricLabels(networkType)
 				LogDial(src, dst, sniffedDomain, dialOption, networkType, routingResult)
 				RecycleBpfRoutingResult(routingResult)
 				routingResult = nil
@@ -429,6 +423,11 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 			rConn = win.conn
 			raceWin = win
 			hasRaceWin = true
+			defer func() {
+				if raceWin.firstBuf != nil {
+					pool.PutBuffer(raceWin.firstBuf)
+				}
+			}()
 			raceHelloBytes = int64(len(hello))
 		} else {
 			if len(prefix) > 0 {
@@ -446,13 +445,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		}
 	}
 
-	labels := [...]string{
-		dialOption.Outbound.Name,
-		dialOption.Dialer.Property.SubscriptionTag,
-		dialOption.Dialer.Name,
-		networkType.String(),
-		dialOption.Dialer.MetricID(),
-	}
+	labels := dialOption.metricLabels(networkType)
 	// Routing resolved: publish raw MAC + dial metadata once without
 	// formatting strings on the hot path.
 	connEntry.setRoute(
@@ -542,9 +535,6 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	// ErrorCount or call ReportUnavailable — the connectivity check
 	// already did both when the dialer transitioned alive -> not-alive.
 	if dialOption.Dialer.Closed() || (dialOption.Dialer.NeedAliveState() && !dialOption.Dialer.Alive()) {
-		if hasRaceWin {
-			pool.PutBuffer(raceWin.firstBuf)
-		}
 		rConn.Close()
 		rConn = nil
 		lConn.Close()
@@ -588,6 +578,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 		_, werr := lConn.Write(raceWin.firstBuf[:raceWin.firstN])
 		_ = lConn.SetWriteDeadline(time.Time{})
 		pool.PutBuffer(raceWin.firstBuf)
+		raceWin.firstBuf = nil
 		if werr != nil {
 			// Local client dropped/reset mid-handshake (routine for browser
 			// preconnects / happy-eyeballs). Match RelayTCP's r -> l write

@@ -196,7 +196,7 @@ func (s *Server) persistStaticEntry(name string, entry StaticEntry, expect *Stat
 	if s.files == nil {
 		return nil, fmt.Errorf("config files are not available")
 	}
-	fileName, _, err := s.files.FindSectionFilePreferChild("dns", "static")
+	fileName, err := s.files.FindSectionFilePreferChild("dns", "static")
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +222,7 @@ func (s *Server) persistRedirect(outbound, target string, expect *string) (*Pers
 	if s.files == nil {
 		return nil, fmt.Errorf("config files are not available")
 	}
-	name, _, err := s.files.FindGroupFile(outbound)
+	name, err := s.files.FindGroupFile(outbound)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func (s *Server) persistPriority(plane Plane, outbound, dialerName, subtag, spec
 	if err != nil {
 		return nil, err
 	}
-	name, _, err := s.files.FindGroupFile(outbound)
+	name, err := s.files.FindGroupFile(outbound)
 	if err != nil {
 		return nil, err
 	}

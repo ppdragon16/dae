@@ -590,16 +590,7 @@ func (g *DialerGroup) UpdatePriorities(match func(d *dialer.Dialer) bool, pri in
 // If a "ConditionalPriority" is present, it is applied;
 // Otherwise the default fixed Priority is returned.
 func (g *DialerGroup) GetPriority(d *dialer.Dialer, latency time.Duration) int {
-	anno := g.GetAnnotation(d)
-	if anno == nil {
-		return 0
-	}
-	for _, p := range anno.ConditionalPriority {
-		if latency >= p.Low && latency <= p.High {
-			return p.Pri
-		}
-	}
-	return anno.Priority
+	return priorityForLatency(g.GetAnnotation(d), latency)
 }
 
 // Selected returns the dialer currently chosen for networkType, or nil. Unlike

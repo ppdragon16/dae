@@ -84,8 +84,8 @@ func TestDoTLSImplementsCloserAndConcurrentPutClose(t *testing.T) {
 	}
 	wg.Wait()
 
-	if _, err := dot.getConn(context.Background()); err == nil {
-		t.Fatal("getConn after Close succeeded, want error")
+	if _, _, err := dot.getConnWithReuse(time.Now().Add(dnsForwardTimeout)); err == nil {
+		t.Fatal("getConnWithReuse after Close succeeded, want error")
 	}
 }
 

@@ -100,8 +100,8 @@ type racingFilesStub struct {
 	freshContent string
 }
 
-func (f *racingFilesStub) FindGroupFile(group string) (string, []byte, error) {
-	return "config.dae", []byte(f.staleContent), nil
+func (f *racingFilesStub) FindGroupFile(group string) (string, error) {
+	return "config.dae", nil
 }
 
 func (f *racingFilesStub) PatchConfigFile(name string, fn func(string) (string, error)) error {
