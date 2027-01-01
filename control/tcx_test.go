@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -193,6 +194,8 @@ func TestLiveTCXAttachAndQuery(t *testing.T) {
 	if !supported {
 		t.Skip("kernel does not support TCX")
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	hostNs, err := netns.Get()
 	if err != nil {
 		t.Fatalf("netns.Get: %v", err)
@@ -222,5 +225,96 @@ func TestLiveTCXAttachAndQuery(t *testing.T) {
 	live, err := queryTcxLinkLive(lo.Attrs().Index, ebpf.AttachTCXIngress, info.ID, nil)
 	if err != nil || !live {
 		t.Fatalf("queryTcxLinkLive = (%v, %v), want (true, nil)", live, err)
+	}
+}
+
+func TestSetPinTcxLinksPartialFailureRepinAndRollback(t *testing.T) {
+	unpinBusy := errors.New("busy")
+	f1 := &fakeTcxLink{}
+	f2 := &fakeTcxLink{unpinErr: unpinBusy}
+	slot1 := tcxSlotKey{ifindex: 5, role: tcxRoleLanIngress}
+	slot2 := tcxSlotKey{ifindex: 5, role: tcxRoleLanEgress}
+	core := &controlPlaneCore{
+		useTCX:         true,
+		pinTcxLinks:    true,
+		tcxPinDir:      filepath.Join(t.TempDir(), "tcx"),
+		bpffsMountedFn: func(string) bool { return true },
+		tcxLinks: map[tcxSlotKey]*tcxBinding{
+			slot1: {link: f1, linkID: 1, pinPath: "/sys/fs/bpf/dae/tcx/lan_ingress_if5_id1"},
+			slot2: {link: f2, linkID: 2, pinPath: "/sys/fs/bpf/dae/tcx/lan_egress_if5_id2"},
+		},
+	}
+
+	// Partial unpin failure clears slot1.pinPath while keeping pinTcxLinks true.
+	if err := core.SetPinTcxLinks(false); !errors.Is(err, unpinBusy) {
+		t.Fatalf("SetPinTcxLinks(false) err = %v, want %v", err, unpinBusy)
+	}
+	if !core.pinTcxLinks || core.tcxLinks[slot1].pinPath != "" || core.tcxLinks[slot2].pinPath == "" {
+		t.Fatalf("unexpected post-partial-unpin state: pinTcxLinks=%v slot1=%q slot2=%q",
+			core.pinTcxLinks, core.tcxLinks[slot1].pinPath, core.tcxLinks[slot2].pinPath)
+	}
+
+	// Subsequent SetPinTcxLinks(true) must NOT short-circuit and must re-pin slot1.
+	var pinned []string
+	f1.pinFn = func(p string) error {
+		pinned = append(pinned, p)
+		return nil
+	}
+	if err := core.SetPinTcxLinks(true); err != nil {
+		t.Fatalf("SetPinTcxLinks(true): %v", err)
+	}
+	if len(pinned) != 1 || core.tcxLinks[slot1].pinPath == "" {
+		t.Fatalf("expected slot1 re-pinned once, pinned=%v slot1=%q", pinned, core.tcxLinks[slot1].pinPath)
+	}
+
+	// Rollback unpins only newly pinned links when a later link fails Pin.
+	pinFail := errors.New("enospc")
+	f3 := &fakeTcxLink{pinFn: func(string) error { return pinFail }}
+	f4 := &fakeTcxLink{}
+	slot3 := tcxSlotKey{ifindex: 7, role: tcxRoleWanEgress}
+	slot4 := tcxSlotKey{ifindex: 8, role: tcxRoleWanEgress}
+	rbCore := &controlPlaneCore{
+		useTCX:         true,
+		pinTcxLinks:    false,
+		tcxPinDir:      filepath.Join(t.TempDir(), "tcx2"),
+		bpffsMountedFn: func(string) bool { return true },
+		tcxLinks: map[tcxSlotKey]*tcxBinding{
+			slot1: {link: &fakeTcxLink{}, linkID: 1, pinPath: "/existing/pin"},
+			slot3: {link: f3, linkID: 3},
+			slot4: {link: f4, linkID: 4},
+		},
+	}
+	if err := rbCore.SetPinTcxLinks(true); !errors.Is(err, pinFail) {
+		t.Fatalf("rollback SetPinTcxLinks(true) err = %v, want %v", err, pinFail)
+	}
+	if rbCore.pinTcxLinks || rbCore.tcxLinks[slot1].pinPath != "/existing/pin" ||
+		rbCore.tcxLinks[slot3].pinPath != "" || rbCore.tcxLinks[slot4].pinPath != "" {
+		t.Fatalf("unexpected rollback state: pinTcxLinks=%v slot1=%q slot3=%q slot4=%q",
+			rbCore.pinTcxLinks, rbCore.tcxLinks[slot1].pinPath, rbCore.tcxLinks[slot3].pinPath, rbCore.tcxLinks[slot4].pinPath)
+	}
+	if f4.unpinned > 1 {
+		t.Fatalf("f4 unpinned %d times, want <= 1", f4.unpinned)
+	}
+}
+
+func TestSortStaleTcxPinsNumericID(t *testing.T) {
+	slot := tcxSlotKey{ifindex: 3, role: tcxRoleLanEgress}
+	core := &controlPlaneCore{
+		staleTcxPins: map[tcxSlotKey][]staleTcxPin{
+			slot: {
+				{info: &ciliumLink.Info{ID: 11}, path: "lan_egress_if3_id11"},
+				{info: &ciliumLink.Info{ID: 9}, path: "lan_egress_if3_id9"},
+				{info: &ciliumLink.Info{ID: 100}, path: "lan_egress_if3_id100"},
+			},
+		},
+	}
+	core.sortStaleTcxPinsLocked()
+	got := []ciliumLink.ID{
+		core.staleTcxPins[slot][0].info.ID,
+		core.staleTcxPins[slot][1].info.ID,
+		core.staleTcxPins[slot][2].info.ID,
+	}
+	if got[0] != 9 || got[1] != 11 || got[2] != 100 {
+		t.Fatalf("sorted stale pin IDs = %v, want [9 11 100]", got)
 	}
 }

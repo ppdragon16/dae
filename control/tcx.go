@@ -6,11 +6,13 @@
 package control
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -90,7 +92,39 @@ func isBpffsMounted(dir string) bool {
 	if err := unix.Statfs(dir, &st); err != nil {
 		return false
 	}
-	return uint64(st.Type) == uint64(unix.BPF_FS_MAGIC)
+	if uint64(st.Type) != uint64(unix.BPF_FS_MAGIC) {
+		return false
+	}
+	if st.Flags&unix.ST_RDONLY != 0 {
+		return false
+	}
+	return unix.Access(dir, unix.W_OK) == nil
+}
+
+func (c *controlPlaneCore) bpffsWritable(dir string) bool {
+	if c != nil && c.bpffsMountedFn != nil {
+		return c.bpffsMountedFn(dir)
+	}
+	return isBpffsMounted(dir)
+}
+
+func (c *controlPlaneCore) sortStaleTcxPinsLocked() {
+	for slot, pins := range c.staleTcxPins {
+		if len(pins) < 2 {
+			continue
+		}
+		slices.SortFunc(pins, func(a, b staleTcxPin) int {
+			var aid, bid ciliumLink.ID
+			if a.info != nil {
+				aid = a.info.ID
+			}
+			if b.info != nil {
+				bid = b.info.ID
+			}
+			return cmp.Compare(aid, bid)
+		})
+		c.staleTcxPins[slot] = pins
+	}
 }
 
 // probeTCXSupport probes kernel TCX support without modifying any interface by
@@ -197,6 +231,7 @@ func (c *controlPlaneCore) loadStaleTcxPinsLocked() {
 			path: fullPath,
 		})
 	}
+	c.sortStaleTcxPinsLocked()
 }
 
 // configureTCX selects TCX (Linux 6.6+) with automatic fallback to legacy
@@ -240,8 +275,8 @@ func (c *controlPlaneCore) configureTCX(needPin bool, pinBaseDir string) {
 			c.pinTcxLinks = false
 			return
 		}
-		if !isBpffsMounted(c.tcxPinDir) {
-			log.Warnf("bpffs is not mounted at %s (required to pin TCX links for fail-closed unexpected_exit_behavior); falling back to clsact", c.tcxPinDir)
+		if !c.bpffsWritable(c.tcxPinDir) {
+			log.Warnf("bpffs is not mounted writable at %s (required to pin TCX links for fail-closed unexpected_exit_behavior); falling back to clsact", c.tcxPinDir)
 			c.useTCX = false
 			c.pinTcxLinks = false
 			return
@@ -312,6 +347,29 @@ func deleteLegacyClsactHandles(ifindex int, parent uint32, major, priority uint1
 	}
 }
 
+func (c *controlPlaneCore) reconcileBindingPinLocked(slot tcxSlotKey, b *tcxBinding, ifname string) {
+	if c.pinTcxLinks && b.pinPath == "" {
+		if err := c.pinBindingLocked(slot, b); err != nil {
+			log.WithError(err).Warnf("Failed to pin existing TCX link %s:%s", ifname, slot.role)
+		}
+	} else if !c.pinTcxLinks && b.pinPath != "" {
+		if err := b.link.Unpin(); err != nil && !os.IsNotExist(err) {
+			log.WithError(err).Warnf("Failed to unpin existing TCX link %s:%s", ifname, slot.role)
+		} else {
+			b.pinPath = ""
+		}
+	}
+}
+
+func (c *controlPlaneCore) allTcxLinksMatchPinLocked(wantPin bool) bool {
+	for _, b := range c.tcxLinks {
+		if (b.pinPath != "") != wantPin {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *controlPlaneCore) attachTcxLocked(
 	ifname string,
 	ifindex int,
@@ -333,19 +391,13 @@ func (c *controlPlaneCore) attachTcxLocked(
 			log.WithError(err).Debugf("QueryPrograms(%s:%s) failed; checking link update", ifname, role)
 		}
 		if live && existing.prog == prog {
-			if c.pinTcxLinks && existing.pinPath == "" {
-				if err := c.pinBindingLocked(slot, existing); err != nil {
-					log.WithError(err).Warnf("Failed to pin existing TCX link %s:%s", ifname, role)
-				}
-			} else if !c.pinTcxLinks && existing.pinPath != "" {
-				_ = existing.link.Unpin()
-				existing.pinPath = ""
-			}
+			c.reconcileBindingPinLocked(slot, existing, ifname)
 			return nil
 		}
 		if live || err != nil {
 			if uerr := existing.link.Update(prog); uerr == nil {
 				existing.prog = prog
+				c.reconcileBindingPinLocked(slot, existing, ifname)
 				return nil
 			} else if !errors.Is(uerr, unix.ENOLINK) {
 				log.WithError(uerr).Warnf("TCX link update failed for %s:%s; reattaching", ifname, role)
@@ -479,15 +531,18 @@ func (c *controlPlaneCore) SetPinTcxLinks(wantPin bool) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.useTCX || c.pinTcxLinks == wantPin {
+	if !c.useTCX {
+		return nil
+	}
+	if c.pinTcxLinks == wantPin && c.allTcxLinksMatchPinLocked(wantPin) {
 		return nil
 	}
 	if wantPin {
 		if err := os.MkdirAll(c.tcxPinDir, 0755); err != nil {
 			return fmt.Errorf("create TCX pin dir %s: %w", c.tcxPinDir, err)
 		}
-		if !isBpffsMounted(c.tcxPinDir) {
-			return fmt.Errorf("bpffs not mounted at %s; mount bpffs or restart with clsact for fail-closed unexpected_exit_behavior", c.tcxPinDir)
+		if !c.bpffsWritable(c.tcxPinDir) {
+			return fmt.Errorf("bpffs not mounted writable at %s; mount bpffs or restart with clsact for fail-closed unexpected_exit_behavior", c.tcxPinDir)
 		}
 		var newlyPinned []*tcxBinding
 		for slot, b := range c.tcxLinks {

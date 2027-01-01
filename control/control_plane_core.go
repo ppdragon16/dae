@@ -92,11 +92,12 @@ type controlPlaneCore struct {
 	tcpBindingLookupFn func(fd int32, out *bpfTcpSocketBinding) error
 
 	// TCX link state (Linux 6.6+, falls back to legacy clsact qdisc when false).
-	useTCX       bool
-	pinTcxLinks  bool
-	tcxPinDir    string
-	tcxLinks     map[tcxSlotKey]*tcxBinding
-	staleTcxPins map[tcxSlotKey][]staleTcxPin
+	useTCX         bool
+	pinTcxLinks    bool
+	tcxPinDir      string
+	tcxLinks       map[tcxSlotKey]*tcxBinding
+	staleTcxPins   map[tcxSlotKey][]staleTcxPin
+	bpffsMountedFn func(string) bool
 }
 
 func newControlPlaneCore(

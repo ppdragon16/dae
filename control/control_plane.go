@@ -472,7 +472,7 @@ func NewControlPlane(
 		if os.IsNotExist(err) {
 			log.Warnln("Perhaps you are in a container environment (such as lxc). If so, please use higher virtualization (kvm/qemu).")
 		}
-		return nil, err
+		log.WithError(err).Warnf("Failed to create BPF pin dir %s; continuing without bpffs pinning (configureTCX will fall back as needed)", pinPath)
 	}
 
 	// Validate the crash policy before any datapath work: a typo must not be
@@ -3728,10 +3728,25 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 			// Roll back global runtime/BPF state only if the outbound table was not swapped.
 			c.runtimeStore.store(prevRuntime)
 			if plan.crashBehaviorChanged && c.core != nil && c.core.bpf != nil {
-				if havePrevCrash {
-					_ = c.core.bpf.CrashBehaviorMap.Update(uint32(0), prevCrash, ebpf.UpdateAny)
+				if prevPin {
+					if rerr := c.core.SetPinTcxLinks(true); rerr != nil {
+						log.WithError(rerr).Warn("[update-global] failed to re-pin TCX links during rollback")
+					}
+					if havePrevCrash {
+						if rerr := c.core.bpf.CrashBehaviorMap.Update(uint32(0), prevCrash, ebpf.UpdateAny); rerr != nil {
+							log.WithError(rerr).Warn("[update-global] failed to restore crash_behavior_map during rollback")
+						}
+					}
+				} else {
+					if havePrevCrash {
+						if rerr := c.core.bpf.CrashBehaviorMap.Update(uint32(0), prevCrash, ebpf.UpdateAny); rerr != nil {
+							log.WithError(rerr).Warn("[update-global] failed to restore crash_behavior_map during rollback")
+						}
+					}
+					if rerr := c.core.SetPinTcxLinks(false); rerr != nil {
+						log.WithError(rerr).Warn("[update-global] failed to unpin TCX links during rollback")
+					}
 				}
-				_ = c.core.SetPinTcxLinks(prevPin)
 			}
 		} else {
 			// Phase 3 already swapped dialers built with plan.trimmed and
