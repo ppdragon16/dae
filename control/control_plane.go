@@ -3354,7 +3354,7 @@ func globalHotField(name string) bool {
 		"SubscriptionAutoUpdateInterval",
 		"CheckInterval", "CheckTolerance", "UdpCheckDns",
 		"AllowInsecure", "TlsImplementation", "UtlsImitate",
-		"TlsFragment", "TlsFragmentLength", "TlsFragmentInterval", "EchDns",
+		"TlsFragment", "TlsFragmentLength", "TlsFragmentInterval", "EchDns", "CaPath",
 		"BandwidthMaxTx", "BandwidthMaxRx", "BandwidthRTT",
 		"UDPHopInterval":
 		return true

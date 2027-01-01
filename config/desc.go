@@ -73,6 +73,7 @@ var GlobalDesc = Desc{
 	"udp_sniff_ports":              "Enable QUIC sniffing on these destination ports. By default, it is 443 for HTTP/3. This is useful for sniffing protocols like SRT that run on non-standard ports.",
 	"tls_implementation":           "TLS implementation. \"tls\" is to use Go's crypto/tls. \"utls\" is to use uTLS, which can imitate browser's Client Hello.",
 	"utls_imitate":                 "The Client Hello ID for uTLS to imitate, e.g. chrome_auto, chrome_102, firefox_105, safari_16_0, ios_14. This takes effect only if tls_implementation is utls. It also determines the User-Agent and browser headers sent by ws/httpupgrade/grpc/REALITY so the cleartext layer matches the TLS fingerprint.",
+	"ca_path":                      "Optional path to a PEM file whose root CA certificates are appended to the system pool for outbound TLS/uTLS and QUIC connections; per-node ?ca= / ?ca_path= overrides it.",
 	"mptcp":                        "Enable Multipath TCP.  If is true, dae will try to use MPTCP to connect all nodes, but it will only take effects when the node supports MPTCP. It can use for load balance and failover to multiple interfaces and IPs.",
 }
 

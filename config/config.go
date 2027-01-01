@@ -53,7 +53,11 @@ type Global struct {
 	// EchDns sets the default DNS/DoH server (e.g. "https://1.1.1.1/dns-query"
 	// or "1.1.1.1:53") used for outbound ECH HTTPS RR queries; per-link
 	// ?ech_dns= overrides it.
-	EchDns           string `mapstructure:"ech_dns"`
+	EchDns string `mapstructure:"ech_dns"`
+	// CaPath appends PEM root CA certificates from this file to the system
+	// root pool for outbound TLS/uTLS and QUIC connections; per-node ?ca= /
+	// ?ca_path= overrides it.
+	CaPath           string `mapstructure:"ca_path"`
 	PprofPort        uint16 `mapstructure:"pprof_port" default:"0"`
 	Mptcp            bool   `mapstructure:"mptcp" default:"false"`
 	FallbackResolver string `mapstructure:"fallback_resolver" default:"8.8.8.8:53"`
@@ -356,6 +360,7 @@ type GlobalTrimmed struct {
 	TlsFragmentLength   string
 	TlsFragmentInterval string
 	EchDns              string
+	CaPath              string
 	BandwidthMaxTx      string
 	BandwidthMaxRx      string
 	BandwidthRTT        time.Duration
@@ -372,6 +377,7 @@ func (g *Global) Trim() *GlobalTrimmed {
 		TlsFragmentLength:   g.TlsFragmentLength,
 		TlsFragmentInterval: g.TlsFragmentInterval,
 		EchDns:              g.EchDns,
+		CaPath:              g.CaPath,
 		BandwidthMaxTx:      g.BandwidthMaxTx,
 		BandwidthMaxRx:      g.BandwidthMaxRx,
 		BandwidthRTT:        g.BandwidthRTT,

@@ -19,6 +19,7 @@ import (
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/config"
 	log "github.com/daeuniverse/dae/pkg/logger"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	D "github.com/daeuniverse/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 	"github.com/daeuniverse/outbound/protocol"
@@ -302,6 +303,13 @@ type Property struct {
 }
 
 func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
+	var tlsOpts tlscert.Options
+	if global.CaPath != "" {
+		tlsOpts = tlscert.Options{
+			CAPath:            global.CaPath,
+			AppendSystemRoots: true,
+		}
+	}
 	return &GlobalOption{
 		ExtraOption: D.ExtraOption{
 			AllowInsecure:       global.AllowInsecure,
@@ -315,6 +323,7 @@ func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
 			TlsFragmentInterval: global.TlsFragmentInterval,
 			ECHDNS:              global.EchDns,
 			UDPHopInterval:      global.UDPHopInterval,
+			TLS:                 tlsOpts,
 		},
 	}
 }

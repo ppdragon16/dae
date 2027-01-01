@@ -14,6 +14,7 @@ import (
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/outbound/common/bandwidth"
 	"github.com/daeuniverse/outbound/common/ech"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	outboundtls "github.com/daeuniverse/outbound/transport/tls"
 )
 
@@ -32,11 +33,12 @@ const (
 	transportBandwidthRTT
 	transportUDPHopInterval
 	transportECHDNS
+	transportCAPath
 
 	transportAll = transportAllowInsecure | transportTLSImplementation |
 		transportUtlsImitate | transportTLSFragment | transportBandwidthMaxTx |
 		transportBandwidthMaxRx | transportBandwidthRTT | transportUDPHopInterval |
-		transportECHDNS
+		transportECHDNS | transportCAPath
 )
 
 func protocolTransportMask(protocol string) transportOptionMask {
@@ -51,17 +53,17 @@ func protocolTransportMask(protocol string) transportOptionMask {
 		case "hysteria2", "hy2":
 			partMask = transportAllowInsecure | transportBandwidthMaxTx |
 				transportBandwidthMaxRx | transportBandwidthRTT | transportUDPHopInterval |
-				transportECHDNS
+				transportECHDNS | transportCAPath
 		case "tuic", "juicity":
 			partMask = transportAllowInsecure | transportBandwidthMaxRx |
-				transportBandwidthRTT | transportECHDNS
+				transportBandwidthRTT | transportECHDNS | transportCAPath
 		case "masque":
-			partMask = transportAllowInsecure | transportECHDNS
+			partMask = transportAllowInsecure | transportECHDNS | transportCAPath
 		case "shadowtls", "shadow-tls":
-			partMask = transportAllowInsecure | transportUtlsImitate | transportTLSFragment
+			partMask = transportAllowInsecure | transportUtlsImitate | transportTLSFragment | transportCAPath
 		case "anytls", "vmess", "vless", "trojan", "trojan-go", "shadowsocks", "ss", "ws", "wss", "https":
 			partMask = transportAllowInsecure | transportTLSImplementation |
-				transportUtlsImitate | transportTLSFragment | transportECHDNS
+				transportUtlsImitate | transportTLSFragment | transportECHDNS | transportCAPath
 		case "http", "socks", "socks5", "shadowsocksr", "ssr", "smux", "h2mux", "yamux", "wireguard", "wg", "awg", "amneziawg":
 			partMask = 0
 		default:
@@ -115,6 +117,9 @@ func transportOptionKey(property *dialer.Property, option *dialer.GlobalOption) 
 	if mask&transportECHDNS != 0 {
 		fmt.Fprintf(&b, "ech_dns=%q;", option.ECHDNS)
 	}
+	if mask&transportCAPath != 0 {
+		fmt.Fprintf(&b, "ca_path=%q;", option.TLS.CAPath)
+	}
 	return b.String()
 }
 
@@ -154,6 +159,9 @@ func changedTransportOptions(old, new *config.Global) transportOptionMask {
 	if old.EchDns != new.EchDns {
 		mask |= transportECHDNS
 	}
+	if old.CaPath != new.CaPath {
+		mask |= transportCAPath
+	}
 	return mask
 }
 
@@ -182,6 +190,11 @@ func validateTransportGlobals(g *config.Global) error {
 	if g.EchDns != "" {
 		if err := ech.ValidateDNS(g.EchDns); err != nil {
 			return fmt.Errorf("invalid ech_dns %q: %w", g.EchDns, err)
+		}
+	}
+	if g.CaPath != "" {
+		if err := tlscert.ValidateCAFile(g.CaPath); err != nil {
+			return fmt.Errorf("invalid ca_path %q: %w", g.CaPath, err)
 		}
 	}
 	switch g.TlsImplementation {
