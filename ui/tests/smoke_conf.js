@@ -305,7 +305,73 @@ const opts = () => gid['fileSelect'].children;
     pending['/api/config/file?name=config.d%2Fdns.dae']({ content: 'dns stale', sha256: 'sha-dns' });
     await new Promise(r => setTimeout(r, 20));
     eq('乱序响应不覆盖当前文件', [gid['editingName'].textContent, gid['contentArea'].value], ['config.d/route.dae', 'route new']);
+    eq('记住当前成功选中的文件', store['dae.confFile'], 'config.d/route.dae');
+    fileHandler = async () => { throw new Error('HTTP 500'); };
+    gid['fileSelect'].value = 'config.d/dns.dae';
+    fire(gid['fileSelect'], 'change');
+    await new Promise(r => setTimeout(r, 20));
+    eq('加载失败不覆盖已记住的文件', store['dae.confFile'], 'config.d/route.dae');
     fileHandler = null;
+  }
+
+  // ---- 记住选中的文件: 重新打开页面自动恢复 / 文件被删时回退入口 ----
+  {
+    const runFresh = async (savedFile) => {
+      const fStore = savedFile ? { 'dae.confFile': savedFile } : {};
+      const fGid = {};
+      const fDoc = {
+        hidden: false, head: el('head'), body: el('body'), activeElement: null,
+        documentElement: {
+          style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; this[k] = v; }, getPropertyValue(k) { return this._vars[k] || ''; } },
+          setAttribute() {}, classList: { add() {}, remove() {} },
+        },
+        getElementById: id => (fGid[id] = fGid[id] || el('div')),
+        createElement: el, createElementNS: (_, t) => el(t), createTextNode: t => ({ textContent: t }),
+        createDocumentFragment: () => el('#fragment'),
+        addEventListener(ev, fn) { fDoc._handlers = fDoc._handlers || {}; fDoc._handlers[ev] = fn; },
+        querySelector: (sel) => (sel === '.editor-head' ? (fGid['editorHead'] = fGid['editorHead'] || el('div')) : null),
+        querySelectorAll: () => [],
+      };
+      for (const id of ['saveBtn', 'contentArea', 'statusBar', 'confStatusText', 'fileList',
+        'fileSelect', 'filesHint', 'editingName', 'errLine', 'gutter', 'curLine', 'editorBody', 'mirror']) {
+        fGid[id] = el('div');
+        fGid[id].id = id;
+      }
+      fGid['contentArea'].tagName = 'textarea';
+      const fWin = {
+        document: fDoc,
+        localStorage: {
+          getItem: k => (k in fStore ? fStore[k] : null),
+          setItem: (k, v) => { fStore[k] = String(v); },
+          removeItem: k => { delete fStore[k]; },
+        },
+        location: { pathname: '/ui/dae_conf.html', search: '', href: '', reload() {} },
+        navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+        history: { replaceState() {} }, URLSearchParams, URL, innerWidth: 1000, innerHeight: 800,
+        addEventListener() {}, removeEventListener() {},
+      };
+      fWin.window = fWin;
+      for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
+        new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+          fs.readFileSync(UI + '/' + f, 'utf8'))(
+          fWin, fDoc, fWin.navigator, fWin.localStorage, fWin.location, fWin.history, URL, URLSearchParams, fWin.matchMedia);
+      }
+      const fApiJSON = async (url) => {
+        if (String(url).includes('/api/config/files')) return FILES;
+        return CONTENT;
+      };
+      new Function('document','window','t','I18N','CHART','api','apiJSON','setTimeout','clearTimeout',
+        'setInterval','clearInterval','console','localStorage', inline)(
+        fDoc, fWin, (k, v) => fWin.I18N.t(k, v), fWin.I18N, fWin.CHART, api, fApiJSON,
+        setTimeout, clearTimeout, () => 0, () => {}, console, fWin.localStorage);
+      if (fDoc._handlers && fDoc._handlers.DOMContentLoaded) fDoc._handlers.DOMContentLoaded();
+      await new Promise(r => setTimeout(r, 30));
+      return { editing: fGid['editingName'].textContent, saved: fStore['dae.confFile'] };
+    };
+    const r1 = await runFresh('config.d/dns.dae');
+    eq('重新打开恢复上次选中的文件', r1, { editing: 'config.d/dns.dae', saved: 'config.d/dns.dae' });
+    const r2 = await runFresh('config.d/deleted.dae');
+    eq('记住的文件已删除时回退入口并更新记录', r2, { editing: 'config.dae', saved: 'config.dae' });
   }
 
   // ---- 保存期间锁定目标文件与编辑区, 取消在途切文件且后续切文件被忽略 ----

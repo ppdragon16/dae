@@ -377,6 +377,37 @@ const flush = () => new Promise(r => setTimeout(r, 25));
       [env.byId['errLine'].classList.contains('on'), env.byId['contentArea'].readOnly, env.byId['saveBtn'].disabled, retries],
       [true, true, true, 1]);
   }
+  {
+    const ss = makeSS();
+    seed(ss, 'confFiles', { files: [
+      { name: 'config.dae', kind: 'entry', included: true, size: 20 },
+      { name: 'config.d/dns.dae', kind: 'include', included: true, size: 30 },
+    ], current: 'config.dae' });
+    seed(ss, 'confFile', { name: 'config.dae', content: 'entry content' });
+    const env = makeEnv('/ui/dae_conf.html', ss, { ls: { 'dae.confFile': 'config.d/dns.dae' } });
+    const fetched = [];
+    const apiJSON = async (url) => {
+      fetched.push(String(url));
+      if (String(url).includes('/api/config/files')) {
+        return { files: [
+          { name: 'config.dae', kind: 'entry', included: true, size: 20 },
+          { name: 'config.d/dns.dae', kind: 'include', included: true, size: 30 },
+        ] };
+      }
+      return { content: 'dns content', sha256: 'sha-dns' };
+    };
+    new Function('document','window','t','I18N','CHART','api','apiJSON','setTimeout','clearTimeout','setInterval','clearInterval','console','localStorage',
+      inlineOf('dae_conf.html'))(
+      env.doc, env.win, env.win.I18N.t, env.win.I18N, env.win.CHART, () => new Promise(() => {}), apiJSON,
+      () => 0, () => {}, () => 0, () => {}, console, env.localStorage);
+    env.doc._ev.DOMContentLoaded();
+    eq('dae_conf: 记住的文件与缓存不一致时不闪旧文件内容',
+      [env.byId['contentArea'].value, env.byId['editingName'].textContent], ['', '']);
+    await flush();
+    eq('dae_conf: 按记住的文件加载目标配置',
+      [env.byId['editingName'].textContent, env.byId['contentArea'].value, fetched.some(u => u.includes('config.d%2Fdns.dae'))],
+      ['config.d/dns.dae', 'dns content', true]);
+  }
 
   // ---- 8. dae_log.html 同步水合 (表格模式 & raw 模式) ----
   {

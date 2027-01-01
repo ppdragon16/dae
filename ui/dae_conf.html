@@ -538,13 +538,41 @@
         window.UI_SNAP.write('confFile', { name, content }, 256 * 1024);
       }
 
+      const FILE_KEY = 'dae.confFile';
+
+      function readSavedFile() {
+        if (typeof localStorage === 'undefined' || !localStorage || !localStorage.getItem) return '';
+        try {
+          const v = localStorage.getItem(FILE_KEY);
+          return typeof v === 'string' ? v.trim() : '';
+        } catch (_) {
+          return '';
+        }
+      }
+
+      function saveSelectedFile(name) {
+        if (typeof localStorage === 'undefined' || !localStorage) return;
+        try {
+          if (name) {
+            if (localStorage.setItem) localStorage.setItem(FILE_KEY, name);
+          } else if (localStorage.removeItem) {
+            localStorage.removeItem(FILE_KEY);
+          } else if (localStorage.setItem) {
+            localStorage.setItem(FILE_KEY, '');
+          }
+        } catch (_) {}
+      }
+
       function hydrateSnapshot() {
         if (!window.UI_SNAP) return;
         const cf = window.UI_SNAP.read('confFiles', 120000);
         const cfile = window.UI_SNAP.read('confFile', 120000);
+        const savedName = readSavedFile();
         if (cf && Array.isArray(cf.files) && cf.files.length) {
           files = cf.files;
-          if (cfile && cfile.name && typeof cfile.content === 'string' && files.some(f => f.name === cfile.name)) {
+          if (cfile && cfile.name && typeof cfile.content === 'string' &&
+              (!savedName || savedName === cfile.name) &&
+              files.some(f => f.name === cfile.name)) {
             current = cfile.name;
             contentArea.value = cfile.content;
             editingName.textContent = current;
@@ -830,8 +858,10 @@
           saveConfFilesSnap();
           if (!current || filesChanged) renderFiles();
           if (loadSeq !== seqBefore) return;
-          // 默认打开入口配置; 没有入口时退回第一个; 已经校验过的文件不重置
+          // 默认打开上次记住的文件; 没有或已删除时退回入口配置/第一个; 已经校验过的文件不重置
+          const savedName = readSavedFile();
           const first = files.find(f => f.name === current) ||
+            (savedName && files.find(f => f.name === savedName)) ||
             files.find(f => f.kind === 'entry') || files[0];
           if (first && first.name !== current) await loadFile(first.name);
           else if (first && !verified) await loadFile(first.name, { silent: !!contentArea.value });
@@ -839,6 +869,7 @@
             current = null;
             currentSha = '';
             verified = false;
+            saveSelectedFile('');
             syncEditLock();
           }
         } catch (err) {
@@ -869,6 +900,7 @@
           current = name;
           currentSha = data.sha256 || '';
           verified = true;
+          saveSelectedFile(name);
           saveConfFilesSnap();
           saveConfFileSnap(name, data.content);
           syncEditLock();
