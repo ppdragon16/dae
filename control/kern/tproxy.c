@@ -531,6 +531,39 @@ struct {
     __type(value, __u8);
 } crash_behavior_map SEC(".maps");
 
+#define MAX_FRAG_VERDICT_NUM 4096
+#define FRAG_VERDICT_TTL_NS (30ULL * 1000000000ULL)
+
+// Identity of one IP datagram under reassembly. Zero-initialize all bytes
+// before populating fields for deterministic hashing. RFC 8200 reassembles
+// IPv6 on (sip, dip, identification) alone; l4proto is populated only for
+// IPv4 datagrams because a trailing IPv6 fragment stops at IPPROTO_FRAGMENT
+// before any subsequent extension headers.
+struct frag_key {
+	union ip6 sip;
+	union ip6 dip;
+	__u32 frag_id;
+	__u8 l4proto;
+	__u8 pad[3];
+};
+
+_Static_assert(sizeof(struct frag_key) == 40, "frag_key size");
+
+struct frag_verdict {
+	__u32 verdict;
+	__u32 pad;
+	__u64 ktime_ns;
+};
+
+_Static_assert(sizeof(struct frag_verdict) == 16, "frag_verdict size");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__type(key, struct frag_key);
+	__type(value, struct frag_verdict);
+	__uint(max_entries, MAX_FRAG_VERDICT_NUM);
+} frag_verdict_map SEC(".maps");
+
 // Single per-CPU scratch map to stay under the 512-byte BPF stack limit while
 // parsing directly in-place without a second map lookup or inter-struct copies.
 // Note: tuples.five sits outside any union so its trailing padding bytes stay
@@ -544,6 +577,8 @@ struct parsed_packet {
 	};
 	struct tcphdr tcph;
 	__u32 l4_payload_offset;
+	__u32 frag_id;
+	__u8 is_fragmented;
 };
 
 struct {
@@ -804,6 +839,8 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 	__u32 offset = 0;
 
 	pkt->l4_payload_offset = 0;
+	pkt->frag_id = 0;
+	pkt->is_fragmented = 0;
 
 	// Only pull header bytes when the linear head is actually shorter than
 	// link_h_len + IP + TCP (and shorter than skb->len). Using protocol-aware
@@ -868,12 +905,6 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		__u32 ip_hdr_len = ihl * 4;
 		__u32 l4_offset = offset + ip_hdr_len;
 
-		// First fragment carries L4 header; non-initial fragments fall back.
-		__u16 frag_off = bpf_ntohs(iph_ptr->frag_off);
-
-		if ((frag_off & 0x1FFF) != 0)
-			return PARSE_FRAGMENT;
-
 		// Write IPv4-mapped tuples directly into pkt->tuples, clearing only
 		// the 64-bit IPv4-mapped prefix instead of zeroing the entire scratch.
 		tuples->five.sip.u6_addr32[0] = 0;
@@ -886,6 +917,18 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 		tuples->five.dip.u6_addr32[3] = pkt_load32(&iph_ptr->daddr, link_h_len);
 		tuples->five.l4proto = l4proto;
 		tuples->dscp = ipv4_get_dscp(iph_ptr);
+
+		// First fragment carries L4 header; non-initial fragments fall back.
+		// Read id and frag_off as volatile 16-bit loads so clang cannot fuse
+		// them into an unaligned 32-bit load on L3-only hooks.
+		__u16 frag_off = bpf_ntohs(pkt_load16(&iph_ptr->frag_off));
+
+		if (unlikely((frag_off & 0x3FFF) != 0)) {
+			pkt->frag_id = bpf_ntohs(pkt_load16(&iph_ptr->id));
+			if ((frag_off & 0x1FFF) != 0)
+				return PARSE_FRAGMENT;
+			pkt->is_fragmented = 1;
+		}
 
 		return parse_l4_fast(data, data_end, l4_offset, link_h_len,
 				     l4proto, pkt);
@@ -928,12 +971,21 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 
 				if ((void *)(fragh + 1) > data_end)
 					return -1;
-				__u16 frag_off = bpf_ntohs(fragh->frag_off);
+				__u16 frag_off = bpf_ntohs(pkt_load16(&fragh->frag_off));
 
 				nexthdr = fragh->nexthdr;
 				offset += sizeof(*fragh);
-				if ((frag_off & 0xFFF8) != 0)
+				if ((frag_off & 0xFFF8) != 0) {
+					pkt->frag_id = bpf_ntohl(pkt_load32(&fragh->identification,
+									    link_h_len));
+					pkt->is_fragmented = 0;
 					return PARSE_FRAGMENT;
+				}
+				if ((frag_off & 0x0001) && !pkt->is_fragmented) {
+					pkt->frag_id = bpf_ntohl(pkt_load32(&fragh->identification,
+									    link_h_len));
+					pkt->is_fragmented = 1;
+				}
 				continue;
 			}
 			if (!is_extension_header(nexthdr))
@@ -974,6 +1026,10 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 	__u32 offset = 0;
 	int ret;
 
+	pkt->l4_payload_offset = 0;
+	pkt->frag_id = 0;
+	pkt->is_fragmented = 0;
+
 	if (link_h_len == ETH_HLEN) {
 		ret = bpf_skb_load_bytes(skb, offset, ethh,
 					 sizeof(struct ethhdr));
@@ -985,8 +1041,6 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		ethh->h_proto = skb->protocol;
 	}
 
-	pkt->l4_payload_offset = 0;
-
 	if (ethh->h_proto == bpf_htons(ETH_P_IP)) {
 		ret = bpf_skb_load_bytes(skb, offset, iph,
 					 sizeof(struct iphdr));
@@ -995,12 +1049,6 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		__u8 ihl = iphdr_ihl(iph);
 		if (ihl < 5)
 			return -EFAULT;
-
-		// First fragment carries L4; non-initial falls back.
-		__u16 frag_off = bpf_ntohs(iph->frag_off);
-
-		if ((frag_off & 0x1FFF) != 0)
-			return PARSE_FRAGMENT;
 
 		tuples->five.sip.u6_addr32[0] = 0;
 		tuples->five.sip.u6_addr32[1] = 0;
@@ -1012,6 +1060,16 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 		tuples->five.dip.u6_addr32[3] = iph->daddr;
 		tuples->five.l4proto = iph->protocol;
 		tuples->dscp = ipv4_get_dscp(iph);
+
+		// First fragment carries L4; non-initial falls back.
+		__u16 frag_off = bpf_ntohs(iph->frag_off);
+
+		if (unlikely((frag_off & 0x3FFF) != 0)) {
+			pkt->frag_id = bpf_ntohs(iph->id);
+			if ((frag_off & 0x1FFF) != 0)
+				return PARSE_FRAGMENT;
+			pkt->is_fragmented = 1;
+		}
 
 		offset += ihl * 4;
 		return parse_l4_slow(skb, offset, iph->protocol, pkt);
@@ -1044,10 +1102,19 @@ parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
 							 sizeof(fragh));
 				if (ret)
 					return -EFAULT;
+				__u16 frag_off = bpf_ntohs(fragh.frag_off);
+
 				nexthdr = fragh.nexthdr;
 				offset += sizeof(fragh);
-				if ((bpf_ntohs(fragh.frag_off) & 0xFFF8) != 0)
+				if ((frag_off & 0xFFF8) != 0) {
+					pkt->frag_id = bpf_ntohl(fragh.identification);
+					pkt->is_fragmented = 0;
 					return PARSE_FRAGMENT;
+				}
+				if ((frag_off & 0x0001) && !pkt->is_fragmented) {
+					pkt->frag_id = bpf_ntohl(fragh.identification);
+					pkt->is_fragmented = 1;
+				}
 				continue;
 			}
 
@@ -1889,71 +1956,63 @@ static __always_inline __u8 crash_mode(void)
 	return behavior ? *behavior : CRASH_BEHAVIOR_BYPASS;
 }
 
-// Routing and redirect the packet back.
-static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 link_h_len)
+static __always_inline void
+fill_frag_key(const struct parsed_packet *pkt, struct frag_key *key)
 {
-	// Fast-exit non-IP frames (ARP, LLDP, 802.1Q, EAPOL, etc.) before touching
-	// exited_map, sk_pid_map, pkt_scratch_map, or bpf_skb_pull_data.
-	if (skb->protocol != bpf_htons(ETH_P_IP) &&
-	    skb->protocol != bpf_htons(ETH_P_IPV6))
-		return TC_ACT_PIPE;
+	__builtin_memset(key, 0, sizeof(*key));
+	key->sip = pkt->tuples.five.sip;
+	key->dip = pkt->tuples.five.dip;
+	key->frag_id = pkt->frag_id;
+	// RFC 8200 reassembles IPv6 on (sip, dip, identification) alone; only
+	// include l4proto for IPv4 datagrams. Check ethh.h_proto rather than
+	// ::ffff:0:0/96 prefix so an IPv6 packet with an IPv4-mapped source
+	// address cannot mismatch l4proto between first and trailing fragments.
+	if (pkt->ethh.h_proto == bpf_htons(ETH_P_IP))
+		key->l4proto = pkt->tuples.five.l4proto;
+}
 
-	// The control plane's exit is recorded by a tracepoint (handle_exit). What
-	// the data path does next is a policy decision:
-	//   bypass          - legacy behavior, everything keeps going (fail-open)
-	//   block           - drop everything except DNS (fail-closed)
-	//   respect_routing - keep the flows the kernel already classified as
-	//                     direct (including a no_connectivity_behavior: direct
-	//                     fallback) and established TCP flows with no routing
-	//                     verdict; drop flows with a proxy verdict that would
-	//                     have needed the control plane
-	// The decision needs the parsed packet (DNS is recognized by port 53), so
-	// the crash check happens below rather than returning here.
-	bool crashed = false;
-	__u8 crash_behavior = CRASH_BEHAVIOR_BYPASS;
-	{
-		__u8 *exited = bpf_map_lookup_elem(&exited_map, &zero_key);
-		if (exited && *exited) {
-			crashed = true;
-			crash_behavior = crash_mode();
-			if (crash_behavior == CRASH_BEHAVIOR_BYPASS)
-				return TC_ACT_PIPE;
-		}
+// Keep the 40-byte frag_key in its own BPF subprogram frame so do_tproxy
+// stays comfortably under the 512-byte stack limit.
+static __noinline bool
+frag_verdict_is_condemned(const struct parsed_packet *pkt)
+{
+	struct frag_key key;
+	struct frag_verdict *recorded;
+
+	fill_frag_key(pkt, &key);
+	recorded = bpf_map_lookup_elem(&frag_verdict_map, &key);
+	if (!recorded)
+		return false;
+	return (bpf_ktime_get_ns() - recorded->ktime_ns) <= FRAG_VERDICT_TTL_NS;
+}
+
+static __noinline void
+frag_verdict_record(const struct parsed_packet *pkt, int verdict)
+{
+	struct frag_key key;
+
+	fill_frag_key(pkt, &key);
+	if (verdict != TC_ACT_SHOT && verdict != TC_ACT_REDIRECT) {
+		bpf_map_delete_elem(&frag_verdict_map, &key);
+		return;
 	}
+	struct frag_verdict val = {
+		.verdict = (__u32)verdict,
+		.pad = 0,
+		.ktime_ns = bpf_ktime_get_ns(),
+	};
+	bpf_map_update_elem(&frag_verdict_map, &key, &val, BPF_ANY);
+}
 
-	__u64 now_ns = 0;
-	struct pid_pname *pid_pname = NULL;
-
-	if (is_wan && pid_is_control_plane(skb, &pid_pname)) {
-		// From control plane. Direct.
-		return TC_ACT_PIPE;
-	}
-
-	// Parse packet using scratch map + fast path.
-	struct parsed_packet *pkt =
-		bpf_map_lookup_elem(&pkt_scratch_map, &zero_key);
-
-	if (!pkt)
-		return TC_ACT_SHOT;
-
-	int parse_ret = parse_transport(skb, link_h_len, pkt);
-	if (parse_ret) {
-		if (parse_ret < 0) {
-			bpf_printk("do_tproxy parse error: %d, dropping", parse_ret);
-			return TC_ACT_SHOT;
-		}
-		// A non-initial fragment carries no L4 header, so it can never be
-		// proven direct. Keep the historical pass-through only while the
-		// control plane is expected back (bypass); in the fail-closed modes an
-		// unproven fragment is exactly the traffic they exist to stop.
-		if (crashed && parse_ret == PARSE_FRAGMENT)
-			return TC_ACT_SHOT;
-		return TC_ACT_PIPE;
-	}
-
+static __always_inline int
+do_tproxy_route_and_act(struct __sk_buff *skb, bool is_wan, u32 link_h_len,
+			bool crashed, __u8 crash_behavior,
+			struct pid_pname *pid_pname, struct parsed_packet *pkt)
+{
 	// Read parsed packet fields directly from per-CPU pkt_scratch_map instead
 	// of copying ~90B (ethh/tuples/tcph/udph) onto the BPF stack on every packet.
 	// parse_transport only returns 0 for TCP or UDP.
+	__u64 now_ns = 0;
 	__u8 l4proto = pkt->tuples.five.l4proto;
 	__u32 l4_payload_offset = pkt->l4_payload_offset;
 
@@ -2220,6 +2279,81 @@ direct:
 
 block:
 	return TC_ACT_SHOT;
+}
+
+// Routing and redirect the packet back.
+static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 link_h_len)
+{
+	// Fast-exit non-IP frames (ARP, LLDP, 802.1Q, EAPOL, etc.) before touching
+	// exited_map, sk_pid_map, pkt_scratch_map, or bpf_skb_pull_data.
+	if (skb->protocol != bpf_htons(ETH_P_IP) &&
+	    skb->protocol != bpf_htons(ETH_P_IPV6))
+		return TC_ACT_PIPE;
+
+	// The control plane's exit is recorded by a tracepoint (handle_exit). What
+	// the data path does next is a policy decision:
+	//   bypass          - legacy behavior, everything keeps going (fail-open)
+	//   block           - drop everything except DNS (fail-closed)
+	//   respect_routing - keep the flows the kernel already classified as
+	//                     direct (including a no_connectivity_behavior: direct
+	//                     fallback) and established TCP flows with no routing
+	//                     verdict; drop flows with a proxy verdict that would
+	//                     have needed the control plane
+	// The decision needs the parsed packet (DNS is recognized by port 53), so
+	// the crash check happens below rather than returning here.
+	bool crashed = false;
+	__u8 crash_behavior = CRASH_BEHAVIOR_BYPASS;
+	{
+		__u8 *exited = bpf_map_lookup_elem(&exited_map, &zero_key);
+		if (exited && *exited) {
+			crashed = true;
+			crash_behavior = crash_mode();
+			if (crash_behavior == CRASH_BEHAVIOR_BYPASS)
+				return TC_ACT_PIPE;
+		}
+	}
+
+	struct pid_pname *pid_pname = NULL;
+
+	if (is_wan && pid_is_control_plane(skb, &pid_pname)) {
+		// From control plane. Direct.
+		return TC_ACT_PIPE;
+	}
+
+	// Parse packet using scratch map + fast path.
+	struct parsed_packet *pkt =
+		bpf_map_lookup_elem(&pkt_scratch_map, &zero_key);
+
+	if (!pkt)
+		return TC_ACT_SHOT;
+
+	int parse_ret = parse_transport(skb, link_h_len, pkt);
+	if (parse_ret) {
+		if (parse_ret < 0) {
+			bpf_printk("do_tproxy parse error: %d, dropping", parse_ret);
+			if (unlikely(pkt->is_fragmented))
+				frag_verdict_record(pkt, TC_ACT_SHOT);
+			return TC_ACT_SHOT;
+		}
+		// A non-initial fragment carries no L4 header, so it can never be
+		// proven direct. Drop it in fail-closed crash modes, or when its
+		// first fragment was recently blocked or redirected.
+		if (parse_ret == PARSE_FRAGMENT) {
+			if (crashed || frag_verdict_is_condemned(pkt))
+				return TC_ACT_SHOT;
+			return TC_ACT_PIPE;
+		}
+		if (unlikely(pkt->is_fragmented))
+			frag_verdict_record(pkt, TC_ACT_PIPE);
+		return TC_ACT_PIPE;
+	}
+
+	int verdict = do_tproxy_route_and_act(skb, is_wan, link_h_len,
+					      crashed, crash_behavior,
+					      pid_pname, pkt);
+	if (unlikely(pkt->is_fragmented))
+		frag_verdict_record(pkt, verdict);
+	return verdict;
 }
 
 static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)

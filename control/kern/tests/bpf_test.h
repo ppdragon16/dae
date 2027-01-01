@@ -373,3 +373,129 @@ set_routing_fallback(__u8 outbound, bool must, const void *key)
 	bpf_map_update_elem(&routing_map, key, &ms, BPF_ANY);
 	set_outbound_connectivity(outbound);
 }
+
+// set_ipv4_udp_frag builds an Ethernet + IPv4 fragmented packet. When
+// (frag_off_host & 0x1FFF) == 0 it emits a UDP header (first fragment);
+// otherwise it emits 8 bytes of opaque payload (trailing fragment).
+static __always_inline int
+set_ipv4_udp_frag(struct __sk_buff *skb,
+		  __u32 saddr, __u32 daddr,
+		  __u16 sport, __u16 dport,
+		  __u16 frag_id, __u16 frag_off_host)
+{
+	bool is_first = (frag_off_host & 0x1FFF) == 0;
+	__u32 total_len = ETH_HLEN + IP4_HLEN + (is_first ? sizeof(struct udphdr) : 8);
+
+	bpf_skb_change_tail(skb, total_len, 0);
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return TC_ACT_SHOT;
+	eth->h_dest[0] = 0x0;
+	eth->h_dest[1] = 0x1;
+	eth->h_dest[2] = 0x2;
+	eth->h_dest[3] = 0x3;
+	eth->h_dest[4] = 0x4;
+	eth->h_dest[5] = 0x5;
+	eth->h_source[0] = 0x6;
+	eth->h_source[1] = 0x7;
+	eth->h_source[2] = 0x8;
+	eth->h_source[3] = 0x9;
+	eth->h_source[4] = 0xa;
+	eth->h_source[5] = 0xb;
+	eth->h_proto = bpf_htons(ETH_P_IP);
+
+	struct iphdr *ip = data + ETH_HLEN;
+	if ((void *)(ip + 1) > data_end)
+		return TC_ACT_SHOT;
+	ip->ihl = 5;
+	ip->version = 4;
+	ip->tos = 4 << 2;
+	ip->tot_len = bpf_htons(total_len - ETH_HLEN);
+	ip->id = bpf_htons(frag_id);
+	ip->frag_off = bpf_htons(frag_off_host);
+	ip->check = 0;
+	ip->protocol = IPPROTO_UDP;
+	ip->saddr = bpf_htonl(saddr);
+	ip->daddr = bpf_htonl(daddr);
+
+	if (is_first) {
+		struct udphdr *udp = data + ETH_HLEN + IP4_HLEN;
+		if ((void *)(udp + 1) > data_end)
+			return TC_ACT_SHOT;
+		udp->source = bpf_htons(sport);
+		udp->dest = bpf_htons(dport);
+		udp->len = bpf_htons(sizeof(*udp));
+		udp->check = 0;
+	}
+	return TC_ACT_OK;
+}
+
+// set_ipv6_udp_frag builds an Ethernet + IPv6 + Fragment header packet.
+// When (frag_off_host & 0xFFF8) == 0 it emits a UDP header (first fragment);
+// otherwise it emits 8 bytes of opaque payload (trailing fragment).
+static __always_inline int
+set_ipv6_udp_frag(struct __sk_buff *skb,
+		  const __be32 saddr_be32[4], const __be32 daddr_be32[4],
+		  __u16 sport, __u16 dport,
+		  __u32 frag_id, __u16 frag_off_host, __u8 frag_nexthdr)
+{
+	bool is_first = (frag_off_host & 0xFFF8) == 0;
+	__u32 payload_len = sizeof(struct frag_hdr) +
+			    (is_first ? sizeof(struct udphdr) : 8);
+	__u32 total_len = ETH_HLEN + IP6_HLEN + payload_len;
+
+	bpf_skb_change_tail(skb, total_len, 0);
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return TC_ACT_SHOT;
+	eth->h_dest[0] = 0x0;
+	eth->h_dest[1] = 0x1;
+	eth->h_dest[2] = 0x2;
+	eth->h_dest[3] = 0x3;
+	eth->h_dest[4] = 0x4;
+	eth->h_dest[5] = 0x5;
+	eth->h_source[0] = 0x6;
+	eth->h_source[1] = 0x7;
+	eth->h_source[2] = 0x8;
+	eth->h_source[3] = 0x9;
+	eth->h_source[4] = 0xa;
+	eth->h_source[5] = 0xb;
+	eth->h_proto = bpf_htons(ETH_P_IPV6);
+
+	struct ipv6hdr *ip6 = data + ETH_HLEN;
+	if ((void *)(ip6 + 1) > data_end)
+		return TC_ACT_SHOT;
+	__builtin_memset(ip6, 0, sizeof(*ip6));
+	ip6->version = 6;
+	ip6->payload_len = bpf_htons(payload_len);
+	ip6->nexthdr = IPPROTO_FRAGMENT;
+	__builtin_memcpy(ip6->saddr.in6_u.u6_addr32, saddr_be32, 16);
+	__builtin_memcpy(ip6->daddr.in6_u.u6_addr32, daddr_be32, 16);
+
+	struct frag_hdr *fragh = (void *)ip6 + IP6_HLEN;
+	if ((void *)(fragh + 1) > data_end)
+		return TC_ACT_SHOT;
+	fragh->nexthdr = frag_nexthdr;
+	fragh->reserved = 0;
+	fragh->frag_off = bpf_htons(frag_off_host);
+	fragh->identification = bpf_htonl(frag_id);
+
+	if (is_first) {
+		struct udphdr *udp = (void *)fragh + sizeof(*fragh);
+		if ((void *)(udp + 1) > data_end)
+			return TC_ACT_SHOT;
+		udp->source = bpf_htons(sport);
+		udp->dest = bpf_htons(dport);
+		udp->len = bpf_htons(sizeof(*udp));
+		udp->check = 0;
+	}
+	return TC_ACT_OK;
+}

@@ -143,6 +143,9 @@ func TestLiveSkStorageProbes(t *testing.T) {
 			if !strings.Contains(res.Detail, "SK_STORAGE") {
 				t.Fatalf("map types detail %q missing SK_STORAGE", res.Detail)
 			}
+			if !strings.Contains(res.Detail, "LRU_HASH") {
+				t.Fatalf("map types detail %q missing LRU_HASH", res.Detail)
+			}
 		case "bpf_sk_storage_get helper":
 			sawSkStorageHelper = true
 			if res.Status == StatusSkip {

@@ -261,6 +261,7 @@ func checkMapTypes() Result {
 	probes := []probe{
 		{"ARRAY", &ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1}},
 		{"HASH", &ebpf.MapSpec{Type: ebpf.Hash, KeySize: 16, ValueSize: 8, MaxEntries: 1}},
+		{"LRU_HASH", &ebpf.MapSpec{Type: ebpf.LRUHash, KeySize: 16, ValueSize: 8, MaxEntries: 1}},
 		{"LPM_TRIE", &ebpf.MapSpec{Type: ebpf.LPMTrie, KeySize: 8, ValueSize: 4, MaxEntries: 1, Flags: unix.BPF_F_NO_PREALLOC}},
 		{"PERCPU_ARRAY", &ebpf.MapSpec{Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 4, MaxEntries: 1}},
 		{"RINGBUF", &ebpf.MapSpec{Type: ebpf.RingBuf, MaxEntries: 4096}},

@@ -1524,3 +1524,315 @@ int testcheck_utp_like_dns_query_keeps_dns_state(struct __sk_buff *skb)
 	}
 	return TC_ACT_OK;
 }
+
+static __always_inline void
+fill_test_v4_frag_key(struct frag_key *key, __u32 saddr, __u32 daddr,
+		      __u16 frag_id, __u8 l4proto)
+{
+	__builtin_memset(key, 0, sizeof(*key));
+	key->sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key->sip.u6_addr32[3] = bpf_htonl(saddr);
+	key->dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key->dip.u6_addr32[3] = bpf_htonl(daddr);
+	key->frag_id = frag_id;
+	key->l4proto = l4proto;
+}
+
+static __always_inline void
+fill_test_v6_frag_key(struct frag_key *key, const __be32 saddr[4],
+		      const __be32 daddr[4], __u32 frag_id)
+{
+	__builtin_memset(key, 0, sizeof(*key));
+	__builtin_memcpy(&key->sip, saddr, 16);
+	__builtin_memcpy(&key->dip, daddr, 16);
+	key->frag_id = frag_id;
+	key->l4proto = 0;
+}
+
+static __always_inline int
+check_status_only(struct __sk_buff *skb, __u32 expected_status)
+{
+	__u32 *status_code;
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	if (data + sizeof(*status_code) > data_end)
+		return TC_ACT_SHOT;
+	status_code = data;
+	if (*status_code != expected_status) {
+		bpf_printk("status=%u, want %u\n", *status_code, expected_status);
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/frag_v4_first_block_records")
+int testpktgen_frag_v4_first_block_records(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_frag(skb, IPV4(192,168,10,1), IPV4(10,0,0,1),
+				 41001, 5353, 0x1101, 0x2000);
+}
+
+SEC("tc/setup/frag_v4_first_block_records")
+int testsetup_frag_v4_first_block_records(struct __sk_buff *skb)
+{
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_BLOCK, true, &zero_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/frag_v4_first_block_records")
+int testcheck_frag_v4_first_block_records(struct __sk_buff *skb)
+{
+	if (check_status_only(skb, TC_ACT_SHOT) != TC_ACT_OK)
+		return TC_ACT_SHOT;
+	struct frag_key key;
+
+	fill_test_v4_frag_key(&key, IPV4(192,168,10,1), IPV4(10,0,0,1),
+			      0x1101, IPPROTO_UDP);
+	struct frag_verdict *v = bpf_map_lookup_elem(&frag_verdict_map, &key);
+
+	if (!v || v->verdict != TC_ACT_SHOT || v->ktime_ns == 0)
+		return TC_ACT_SHOT;
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/frag_v4_first_redirect_records")
+int testpktgen_frag_v4_first_redirect_records(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_frag(skb, IPV4(192,168,10,2), IPV4(10,0,0,2),
+				 41002, 5353, 0x1102, 0x2000);
+}
+
+SEC("tc/setup/frag_v4_first_redirect_records")
+int testsetup_frag_v4_first_redirect_records(struct __sk_buff *skb)
+{
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &zero_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/frag_v4_first_redirect_records")
+int testcheck_frag_v4_first_redirect_records(struct __sk_buff *skb)
+{
+	if (check_status_only(skb, TC_ACT_REDIRECT) != TC_ACT_OK)
+		return TC_ACT_SHOT;
+	struct frag_key key;
+
+	fill_test_v4_frag_key(&key, IPV4(192,168,10,2), IPV4(10,0,0,2),
+			      0x1102, IPPROTO_UDP);
+	struct frag_verdict *v = bpf_map_lookup_elem(&frag_verdict_map, &key);
+
+	if (!v || v->verdict != TC_ACT_REDIRECT || v->ktime_ns == 0)
+		return TC_ACT_SHOT;
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/frag_v4_first_direct_clears_stale")
+int testpktgen_frag_v4_first_direct_clears_stale(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_frag(skb, IPV4(192,168,10,3), IPV4(10,0,0,3),
+				 41003, 5353, 0x1103, 0x2000);
+}
+
+SEC("tc/setup/frag_v4_first_direct_clears_stale")
+int testsetup_frag_v4_first_direct_clears_stale(struct __sk_buff *skb)
+{
+	struct frag_key key;
+	struct frag_verdict stale = {
+		.verdict = TC_ACT_SHOT,
+		.ktime_ns = bpf_ktime_get_ns(),
+	};
+
+	fill_test_v4_frag_key(&key, IPV4(192,168,10,3), IPV4(10,0,0,3),
+			      0x1103, IPPROTO_UDP);
+	bpf_map_update_elem(&frag_verdict_map, &key, &stale, BPF_ANY);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &zero_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/frag_v4_first_direct_clears_stale")
+int testcheck_frag_v4_first_direct_clears_stale(struct __sk_buff *skb)
+{
+	if (check_status_only(skb, TC_ACT_PIPE) != TC_ACT_OK)
+		return TC_ACT_SHOT;
+	struct frag_key key;
+
+	fill_test_v4_frag_key(&key, IPV4(192,168,10,3), IPV4(10,0,0,3),
+			      0x1103, IPPROTO_UDP);
+	if (bpf_map_lookup_elem(&frag_verdict_map, &key) != NULL)
+		return TC_ACT_SHOT;
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/frag_v4_trailing_condemned_drops")
+int testpktgen_frag_v4_trailing_condemned_drops(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_frag(skb, IPV4(192,168,10,4), IPV4(10,0,0,4),
+				 0, 0, 0x1104, 0x0001);
+}
+
+SEC("tc/setup/frag_v4_trailing_condemned_drops")
+int testsetup_frag_v4_trailing_condemned_drops(struct __sk_buff *skb)
+{
+	struct frag_key key;
+	struct frag_verdict val = {
+		.verdict = TC_ACT_REDIRECT,
+		.ktime_ns = bpf_ktime_get_ns(),
+	};
+
+	fill_test_v4_frag_key(&key, IPV4(192,168,10,4), IPV4(10,0,0,4),
+			      0x1104, IPPROTO_UDP);
+	bpf_map_update_elem(&frag_verdict_map, &key, &val, BPF_ANY);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/frag_v4_trailing_condemned_drops")
+int testcheck_frag_v4_trailing_condemned_drops(struct __sk_buff *skb)
+{
+	return check_status_only(skb, TC_ACT_SHOT);
+}
+
+SEC("tc/pktgen/frag_v4_trailing_uncondemned_passes")
+int testpktgen_frag_v4_trailing_uncondemned_passes(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_frag(skb, IPV4(192,168,10,5), IPV4(10,0,0,5),
+				 0, 0, 0x1105, 0x0001);
+}
+
+SEC("tc/setup/frag_v4_trailing_uncondemned_passes")
+int testsetup_frag_v4_trailing_uncondemned_passes(struct __sk_buff *skb)
+{
+	struct frag_key key;
+	struct frag_verdict val = {
+		.verdict = TC_ACT_SHOT,
+		.ktime_ns = bpf_ktime_get_ns(),
+	};
+
+	fill_test_v4_frag_key(&key, IPV4(192,168,10,5), IPV4(10,0,0,5),
+			      0x11FF, IPPROTO_UDP);
+	bpf_map_update_elem(&frag_verdict_map, &key, &val, BPF_ANY);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/frag_v4_trailing_uncondemned_passes")
+int testcheck_frag_v4_trailing_uncondemned_passes(struct __sk_buff *skb)
+{
+	return check_status_only(skb, TC_ACT_PIPE);
+}
+
+SEC("tc/pktgen/frag_v4_trailing_expired_passes")
+int testpktgen_frag_v4_trailing_expired_passes(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_frag(skb, IPV4(192,168,10,6), IPV4(10,0,0,6),
+				 0, 0, 0x1106, 0x0001);
+}
+
+SEC("tc/setup/frag_v4_trailing_expired_passes")
+int testsetup_frag_v4_trailing_expired_passes(struct __sk_buff *skb)
+{
+	struct frag_key key;
+	struct frag_verdict val = {
+		.verdict = TC_ACT_SHOT,
+		.ktime_ns = bpf_ktime_get_ns() - FRAG_VERDICT_TTL_NS - 1000000000ULL,
+	};
+
+	fill_test_v4_frag_key(&key, IPV4(192,168,10,6), IPV4(10,0,0,6),
+			      0x1106, IPPROTO_UDP);
+	bpf_map_update_elem(&frag_verdict_map, &key, &val, BPF_ANY);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/frag_v4_trailing_expired_passes")
+int testcheck_frag_v4_trailing_expired_passes(struct __sk_buff *skb)
+{
+	return check_status_only(skb, TC_ACT_PIPE);
+}
+
+SEC("tc/pktgen/frag_v6_first_redirect_records")
+int testpktgen_frag_v6_first_redirect_records(struct __sk_buff *skb)
+{
+	__be32 sip[4] = { bpf_htonl(0x20010db8), 0, 0, bpf_htonl(0x1) };
+	__be32 dip[4] = { bpf_htonl(0x20010db8), 0, 0, bpf_htonl(0x101) };
+
+	return set_ipv6_udp_frag(skb, sip, dip, 41007, 5353,
+				 0x22010001U, 0x0001, IPPROTO_UDP);
+}
+
+SEC("tc/setup/frag_v6_first_redirect_records")
+int testsetup_frag_v6_first_redirect_records(struct __sk_buff *skb)
+{
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &zero_key);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/frag_v6_first_redirect_records")
+int testcheck_frag_v6_first_redirect_records(struct __sk_buff *skb)
+{
+	if (check_status_only(skb, TC_ACT_REDIRECT) != TC_ACT_OK)
+		return TC_ACT_SHOT;
+	__be32 sip[4] = { bpf_htonl(0x20010db8), 0, 0, bpf_htonl(0x1) };
+	__be32 dip[4] = { bpf_htonl(0x20010db8), 0, 0, bpf_htonl(0x101) };
+	struct frag_key key;
+
+	fill_test_v6_frag_key(&key, sip, dip, 0x22010001U);
+	struct frag_verdict *v = bpf_map_lookup_elem(&frag_verdict_map, &key);
+
+	if (!v || v->verdict != TC_ACT_REDIRECT || v->ktime_ns == 0)
+		return TC_ACT_SHOT;
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/frag_v6_trailing_condemned_drops")
+int testpktgen_frag_v6_trailing_condemned_drops(struct __sk_buff *skb)
+{
+	__be32 sip[4] = { bpf_htonl(0x20010db8), 0, 0, bpf_htonl(0x2) };
+	__be32 dip[4] = { bpf_htonl(0x20010db8), 0, 0, bpf_htonl(0x102) };
+
+	/* Use IPPROTO_DSTOPTS as Fragment nexthdr to confirm RFC 8200 matches
+	 * on (sip, dip, identification) with l4proto == 0.
+	 */
+	return set_ipv6_udp_frag(skb, sip, dip, 0, 0,
+				 0x22010002U, 0x0008, IPPROTO_DSTOPTS);
+}
+
+SEC("tc/setup/frag_v6_trailing_condemned_drops")
+int testsetup_frag_v6_trailing_condemned_drops(struct __sk_buff *skb)
+{
+	__be32 sip[4] = { bpf_htonl(0x20010db8), 0, 0, bpf_htonl(0x2) };
+	__be32 dip[4] = { bpf_htonl(0x20010db8), 0, 0, bpf_htonl(0x102) };
+	struct frag_key key;
+	struct frag_verdict val = {
+		.verdict = TC_ACT_SHOT,
+		.ktime_ns = bpf_ktime_get_ns(),
+	};
+
+	fill_test_v6_frag_key(&key, sip, dip, 0x22010002U);
+	bpf_map_update_elem(&frag_verdict_map, &key, &val, BPF_ANY);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/frag_v6_trailing_condemned_drops")
+int testcheck_frag_v6_trailing_condemned_drops(struct __sk_buff *skb)
+{
+	return check_status_only(skb, TC_ACT_SHOT);
+}
