@@ -43,7 +43,7 @@ dae (daeuniverse/dae)          — 原始项目
 | DNS `response` 路由 | 按"应答来自哪个上游 / 应答码 / 应答 IP / qtype / 客户端"匹配 DNS 应答，然后 accept、reject 或换 upstream 重新解析 |
 | DNS `mac` + `sip` | 基于 MAC 地址或源 IP 的客户端级 DNS 过滤 |
 | DNS pool 调优 | 可配置 `udp_pool_size`、`udp_pool_ttl`、`tcp_pool_size`、`tcp_pool_ttl` |
-| 协议 | 扩展支持：Trojan、SSR、SS、SS2022、VLESS、VMess、AnyTLS、Tuic (v5)、Juicity、Hysteria2、MASQUE |
+| 协议 | 扩展支持：Trojan、SSR、SS、SS2022、VLESS、VMess、AnyTLS、Tuic (v5)、Juicity、Hysteria2、MASQUE、Snell (v4/v5/v6) |
 | VLESS mux | 同时支持 v2ray 原生 mux 和 sing-box smux |
 
 > **注意：** 部分协议参数可能支持不全，具体请参阅源码。
@@ -999,6 +999,7 @@ dns {
 | Hysteria2 | `hysteria2`、`hy2` | |
 | AnyTLS | `anytls` | |
 | MASQUE | `masque` | HTTP/3 CONNECT 及基于 QUIC 数据报的 RFC 9298 CONNECT-UDP |
+| Snell | `snell` | v4（兼容 v5 TCP）与 v6（`default` / `unshaped` / `unsafe-raw`），TCP 连接复用池（含空闲预热）、UDP-over-TCP、simple-obfs（v4）、ShadowTLS（v2/v3）、多用户 `userkey` |
 | Proxy chain | `->` | 静态链式支持 `->` / `next_hop`（单节点），动态组链式支持组级/filter 级 `via` |
 
 详见 [docs/en/proxy-protocols.md](./docs/en/proxy-protocols.md)。
@@ -1036,6 +1037,27 @@ AnyTLS 支持维护空闲会话池，避免每次发起连接时的握手开销�
 
 ```
 anytls://user@host:port?minIdleSession=2&idleCheckInterval=30s&idleTimeout=5m#节点名称
+```
+
+### Snell
+
+Snell 支持 v4（兼容 v5 TCP）与 v6 的 TCP 及 UDP-over-TCP 转发，并支持可选的 TCP 连接复用池（后台 drain + 空闲池单飞异步预热）。使用 `snell://<psk>@<host>:<port>?...#节点名称` 配置（也支持 `?psk=...`；若 userinfo 中的 PSK 包含 `:` 需做百分号编码）：
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `version` / `v` | int | `4` | 协议版本：`4`、`5`（v5 TCP 与 v4 线缆兼容，不支持 QUIC 模式）或 `6`（要求 12–255 字节 PSK） |
+| `mode` | string | `default` | 仅 v6：`default`（流量整形）、`unshaped` 或 `unsafe-raw` |
+| `userkey` / `client_id` | string | — | 可选多用户身份标识（最多 255 字节） |
+| `reuse` | bool | `false` | 启用 TCP 会话复用池（含后台 drain 与池空时单飞异步预热） |
+| `max_idle` | int | `10` | 复用池最大空闲连接数（`0` 使用默认值 `10`，上限 `1024`；热命中补建需 `max_idle >= 2`） |
+| `obfs` | string | — | 仅 v4：simple-obfs `http` 或 `tls`（可选 `obfs_host`、`obfs_uri`，与 ShadowTLS 互斥） |
+| `stls` | string | — | 可选 ShadowTLS 封装（`2` 或 `3`），配合 `stlspass`、`stlsni`、`stlsstrict`、`fp`、`alpn`、`allowInsecure` |
+
+示例：
+
+```
+snell://your-v6-psk-at-least-12-bytes@host:port?version=6&mode=default&reuse=1&max_idle=10#Snell-v6
+snell://your-psk@host:port?version=5&reuse=1&obfs=tls&obfs_host=cloudfront.net#Snell-v5
 ```
 
 ## 快速开始

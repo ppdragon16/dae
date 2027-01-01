@@ -43,7 +43,7 @@ dae (daeuniverse/dae)          — Original project
 | DNS `response` routing | Match DNS responses by answering upstream / response code / answer IPs / qtype / client and accept, reject, or re-resolve via another upstream |
 | DNS `mac` + `sip` | Per-client DNS filtering by MAC address or source IP |
 | DNS pool tuning | Configurable `udp_pool_size`, `udp_pool_ttl`, `tcp_pool_size`, `tcp_pool_ttl` |
-| Protocols | Extended support: Trojan, SSR, SS, SS2022, VLESS, VMess, AnyTLS, Tuic (v5), Juicity, Hysteria2, MASQUE |
+| Protocols | Extended support: Trojan, SSR, SS, SS2022, VLESS, VMess, AnyTLS, Tuic (v5), Juicity, Hysteria2, MASQUE, Snell (v4/v5/v6) |
 | VLESS mux | Supports both v2ray-native mux and sing-box smux |
 
 > **Note:** Some protocol parameters may have incomplete support. Refer to the source for specifics.
@@ -1105,6 +1105,7 @@ dns {
 | Hysteria2 | `hysteria2`, `hy2` | |
 | AnyTLS | `anytls` | |
 | MASQUE | `masque` | HTTP/3 CONNECT & RFC 9298 CONNECT-UDP over QUIC datagrams |
+| Snell | `snell` | v4 (v5 TCP compatible) & v6 (`default` / `unshaped` / `unsafe-raw`), TCP reuse pool (with idle warm-up), UDP-over-TCP, simple-obfs (v4), ShadowTLS (v2/v3), multi-user `userkey` |
 | Proxy chain | `->` | Static chaining with `->` / `next_hop` (single node), plus dynamic group chaining via group/filter `via` |
 
 See [docs/en/proxy-protocols.md](./docs/en/proxy-protocols.md) for URI schemas and details.
@@ -1142,6 +1143,27 @@ Example:
 
 ```
 anytls://user@host:port?minIdleSession=2&idleCheckInterval=30s&idleTimeout=5m#NodeName
+```
+
+### Snell
+
+Snell supports v4 (compatible with v5 TCP) and v6 over TCP and UDP-over-TCP, with optional TCP session reuse (background drain + async single-flight idle warm-up). Configure via `snell://<psk>@<host>:<port>?...#NodeName` (or `?psk=...`; percent-encode `:` if present in the userinfo PSK):
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `version` / `v` | int | `4` | Protocol version: `4`, `5` (v5 TCP wire-compatible with v4; QUIC mode unsupported), or `6` (requires 12–255 byte PSK) |
+| `mode` | string | `default` | v6 only: `default` (traffic-shaped), `unshaped`, or `unsafe-raw` |
+| `userkey` / `client_id` | string | — | Optional multi-user client key (up to 255 bytes) |
+| `reuse` | bool | `false` | Enable TCP session reuse pool with background drain and single-flight idle warm-up |
+| `max_idle` | int | `10` | Max idle sessions in the reuse pool (`0` uses default `10`; max `1024`; warm-hit replenishment requires `max_idle >= 2`) |
+| `obfs` | string | — | v4 only: simple-obfs `http` or `tls` (optional `obfs_host`, `obfs_uri`; mutually exclusive with ShadowTLS) |
+| `stls` | string | — | Optional ShadowTLS transport (`2` or `3`) with `stlspass`, `stlsni`, `stlsstrict`, `fp`, `alpn`, `allowInsecure` |
+
+Examples:
+
+```
+snell://your-v6-psk-at-least-12-bytes@host:port?version=6&mode=default&reuse=1&max_idle=10#Snell-v6
+snell://your-psk@host:port?version=5&reuse=1&obfs=tls&obfs_host=cloudfront.net#Snell-v5
 ```
 
 ## Getting Started
