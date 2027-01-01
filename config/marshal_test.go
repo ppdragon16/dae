@@ -267,3 +267,61 @@ routing {
 		t.Fatalf("policy changed across round-trip: %#v -> %#v", conf.Group[0].Policy, conf2.Group[0].Policy)
 	}
 }
+
+func TestMarshalPreservesGroupVia(t *testing.T) {
+	sections, err := config_parser.Parse(`
+global {}
+group {
+    transit {
+        filter: name(t1)
+        policy: min_moving_avg
+    }
+    landing {
+        via: transit
+        filter: name(l1)
+        filter: name(l2) [via: 'direct']
+        policy: fixed(0)
+    }
+}
+routing {
+    fallback: landing
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := New(sections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conf.Group) != 2 {
+		t.Fatalf("groups = %d, want 2", len(conf.Group))
+	}
+	if conf.Group[1].Via != "transit" {
+		t.Fatalf("Via = %q, want %q", conf.Group[1].Via, "transit")
+	}
+	b, err := conf.Marshal(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`via:"transit"`)) && !bytes.Contains(b, []byte(`via:transit`)) {
+		t.Fatalf("marshalled via missing:\n%s", string(b))
+	}
+	if !bytes.Contains(b, []byte(`via:"direct"`)) {
+		t.Fatalf("marshalled filter via annotation missing:\n%s", string(b))
+	}
+	sections2, err := config_parser.Parse(string(b))
+	if err != nil {
+		t.Fatalf("parse-after-marshal: %v\n%s", err, string(b))
+	}
+	conf2, err := New(sections2)
+	if err != nil {
+		t.Fatalf("decode-after-marshal: %v\n%s", err, string(b))
+	}
+	if conf2.Group[1].Via != "transit" {
+		t.Fatalf("round-trip Via = %q, want %q", conf2.Group[1].Via, "transit")
+	}
+	if got := conf2.Group[1].FilterAnnotation[1]; len(got) != 1 || got[0].Key != "via" || got[0].Val != "direct" {
+		t.Fatalf("round-trip filter annotation = %#v", got)
+	}
+}

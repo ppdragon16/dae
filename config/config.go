@@ -139,6 +139,7 @@ type Group struct {
 	FilterAnnotation [][]*config_parser.Param    `mapstructure:"_"`
 	Policy           FunctionListOrString        `mapstructure:"policy" required:""`
 	NextHop          string                      `mapstructure:"next_hop"`
+	Via              string                      `mapstructure:"via"`
 
 	// TcpCheckUrl        []string      `mapstructure:"tcp_check_url"`
 	// TcpCheckHttpMethod string        `mapstructure:"tcp_check_http_method"`

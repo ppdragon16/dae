@@ -3,6 +3,7 @@ package control
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/cilium/ebpf"
@@ -38,7 +39,159 @@ type outboundLayout struct {
 	order           []consts.OutboundIndex
 	removed         []consts.OutboundIndex
 	name2ID         map[string]uint8
+	viaDeps         map[consts.OutboundIndex][]consts.OutboundIndex
 	groupSetChanged bool
+}
+
+// groupViaTargets returns the deduplicated non-direct upstream group
+// names referenced by g via group-level via or filter annotations.
+func groupViaTargets(g config.Group) ([]string, error) {
+	groupVia := strings.TrimSpace(g.Via)
+	if g.Redirect != "" && g.Name != g.Redirect {
+		if groupVia != "" {
+			return nil, fmt.Errorf("group %q cannot set both redirect and via", g.Name)
+		}
+		return nil, nil
+	}
+	var targets []string
+	add := func(raw string) error {
+		t, err := outbound.NormalizeVia("", raw)
+		if err != nil {
+			return fmt.Errorf("group %q: %w", g.Name, err)
+		}
+		if t == "" {
+			return nil
+		}
+		if !slices.Contains(targets, t) {
+			targets = append(targets, t)
+		}
+		return nil
+	}
+	if err := add(groupVia); err != nil {
+		return nil, err
+	}
+	for _, annos := range g.FilterAnnotation {
+		for _, p := range annos {
+			if p != nil && p.Key == dialer.AnnotationKey_Via {
+				if err := add(p.Val); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return targets, nil
+}
+
+// validateOutboundGroupDAG validates redirect and via references
+// across groups and rejects any cycle with the full cycle path.
+func validateOutboundGroupDAG(groups []config.Group) error {
+	userGroups := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		if g.Name == "" {
+			return fmt.Errorf("group name must not be empty")
+		}
+		if _, dup := userGroups[g.Name]; dup {
+			return fmt.Errorf("duplicated outbound name: %v", g.Name)
+		}
+		if isReservedOutboundName(g.Name) {
+			return fmt.Errorf("group name %q conflicts with a reserved outbound", g.Name)
+		}
+		userGroups[g.Name] = struct{}{}
+	}
+
+	var adj map[string][]string
+	addEdge := func(from, to string) {
+		if adj == nil {
+			adj = make(map[string][]string)
+		}
+		adj[from] = append(adj[from], to)
+	}
+	for _, g := range groups {
+		if g.Redirect != "" && g.Name != g.Redirect {
+			if !isReservedOutboundName(g.Redirect) {
+				if _, ok := userGroups[g.Redirect]; !ok {
+					return fmt.Errorf("group %q redirects to unknown outbound %q", g.Name, g.Redirect)
+				}
+				addEdge(g.Name, g.Redirect)
+			}
+		}
+		targets, err := groupViaTargets(g)
+		if err != nil {
+			return err
+		}
+		for _, target := range targets {
+			if _, ok := userGroups[target]; !ok {
+				return fmt.Errorf("group %q: unknown via group %q", g.Name, target)
+			}
+			addEdge(g.Name, target)
+		}
+	}
+	if len(adj) == 0 {
+		return nil
+	}
+
+	// 0 = unvisited, 1 = visiting, 2 = visited
+	state := make(map[string]uint8, len(groups))
+	stack := make([]string, 0, len(groups))
+	var visit func(name string) error
+	visit = func(name string) error {
+		state[name] = 1
+		stack = append(stack, name)
+		for _, next := range adj[name] {
+			switch state[next] {
+			case 1:
+				start := slices.Index(stack, next)
+				cycle := make([]string, len(stack)-start+1)
+				copy(cycle, stack[start:])
+				cycle[len(cycle)-1] = next
+				return fmt.Errorf("outbound group dependency cycle detected: %s", strings.Join(cycle, " -> "))
+			case 0:
+				if err := visit(next); err != nil {
+					return err
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[name] = 2
+		return nil
+	}
+	for _, g := range groups {
+		if state[g.Name] == 0 {
+			if err := visit(g.Name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// buildViaDeps builds the dependency map (group ID -> upstream group
+// IDs) used for lock-free discovery wakeups. Returns nil when no group uses
+// via.
+func buildViaDeps(groups []config.Group, name2ID map[string]uint8) map[consts.OutboundIndex][]consts.OutboundIndex {
+	var deps map[consts.OutboundIndex][]consts.OutboundIndex
+	for _, g := range groups {
+		targets, err := groupViaTargets(g)
+		if err != nil || len(targets) == 0 {
+			continue
+		}
+		fromRaw, ok := name2ID[g.Name]
+		if !ok {
+			continue
+		}
+		fromID := consts.OutboundIndex(fromRaw)
+		for _, target := range targets {
+			toRaw, ok := name2ID[target]
+			if !ok {
+				continue
+			}
+			if deps == nil {
+				deps = make(map[consts.OutboundIndex][]consts.OutboundIndex)
+			}
+			deps[fromID] = append(deps[fromID], consts.OutboundIndex(toRaw))
+		}
+	}
+	return deps
 }
 
 // liveDialers returns the deduplicated dialers referenced by a table snapshot.
@@ -241,16 +394,12 @@ func planOutboundLayout(
 		layout.name2ID[name] = uint8(id)
 	}
 
-	// Validate redirect targets against the prospective table before anything
-	// is built or mutated.
-	for _, g := range groups {
-		if g.Redirect == "" || g.Name == g.Redirect {
-			continue
-		}
-		if _, ok := layout.ids[g.Redirect]; !ok {
-			return nil, fmt.Errorf("group %q redirects to unknown outbound %q", g.Name, g.Redirect)
-		}
+	// Validate redirect and via targets and cycles against the
+	// prospective table before anything is built or mutated.
+	if err := validateOutboundGroupDAG(groups); err != nil {
+		return nil, err
 	}
+	layout.viaDeps = buildViaDeps(groups, layout.name2ID)
 	return layout, nil
 }
 
@@ -316,7 +465,7 @@ func buildOutboundGroupMembers(
 	if err != nil {
 		return nil, common.Errf("failed to create group %v: %w", group.Name, err)
 	}
-	dialers, annos, annoLines, err := dialerSet.FilterAndAnnotateOwners(group.Filter, group.FilterAnnotation, group.NextHop)
+	dialers, annos, annoLines, err := dialerSet.FilterAndAnnotateOwners(group.Filter, group.FilterAnnotation, group.NextHop, group.Via)
 	if err != nil {
 		return nil, common.Errf(`failed to create group "%v": %w`, group.Name, err)
 	}
@@ -688,8 +837,14 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 				}
 				return tbl.groups[planID] != cur
 			}
+			baseCb := c.core.outboundAliveChangeCallbackWithGuard(planID, plan.name, c.runtimeStore, isStale)
 			g = outbound.NewDialerGroup(plan.option, plan.name, plan.dialers, plan.annotations, plan.policy,
-				c.core.outboundAliveChangeCallbackWithGuard(planID, plan.name, c.runtimeStore, isStale))
+				func(alive bool, networkType *common.NetworkType) {
+					baseCb(alive, networkType)
+					if alive && !isStale() {
+						c.notifyViaDependents(consts.OutboundIndex(planID))
+					}
+				})
 			createdRefs = append(createdRefs, createdGroupRef{id: plan.id, group: g, ref: groupRef})
 			if !plan.redirect {
 				g.SetAnnotationLines(ownerLineMap(g.Dialers, plan.ownerLineByProperty))
@@ -740,6 +895,7 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 		groups:  newGroups,
 		order:   layout.order,
 		name2ID: layout.name2ID,
+		viaDeps: layout.viaDeps,
 		retired: retiredIDs,
 	})
 	for _, cr := range createdRefs {
@@ -926,6 +1082,7 @@ func (c *ControlPlane) reclaimRetiredOutbounds() {
 		groups:  table.groups,
 		order:   table.order,
 		name2ID: table.name2ID,
+		viaDeps: table.viaDeps,
 		retired: kept,
 	})
 	c.outboundMetricsMu.Unlock()

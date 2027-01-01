@@ -47,27 +47,44 @@ func (c *ControlPlane) Redirects() []controlapi.RedirectEntry {
 }
 
 // wouldCreateRedirectCycleLocked reports whether adding fromIdx -> toIdx
-// would introduce a cycle in c.outboundRedirects. Caller holds
-// c.muOutboundRedirects (R or W).
-func (c *ControlPlane) wouldCreateRedirectCycleLocked(fromIdx, toIdx consts.OutboundIndex) bool {
-	cur := toIdx
-	for range len(c.outboundRedirects) + 1 {
+// would introduce a cycle across outbound redirects and via edges.
+// Caller holds c.muOutboundRedirects (R or W).
+func (c *ControlPlane) wouldCreateRedirectCycleLocked(fromIdx, toIdx consts.OutboundIndex, table *outboundTable) bool {
+	var visited [256]bool
+	var queue [256]consts.OutboundIndex
+	head, tail := 0, 0
+	queue[tail] = toIdx
+	tail++
+	visited[toIdx] = true
+	for head < tail {
+		cur := queue[head]
+		head++
 		if cur == fromIdx {
 			return true
 		}
-		next, ok := c.outboundRedirects[cur]
-		if !ok {
-			return false
+		if next, ok := c.outboundRedirects[cur]; ok && !visited[next] {
+			visited[next] = true
+			queue[tail] = next
+			tail++
 		}
-		cur = next
+		if table != nil {
+			for _, next := range table.viaDeps[cur] {
+				if !visited[next] {
+					visited[next] = true
+					queue[tail] = next
+					tail++
+				}
+			}
+		}
 	}
-	return true
+	return false
 }
 
 // ValidateRedirect checks whether SetRedirect(from, to) is valid without
 // mutating runtime state (used by the Control API before persisting to disk).
 func (c *ControlPlane) ValidateRedirect(from, to string) error {
-	fromIdx, err := OutboundIndexByName(c.outboundGroups(), from)
+	table := c.outboundTable()
+	fromIdx, err := OutboundIndexByName(table.groups, from)
 	if err != nil {
 		return err
 	}
@@ -75,7 +92,7 @@ func (c *ControlPlane) ValidateRedirect(from, to string) error {
 		return fmt.Errorf("cannot redirect from reserved outbound %q", from)
 	}
 	if to != "" {
-		toIdx, err := OutboundIndexByName(c.outboundGroups(), to)
+		toIdx, err := OutboundIndexByName(table.groups, to)
 		if err != nil {
 			return err
 		}
@@ -83,7 +100,7 @@ func (c *ControlPlane) ValidateRedirect(from, to string) error {
 			return fmt.Errorf("cannot redirect outbound %q to itself", from)
 		}
 		c.muOutboundRedirects.RLock()
-		cycle := c.wouldCreateRedirectCycleLocked(fromIdx, toIdx)
+		cycle := c.wouldCreateRedirectCycleLocked(fromIdx, toIdx, table)
 		c.muOutboundRedirects.RUnlock()
 		if cycle {
 			return fmt.Errorf("cannot redirect outbound %q to %q: redirect cycle", from, to)
@@ -99,7 +116,8 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 	// UpdateSubscriptions' lock order) so concurrent group topology changes
 	// cannot invalidate fromIdx/toIdx before the redirect map is updated.
 	c.outboundMetricsMu.Lock()
-	groups := c.outboundGroups()
+	table := c.outboundTable()
+	groups := table.groups
 	fromIdx, err := OutboundIndexByName(groups, from)
 	if err != nil {
 		c.outboundMetricsMu.Unlock()
@@ -136,13 +154,14 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 		}
 		c.muOutboundRedirects.Unlock()
 		c.outboundMetricsMu.Unlock()
+		c.notifyViaDependents(fromIdx)
 		if err := c.syncOutboundConnectivityFromGroup(fromIdx); err != nil {
 			return err
 		}
 		return syncErr
 	}
 	c.muOutboundRedirects.Lock()
-	if c.wouldCreateRedirectCycleLocked(fromIdx, toIdx) {
+	if c.wouldCreateRedirectCycleLocked(fromIdx, toIdx, table) {
 		c.muOutboundRedirects.Unlock()
 		c.outboundMetricsMu.Unlock()
 		return fmt.Errorf("cannot redirect outbound %q to %q: redirect cycle", from, to)
@@ -155,12 +174,17 @@ func (c *ControlPlane) SetRedirect(from, to string) error {
 	}
 	c.outboundRedirects[fromIdx] = toIdx
 	c.publishOutboundRedirectsLocked()
+	wakeID := toIdx
+	if snap := c.outboundRedirectsSnap.Load(); snap != nil && snap[toIdx] >= 0 {
+		wakeID = consts.OutboundIndex(snap[toIdx])
+	}
 	err = c.syncAllRedirectsToEbpfLocked()
 	if c.core != nil {
 		c.core.connectivityMu.Unlock()
 	}
 	c.muOutboundRedirects.Unlock()
 	c.outboundMetricsMu.Unlock()
+	c.notifyViaDependents(wakeID)
 	return err
 }
 

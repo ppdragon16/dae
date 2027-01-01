@@ -76,6 +76,7 @@ type outboundTable struct {
 	groups  []*outbound.DialerGroup // indexed by stable OutboundIndex; nil = free slot
 	order   []consts.OutboundIndex  // live outbounds in config declaration order
 	name2ID map[string]uint8
+	viaDeps map[consts.OutboundIndex][]consts.OutboundIndex
 	// retired holds the ids of removed user outbounds whose cached routing
 	// results may still name them. The set alone reserves those ids (no group
 	// object or name is retained); reclaimRetiredOutbounds releases an id once
@@ -635,6 +636,34 @@ func NewControlPlane(
 		closeDialer(block)
 	})
 
+	// Validate group redirect and via targets and cycles before
+	// constructing any dialers or groups.
+	if err := validateOutboundGroupDAG(groups); err != nil {
+		return nil, err
+	}
+
+	// Construct the ControlPlane early so GroupDialers created while building
+	// outbound groups can bind to plane.resolveOutboundGroup regardless of
+	// group declaration order.
+	ctx, cancel := context.WithCancel(context.Background())
+	initCleanup = append(initCleanup, cancel)
+	plane := &ControlPlane{
+		core:                        core,
+		deferFuncs:                  deferFuncs,
+		listenIp:                    "::",
+		runtimeStore:                runtimeStore,
+		subscriptionIntervalChanged: make(chan struct{}, 1),
+		ctx:                         ctx,
+		cancel:                      cancel,
+		lanInterface:                global.LanInterface,
+		wanInterface:                global.WanInterface,
+		globalConfig:                globalSnapshot,
+
+		udpTaskPool: NewUdpTaskPool[AddrPortPair, emitParam](AddrPortPairHash),
+
+		bpfMapJanitor: newBpfMapJanitor(func() *bpfObjects { return core.bpf.bpfObjects }),
+	}
+
 	// Filter out groups.
 	// FIXME: Ugly code here: reset the grpc client cache manually. Meek
 	// needs no manual reset: each dialer owns its HTTP transport, so a
@@ -644,6 +673,7 @@ func NewControlPlane(
 	// Per-outbound canonical `filter:` line text (the panel's write-back guard).
 	filterLines := make(map[string][]string, len(groups))
 	dialerSet := outbound.NewDialerSetFromLinks(option, tagToNodeList)
+	dialerSet.SetGroupResolver(plane.resolveOutboundGroup)
 	groupNameRedirects := make(map[string]string)
 	readyNotify := make(chan struct{}, 1)
 	for _, group := range groups {
@@ -671,6 +701,12 @@ func NewControlPlane(
 					}
 				}
 				baseCb(alive, networkType)
+				if alive {
+					cur := groupRef.Load()
+					if cur == nil || !cur.IsClosed() {
+						plane.notifyViaDependents(consts.OutboundIndex(id))
+					}
+				}
 			},
 		)
 		groupRef.Store(dialerGroup)
@@ -719,6 +755,27 @@ func NewControlPlane(
 		}
 		outboundName2Id[o.Name] = uint8(i)
 	}
+
+	// Validate redirect targets/cycles and publish the plane-local outbound
+	// table and redirect snapshot BEFORE activating connectivity checks so
+	// chained via dialers can resolve their upstream groups right away.
+	// core.outboundRedirectsSnap stays untouched until cutover below.
+	initialRedirects, err := buildOutboundRedirects(groups, outbounds)
+	if err != nil {
+		return nil, err
+	}
+	order := make([]consts.OutboundIndex, 0, len(outbounds))
+	for i := range outbounds {
+		order = append(order, consts.OutboundIndex(i))
+	}
+	viaDeps := buildViaDeps(groups, outboundName2Id)
+	plane.outbounds.Store(&outboundTable{
+		groups:  outbounds,
+		order:   order,
+		name2ID: outboundName2Id,
+		viaDeps: viaDeps,
+	})
+	plane.outboundRedirectsSnap.Store(buildOutboundRedirectTable(initialRedirects))
 
 	/// Node Connectivity Check.
 	for _, g := range outbounds {
@@ -781,25 +838,7 @@ func NewControlPlane(
 		initCleanup = append(initCleanup, trafficLogger.Close)
 	}
 
-	// New control plane.
-	ctx, cancel := context.WithCancel(context.Background())
-	initCleanup = append(initCleanup, cancel)
-	plane := &ControlPlane{
-		core:                        core,
-		deferFuncs:                  deferFuncs,
-		listenIp:                    "::",
-		runtimeStore:                runtimeStore,
-		subscriptionIntervalChanged: make(chan struct{}, 1),
-		ctx:                         ctx,
-		cancel:                      cancel,
-		lanInterface:                global.LanInterface,
-		wanInterface:                global.WanInterface,
-		globalConfig:                globalSnapshot,
-
-		udpTaskPool: NewUdpTaskPool[AddrPortPair, emitParam](AddrPortPairHash),
-
-		bpfMapJanitor: newBpfMapJanitor(func() *bpfObjects { return core.bpf.bpfObjects }),
-	}
+	// Attach runtime state to the control plane created before dialer init.
 	plane.routingMatcher.Store(routingMatcher)
 	dnsRouteCache := common.NewTimeWheelCache[dnsRouteCacheKey, consts.OutboundIndex](1*time.Hour, 5*time.Second, nil)
 	initCleanup = append(initCleanup, func() { _ = dnsRouteCache.Close() })
@@ -810,12 +849,7 @@ func NewControlPlane(
 	if trafficLogger != nil {
 		plane.trafficLogger.Store(trafficLogger)
 	}
-	order := make([]consts.OutboundIndex, 0, len(outbounds))
-	for i := range outbounds {
-		order = append(order, consts.OutboundIndex(i))
-	}
 	plane.resolvedLinks = dialerSet.SelectedLinks()
-	plane.outbounds.Store(&outboundTable{groups: outbounds, order: order, name2ID: outboundName2Id})
 	plane.groupDefHashes = make(map[string]uint64, len(groups))
 	for _, g := range groups {
 		plane.groupDefHashes[g.Name] = groupDefinitionHash(g)
@@ -823,11 +857,6 @@ func NewControlPlane(
 	plane.publishRoutingTexts(routingRuleTexts, routingFallbackText)
 	plane.filterLines.Store(&filterLines)
 	plane.lastSubHash = plane.subStateHash(tagToNodeList, groups)
-
-	// Validate redirect targets and cycles before mutating BPF.
-	if _, err := buildOutboundRedirects(groups, outbounds); err != nil {
-		return nil, err
-	}
 
 	/// DNS upstream.
 	dnsUpstream, err := dns.New(dnsConfig, &dns.NewOption{
@@ -2275,7 +2304,7 @@ func hashGroup(h *maphash.Hash, g config.Group) {
 }
 
 func hashGroupDefinition(h *maphash.Hash, g config.Group) {
-	fmt.Fprintf(h, "%s\x00%s\x00", g.Redirect, g.NextHop)
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00", g.Redirect, g.NextHop, g.Via)
 	fmt.Fprintf(h, "%d\x00%d\x00", g.CheckInterval, g.CheckTolerance)
 	for _, d := range g.UdpCheckDns {
 		h.WriteString(d)
@@ -2528,6 +2557,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
 	}
 	newDialerSet := outbound.NewDialerSetFromLinks(option, newTagToNodeList)
+	newDialerSet.SetGroupResolver(c.resolveOutboundGroup)
 
 	// Phase 3: build and commit groups/dialers.
 	log.Infoln("[update-sub] Phase 3: applying outbound groups and dialers...")
@@ -2750,18 +2780,108 @@ func buildOutboundRedirects(groups []config.Group, outbounds []*outbound.DialerG
 	return redirects, nil
 }
 
-// publishOutboundRedirectsLocked snapshots transitively resolved redirects into
-// an immutable O(1) lookup table. Must hold c.muOutboundRedirects.Lock().
-func (c *ControlPlane) publishOutboundRedirectsLocked() {
+func buildOutboundRedirectTable(redirects map[consts.OutboundIndex]consts.OutboundIndex) *outboundRedirectTable {
 	tbl := new(outboundRedirectTable)
 	for i := range tbl {
 		tbl[i] = -1
 	}
-	for fromIdx := range c.outboundRedirects {
-		if toIdx, ok := resolveRedirectTarget(c.outboundRedirects, fromIdx); ok {
+	for fromIdx := range redirects {
+		if toIdx, ok := resolveRedirectTarget(redirects, fromIdx); ok {
 			tbl[fromIdx] = int16(toIdx)
 		}
 	}
+	return tbl
+}
+
+// resolveOutboundGroup resolves an outbound group name to its current live
+// *DialerGroup following any active outbound redirect. Safe for concurrent
+// lock-free use by GroupDialer.
+func (c *ControlPlane) resolveOutboundGroup(name string) *outbound.DialerGroup {
+	if c == nil || name == "" {
+		return nil
+	}
+	table := c.outboundTable()
+	if table == nil || table.name2ID == nil {
+		return nil
+	}
+	rawID, ok := table.name2ID[name]
+	if !ok {
+		return nil
+	}
+	idx := consts.OutboundIndex(rawID)
+	if redirected, exists := c.lookupOutboundRedirect(idx); exists {
+		idx = redirected
+	}
+	if idx == consts.OutboundBlock || int(idx) >= len(table.groups) {
+		return nil
+	}
+	dg := table.groups[idx]
+	if dg == nil || dg.IsClosed() {
+		return nil
+	}
+	return dg
+}
+
+// notifyViaDependents wakes chained dialers waiting in discovery
+// backoff when their effective upstream target becomes alive or changes.
+// Lock-free so it is safe to call from aliveChangeCallback.
+func (c *ControlPlane) notifyViaDependents(targetID consts.OutboundIndex) {
+	if c == nil {
+		return
+	}
+	table := c.outboundTable()
+	if table == nil || len(table.viaDeps) == 0 {
+		return
+	}
+	snap := c.outboundRedirectsSnap.Load()
+	effectiveTarget := func(id consts.OutboundIndex) consts.OutboundIndex {
+		if snap != nil {
+			if target := snap[id]; target >= 0 {
+				return consts.OutboundIndex(target)
+			}
+		}
+		return id
+	}
+	for depID, upstreams := range table.viaDeps {
+		if int(depID) >= len(table.groups) {
+			continue
+		}
+		matches := false
+		for _, upID := range upstreams {
+			if effectiveTarget(upID) == targetID {
+				matches = true
+				break
+			}
+		}
+		if !matches {
+			continue
+		}
+		dg := table.groups[depID]
+		if dg == nil || dg.IsClosed() {
+			continue
+		}
+		for _, d := range dg.DialersSnapshot() {
+			if d == nil || !d.NeedAliveState() || d.Closed() || d.IsLocallyAlive() {
+				continue
+			}
+			// In groups with mixed per-filter via annotations, only
+			// wake dialers whose own effective upstream matches targetID.
+			if d.Property != nil && d.Property.Via != "" && table.name2ID != nil {
+				if rawID, ok := table.name2ID[d.Property.Via]; ok {
+					if effectiveTarget(consts.OutboundIndex(rawID)) != targetID {
+						continue
+					}
+				}
+			}
+			d.WakeDiscovery()
+		}
+	}
+}
+
+// publishOutboundRedirectsLocked snapshots transitively resolved redirects into
+// an immutable O(1) lookup table. Must hold c.muOutboundRedirects.Lock().
+func (c *ControlPlane) publishOutboundRedirectsLocked() {
+	tbl := buildOutboundRedirectTable(c.outboundRedirects)
 	c.outboundRedirectsSnap.Store(tbl)
 	if c.core != nil {
 		c.core.outboundRedirectsSnap.Store(tbl)

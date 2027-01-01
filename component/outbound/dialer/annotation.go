@@ -24,6 +24,7 @@ const (
 	AnnotationKey_Ecs         = "ecs"
 	AnnotationKey_RaceTag     = "race_tag"
 	AnnotationKey_RaceDelay   = "race_delay"
+	AnnotationKey_Via         = "via"
 
 	// DefaultRaceDelay is the backup launch delay used when a dialer carries
 	// race_tag without an explicit race_delay annotation.
@@ -91,6 +92,10 @@ type Annotation struct {
 	// When HasRaceDelay is false, DefaultRaceDelay applies.
 	RaceDelay    time.Duration
 	HasRaceDelay bool
+	// Via overrides the group-level via for dialers matched
+	// by this filter line. A value of "direct" opts out of a group-level
+	// via.
+	Via string
 }
 
 // EffectiveRaceDelay returns the launch delay relative to t=0 to use when this
@@ -215,6 +220,8 @@ func NewAnnotation(annotation []*config_parser.Param) (*Annotation, error) {
 			}
 			anno.RaceDelay = d
 			anno.HasRaceDelay = true
+		case AnnotationKey_Via:
+			anno.Via = strings.TrimSpace(param.Val)
 		default:
 			return nil, fmt.Errorf("unknown filter annotation: %v", param.Key)
 		}

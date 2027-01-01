@@ -36,6 +36,7 @@ dae (daeuniverse/dae)          — Original project
 | DNS `dns_cache_tag` | Dialer-level DNS cache domain annotation (`-l`), allowing dialers on the same VPS/region to share DNS cache |
 | DNS `ecs` | EDNS0 Client Subnet control: global `dns.ecs` default (`strip`) plus per-dialer `[ecs: ...]` annotation (`strip`/`<cidr>`/`pass`) — stops client-subnet leaks and CDN region mismatch through proxies |
 | Group `race_tag` / `race_delay` | Per-filter TLS first-reply (triggered on `ClientHello`, first non-empty response chunk wins), UDP QUIC `Initial` first-reply (on `udp_sniff_ports`, first non-empty reply datagram wins), and DNS forwarding racing / hedged dialing across alive dialers sharing the same tag (up to 3 candidates; covers `udp://`, `tcp://`, `tls://`, `https://`, `h3://`, `quic://`, `tcp+udp://` DNS upstreams with per-dialer `dns_cache_tag` / `ecs` isolation, and works with 0-RTT/multiplexed protocols like TUIC/Hysteria2/AnyTLS as well as VLESS/Trojan/SS; non-TLS, TLS 1.3 0-RTT early data, non-QUIC UDP, and coalesced QUIC 0-RTT fall back safely) |
+| Group `via` | Dynamic group-level proxy chaining (`via: <group>` and per-filter `[via: '<group>'\|'direct']`): landing nodes dynamically dial through an upstream group (following its selection policy and runtime `redirect`), with combined `via` + `redirect` DAG cycle validation and hot-update support via `dae update sub` |
 | DNS `static` | User-defined static DNS entries with A, AAAA, TXT records — hot-reloadable via HTTP API |
 | DNS `via` | Route DNS queries through a specific outbound group (e.g. `proxy_dns(via: ai)`) |
 | DNS `race` | Query multiple upstreams concurrently, first response wins — define race groups in the `upstream` section |
@@ -131,6 +132,47 @@ routing {
 
 Redirect groups are zero-cost: they carry no nodes, skip connectivity checks, and when redirected to `direct` or `block`, traffic is short-circuited entirely in eBPF kernel space without touching userspace.
 
+## Dynamic Proxy Chaining (Group `via`)
+
+`via` lets a landing group (or specific `filter` lines inside it) dynamically dial through another outbound `group` as its upstream hop:
+
+```text
+local -> upstream group (selected dynamically by policy) -> landing group -> destination
+```
+
+In contrast, the existing `next_hop` works in the opposite direction and points to a single static node name (`local -> this_group -> next_hop_node`).
+
+```shell
+group {
+  # Upstream dynamic selection group (may also be a redirect group, e.g. transit -> hk)
+  transit {
+    filter: subtag(sub1) && name(regex:'HK|SG')
+    policy: min_moving_avg(10s, 0.2)
+  }
+
+  # Landing group dialing through `transit`; route traffic to `landing`
+  landing {
+    via: transit
+    filter: subtag(landing_sub) && name(regex:'WARP|Residential')
+    # Override per filter line: use a different upstream group or opt out with 'direct'
+    filter: subtag(landing_sub) && name(regex:'JP-Exit') [via: 'jp']
+    filter: subtag(landing_sub) && name(regex:'Direct-Exit') [via: 'direct']
+    policy: min_moving_avg(10s, 0.2)
+  }
+}
+
+routing {
+  domain(keyword:openai, keyword:claude) -> landing
+}
+```
+
+Key rules and behavior:
+
+- **Dynamic upstream resolution**: new connections (TCP and UDP) always select the current best alive dialer from the upstream group without rebuilding downstream wrappers when upstream members change.
+- **`redirect` coexistence**: pointing `via` at a redirect group (or changing the upstream group's runtime redirect via HTTP API) works dynamically and immediately; declaring both `redirect` and `via` on the **same** group in config is rejected to keep redirect semantics unambiguous. (`block` is also rejected as a `via` target.)
+- **DAG cycle validation**: combined `via` + `redirect` dependency graphs are validated as a DAG at startup, on `dae update sub`, and on runtime `SetRedirect`, rejecting cycles and removal of still-referenced upstream groups before mutating live state.
+- **Racing & hot-update**: outer landing-group `race_tag`/`race_delay` continues to work normally (upstream groups do not race). Changing `via` values is hot-updatable via `dae update sub` — existing connections drain gracefully on retired wrappers without disconnecting shared upstream dialers.
+
 ## Hot Config Update
 
 `dae update` allows hot-updating specific parts of the running configuration **without a full reload**. It works by re-reading the config file and applying only the changed sections. Existing connections are preserved while their outbound ID remains in use; removing an outbound ID (for example, deleting a group) interrupts connections that use it.
@@ -185,8 +227,8 @@ Subscription update re-resolves all subscriptions and hot-swaps dialers. Group t
 | Add/remove nodes via subscription; add/remove subscription blocks | Nodes and dialers are refreshed from the subscriptions |
 | Add or delete a `group` block | A new group gets a free outbound ID. A deleted group's ID is retired, not reused immediately: cached routing results and established connections keep working through the old wrappers until they drain, and a later `dae update sub` releases the ID once no cached routing result names it |
 | Reorder `group` blocks | Outbound IDs stay the same; only the config/display order changes |
-| Modify `filter` rules/annotations, `policy`, check options, redirect target, `next_hop` | The group is rebuilt at the same outbound ID; dialer instances are reused by node property where possible |
-| Rename a group | A name-only rename keeps the outbound ID and existing connections; update all references to that name (routing, DNS, redirect target, next-hop) in the same config |
+| Modify `filter` rules/annotations, `policy`, check options, redirect target, `next_hop`, `via` | The group is rebuilt at the same outbound ID; dialer instances are reused by node property (including `via`) where possible |
+| Rename a group | A name-only rename keeps the outbound ID and existing connections; update all references to that name (routing, DNS, redirect target, next-hop, `via`) in the same config |
 
 > **Renaming a group without dropping connections:** change only the group's **name** (and every reference to that name) in one `dae update sub`. If you also want to change any other group property, do it in two separate `dae update sub` runs: rename first, then change the properties. Combining a rename with any other group property change cannot be recognized as a rename, so it is handled as delete+add: the group gets a new outbound ID, while the old ID is retired and its established connections continue on the old wrappers until they end; a later `dae update sub` releases the old ID once cached routing results stop naming it.
 
@@ -1063,7 +1105,7 @@ dns {
 | Hysteria2 | `hysteria2`, `hy2` | |
 | AnyTLS | `anytls` | |
 | MASQUE | `masque` | HTTP/3 CONNECT & RFC 9298 CONNECT-UDP over QUIC datagrams |
-| Proxy chain | `->` | Chain multiple protocols with `->` separator |
+| Proxy chain | `->` | Static chaining with `->` / `next_hop` (single node), plus dynamic group chaining via group/filter `via` |
 
 See [docs/en/proxy-protocols.md](./docs/en/proxy-protocols.md) for URI schemas and details.
 

@@ -93,3 +93,15 @@ func TestNewAnnotationRaceTagAndDelay(t *testing.T) {
 		}
 	})
 }
+
+func TestNewAnnotationVia(t *testing.T) {
+	a, err := NewAnnotation([]*config_parser.Param{
+		{Key: AnnotationKey_Via, Val: "  transit_hk  "},
+	})
+	if err != nil {
+		t.Fatalf("NewAnnotation: %v", err)
+	}
+	if a.Via != "transit_hk" {
+		t.Fatalf("Via = %q, want %q", a.Via, "transit_hk")
+	}
+}

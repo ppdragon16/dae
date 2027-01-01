@@ -100,11 +100,12 @@ var GroupDesc = Desc{
 Available functions: name, subtag. Not operator is supported.
 Available keys in name function: keyword, regex. No key indicates full match.
 Available keys in subtag function: regex. No key indicates full match.
-Available annotations: priority, add_latency, dns_cache_tag, ecs, race_tag, race_delay.
+Available annotations: priority, add_latency, dns_cache_tag, ecs, race_tag, race_delay, via.
 dns_cache_tag: Group dialers sharing the same DNS cache domain. Dialers with the same non-empty tag share DNS cache entries (useful when multiple dialers are on the same VPS in the same region), while dialers with different tags are isolated. When empty, falls back to per-group caching. Syntax: [dns_cache_tag: 'my_region']
 ecs: Per-dialer EDNS0 Client Subnet policy for queries forwarded through this dialer. 'strip' removes any client-subnet option before forwarding (answers then follow the resolver's view of the exit IP, and the client subnet is not leaked through the proxy). A CIDR prefix (e.g. '203.0.113.0/24', host bits are masked) injects or replaces the client-subnet option so CDN answers match that region. 'pass' forwards queries as-is, overriding the dns.ecs global default for this dialer. Absent means the dns.ecs default applies. Syntax: [ecs: 'strip'] or [ecs: '203.0.113.0/24'] or [ecs: 'pass']
 race_tag: Group alive dialers within the same group for TCP TLS first-byte (ClientHello -> ServerHello), UDP QUIC Initial first-reply (on udp_sniff_ports, default 443), and non-static DNS forwarding racing / hedged dialing (up to 3 candidates per connection/upstream, covering udp://, tcp://, tls://, https://, h3://, quic://, and tcp+udp:// DNS upstreams as well as both per-connection and 0-RTT/multiplexed proxy protocols such as TUIC, Hysteria2, and AnyTLS). For DNS, each candidate uses its own ecs policy and stores its answer under its own dns_cache_tag (+ ecs) cache domain; DNS race(...) upstream groups also launch all member primaries immediately at 0ms and schedule each member's race_tag backups independently at each backup's race_delay relative to t=0 (or 0ms on early primary failure). Non-TLS TCP traffic, TLS 1.3 0-RTT early data, non-QUIC UDP traffic (games, WireGuard, WebRTC/STUN, etc.), and QUIC datagrams carrying coalesced 0-RTT or other non-Initial packets safely fall back to the primary dialer without replaying bytes; note that reading initial client bytes waits up to sniffing_timeout (default 200ms) on server-speaks-first TCP protocols (e.g. SSH/SMTP). Syntax: [race_tag: 'hk']
 race_delay: Launch delay relative to t=0 (non-cumulative) when this dialer participates as a backup in a race_tag round (ignored when selected as primary, which always starts at 0ms). '0ms' launches immediately alongside the primary; omitted defaults to '200ms' (early failure/EOF of the primary launches all its unlaunched backups immediately at 0ms). Works for both homogeneous hedging (same delay on all lines) and heterogeneous protocol handicaps (e.g. VLESS '0ms' + TUIC '150ms'). Requires race_tag on the same filter line. Syntax: [race_tag: 'hk', race_delay: '150ms']
+via: Override the group's via for nodes matched by this filter line. Specify an outbound group name to dynamically dial through it (e.g. [via: 'my_group']), or 'direct' to connect directly and opt out of a group-level via.
 `,
 	"policy": `Dialer selection policy. For each new connection, select a node as dialer from group by this policy.
 Available values: random, fixed, min, min_avg10, min_moving_avg.
@@ -115,6 +116,7 @@ min_avg10: Select node by the average of latencies of last 10 checks.
 min_moving_avg: Select node by the moving average of latencies of checks, which means more recent latencies have higher weight.
 `,
 	"next_hop":              "Specify a node name as the next hop dialer. All dialers in this group will use the specified node as their next dialer instead of direct connection.",
+	"via":                   "Specify an outbound group name as the dynamic upstream hop dialer for all nodes in this group (supports dynamic policies such as min_moving_avg). Group dependencies are validated as a DAG at load and reload time. 'direct' is a no-op.",
 	"tcp_check_url":         "Override global config.",
 	"tcp_check_http_method": "Override global config.",
 	"udp_check_dns":         "Override global config.",

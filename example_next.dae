@@ -133,6 +133,24 @@ group {
   #   policy: min_moving_avg
   # }
 
+  # Example: dynamic proxy chaining with group/filter `via`.
+  # Traffic flows: local -> via group (selected dynamically by policy) -> landing -> destination.
+  # (Opposite of `next_hop`, which is: local -> this_group -> static single next_hop node.)
+  # Route traffic to `landing` in the routing section.
+  # - `via` follows upstream redirects dynamically (e.g. via: ai when ai redirects to sg).
+  # - A single group cannot set both `redirect` and `via` in config (`block` is also rejected).
+  # - Combined `via` + `redirect` graphs are DAG-validated on load, `dae update sub`, and SetRedirect.
+  # - Hot-updatable via `dae update sub` without dropping unrelated or draining connections.
+  # - Outer landing-group race_tag/race_delay still works; upstream groups do not race.
+  #
+  # landing {
+  #   via: sg
+  #   filter: subtag(sub1) && name(regex:'WARP|Residential')
+  #   filter: subtag(sub2) && name(regex:'HK-Exit') [via: 'hk']      # override upstream group
+  #   filter: subtag(sub3) && name(regex:'Direct-Exit') [via: 'direct'] # opt out of group via
+  #   policy: min_moving_avg(10s, 0.2)
+  # }
+
   # Redirect groups: no filter/policy required.
   # Traffic will be forwarded to the target group via direct dialer.
   macbook {

@@ -320,3 +320,41 @@ func TestDialer_InitialCheckFailureKeepsSupportMatrix(t *testing.T) {
 		t.Fatal("a failed discovery round wiped the support matrix before probing")
 	}
 }
+
+func TestDialer_WakeDiscoveryInterruptsLongBackoff(t *testing.T) {
+	d := NewDialer(&recoverableNetDialer{}, &GlobalOption{
+		CheckOptionsProvider: NewStaticCheckOptionsProvider(CheckOptions{CheckInterval: time.Hour}),
+	}, &Property{Property: D.Property{Name: "chained"}, Via: "upstream"}, true)
+	t.Cleanup(d.stopCheck)
+	if d.discoveryWakeCh == nil {
+		t.Fatal("expected discoveryWakeCh allocated for chained dialer")
+	}
+	plain := NewDialer(&recoverableNetDialer{}, &GlobalOption{}, &Property{Property: D.Property{Name: "plain"}}, true)
+	t.Cleanup(plain.stopCheck)
+	if plain.discoveryWakeCh != nil {
+		t.Fatal("non-chained dialer must not allocate discoveryWakeCh")
+	}
+	d.RegisterDialerGroup(&mockDialerGroup{id: 1})
+
+	var healthy atomic.Bool
+	var probes atomic.Int32
+	opt := &CheckOption{
+		networkType: common.NETWORK_TCP4,
+		CheckFunc: func() (bool, error) {
+			probes.Add(1)
+			if healthy.Load() {
+				return true, nil
+			}
+			return false, errors.New("upstream not ready")
+		},
+	}
+
+	go d.runCheckLoop(d.checkCtx, []*CheckOption{opt})
+	waitForCondition(t, 2*time.Second, func() bool { return probes.Load() >= 1 && !d.Alive() },
+		"first discovery attempt did not fail and mark dialer not-alive")
+
+	healthy.Store(true)
+	d.WakeDiscovery()
+	waitForCondition(t, 2*time.Second, func() bool { return d.Alive() },
+		"WakeDiscovery did not interrupt long discovery backoff")
+}

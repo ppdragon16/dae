@@ -21,7 +21,7 @@ func TestNextHopDoesNotCreateOrphanFirstHopDialer(t *testing.T) {
 		{Name: "name", Params: []*config_parser.Param{{Val: "hop1"}}},
 	}}
 	annotations := [][]*config_parser.Param{nil}
-	dialers, _, _, err := ds.FilterAndAnnotateOwners(filters, annotations, "hop2")
+	dialers, _, _, err := ds.FilterAndAnnotateOwners(filters, annotations, "hop2", "")
 	if err != nil {
 		t.Fatalf("FilterAndAnnotateOwners: %v", err)
 	}

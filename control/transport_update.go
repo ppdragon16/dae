@@ -73,6 +73,7 @@ func (c *ControlPlane) prepareTransportRebuild(trimmed *config.GlobalTrimmed) (*
 	}
 
 	newSet := outbound.NewDialerSetFromLinks(option, c.resolvedLinks)
+	newSet.SetGroupResolver(c.resolveOutboundGroup)
 	existing := make(map[*dialer.Dialer]struct{}, len(oldInuse))
 	for _, d := range oldInuse {
 		existing[d] = struct{}{}

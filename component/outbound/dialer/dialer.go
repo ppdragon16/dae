@@ -196,9 +196,10 @@ type Dialer struct {
 	mu                     sync.Mutex
 	registeredDialerGroups map[DialerGroup]struct{}
 
-	checkCh     chan time.Time
-	checkCtx    context.Context
-	checkCancel context.CancelFunc
+	checkCh         chan time.Time
+	discoveryWakeCh chan struct{}
+	checkCtx        context.Context
+	checkCancel     context.CancelFunc
 
 	// Cached parsed udp_check_dns servers. Invalidated when the provider's raw
 	// list changes; the raw list is read from the provider for every check.
@@ -297,6 +298,7 @@ type GlobalOption struct {
 type Property struct {
 	D.Property
 	SubscriptionTag string
+	Via             string
 }
 
 func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
@@ -320,6 +322,10 @@ func NewGlobalOption(global *config.GlobalTrimmed) *GlobalOption {
 // NewDialer is for register in general.
 func NewDialer(dialer netproxy.Dialer, option *GlobalOption, property *Property, needAliveState bool) *Dialer {
 	checkCtx, checkCancel := context.WithCancel(context.Background())
+	var discoveryWakeCh chan struct{}
+	if property != nil && property.Via != "" {
+		discoveryWakeCh = make(chan struct{}, 1)
+	}
 	d := &Dialer{
 		GlobalOption:           option,
 		Dialer:                 dialer,
@@ -332,6 +338,7 @@ func NewDialer(dialer netproxy.Dialer, option *GlobalOption, property *Property,
 		activeConns:            make(map[net.Conn]net.Conn),
 		udpEndpoints:           make(map[io.Closer]struct{}),
 		checkCh:                make(chan time.Time, 1),
+		discoveryWakeCh:        discoveryWakeCh,
 		checkCtx:               checkCtx,
 		checkCancel:            checkCancel,
 	}
@@ -429,6 +436,26 @@ func (d *Dialer) stopCheck() {
 // register-just-before-close window.
 func (d *Dialer) Closed() bool {
 	return d.closed.Load()
+}
+
+// IsLocallyAlive reports whether this wrapper is neither closed nor marked
+// dead locally, without recursing into d.Dialer.Alive().
+func (d *Dialer) IsLocallyAlive() bool {
+	return d != nil && !d.closed.Load() && d.alive.Load()
+}
+
+// WakeDiscovery nudges a chained dialer waiting in discovery backoff (for
+// example when its upstream via group transitions to alive or its
+// redirect target changes). Non-chained dialers have no discoveryWakeCh and
+// ignore this call.
+func (d *Dialer) WakeDiscovery() {
+	if d == nil || d.discoveryWakeCh == nil {
+		return
+	}
+	select {
+	case d.discoveryWakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (d *Dialer) AddCloseListener(fn func()) (unregister func(), closed bool) {

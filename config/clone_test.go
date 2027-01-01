@@ -160,6 +160,7 @@ func TestConfigCloneDeepAndIndependent(t *testing.T) {
 				FilterAnnotation: [][]*config_parser.Param{{sampleParam("tag", "us")}},
 				Policy:           "min_moving_avg",
 				NextHop:          "h",
+				Via:              "dp",
 				UdpCheckDns:      []string{"8.8.8.8:53"},
 				CheckInterval:    time.Minute,
 				CheckTolerance:   5 * time.Millisecond,

@@ -296,6 +296,23 @@ func (d *Dialer) runCheckLoop(ctx context.Context, checkOpts []*CheckOption) {
 // steady-state probe is retried retryCount times, spaced by retryInterval,
 // before the dialer is judged dead for that network type and discovery runs
 // again. Tests pass a short budget instead of waiting out RetryInterval.
+func sleepOrWake(done <-chan struct{}, wake <-chan struct{}, wait time.Duration, t *time.Timer) (*time.Timer, bool) {
+	if t == nil {
+		t = time.NewTimer(wait)
+	} else {
+		t.Reset(wait)
+	}
+	defer t.Stop()
+	select {
+	case <-done:
+		return t, false
+	case <-wake:
+		return t, true
+	case <-t.C:
+		return t, true
+	}
+}
+
 func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption, retryCount int, retryInterval time.Duration) {
 	done := ctx.Done()
 	log.WithFields(log.Fields{"node": d.Name}).Infoln("Connectivity check started")
@@ -345,6 +362,12 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 				slowWarn.Stop()
 			}
 			if checkOpt != nil {
+				if d.discoveryWakeCh != nil {
+					select {
+					case <-d.discoveryWakeCh:
+					default:
+					}
+				}
 				break
 			}
 			select {
@@ -372,7 +395,12 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 			// timers), and it sidesteps the stale-channel-value dance that a
 			// reused Timer needs on older Go.
 			var ok bool
-			if initialCheckTimer, ok = common.SleepOrDone(done, d.checkInterval(), initialCheckTimer); !ok {
+			if d.discoveryWakeCh != nil {
+				initialCheckTimer, ok = sleepOrWake(done, d.discoveryWakeCh, d.checkInterval(), initialCheckTimer)
+			} else {
+				initialCheckTimer, ok = common.SleepOrDone(done, d.checkInterval(), initialCheckTimer)
+			}
+			if !ok {
 				log.WithFields(log.Fields{"node": d.Name}).Infoln("Connectivity check stopped before it found a network type")
 				return
 			}

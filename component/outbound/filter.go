@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	log "github.com/daeuniverse/dae/pkg/logger"
@@ -108,7 +109,49 @@ type DialerSet struct {
 	// reusable lets a hot transport update keep wrappers whose underlying
 	// dialer is unaffected, avoiding construction of a replacement that would
 	// be discarded immediately.
-	reusable map[dialer.Property]*dialer.Dialer
+	reusable      map[dialer.Property]*dialer.Dialer
+	groupResolver GroupResolver
+	groupDialers  map[string]*GroupDialer
+}
+
+// SetGroupResolver configures the lookup used when constructing GroupDialers
+// for via references.
+func (s *DialerSet) SetGroupResolver(resolver GroupResolver) {
+	if s == nil {
+		return
+	}
+	s.groupResolver = resolver
+}
+
+// NormalizeVia trims and validates a via target, returning ""
+// for empty or "direct" (no-op / opt-out) and an error for "block".
+func NormalizeVia(groupVia, annoVia string) (string, error) {
+	target := strings.TrimSpace(annoVia)
+	if target == "" {
+		target = strings.TrimSpace(groupVia)
+	}
+	if target == "" || target == consts.OutboundDirect.String() {
+		return "", nil
+	}
+	if target == consts.OutboundBlock.String() {
+		return "", fmt.Errorf(`via cannot be %q`, target)
+	}
+	return target, nil
+}
+
+func (s *DialerSet) groupDialer(name string) (netproxy.Dialer, error) {
+	if s.groupResolver == nil {
+		return nil, fmt.Errorf("via %q requires a group resolver", name)
+	}
+	if s.groupDialers == nil {
+		s.groupDialers = make(map[string]*GroupDialer)
+	}
+	gd, ok := s.groupDialers[name]
+	if !ok {
+		gd = NewGroupDialer(name, s.groupResolver)
+		s.groupDialers[name] = gd
+	}
+	return gd, nil
 }
 
 // AddReusableDialer makes future node creation reuse d without constructing a
@@ -123,14 +166,14 @@ func (s *DialerSet) AddReusableDialer(d *dialer.Dialer) {
 	s.reusable[*d.Property] = d
 }
 
-func (s *DialerSet) createDialerIfNeeded(nodeInfo *NodeInfo) (*dialer.Dialer, error) {
+func (s *DialerSet) createDialerIfNeededWithBase(nodeInfo *NodeInfo, base netproxy.Dialer) (*dialer.Dialer, error) {
 	if nodeInfo.CreatedDialer == nil {
 		if d, ok := s.reusable[*nodeInfo.Property]; ok {
 			nodeInfo.CreatedDialer = d
 			return d, nil
 		}
 	}
-	return nodeInfo.createDialerIfNeeded(s.option, direct.Direct)
+	return nodeInfo.createDialerIfNeeded(s.option, base)
 }
 
 // sortedSubscriptionTags returns the tag map's keys in a stable order so the
@@ -294,37 +337,52 @@ func (s *DialerSet) filterHitWithCache(nodeInfo *NodeInfo, filters []*config_par
 	return true, nil
 }
 
-func (s *DialerSet) createDialerForNode(nodeInfo, nextHopInfo *NodeInfo) (*dialer.Dialer, error) {
+func (s *DialerSet) createDialerForNode(nodeInfo, nextHopInfo *NodeInfo, via string) (*dialer.Dialer, error) {
 	nodeInfo.selected = true
-	if nextHopInfo == nil {
-		d, err := s.createDialerIfNeeded(nodeInfo)
+	if nextHopInfo == nil && via == "" {
+		d, err := s.createDialerIfNeededWithBase(nodeInfo, direct.Direct)
 		if err != nil {
 			log.Infof("failed to create dialer for node %v: %v", nodeInfo.Link, err)
 			return nil, err
 		}
 		return d, nil
 	}
-	nextHopInfo.selected = true
+	var base netproxy.Dialer = direct.Direct
+	if via != "" {
+		var err error
+		base, err = s.groupDialer(via)
+		if err != nil {
+			return nil, err
+		}
+	}
 	property := *nodeInfo.Property
-	property.Name = fmt.Sprintf("%s->%s", nodeInfo.Property.Name, nextHopInfo.Property.Name)
-	property.Protocol = fmt.Sprintf("%s->%s", nodeInfo.Property.Protocol, nextHopInfo.Property.Protocol)
-	property.Address = fmt.Sprintf("%s->%s", nodeInfo.Property.Address, nextHopInfo.Property.Address)
+	property.Via = via
+	dialers := nodeInfo.Dialers
+	link := nodeInfo.Link
+	if nextHopInfo != nil {
+		nextHopInfo.selected = true
+		property.Name = fmt.Sprintf("%s->%s", nodeInfo.Property.Name, nextHopInfo.Property.Name)
+		property.Protocol = fmt.Sprintf("%s->%s", nodeInfo.Property.Protocol, nextHopInfo.Property.Protocol)
+		property.Address = fmt.Sprintf("%s->%s", nodeInfo.Property.Address, nextHopInfo.Property.Address)
+		dialers = slices.Concat(nodeInfo.Dialers, nextHopInfo.Dialers)
+		link = fmt.Sprintf("%s->%s", nodeInfo.Link, nextHopInfo.Link)
+	}
 	if s.nodeInfosMap == nil {
 		s.nodeInfosMap = make(map[dialer.Property]*NodeInfo)
 	}
-	nextHopNodeInfo, ok := s.nodeInfosMap[property]
+	derivedInfo, ok := s.nodeInfosMap[property]
 	if !ok {
-		nextHopNodeInfo = &NodeInfo{
+		derivedInfo = &NodeInfo{
 			Property: &property,
-			Dialers:  slices.Concat(nodeInfo.Dialers, nextHopInfo.Dialers),
-			Link:     fmt.Sprintf("%s->%s", nodeInfo.Link, nextHopInfo.Link),
-			tfo:      nodeInfo.tfo,
+			Dialers:  dialers,
+			Link:     link,
+			tfo:      nodeInfo.tfo && via == "",
 		}
-		s.nodeInfosMap[property] = nextHopNodeInfo
+		s.nodeInfosMap[property] = derivedInfo
 	}
-	d, err := s.createDialerIfNeeded(nextHopNodeInfo)
+	d, err := s.createDialerIfNeededWithBase(derivedInfo, base)
 	if err != nil {
-		log.Infof("failed to create dialer for node %v: %v", nextHopNodeInfo.Link, err)
+		log.Infof("failed to create dialer for node %v: %v", derivedInfo.Link, err)
 		return nil, err
 	}
 	return d, nil
@@ -336,9 +394,17 @@ func (s *DialerSet) createDialerForNode(nodeInfo, nextHopInfo *NodeInfo) (*diale
 // dialers -- so this index is what "the priority defined in the config" means:
 // the control API groups dialers by it and rewrites that line when a priority is
 // persisted.
-func (s *DialerSet) FilterAndAnnotateOwners(filters [][]*config_parser.Function, annotations [][]*config_parser.Param, nextHop string) (dialers []*dialer.Dialer, filterAnnotations []*dialer.Annotation, owners []int, err error) {
+func (s *DialerSet) FilterAndAnnotateOwners(filters [][]*config_parser.Function, annotations [][]*config_parser.Param, nextHop, via string) (dialers []*dialer.Dialer, filterAnnotations []*dialer.Annotation, owners []int, err error) {
 	if len(filters) != len(annotations) {
 		return nil, nil, nil, fmt.Errorf("[CODE BUG]: unmatched annotations length: %v filters and %v annotations", len(filters), len(annotations))
+	}
+
+	groupVia, err := NormalizeVia(via, "")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(filters) == 0 && groupVia != "" && s.groupResolver == nil {
+		return nil, nil, nil, fmt.Errorf("via %q requires a group resolver", groupVia)
 	}
 
 	// Find NextHop dialer if specified
@@ -359,7 +425,7 @@ func (s *DialerSet) FilterAndAnnotateOwners(filters [][]*config_parser.Function,
 nextDialerLoop:
 	for _, nodeInfo := range s.nodeInfos {
 		if len(filters) == 0 {
-			d, err := s.createDialerForNode(nodeInfo, nextHopInfo)
+			d, err := s.createDialerForNode(nodeInfo, nextHopInfo, groupVia)
 			if err != nil {
 				continue
 			}
@@ -375,21 +441,35 @@ nextDialerLoop:
 				return nil, nil, nil, err
 			}
 			if hit {
-				// Create dialer if it hasn't been created yet (skip standalone
-				// first-hop wrapper when chaining with next_hop to avoid leaking it).
-				d, err := s.createDialerForNode(nodeInfo, nextHopInfo)
-				if err != nil {
-					continue nextDialerLoop
-				}
-
 				anno := parsedAnnos[j]
 				if anno == nil {
 					anno, err = dialer.NewAnnotation(annotations[j])
 					if err != nil {
 						return nil, nil, nil, fmt.Errorf("apply filter annotation: %w", err)
 					}
+					if _, err := NormalizeVia(groupVia, anno.Via); err != nil {
+						return nil, nil, nil, fmt.Errorf("apply filter annotation: %w", err)
+					}
 					parsedAnnos[j] = anno
 				}
+				effectiveVia := groupVia
+				if anno.Via != "" {
+					if anno.Via == consts.OutboundDirect.String() {
+						effectiveVia = ""
+					} else {
+						effectiveVia = anno.Via
+					}
+				}
+				if effectiveVia != "" && s.groupResolver == nil {
+					return nil, nil, nil, fmt.Errorf("via %q requires a group resolver", effectiveVia)
+				}
+				// Create dialer if it hasn't been created yet (skip standalone
+				// first-hop wrapper when chaining with next_hop or via to avoid leaking it).
+				d, err := s.createDialerForNode(nodeInfo, nextHopInfo, effectiveVia)
+				if err != nil {
+					continue nextDialerLoop
+				}
+
 				dialers = append(dialers, d)
 				filterAnnotations = append(filterAnnotations, anno)
 				owners = append(owners, j)

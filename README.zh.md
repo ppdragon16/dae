@@ -36,6 +36,7 @@ dae (daeuniverse/dae)          — 原始项目
 | DNS `dns_cache_tag` | 节点级 DNS 缓存域标注（`-l`），同 VPS/地区的节点可共享 DNS 缓存 |
 | DNS `ecs` | EDNS0 Client Subnet 控制：全局 `dns.ecs` 默认值（`strip`）+ 节点级 `[ecs: ...]` 标注（`strip`/`<cidr>`/`pass`）——防止客户端网段经代理泄漏与 CDN 区域错配 |
 | Group `race_tag` / `race_delay` | 节点级 TCP TLS 首回包（识别 `ClientHello` 后取首个非空响应分片）、UDP QUIC `Initial` 首回包（`udp_sniff_ports`，默认 `443`，取首个非空应答数据报）与 DNS 转发竞速 / 错峰对冲（同组同 tag 最多 3 个存活候选；覆盖 `udp://`、`tcp://`、`tls://`、`https://`、`h3://`、`quic://`、`tcp+udp://` DNS 上游并严格隔离各节点 `dns_cache_tag` / `ecs` 缓存域；同时兼容 TUIC/Hysteria2/AnyTLS 等 0-RTT/复用协议与 VLESS/Trojan/SS；非 TLS、TLS 1.3 0-RTT early_data、非 QUIC UDP 及合并了 0-RTT 的 QUIC 数据报自动安全回退） |
+| Group `via` | 动态链式代理（组级 `via: <group>` 与 filter 级 `[via: '<group>'\|'direct']`）：落地节点动态经由前置 outbound 组拨号（实时跟随前置组选路策略与运行期 `redirect`），支持 `via` + `redirect` 联合 DAG 防环校验与 `dae update sub` 无中断热更新 |
 | DNS `static` | 用户自定义静态 DNS 条目，支持 A、AAAA、TXT 记录，可通过 HTTP API 热更新 |
 | DNS `via` | DNS 查询通过指定 outbound 组发出（如 `proxy_dns(via: ai)`） |
 | DNS `race` | 并发查询多个上游，取最快响应——在 `upstream` 段定义 race 组 |
@@ -131,6 +132,47 @@ routing {
 
 Redirect group 零开销：不携带节点、跳过连通性检查；当 redirect 目标是 `direct` 或 `block` 时，流量完全在 eBPF 内核空间短路处理，不经过用户态。
 
+## 动态链式代理（Group `via`）
+
+`via` 支持让落地组（或组内某条 `filter`）动态经由另一个 outbound `group` 作为前置跳拨号：
+
+```text
+本机 -> 前置组（按策略动态选优） -> 落地组 -> 目标网站
+```
+
+与现有 `next_hop` 的方向相反：`next_hop` 是 `本机 -> 本组 -> next_hop 单节点`，而 `via` 是 `本机 -> via 前置组 -> 本组`。
+
+```shell
+group {
+  # 动态选优前置组（也可以是 redirect 组，例如 transit -> hk）
+  transit {
+    filter: subtag(sub1) && name(regex:'HK|SG')
+    policy: min_moving_avg(10s, 0.2)
+  }
+
+  # 落地组经由 transit 拨号；routing 中指向 landing 即可走链式
+  landing {
+    via: transit
+    filter: subtag(landing_sub) && name(regex:'WARP|Residential')
+    # 单条 filter 覆盖：指定其他前置组，或用 'direct' 退出组级 via
+    filter: subtag(landing_sub) && name(regex:'JP-Exit') [via: 'jp']
+    filter: subtag(landing_sub) && name(regex:'Direct-Exit') [via: 'direct']
+    policy: min_moving_avg(10s, 0.2)
+  }
+}
+
+routing {
+  domain(keyword:openai, keyword:claude) -> landing
+}
+```
+
+关键规则与行为：
+
+- **动态解析**：新建 TCP/UDP 连接每次都会从前置组动态选择当前最优存活节点；前置组成员变化时无需重建落地组 wrapper。
+- **与 `redirect` 共存**：`via` 指向一个 redirect 组（或运行期通过 API 修改前置组的 redirect）会即时动态生效；同一个组在配置中不能同时声明 `redirect` 和 `via`（`block` 也不可作为 `via` 目标）。
+- **DAG 防环校验**：启动、`dae update sub` 和运行期 `SetRedirect` 都会对 `via` + `redirect` 做联合有向无环图校验，环路及删除仍被引用的前置组都会在修改在线状态前被拒绝。
+- **竞速与热更新**：落地组外层 `race_tag`/`race_delay` 照常生效（前置组不做竞速）。修改 `via` 支持 `dae update sub` 无中断热更：旧连接在退役 wrapper 上自然排空，不会误关共享的前置节点会话。
+
 ## Hot Config Update
 
 `dae update` 支持无需完整重载地热更新配置的特定部分——重新读取配置文件并仅应用变更的部分。只要 outbound ID 仍在使用，现有连接就会被保留；移除 outbound ID（例如删除 group）会中断使用该 ID 的连接。
@@ -181,10 +223,10 @@ dae update api      # 重启控制 API server 以应用 api 设置
 | 通过订阅增删节点；增删 subscription 块 | 从订阅刷新节点和 dialer |
 | 新增或删除 `group` 块 | 新增 group 获得空闲 outbound ID。删除 group 后旧 ID 进入 retired，不会立即复用：旧的缓存 routing 结果和已建立连接继续通过旧 wrapper 工作直到流结束，之后的 `dae update sub` 在确认没有缓存 routing 结果引用它后才释放该 ID |
 | 调整 `group` 块顺序 | outbound ID 不变，仅配置/展示顺序变化 |
-| 修改 `filter` 规则/标注、`policy`、check 选项、redirect target、`next_hop` | 在相同 outbound ID 上重建 group；尽可能按节点 Property 复用 dialer 实例 |
-| 重命名 group | 仅改名字时保留 outbound ID 和现有连接；需在同一次配置中更新所有对该名字的引用（routing、DNS、redirect target、next-hop） |
+| 修改 `filter` 规则/标注、`policy`、check 选项、redirect target、`next_hop`、`via` | 在相同 outbound ID 上重建 group；尽可能按节点 Property（含 `via`）复用 dialer 实例 |
+| 重命名 group | 仅改名字时保留 outbound ID 和现有连接；需在同一次配置中更新所有对该名字的引用（routing、DNS、redirect target、next-hop、`via`） |
 
-> **改名且不断连接：** 请在**一次** `dae update sub` 中只修改 group 的**名字**（以及所有引用该名字的配置，如 routing、DNS、redirect target、next-hop）。如果还想修改该 group 的其他属性，请分两次执行 `dae update sub`：先只改名，再修改属性。改名同时修改其他属性无法被识别为改名，会被当作删除+新增处理：group 会获得新的 outbound ID；旧 ID 会进入 retired，现有连接继续走旧 wrapper 直到结束，待缓存 routing 结果不再引用旧 ID 后由后续 `dae update sub` 回收。
+> **改名且不断连接：** 请在**一次** `dae update sub` 中只修改 group 的**名字**（以及所有引用该名字的配置，如 routing、DNS、redirect target、next-hop、`via`）。如果还想修改该 group 的其他属性，请分两次执行 `dae update sub`：先只改名，再修改属性。改名同时修改其他属性无法被识别为改名，会被当作删除+新增处理：group 会获得新的 outbound ID；旧 ID 会进入 retired，现有连接继续走旧 wrapper 直到结束，待缓存 routing 结果不再引用旧 ID 后由后续 `dae update sub` 回收。
 
 > **注意：** `dae update sub` 只覆盖订阅和 group/outbound 配置；其他 section 分别使用 `dae update global`、`dae update dns`、`dae update routing`、`dae update api`，剩余不支持热更新的 `global` 字段仍需完整重载（`SIGUSR1`）。
 
@@ -957,7 +999,7 @@ dns {
 | Hysteria2 | `hysteria2`、`hy2` | |
 | AnyTLS | `anytls` | |
 | MASQUE | `masque` | HTTP/3 CONNECT 及基于 QUIC 数据报的 RFC 9298 CONNECT-UDP |
-| Proxy chain | `->` | 用 `->` 分隔符串联多个协议 |
+| Proxy chain | `->` | 静态链式支持 `->` / `next_hop`（单节点），动态组链式支持组级/filter 级 `via` |
 
 详见 [docs/en/proxy-protocols.md](./docs/en/proxy-protocols.md)。
 
