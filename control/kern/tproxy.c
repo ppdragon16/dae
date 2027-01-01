@@ -2521,40 +2521,68 @@ static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 // Probe whether skb->network_header sits at offset ETH_HLEN (14) on an L3
 // hook (e.g. ARPHRD_RAWIP/ARPHRD_NONE devices carrying Ethernet headers).
 static __noinline __u32
-network_header_at_eth_hlen(struct __sk_buff *skb, __u32 head)
+network_header_at_eth_hlen(struct __sk_buff *skb, __u32 total_len)
 {
 	__u8 probe[2];
 
-	if (head < ETH_HLEN + 1 || head > ETH_HLEN + 1 + 0xffff)
+	if (total_len < ETH_HLEN + 1)
 		return 0;
-	__u32 offset = head - ETH_HLEN - 1;
+	if (total_len <= ETH_HLEN + 1 + 0xffff) {
+		__u32 offset = total_len - ETH_HLEN - 1;
 
-	// Relative to BPF_HDR_START_NET (nh = network_header - data):
-	// len=1 succeeds iff nh <= ETH_HLEN; len=2 fails iff nh >= ETH_HLEN.
-	if (bpf_skb_load_bytes_relative(skb, offset, probe, 1,
+		// Relative to BPF_HDR_START_NET (nh = network_header - data):
+		// len=1 succeeds iff nh <= ETH_HLEN; len=2 fails iff nh >= ETH_HLEN.
+		// Compare against skb->len because bpf_skb_load_bytes_relative falls
+		// back to skb_copy_bits across nonlinear paged fragments.
+		if (bpf_skb_load_bytes_relative(skb, offset, probe, 1,
+						BPF_HDR_START_NET) != 0)
+			return 0;
+		if (bpf_skb_load_bytes_relative(skb, offset, probe, 2,
+						BPF_HDR_START_NET) == 0)
+			return 0;
+		return ETH_HLEN;
+	}
+
+	// For >64 KiB skbs (e.g. BIG TCP / IPv6 GSO) whose tail offset exceeds
+	// bpf_skb_load_bytes_relative's 0xffff bound, match the leading 8 bytes
+	// at BPF_HDR_START_NET against offset ETH_HLEN vs offset 0.
+	__u64 net_head = 0, l2_pay = 0, l3_head = 0;
+
+	if (bpf_skb_load_bytes_relative(skb, 0, &net_head, sizeof(net_head),
 					BPF_HDR_START_NET) != 0)
 		return 0;
-	if (bpf_skb_load_bytes_relative(skb, offset, probe, 2,
-					BPF_HDR_START_NET) == 0)
+	if (bpf_skb_load_bytes(skb, ETH_HLEN, &l2_pay, sizeof(l2_pay)) != 0)
 		return 0;
-	return ETH_HLEN;
+	if (bpf_skb_load_bytes(skb, 0, &l3_head, sizeof(l3_head)) != 0)
+		return 0;
+	return (net_head == l2_pay && net_head != l3_head) ? ETH_HLEN : 0;
 }
 
 static __always_inline __u32 l3_link_h_len(struct __sk_buff *skb)
 {
+	if (skb->protocol != bpf_htons(ETH_P_IP) &&
+	    skb->protocol != bpf_htons(ETH_P_IPV6))
+		return 0;
+
+	__u32 total_len = skb->len;
+
+	if (total_len < ETH_HLEN + 1)
+		return 0;
+
 	void *data = (void *)(long)skb->data;
 	void *data_end = (void *)(long)skb->data_end;
-	__u32 head = (__u32)((long)data_end - (long)data);
-
-	if (head < ETH_HLEN + 1 || head > ETH_HLEN + 1 + 0xffff)
-		return 0;
 	struct ethhdr *eth = data;
+	__u16 h_proto = 0;
 
-	if ((void *)(eth + 1) > data_end)
+	if ((void *)(eth + 1) <= data_end) {
+		h_proto = pkt_load16(&eth->h_proto);
+	} else if (bpf_skb_load_bytes(skb, offsetof(struct ethhdr, h_proto),
+				      &h_proto, sizeof(h_proto)) != 0) {
 		return 0;
-	if (likely(pkt_load16(&eth->h_proto) != skb->protocol))
+	}
+	if (likely(h_proto != skb->protocol))
 		return 0;
-	return network_header_at_eth_hlen(skb, head);
+	return network_header_at_eth_hlen(skb, total_len);
 }
 
 // Keep L2 and L3 bodies in separate static __noinline subprograms so:
@@ -2580,6 +2608,9 @@ int lan_egress_l2(struct __sk_buff *skb)
 SEC("tc/lan_egress_l3")
 int lan_egress_l3(struct __sk_buff *skb)
 {
+	if (likely(skb->ingress_ifindex != NOWHERE_IFINDEX ||
+		   skb->protocol != bpf_htons(ETH_P_IPV6)))
+		return TC_ACT_UNSPEC;
 	if (unlikely(l3_link_h_len(skb) == ETH_HLEN))
 		return do_lan_egress_l2(skb);
 	return do_lan_egress_l3(skb);
@@ -2639,6 +2670,8 @@ int tproxy_wan_egress_l2(struct __sk_buff *skb)
 SEC("tc/wan_egress_l3")
 int tproxy_wan_egress_l3(struct __sk_buff *skb)
 {
+	if (skb->ingress_ifindex != NOWHERE_IFINDEX)
+		return TC_ACT_UNSPEC;
 	if (unlikely(l3_link_h_len(skb) == ETH_HLEN))
 		return do_tproxy_wan_l2(skb);
 	return do_tproxy_wan_l3(skb);

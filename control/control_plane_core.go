@@ -250,17 +250,12 @@ func (c *controlPlaneCore) Close() (err error) {
 func linkHdrLenFromLink(link netlink.Link) uint32 {
 	attrs := link.Attrs()
 	switch attrs.EncapType {
-	case "none", "ipip", "tunnel6", "sit", "ppp", "tun", "rawip", "unknown519":
-		// unknown519 is ARPHRD_RAWIP (519) in vishvananda/netlink v1.3.1.
+	case "none", "ipip", "tunnel6", "sit", "ppp", "tun", "rawip", "unknown519", "gre", "ip6gre", "unknown823":
+		// unknown519 is ARPHRD_RAWIP (519) and unknown823 is ARPHRD_IP6GRE (823)
+		// in vishvananda/netlink v1.3.1. GRE/IP6GRE are always L3 raw-IP devices
+		// even when IFF_BROADCAST is set (multicast-remote GRE); gretap and
+		// ip6gretap use ARPHRD_ETHER ("ether").
 		return consts.LinkHdrLen_None
-	case "gre", "ip6gre", "unknown823":
-		// unknown823 is ARPHRD_IP6GRE (823). Both point-to-point and multipoint
-		// (NBMA, IFF_NOARP) GRE carry raw IP; only broadcast GRETAP carries an
-		// Ethernet header.
-		if attrs.RawFlags&unix.IFF_BROADCAST == 0 {
-			return consts.LinkHdrLen_None
-		}
-		return consts.LinkHdrLen_Ethernet
 	case "ether":
 		return consts.LinkHdrLen_Ethernet
 	default:

@@ -31,12 +31,13 @@ func TestLinkHdrLenFromLink(t *testing.T) {
 		{name: "rawip named", encap: "rawip", want: consts.LinkHdrLen_None},
 		{name: "p2p gre", encap: "gre", rawFlags: unix.IFF_POINTOPOINT, want: consts.LinkHdrLen_None},
 		{name: "multipoint gre noarp", encap: "gre", rawFlags: unix.IFF_NOARP, want: consts.LinkHdrLen_None},
-		{name: "broadcast gretap", encap: "gre", rawFlags: unix.IFF_BROADCAST, want: consts.LinkHdrLen_Ethernet},
-		{name: "p2p+broadcast gre", encap: "gre", rawFlags: unix.IFF_POINTOPOINT | unix.IFF_BROADCAST, want: consts.LinkHdrLen_Ethernet},
+		{name: "multicast l3 gre broadcast", encap: "gre", rawFlags: unix.IFF_BROADCAST, want: consts.LinkHdrLen_None},
+		{name: "p2p+broadcast gre", encap: "gre", rawFlags: unix.IFF_POINTOPOINT | unix.IFF_BROADCAST, want: consts.LinkHdrLen_None},
 		{name: "p2p ip6gre unknown823", encap: "unknown823", rawFlags: unix.IFF_POINTOPOINT, want: consts.LinkHdrLen_None},
 		{name: "multipoint ip6gre unknown823", encap: "unknown823", rawFlags: 0, want: consts.LinkHdrLen_None},
 		{name: "named ip6gre noarp", encap: "ip6gre", rawFlags: unix.IFF_NOARP, want: consts.LinkHdrLen_None},
-		{name: "non-p2p ip6gre unknown823", encap: "unknown823", rawFlags: unix.IFF_BROADCAST, want: consts.LinkHdrLen_Ethernet},
+		{name: "multicast l3 ip6gre unknown823", encap: "unknown823", rawFlags: unix.IFF_BROADCAST, want: consts.LinkHdrLen_None},
+		{name: "gretap ether", encap: "ether", rawFlags: unix.IFF_BROADCAST | unix.IFF_MULTICAST, want: consts.LinkHdrLen_Ethernet},
 		{name: "unknown fallback", encap: "mystery0", want: consts.LinkHdrLen_Ethernet},
 	}
 	for _, tc := range cases {
