@@ -248,13 +248,23 @@ func (c *controlPlaneCore) Close() (err error) {
 }
 
 func linkHdrLenFromLink(link netlink.Link) uint32 {
-	switch link.Attrs().EncapType {
-	case "none", "ipip", "ppp", "tun":
+	attrs := link.Attrs()
+	switch attrs.EncapType {
+	case "none", "ipip", "tunnel6", "sit", "ppp", "tun", "rawip", "unknown519":
+		// unknown519 is ARPHRD_RAWIP (519) in vishvananda/netlink v1.3.1.
 		return consts.LinkHdrLen_None
+	case "gre", "ip6gre", "unknown823":
+		// unknown823 is ARPHRD_IP6GRE (823). Both point-to-point and multipoint
+		// (NBMA, IFF_NOARP) GRE carry raw IP; only broadcast GRETAP carries an
+		// Ethernet header.
+		if attrs.RawFlags&unix.IFF_BROADCAST == 0 {
+			return consts.LinkHdrLen_None
+		}
+		return consts.LinkHdrLen_Ethernet
 	case "ether":
 		return consts.LinkHdrLen_Ethernet
 	default:
-		log.Warnf("Maybe unsupported link type %v, using default link header length", link.Attrs().EncapType)
+		log.Warnf("Maybe unsupported link type %v, using default link header length", attrs.EncapType)
 		return consts.LinkHdrLen_Ethernet
 	}
 }

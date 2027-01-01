@@ -1732,6 +1732,22 @@ static __always_inline int redirect_to_control_plane_egress(void)
 	return bpf_redirect(ifindex, 0);
 }
 
+#define LISTENER_IDX_MARKER 0x100U
+
+// Mix parsed 4-tuple fields (plus IPv6 word 2 so hosts sharing a ::1 IID still
+// spread across listeners) into a deterministic slot index carried in skb->cb[4].
+static __always_inline __u32
+listener_index_marker(const struct tuples_key *five, __u32 reuseport)
+{
+	__u32 s = bpf_ntohl(five->sip.u6_addr32[3]);
+	__u32 d = bpf_ntohl(five->dip.u6_addr32[3]);
+	__u32 hi = bpf_ntohl(five->sip.u6_addr32[2] ^ five->dip.u6_addr32[2]);
+	__u32 p = ((__u32)bpf_ntohs(five->sport) << 16) | bpf_ntohs(five->dport);
+	__u32 h = (s + ((d << 8) | (d >> 24)) + ((p << 16) | (p >> 16))) ^ hi;
+
+	return LISTENER_IDX_MARKER | (h % reuseport);
+}
+
 static __always_inline int assign_listener(struct __sk_buff *skb, __u8 l4proto)
 {
 	__u32 reuseport = PARAM.tproxy_reuseport;
@@ -1743,11 +1759,18 @@ static __always_inline int assign_listener(struct __sk_buff *skb, __u8 l4proto)
 	__u32 proto_bit = (l4proto == IPPROTO_TCP) ? 0 : 1;
 	__u32 key = proto_bit;
 	if (reuseport > 1) {
-		// Spread over the listener pool by packet hash; packets without
-		// an l4 hash land on slot 0.
-		__u32 h = skb->hash;
-		if (h)
-			key = (h % reuseport) * 2 + proto_bit;
+		__u32 idx = skb->cb[4] - LISTENER_IDX_MARKER;
+
+		if (idx < reuseport) {
+			key = idx * 2 + proto_bit;
+		} else {
+			// Fall back to packet hash when cb[4] is unset; packets
+			// without an l4 hash land on slot 0.
+			__u32 h = skb->hash;
+
+			if (h)
+				key = (h % reuseport) * 2 + proto_bit;
+		}
 	}
 
 	struct bpf_sock *sk;
@@ -2336,8 +2359,16 @@ control_plane:
 		goto block;
 	// Assign to control plane.
 	// Set cb[] before prep so dae0peer_ingress can filter on TPROXY_MARK.
+	__u8 listener_l4 = l4proto == IPPROTO_UDP ? IPPROTO_UDP :
+			   (is_tcp_syn ? IPPROTO_TCP : 0);
+
 	skb->cb[0] = TPROXY_MARK;
-	skb->cb[1] = l4proto == IPPROTO_UDP ? IPPROTO_UDP : (is_tcp_syn ? IPPROTO_TCP : 0);
+	skb->cb[1] = listener_l4;
+	if (PARAM.tproxy_reuseport > 1 && listener_l4 != 0)
+		skb->cb[4] = listener_index_marker(&pkt->tuples.five,
+						   PARAM.tproxy_reuseport);
+	else
+		skb->cb[4] = 0;
 	if (prep_redirect_to_control_plane(skb,
 					   (link_h_len << 1) | (is_wan ? 1 : 0),
 					   &pkt->tuples, &pkt->ethh, now_ns))
@@ -2487,28 +2518,95 @@ static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 	return TC_ACT_UNSPEC;
 }
 
+// Probe whether skb->network_header sits at offset ETH_HLEN (14) on an L3
+// hook (e.g. ARPHRD_RAWIP/ARPHRD_NONE devices carrying Ethernet headers).
+static __noinline __u32
+network_header_at_eth_hlen(struct __sk_buff *skb, __u32 head)
+{
+	__u8 probe[2];
+
+	if (head < ETH_HLEN + 1 || head > ETH_HLEN + 1 + 0xffff)
+		return 0;
+	__u32 offset = head - ETH_HLEN - 1;
+
+	// Relative to BPF_HDR_START_NET (nh = network_header - data):
+	// len=1 succeeds iff nh <= ETH_HLEN; len=2 fails iff nh >= ETH_HLEN.
+	if (bpf_skb_load_bytes_relative(skb, offset, probe, 1,
+					BPF_HDR_START_NET) != 0)
+		return 0;
+	if (bpf_skb_load_bytes_relative(skb, offset, probe, 2,
+					BPF_HDR_START_NET) == 0)
+		return 0;
+	return ETH_HLEN;
+}
+
+static __always_inline __u32 l3_link_h_len(struct __sk_buff *skb)
+{
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	__u32 head = (__u32)((long)data_end - (long)data);
+
+	if (head < ETH_HLEN + 1 || head > ETH_HLEN + 1 + 0xffff)
+		return 0;
+	struct ethhdr *eth = data;
+
+	if ((void *)(eth + 1) > data_end)
+		return 0;
+	if (likely(pkt_load16(&eth->h_proto) != skb->protocol))
+		return 0;
+	return network_header_at_eth_hlen(skb, head);
+}
+
+// Keep L2 and L3 bodies in separate static __noinline subprograms so:
+//   1. _l3 entry points do not stack L2 + L3 frames past the 512B limit;
+//   2. link_h_len remains a compile-time constant (ETH_HLEN vs 0) for
+//      ARCH_STRICT_ALIGN pkt_load32 proofs.
+static __noinline int do_lan_egress_l2(struct __sk_buff *skb)
+{
+	return do_lan_egress(skb, ETH_HLEN);
+}
+
+static __noinline int do_lan_egress_l3(struct __sk_buff *skb)
+{
+	return do_lan_egress(skb, 0);
+}
+
 SEC("tc/lan_egress_l2")
 int lan_egress_l2(struct __sk_buff *skb)
 {
-	return do_lan_egress(skb, ETH_HLEN);
+	return do_lan_egress_l2(skb);
 }
 
 SEC("tc/lan_egress_l3")
 int lan_egress_l3(struct __sk_buff *skb)
 {
-	return do_lan_egress(skb, 0);
+	if (unlikely(l3_link_h_len(skb) == ETH_HLEN))
+		return do_lan_egress_l2(skb);
+	return do_lan_egress_l3(skb);
+}
+
+static __noinline int do_tproxy_lan_l2(struct __sk_buff *skb)
+{
+	return do_tproxy(skb, false, ETH_HLEN);
+}
+
+static __noinline int do_tproxy_lan_l3(struct __sk_buff *skb)
+{
+	return do_tproxy(skb, false, 0);
 }
 
 SEC("tc/lan_ingress_l2")
 int lan_ingress_l2(struct __sk_buff *skb)
 {
-	return do_tproxy(skb, false, ETH_HLEN);
+	return do_tproxy_lan_l2(skb);
 }
 
 SEC("tc/lan_ingress_l3")
 int lan_ingress_l3(struct __sk_buff *skb)
 {
-	return do_tproxy(skb, false, 0);
+	if (unlikely(l3_link_h_len(skb) == ETH_HLEN))
+		return do_tproxy_lan_l2(skb);
+	return do_tproxy_lan_l3(skb);
 }
 
 // We cannot modify the dest address here.
@@ -2522,16 +2620,28 @@ static __always_inline int do_tproxy_wan_egress(struct __sk_buff *skb, u32 link_
 	return do_tproxy(skb, true, link_h_len);
 }
 
+static __noinline int do_tproxy_wan_l2(struct __sk_buff *skb)
+{
+	return do_tproxy_wan_egress(skb, ETH_HLEN);
+}
+
+static __noinline int do_tproxy_wan_l3(struct __sk_buff *skb)
+{
+	return do_tproxy_wan_egress(skb, 0);
+}
+
 SEC("tc/wan_egress_l2")
 int tproxy_wan_egress_l2(struct __sk_buff *skb)
 {
-	return do_tproxy_wan_egress(skb, ETH_HLEN);
+	return do_tproxy_wan_l2(skb);
 }
 
 SEC("tc/wan_egress_l3")
 int tproxy_wan_egress_l3(struct __sk_buff *skb)
 {
-	return do_tproxy_wan_egress(skb, 0);
+	if (unlikely(l3_link_h_len(skb) == ETH_HLEN))
+		return do_tproxy_wan_l2(skb);
+	return do_tproxy_wan_l3(skb);
 }
 
 // Proxy traffic.

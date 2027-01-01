@@ -2041,3 +2041,42 @@ int testcheck_non_quic_udp_negated_domain_bump_matches_userspace(struct __sk_buf
 				  IPV4(192,168,20,5), IPV4(10,1,0,5),
 				  42005, 443, OUTBOUND_DIRECT);
 }
+
+SEC("tc/pktgen/listener_idx_marker_ipv6_word2")
+int testpktgen_listener_idx_marker_ipv6_word2(struct __sk_buff *skb)
+{
+	return set_ipv4_udp(skb, IPV4(192,168,30,1), IPV4(10,2,0,1),
+			    43001, 443);
+}
+
+SEC("tc/setup/listener_idx_marker_ipv6_word2")
+int testsetup_listener_idx_marker_ipv6_word2(struct __sk_buff *skb)
+{
+	struct tuples_key a = {
+		.sip = { .u6_addr32 = { bpf_htonl(0x20010db8), 0, bpf_htonl(0x1), bpf_htonl(0x1) } },
+		.dip = { .u6_addr32 = { bpf_htonl(0x20010db8), 0, bpf_htonl(0x2), bpf_htonl(0x1) } },
+		.sport = bpf_htons(12345),
+		.dport = bpf_htons(443),
+		.l4proto = IPPROTO_UDP,
+	};
+	struct tuples_key b = a;
+
+	b.dip.u6_addr32[2] = bpf_htonl(0x3);
+	__u32 ma = listener_index_marker(&a, 4);
+	__u32 mb = listener_index_marker(&b, 4);
+
+	if ((ma & ~3U) != LISTENER_IDX_MARKER || (mb & ~3U) != LISTENER_IDX_MARKER)
+		return TC_ACT_SHOT;
+	if (ma == mb)
+		return TC_ACT_SHOT;
+	/* Deterministic across calls. */
+	if (ma != listener_index_marker(&a, 4))
+		return TC_ACT_SHOT;
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/listener_idx_marker_ipv6_word2")
+int testcheck_listener_idx_marker_ipv6_word2(struct __sk_buff *skb)
+{
+	return check_status_only(skb, TC_ACT_OK);
+}
