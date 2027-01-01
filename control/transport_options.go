@@ -12,9 +12,11 @@ import (
 
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
+	outboundcommon "github.com/daeuniverse/outbound/common"
 	"github.com/daeuniverse/outbound/common/bandwidth"
 	"github.com/daeuniverse/outbound/common/ech"
 	"github.com/daeuniverse/outbound/common/tlscert"
+	D "github.com/daeuniverse/outbound/dialer"
 	outboundtls "github.com/daeuniverse/outbound/transport/tls"
 )
 
@@ -74,6 +76,26 @@ func protocolTransportMask(protocol string) transportOptionMask {
 	return mask
 }
 
+func linkEnablesTLSFragment(link string) bool {
+	if link == "" {
+		return false
+	}
+	_, linklike := outboundcommon.GetTagFromLinkLikePlaintext(link)
+	for _, hop := range strings.Split(linklike, "->") {
+		hop = strings.TrimSpace(hop)
+		if raw, canon, hasCanon := strings.Cut(hop, "|"); hasCanon {
+			hop = raw
+			if strings.Contains(";"+canon+";", ";tls_fragment=true;") {
+				return true
+			}
+		}
+		if o, err := D.ParseNodeOverridesFromLink(hop); err == nil && o.TlsFragment != nil && *o.TlsFragment {
+			return true
+		}
+	}
+	return false
+}
+
 // transportOptionKey captures only the ExtraOption fields relevant to this
 // node's protocol. Two wrappers with the same key do not need a new underlying
 // dialer when a global update changes fields irrelevant to that protocol.
@@ -97,7 +119,7 @@ func transportOptionKey(property *dialer.Property, option *dialer.GlobalOption) 
 	}
 	if mask&transportTLSFragment != 0 {
 		fmt.Fprintf(&b, "tls_fragment=%t;", option.TlsFragment)
-		if option.TlsFragment || strings.Contains(property.Link, "tls_fragment=true") {
+		if option.TlsFragment || linkEnablesTLSFragment(property.Link) {
 			fmt.Fprintf(&b, "tls_fragment_length=%q;tls_fragment_interval=%q;",
 				option.TlsFragmentLength, option.TlsFragmentInterval)
 		}

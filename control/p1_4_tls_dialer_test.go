@@ -84,12 +84,23 @@ func TestCaPathTransportMaskValidationAndChangeDetection(t *testing.T) {
 		t.Fatal("expected invalid tls_fragment_interval rejected even when tls_fragment=false")
 	}
 
-	// Per-node tls_fragment=true in link must track global length/interval changes.
+	// Per-node tls_fragment=true / tls-fragment=1 in link must track global length/interval changes,
+	// while unrelated #fragment text must not false-positive.
 	fragOld := dialer.NewGlobalOption((&config.Global{TlsFragment: false, TlsFragmentLength: "10-20", TlsFragmentInterval: "5-10"}).Trim())
 	fragNew := dialer.NewGlobalOption((&config.Global{TlsFragment: false, TlsFragmentLength: "30-40", TlsFragmentInterval: "5-10"}).Trim())
-	fragProp := &dialer.Property{Property: D.Property{Protocol: "trojan", Link: "trojan://pass@example.com:443?tls_fragment=true"}}
-	if transportOptionKey(fragProp, fragOld) == transportOptionKey(fragProp, fragNew) {
-		t.Fatal("expected per-node tls_fragment=true link to reflect global tls_fragment_length change")
+	for _, link := range []string{
+		"trojan://pass@example.com:443?tls_fragment=true",
+		"trojan://pass@example.com:443?tls-fragment=1",
+		"trojan://pass@example.com:443?tls_fragment=TRUE",
+	} {
+		fragProp := &dialer.Property{Property: D.Property{Protocol: "trojan", Link: link}}
+		if transportOptionKey(fragProp, fragOld) == transportOptionKey(fragProp, fragNew) {
+			t.Fatalf("expected %q to reflect global tls_fragment_length change", link)
+		}
+	}
+	nonFragProp := &dialer.Property{Property: D.Property{Protocol: "trojan", Link: "trojan://pass@example.com:443#tls_fragment=true"}}
+	if transportOptionKey(nonFragProp, fragOld) != transportOptionKey(nonFragProp, fragNew) {
+		t.Fatal("expected #tls_fragment=true fragment name not to trigger tls_fragment key change")
 	}
 }
 

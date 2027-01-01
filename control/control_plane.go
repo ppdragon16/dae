@@ -2823,27 +2823,13 @@ func buildOutboundRedirectsFromIDs(groups []config.Group, ids map[string]consts.
 // buildOutboundRedirects builds the redirect map from config groups and rejects
 // unknown names or redirect cycles.
 func buildOutboundRedirects(groups []config.Group, outbounds []*outbound.DialerGroup) (map[consts.OutboundIndex]consts.OutboundIndex, error) {
-	redirects := make(map[consts.OutboundIndex]consts.OutboundIndex)
-	for _, g := range groups {
-		if g.Redirect == "" || g.Name == g.Redirect {
-			continue
-		}
-		fromIdx, err := OutboundIndexByName(outbounds, g.Name)
-		if err != nil {
-			return nil, fmt.Errorf("redirect source %q: %w", g.Name, err)
-		}
-		toIdx, err := OutboundIndexByName(outbounds, g.Redirect)
-		if err != nil {
-			return nil, fmt.Errorf("redirect target %q: %w", g.Redirect, err)
-		}
-		redirects[fromIdx] = toIdx
-	}
-	for fromIdx := range redirects {
-		if _, ok := resolveRedirectTarget(redirects, fromIdx); !ok {
-			return nil, fmt.Errorf("outbound redirect cycle detected for %q", outbounds[fromIdx].Name)
+	ids := make(map[string]consts.OutboundIndex, len(outbounds))
+	for i, g := range outbounds {
+		if g != nil {
+			ids[g.Name] = consts.OutboundIndex(i)
 		}
 	}
-	return redirects, nil
+	return buildOutboundRedirectsFromIDs(groups, ids)
 }
 
 func buildOutboundRedirectTable(redirects map[consts.OutboundIndex]consts.OutboundIndex) *outboundRedirectTable {

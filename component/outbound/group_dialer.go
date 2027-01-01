@@ -144,6 +144,10 @@ type trackedConn struct {
 	once sync.Once
 }
 
+func (c *trackedConn) Unwrap() net.Conn {
+	return c.Conn
+}
+
 func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
 	c.once.Do(func() {
