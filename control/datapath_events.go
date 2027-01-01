@@ -28,6 +28,7 @@ const (
 	datapathEventRoutingTuplesWriteFailed uint32 = 1
 	datapathEventRedirectTrackWriteFailed uint32 = 2
 	datapathEventSkPidWriteFailed         uint32 = 3
+	datapathEventTcpBindingWriteFailed    uint32 = 4
 )
 
 // Site ids used by DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED.
@@ -122,6 +123,8 @@ func datapathEventTypeName(eventType uint32) string {
 		return "redirect_track_write_failed"
 	case datapathEventSkPidWriteFailed:
 		return "sk_pid_write_failed"
+	case datapathEventTcpBindingWriteFailed:
+		return "tcp_binding_write_failed"
 	default:
 		return fmt.Sprintf("unknown_event_%d", eventType)
 	}
@@ -165,6 +168,12 @@ func (s *datapathEventSink) HandleDatapathEvent(ev datapathEvent) {
 			"site":  ev.Site,
 			"errno": ev.Errno,
 		}).Warnln("datapath could not record a process-name mapping; pname-based rules may not match")
+	case datapathEventTcpBindingWriteFailed:
+		log.WithFields(log.Fields{
+			"event": datapathEventTypeName(ev.Type),
+			"site":  ev.Site,
+			"errno": ev.Errno,
+		}).Warnln("datapath could not bind a passive TCP socket; accept() falls back to routing_tuples_map")
 	default:
 		log.WithField("event", ev.String()).Debugln("unhandled datapath event")
 	}

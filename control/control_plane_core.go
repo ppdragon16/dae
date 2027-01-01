@@ -85,6 +85,11 @@ type controlPlaneCore struct {
 	outboundRedirectsSnap  atomic.Pointer[outboundRedirectTable]
 	// connectivityWriter is a test hook replacing bpf.OutboundConnectivityMap.Update.
 	connectivityWriter func(outbound uint8, networkType *common.NetworkType, value uint32) error
+
+	// tcpBindingAttached is true while the root-cgroup sock_ops hook is attached.
+	tcpBindingAttached atomic.Bool
+	// tcpBindingLookupFn is an optional test seam replacing TcpSocketBindingMap.Lookup.
+	tcpBindingLookupFn func(fd int32, out *bpfTcpSocketBinding) error
 }
 
 func newControlPlaneCore(
@@ -454,6 +459,33 @@ func (c *controlPlaneCore) setupSkPidMonitor() error {
 			return common.Wrap(attached.Close(), "cgroup detach %v", prog.Name)
 		})
 	}
+	return nil
+}
+
+func (c *controlPlaneCore) setupTcpPassiveSockOps() error {
+	if c == nil || c.bpf == nil || c.bpf.TproxyTcpPassive == nil {
+		return nil
+	}
+	if GetDaeNetns().NetnsCookie() == 0 {
+		return nil
+	}
+	cgroupPath, err := detectCgroupPath()
+	if err != nil {
+		return err
+	}
+	attached, err := ciliumLink.AttachCgroup(ciliumLink.CgroupOptions{
+		Path:    cgroupPath,
+		Attach:  ebpf.AttachCGroupSockOps,
+		Program: c.bpf.TproxyTcpPassive,
+	})
+	if err != nil {
+		return common.Wrap(err, "AttachCgroup: %v", c.bpf.TproxyTcpPassive.String())
+	}
+	c.tcpBindingAttached.Store(true)
+	c.deferFuncs = append(c.deferFuncs, func() error {
+		c.tcpBindingAttached.Store(false)
+		return common.Wrap(attached.Close(), "cgroup detach tcp_passive_sockops")
+	})
 	return nil
 }
 

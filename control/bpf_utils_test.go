@@ -44,6 +44,7 @@ func TestBpfConstantsCarryTheEnv(t *testing.T) {
 		UseRedirectPeer:      1,
 		HasBpfGetCurrentTask: 1,
 		TproxyReuseport:      1,
+		DaensNetnsCookie:     0x123456789abcdef0,
 	}
 	constants := bpfConstants(env, 1234)["PARAM"].(daeParamConstant)
 	if constants.controlPlanePid != env.ControlPlanePid ||
@@ -51,7 +52,8 @@ func TestBpfConstantsCarryTheEnv(t *testing.T) {
 		constants.dae0peerMac != env.Dae0PeerMac ||
 		constants.useRedirectPeer != env.UseRedirectPeer ||
 		constants.hasBpfGetCurrentTask != env.HasBpfGetCurrentTask ||
-		constants.tproxyReuseport != env.TproxyReuseport {
+		constants.tproxyReuseport != env.TproxyReuseport ||
+		constants.daensNetnsCookie != env.DaensNetnsCookie {
 		t.Fatalf("PARAM env mismatch: got %+v, want %+v", constants, env)
 	}
 	if constants.paddingAfterMac != [2]byte{} || constants.padding2 != 0 {

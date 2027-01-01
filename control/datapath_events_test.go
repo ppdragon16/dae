@@ -57,6 +57,7 @@ func TestDatapathSlotKey(t *testing.T) {
 		{datapathEventRoutingTuplesWriteFailed, routingTuplesSiteTcpDirect, 8 + 2},
 		{datapathEventRedirectTrackWriteFailed, 0, 16},
 		{datapathEventSkPidWriteFailed, 2, 24 + 2},
+		{datapathEventTcpBindingWriteFailed, 0, 32},
 		// Out-of-range values must wrap exactly like EVENT_SLOT_KEY does, so a
 		// future event type cannot silently alias another slot.
 		{datapathEventSlotTypes, 0, 0},

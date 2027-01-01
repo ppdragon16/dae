@@ -224,7 +224,7 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 	}()
 
 	haveRoutingResult := true
-	if err := c.core.RetrieveTCPRoutingResult(src, dst, routingResult); err != nil {
+	if err := c.core.RetrieveTCPRoutingResultForConn(c.ctx, lConn, src, dst, routingResult); err != nil {
 		if !istcpdns {
 			// General TCP traffic keeps failing closed: without a routing
 			// result there is no way to know where it should go, and guessing

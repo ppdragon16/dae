@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -470,6 +471,16 @@ var bpfTuplesKeyPool = sync.Pool{
 	New: func() any { return &bpfTuplesKey{} },
 }
 
+var bpfTcpSocketBindingPool = sync.Pool{
+	New: func() any { return &bpfTcpSocketBinding{} },
+}
+
+const (
+	tcpBindingChild            uint32 = 1
+	tcpBindingLookupRetries           = 3
+	tcpBindingLookupRetryDelay        = time.Millisecond
+)
+
 func obtainBpfTuplesKey(src, dst netip.AddrPort, l4Proto uint8) *bpfTuplesKey {
 	tuples := bpfTuplesKeyPool.Get().(*bpfTuplesKey)
 	tuples.Sip.U6Addr8 = src.Addr().As16()
@@ -477,6 +488,7 @@ func obtainBpfTuplesKey(src, dst netip.AddrPort, l4Proto uint8) *bpfTuplesKey {
 	tuples.Sport = common.Htons(src.Port())
 	tuples.Dport = common.Htons(dst.Port())
 	tuples.L4proto = l4Proto
+	tuples.Pad = [3]uint8{}
 	return tuples
 }
 
@@ -485,6 +497,9 @@ func recycleBpfTuplesKey(tuples *bpfTuplesKey) {
 }
 
 func (c *controlPlaneCore) RetrieveTCPRoutingResult(src, dst netip.AddrPort, outResult *bpfRoutingResult) error {
+	if c == nil || c.bpf == nil || c.bpf.RoutingTuplesMap == nil {
+		return errors.New("routing tuples map not initialized")
+	}
 	tuples := obtainBpfTuplesKey(src, dst, unix.IPPROTO_TCP)
 	defer recycleBpfTuplesKey(tuples)
 	err := c.bpf.RoutingTuplesMap.Lookup(unsafe.Pointer(tuples), unsafe.Pointer(outResult))
@@ -494,6 +509,81 @@ func (c *controlPlaneCore) RetrieveTCPRoutingResult(src, dst netip.AddrPort, out
 		return fmt.Errorf("reading map for tcp: key [%v, tcp, %v]: %w", src.String(), dst.String(), err)
 	}
 	return nil
+}
+
+// RetrieveTCPRoutingResultForConn prefers the immutable routing decision bound
+// to the accepted socket FD by the root-cgroup sock_ops hook (eliminating
+// 5-tuple aliasing races on rapid reuse or retransmitted SYNs), retrying briefly
+// for the accept-queue-to-PASSIVE_ESTABLISHED_CB window, and falls back to
+// routing_tuples_map if sock_ops is disabled or did not bind this socket.
+func (c *controlPlaneCore) RetrieveTCPRoutingResultForConn(
+	ctx context.Context,
+	conn net.Conn,
+	src, dst netip.AddrPort,
+	outResult *bpfRoutingResult,
+) error {
+	if c == nil || !c.tcpBindingAttached.Load() {
+		return c.RetrieveTCPRoutingResult(src, dst, outResult)
+	}
+	lookupFn := c.tcpBindingLookupFn
+	if lookupFn == nil {
+		if c.bpf == nil || c.bpf.TcpSocketBindingMap == nil {
+			return c.RetrieveTCPRoutingResult(src, dst, outResult)
+		}
+		m := c.bpf.TcpSocketBindingMap
+		lookupFn = func(fd int32, out *bpfTcpSocketBinding) error {
+			err := m.Lookup(unsafe.Pointer(&fd), unsafe.Pointer(out))
+			runtime.KeepAlive(&fd)
+			runtime.KeepAlive(out)
+			return err
+		}
+	}
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return c.RetrieveTCPRoutingResult(src, dst, outResult)
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return c.RetrieveTCPRoutingResult(src, dst, outResult)
+	}
+
+	expected := obtainBpfTuplesKey(src, dst, unix.IPPROTO_TCP)
+	defer recycleBpfTuplesKey(expected)
+	binding := bpfTcpSocketBindingPool.Get().(*bpfTcpSocketBinding)
+	defer bpfTcpSocketBindingPool.Put(binding)
+
+	for attempt := 0; attempt < tcpBindingLookupRetries; attempt++ {
+		var lookupErr error
+		ctrlErr := raw.Control(func(fd uintptr) {
+			lookupErr = lookupFn(int32(fd), binding)
+		})
+		if ctrlErr != nil {
+			break
+		}
+		if lookupErr == nil {
+			if binding.Kind == tcpBindingChild && binding.Tuples == *expected {
+				*outResult = binding.Result
+				return nil
+			}
+			break
+		}
+		if !errors.Is(lookupErr, ebpf.ErrKeyNotExist) || attempt+1 == tcpBindingLookupRetries {
+			break
+		}
+		if ctx != nil {
+			timer := time.NewTimer(tcpBindingLookupRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return c.RetrieveTCPRoutingResult(src, dst, outResult)
+			case <-timer.C:
+			}
+		} else {
+			time.Sleep(tcpBindingLookupRetryDelay)
+		}
+	}
+
+	return c.RetrieveTCPRoutingResult(src, dst, outResult)
 }
 
 func (c *controlPlaneCore) RetrieveUDPRoutingResult(src, dst netip.AddrPort, outResult *bpfRoutingResult) error {

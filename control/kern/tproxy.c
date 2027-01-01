@@ -202,6 +202,9 @@ struct dae_param {
 	__u8 padding2;
 	// dae_socket_mark is set on dae's own sockets to identify them.
 	__u32 dae_socket_mark;
+	// Network namespace cookie of daens (SO_NETNS_COOKIE); 0 disables the
+	// root-cgroup sock_ops TCP binding hook.
+	__u64 daens_netns_cookie;
 };
 
 const volatile struct dae_param PARAM = {};
@@ -262,6 +265,7 @@ enum dae_event_type {
 	DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED = 1,
 	DAE_EVENT_REDIRECT_TRACK_WRITE_FAILED = 2,
 	DAE_EVENT_SK_PID_WRITE_FAILED = 3,
+	DAE_EVENT_TCP_BINDING_WRITE_FAILED = 4,
 };
 
 #define EVENT_SLOT_TYPES 8
@@ -514,6 +518,28 @@ struct {
 	__type(key, int);
 	__type(value, struct pid_pname);
 } sk_pid_map SEC(".maps");
+
+#define TCP_BINDING_CHILD 1
+
+// Immutable routing decision bound directly to an accepted passive TPROXY TCP
+// socket in daens. Eliminates 5-tuple aliasing races between accept() and
+// routing_tuples_map lookups on rapid tuple reuse or retransmitted SYNs.
+struct tcp_socket_binding {
+	struct tuples_key tuples;
+	struct routing_result result;
+	__u32 kind;
+	__u32 pad;
+};
+
+_Static_assert(sizeof(struct tcp_socket_binding) == 104,
+	       "tcp_socket_binding size");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct tcp_socket_binding);
+} tcp_socket_binding_map SEC(".maps");
 
 #ifdef __DAE_BPF_TEST
 // Test-only fallback for unsocketed BPF_PROG_TEST_RUN TC skbs (skb->sk == NULL).
@@ -2887,6 +2913,103 @@ SEC("cgroup/sendmsg6")
 int tproxy_wan_cg_sendmsg6(struct bpf_sock_addr *ctx)
 {
 	return capture_sock_addr_pid_pname(ctx);
+}
+
+// Keep IPv4/IPv6 sock_ops ctx reads in separate static __noinline subprograms
+// with volatile word loads so LLVM cannot merge them into a modified ctx ptr
+// (rejected by Linux 6.12+ verifiers).
+static __noinline void
+fill_sock_ops_addrs_v4(const struct bpf_sock_ops *ops, struct tuples_key *key)
+{
+	__be32 remote = *(const volatile __u32 *)&ops->remote_ip4;
+	__be32 local = *(const volatile __u32 *)&ops->local_ip4;
+	__be32 v4mapped = bpf_htonl(0x0000ffff);
+
+	key->sip.u6_addr32[0] = 0;
+	key->sip.u6_addr32[1] = 0;
+	key->sip.u6_addr32[2] = v4mapped;
+	key->sip.u6_addr32[3] = remote;
+	key->dip.u6_addr32[0] = 0;
+	key->dip.u6_addr32[1] = 0;
+	key->dip.u6_addr32[2] = v4mapped;
+	key->dip.u6_addr32[3] = local;
+}
+
+static __noinline void
+fill_sock_ops_addrs_v6(const struct bpf_sock_ops *ops, struct tuples_key *key)
+{
+	key->sip.u6_addr32[0] = *(const volatile __u32 *)&ops->remote_ip6[0];
+	key->sip.u6_addr32[1] = *(const volatile __u32 *)&ops->remote_ip6[1];
+	key->sip.u6_addr32[2] = *(const volatile __u32 *)&ops->remote_ip6[2];
+	key->sip.u6_addr32[3] = *(const volatile __u32 *)&ops->remote_ip6[3];
+	key->dip.u6_addr32[0] = *(const volatile __u32 *)&ops->local_ip6[0];
+	key->dip.u6_addr32[1] = *(const volatile __u32 *)&ops->local_ip6[1];
+	key->dip.u6_addr32[2] = *(const volatile __u32 *)&ops->local_ip6[2];
+	key->dip.u6_addr32[3] = *(const volatile __u32 *)&ops->local_ip6[3];
+}
+
+// Root-cgroup sock_ops hook: bind the SYN's routing_result directly onto the
+// accepted child socket's SK_STORAGE inside daens after checking its ISN.
+SEC("sockops")
+int tproxy_tcp_passive(struct bpf_sock_ops *ops)
+{
+	if (ops->op != BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB)
+		return 1;
+
+	__u64 owned_cookie = PARAM.daens_netns_cookie;
+
+	if (!owned_cookie || bpf_get_netns_cookie(ops) != owned_cookie)
+		return 1;
+
+	struct bpf_sock *sk = ops->sk;
+
+	if (!sk)
+		return 1;
+
+	struct tuples_key key = {};
+
+	// remote_port is always network-order shifted into the high 16b on LE and
+	// low 16b on BE (i.e. bpf_htonl((__u32)host_port)); local_port is host-order.
+	key.sport = bpf_htons((__u16)bpf_ntohl(ops->remote_port));
+	key.dport = bpf_htons((__u16)ops->local_port);
+	key.l4proto = IPPROTO_TCP;
+
+	switch (ops->family) {
+	case AF_INET:
+		fill_sock_ops_addrs_v4(ops, &key);
+		break;
+	case AF_INET6:
+		fill_sock_ops_addrs_v6(ops, &key);
+		break;
+	default:
+		return 1;
+	}
+
+	struct routing_result *rr =
+		bpf_map_lookup_elem(&routing_tuples_map, &key);
+
+	if (!rr)
+		return 1;
+	if (rr->outbound == OUTBOUND_DIRECT || rr->outbound == OUTBOUND_BLOCK)
+		return 1;
+	// ops->rcv_nxt is host-order (ISN + 1 with TFO disabled); syn_seq is __be32.
+	if (rr->syn_seq != bpf_htonl(ops->rcv_nxt - 1))
+		return 1;
+
+	struct tcp_socket_binding binding = {};
+
+	binding.tuples = key;
+	binding.result = *rr;
+	binding.kind = TCP_BINDING_CHILD;
+
+	if (bpf_sk_storage_get(&tcp_socket_binding_map, sk, &binding,
+			       BPF_SK_STORAGE_GET_F_CREATE))
+		return 1;
+	if (bpf_sk_storage_get(&tcp_socket_binding_map, sk, NULL, 0))
+		return 1;
+	note_dae_event(DAE_EVENT_TCP_BINDING_WRITE_FAILED, 0, -ENOMEM,
+		       IPPROTO_TCP);
+	return 1;
 }
 
 SEC("tp/sched/sched_process_exit")

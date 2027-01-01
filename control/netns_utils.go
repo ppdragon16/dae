@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -41,6 +42,7 @@ type DaeNetns struct {
 
 	dae0, dae0peer netlink.Link
 	hostNs, daeNs  netns.NsHandle
+	netnsCookie    uint64
 }
 
 func InitDaeNetns() {
@@ -66,6 +68,15 @@ func (ns *DaeNetns) Dae0Peer() netlink.Link {
 	ns.mu.RLock()
 	defer ns.mu.RUnlock()
 	return ns.dae0peer
+}
+
+func (ns *DaeNetns) NetnsCookie() uint64 {
+	if ns == nil {
+		return 0
+	}
+	ns.mu.RLock()
+	defer ns.mu.RUnlock()
+	return ns.netnsCookie
 }
 
 func (ns *DaeNetns) Setup() (err error) {
@@ -94,6 +105,7 @@ func (ns *DaeNetns) Close() (err error) {
 	ns.setupDone.Store(false)
 	ns.dae0 = nil
 	ns.dae0peer = nil
+	ns.netnsCookie = 0
 	DeleteNamedNetns(NsName)
 	DeleteLink(HostVethName)
 	if ns.handlesInitialized {
@@ -592,7 +604,47 @@ func (ns *DaeNetns) setupSysctl() (err error) {
 	if err = SysctlKeyf("net.ipv4.conf.%s.accept_local", NsVethName).Set("1", false); err != nil {
 		return fmt.Errorf("failed to set accept_local for dae0peer: %v", err)
 	}
+
+	// Disable TCP handshake shortcuts inside daens so passive sock_ops sees
+	// exact client ISN = ops->rcv_nxt - 1 and never migrates reqsk across
+	// SO_REUSEPORT listeners. Always pass watch=false inside daens.
+	ns.netnsCookie = 0
+	tfoKey := SysctlKeyf("net.ipv4.tcp_fastopen")
+	if tfoErr := tfoKey.Set("0", false); tfoErr != nil {
+		log.Warnf("failed to disable net.ipv4.tcp_fastopen in daens; sock_ops TCP binding disabled: %v", tfoErr)
+		return nil
+	}
+	if tfoVal, getErr := tfoKey.Get(); getErr != nil || strings.TrimSpace(tfoVal) != "0" {
+		log.Warnf("net.ipv4.tcp_fastopen in daens is %q (err=%v); sock_ops TCP binding disabled", strings.TrimSpace(tfoVal), getErr)
+		return nil
+	}
+	for _, optKey := range []string{"net.ipv4.tcp_migrate_req", "net.ipv4.tcp_syncookies"} {
+		if optErr := SysctlKeyf("%s", optKey).Set("0", false); optErr != nil && !os.IsNotExist(optErr) {
+			log.Warnf("failed to disable %s in daens: %v", optKey, optErr)
+		}
+	}
+	if cookie, cookieErr := queryCurrentNetnsCookie(); cookieErr != nil {
+		log.Warnf("failed to query SO_NETNS_COOKIE for daens; sock_ops TCP binding disabled: %v", cookieErr)
+	} else {
+		ns.netnsCookie = cookie
+	}
 	return
+}
+
+func queryCurrentNetnsCookie() (uint64, error) {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(fd)
+	cookie, err := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_NETNS_COOKIE)
+	if err != nil {
+		return 0, err
+	}
+	if cookie == 0 {
+		return 0, errors.New("kernel returned zero netns cookie")
+	}
+	return cookie, nil
 }
 
 func (ns *DaeNetns) setupIPv4Datapath() (err error) {

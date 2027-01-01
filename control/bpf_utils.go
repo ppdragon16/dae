@@ -301,6 +301,7 @@ type daeParamConstant struct {
 	tproxyReuseport      uint8
 	padding2             uint8
 	daeSocketMark        uint32
+	daensNetnsCookie     uint64
 }
 
 // bpfDaeParamEnv carries the values fullLoadBpfObjects reads from its
@@ -312,6 +313,7 @@ type bpfDaeParamEnv struct {
 	UseRedirectPeer      uint8
 	HasBpfGetCurrentTask uint8
 	TproxyReuseport      uint8
+	DaensNetnsCookie     uint64
 }
 
 // bpfConstants builds the constants rewritten into the eBPF spec at load time.
@@ -327,6 +329,7 @@ func bpfConstants(env bpfDaeParamEnv, daeSocketMark uint32) map[string]any {
 			tproxyReuseport:      env.TproxyReuseport,
 			padding2:             0,
 			daeSocketMark:        daeSocketMark,
+			daensNetnsCookie:     env.DaensNetnsCookie,
 		},
 	}
 }
@@ -368,6 +371,7 @@ retryLoadBpf:
 		}(),
 		HasBpfGetCurrentTask: hasBpfGetCurrentTask,
 		TproxyReuseport:      opts.TproxyReuseport,
+		DaensNetnsCookie:     GetDaeNetns().NetnsCookie(),
 	}, opts.SoMarkFromDae)
 	if err = loadBpfObjectsWithConstants(bpf, opts.CollectionOptions, constants); err != nil {
 		if errors.Is(err, ebpf.ErrMapIncompatible) {

@@ -1040,6 +1040,15 @@ func NewControlPlane(
 			core.bindWan(ifname)
 		}
 	}
+	// Attach root-cgroup sock_ops TCP binding whenever LAN or WAN is bound
+	// (LAN-only mode also terminates TCP in daens; SIGUSR2 suspend leaves both
+	// empty). Non-fatal: falls back to routing_tuples_map if unavailable or
+	// blocked by a legacy sock_ops hook.
+	if len(global.LanInterface) > 0 || len(global.WanInterface) > 0 {
+		if err = core.setupTcpPassiveSockOps(); err != nil {
+			log.Warnf("%+v", common.Wrap(err, "failed to attach sock_ops TCP binding; falling back to routing_tuples_map"))
+		}
+	}
 	// Bind to dae0 and dae0peer
 	if err = core.bindDaens(); err != nil {
 		return nil, common.Errf("bindDaens: %w", err)

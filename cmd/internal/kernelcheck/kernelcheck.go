@@ -88,11 +88,13 @@ func Run(ctx context.Context) *Report {
 	if bpfUsable {
 		add(checkBpfLoop())
 		add(checkSkStorageHelper())
+		add(checkSockOpsNetnsCookieHelper())
 		add(checkMapTypes())
 		add(checkProgramHelper())
 	} else {
 		add(skipped("bpf_loop helper", "blocked: bpf() is not usable"))
 		add(skipped("bpf_sk_storage_get helper", "blocked: bpf() is not usable"))
+		add(skipped("sock_ops bpf_get_netns_cookie helper", "blocked: bpf() is not usable"))
 		add(skipped("map types", "blocked: bpf() is not usable"))
 		add(skipped("bpf_get_current_task helper", "blocked: bpf() is not usable"))
 	}
@@ -188,6 +190,19 @@ func checkSkStorageHelper() Result {
 			"dae's process attribution needs bpf_sk_storage_get on SchedCLS; expect kernel >= 5.11")
 	}
 	return pass("bpf_sk_storage_get helper", true, "available for SchedCLS")
+}
+
+func checkSockOpsNetnsCookieHelper() Result {
+	if err := features.HaveProgramHelper(ebpf.SockOps, asm.FnGetNetnsCookie); err != nil {
+		if isPermissionError(err) {
+			return warn("sock_ops bpf_get_netns_cookie helper", fmt.Sprintf("not determined (%v)", err),
+				"this process may not load BPF programs, so the helper probe could not run")
+		}
+		return warn("sock_ops bpf_get_netns_cookie helper",
+			fmt.Sprintf("unavailable (%v)", err),
+			"passive TCP sock_ops socket binding needs kernel >= 5.15 (already required by dae's 5.17+ baseline)")
+	}
+	return pass("sock_ops bpf_get_netns_cookie helper", false, "available for SockOps")
 }
 
 func checkBTF() Result {
