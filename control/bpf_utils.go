@@ -59,6 +59,29 @@ type bpfState struct {
 	// no-ops even before their unregister handles run, without invalidating
 	// live callbacks if a reload fails before committing.
 	routingGen atomic.Uint64
+
+	// waitGracePeriodFn is an optional test seam over WaitGracePeriod.
+	waitGracePeriodFn func() error
+}
+
+// WaitGracePeriod triggers a synchronous kernel RCU grace period so every
+// BPF program invocation that observed pre-update map state has finished
+// before the caller reclaims or overwrites backing map slots.
+//
+// Linux's BPF_MAP_UPDATE_ELEM on BPF_MAP_TYPE_ARRAY_OF_MAPS invokes
+// maybe_wait_bpf_programs() (synchronize_rcu) even when overwriting slot 0
+// with the same inner map FD.
+func (s *bpfState) WaitGracePeriod() error {
+	if s == nil {
+		return nil
+	}
+	if s.waitGracePeriodFn != nil {
+		return s.waitGracePeriodFn()
+	}
+	if s.bpfObjects == nil || s.RetireGraceRoot == nil || s.RetireGraceInner == nil {
+		return nil
+	}
+	return s.RetireGraceRoot.Update(uint32(0), s.RetireGraceInner, ebpf.UpdateAny)
 }
 
 func (r _bpfPortRange) Encode() (b [16]byte) {
@@ -389,6 +412,11 @@ retryLoadBpf:
 		ifidx := uint32(GetDaeNetns().Dae0().Attrs().Index)
 		if err = bpf.DaeIfindexMap.Update(uint32(0), ifidx, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("init dae_ifindex_map: %w", err)
+		}
+	}
+	if bpf.RetireGraceRoot != nil && bpf.RetireGraceInner != nil {
+		if err = bpf.RetireGraceRoot.Update(uint32(0), bpf.RetireGraceInner, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("init retire_grace_root: %w", err)
 		}
 	}
 

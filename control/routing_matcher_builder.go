@@ -409,15 +409,19 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	b.bpf.routingMapMu.Unlock()
 
 	// Reset trailing LPM slots left over from a larger previous rule set only
-	// after RoutingMap/RoutingMetaMap stop referencing them.
-	if err = b.forEachStaleLpmSlot(func(i uint32) error {
+	// after RoutingMap/RoutingMetaMap stop referencing them and an RCU grace
+	// period drains in-flight BPF readers. RoutingMap is already live and
+	// routingGen has been bumped, so a cleanup failure is logged and leaves
+	// activeLpmTrieCount unchanged for the next rebuild to retry rather than
+	// aborting ifname callback registration and userspace matcher commit.
+	if err = b.clearStaleLpmSlots(func(i uint32) error {
 		return b.bpf.LpmArrayMap.Update(i, b.bpf.UnusedLpmType, ebpf.UpdateAny)
 	}); err != nil {
-		return err
+		log.Warnf("Failed to clear stale trailing LPM slots (will retry on next rebuild): %v", err)
+	} else {
+		b.bpf.activeLpmTrieCount = uint32(len(b.simulatedLpmTries))
 	}
 	log.Infof("Routing match set len: %v/%v", len(b.rules), consts.MaxMatchSetLen)
-
-	b.bpf.activeLpmTrieCount = uint32(len(b.simulatedLpmTries))
 
 	// Register live ifname link-change callbacks only after the new rules are
 	// committed to BPF, storing unregister handles so hot routing reloads clean
@@ -490,6 +494,16 @@ func (b *RoutingMatcherBuilder) TakeIfnameCleanup() func() {
 			fn()
 		}
 	}
+}
+
+func (b *RoutingMatcherBuilder) clearStaleLpmSlots(fn func(uint32) error) error {
+	if uint32(len(b.simulatedLpmTries)) >= b.bpf.activeLpmTrieCount {
+		return nil
+	}
+	if err := b.bpf.WaitGracePeriod(); err != nil {
+		return fmt.Errorf("wait BPF grace period: %w", err)
+	}
+	return b.forEachStaleLpmSlot(fn)
 }
 
 func (b *RoutingMatcherBuilder) forEachStaleLpmSlot(fn func(uint32) error) error {

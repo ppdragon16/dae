@@ -1836,3 +1836,208 @@ int testcheck_frag_v6_trailing_condemned_drops(struct __sk_buff *skb)
 {
 	return check_status_only(skb, TC_ACT_SHOT);
 }
+
+static __always_inline void
+set_domain_bitmap_bit0(void *map, __u32 daddr)
+{
+	__be32 key[4] = { 0, 0, bpf_htonl(0xffff), bpf_htonl(daddr) };
+	struct domain_routing val = {};
+
+	val.bitmap[0] = 1U;
+	bpf_map_update_elem(map, key, &val, BPF_ANY);
+}
+
+static __always_inline int
+check_udp_outbound(struct __sk_buff *skb, __u32 expected_status,
+		   __u32 saddr, __u32 daddr, __u16 sport, __u16 dport,
+		   __u8 expected_outbound)
+{
+	if (check_status_only(skb, expected_status) != TC_ACT_OK)
+		return TC_ACT_SHOT;
+	struct tuples_key key = {};
+
+	key.sip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.sip.u6_addr32[3] = bpf_htonl(saddr);
+	key.dip.u6_addr32[2] = bpf_htonl(0xffff);
+	key.dip.u6_addr32[3] = bpf_htonl(daddr);
+	key.sport = bpf_htons(sport);
+	key.dport = bpf_htons(dport);
+	key.l4proto = IPPROTO_UDP;
+
+	struct routing_result *r =
+		bpf_map_lookup_elem(&routing_tuples_map, &key);
+
+	if (!r || r->outbound != expected_outbound) {
+		bpf_printk("udp outbound=%u, want %u\n",
+			   r ? r->outbound : 0xff, expected_outbound);
+		return TC_ACT_SHOT;
+	}
+	return TC_ACT_OK;
+}
+
+SEC("tc/pktgen/quic_long_hdr_domain_bump_punts")
+int testpktgen_quic_long_hdr_domain_bump_punts(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_payload8(skb, IPV4(192,168,20,1), IPV4(10,1,0,1),
+				     42001, 443, 0xc0);
+}
+
+SEC("tc/setup/quic_long_hdr_domain_bump_punts")
+int testsetup_quic_long_hdr_domain_bump_punts(struct __sk_buff *skb)
+{
+	struct match_set ms = {
+		.type = MatchType_DomainSet,
+		.outbound = OUTBOUND_USER_DEFINED_MIN,
+	};
+
+	bpf_map_update_elem(&routing_map, &zero_key, &ms, BPF_ANY);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+	set_domain_bitmap_bit0(&domain_bump_map, IPV4(10,1,0,1));
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/quic_long_hdr_domain_bump_punts")
+int testcheck_quic_long_hdr_domain_bump_punts(struct __sk_buff *skb)
+{
+	return check_udp_outbound(skb, TC_ACT_REDIRECT,
+				  IPV4(192,168,20,1), IPV4(10,1,0,1),
+				  42001, 443, OUTBOUND_CONTROL_PLANE_ROUTING);
+}
+
+SEC("tc/pktgen/non_quic_udp_skips_domain_bump_direct")
+int testpktgen_non_quic_udp_skips_domain_bump_direct(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_payload8(skb, IPV4(192,168,20,2), IPV4(10,1,0,2),
+				     42002, 443, 0x40);
+}
+
+SEC("tc/setup/non_quic_udp_skips_domain_bump_direct")
+int testsetup_non_quic_udp_skips_domain_bump_direct(struct __sk_buff *skb)
+{
+	struct match_set ms = {
+		.type = MatchType_DomainSet,
+		.outbound = OUTBOUND_USER_DEFINED_MIN,
+	};
+
+	bpf_map_update_elem(&routing_map, &zero_key, &ms, BPF_ANY);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+	set_domain_bitmap_bit0(&domain_bump_map, IPV4(10,1,0,2));
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/non_quic_udp_skips_domain_bump_direct")
+int testcheck_non_quic_udp_skips_domain_bump_direct(struct __sk_buff *skb)
+{
+	return check_udp_outbound(skb, TC_ACT_PIPE,
+				  IPV4(192,168,20,2), IPV4(10,1,0,2),
+				  42002, 443, OUTBOUND_DIRECT);
+}
+
+SEC("tc/pktgen/non_quic_udp_short_payload_skips_domain_bump")
+int testpktgen_non_quic_udp_short_payload_skips_domain_bump(struct __sk_buff *skb)
+{
+	return set_ipv4_udp(skb, IPV4(192,168,20,3), IPV4(10,1,0,3),
+			    42003, 443);
+}
+
+SEC("tc/setup/non_quic_udp_short_payload_skips_domain_bump")
+int testsetup_non_quic_udp_short_payload_skips_domain_bump(struct __sk_buff *skb)
+{
+	struct match_set ms = {
+		.type = MatchType_DomainSet,
+		.outbound = OUTBOUND_USER_DEFINED_MIN,
+	};
+
+	bpf_map_update_elem(&routing_map, &zero_key, &ms, BPF_ANY);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+	set_domain_bitmap_bit0(&domain_bump_map, IPV4(10,1,0,3));
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/non_quic_udp_short_payload_skips_domain_bump")
+int testcheck_non_quic_udp_short_payload_skips_domain_bump(struct __sk_buff *skb)
+{
+	return check_udp_outbound(skb, TC_ACT_PIPE,
+				  IPV4(192,168,20,3), IPV4(10,1,0,3),
+				  42003, 443, OUTBOUND_DIRECT);
+}
+
+SEC("tc/pktgen/non_quic_udp_keeps_unambiguous_domain_routing")
+int testpktgen_non_quic_udp_keeps_unambiguous_domain_routing(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_payload8(skb, IPV4(192,168,20,4), IPV4(10,1,0,4),
+				     42004, 443, 0x40);
+}
+
+SEC("tc/setup/non_quic_udp_keeps_unambiguous_domain_routing")
+int testsetup_non_quic_udp_keeps_unambiguous_domain_routing(struct __sk_buff *skb)
+{
+	struct match_set ms = {
+		.type = MatchType_DomainSet,
+		.outbound = OUTBOUND_USER_DEFINED_MIN,
+	};
+
+	bpf_map_update_elem(&routing_map, &zero_key, &ms, BPF_ANY);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
+	set_routing_fallback(OUTBOUND_DIRECT, true, &one_key);
+	set_domain_bitmap_bit0(&domain_routing_map, IPV4(10,1,0,4));
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/non_quic_udp_keeps_unambiguous_domain_routing")
+int testcheck_non_quic_udp_keeps_unambiguous_domain_routing(struct __sk_buff *skb)
+{
+	return check_udp_outbound(skb, TC_ACT_REDIRECT,
+				  IPV4(192,168,20,4), IPV4(10,1,0,4),
+				  42004, 443, OUTBOUND_USER_DEFINED_MIN);
+}
+
+SEC("tc/pktgen/non_quic_udp_negated_domain_bump_matches_userspace")
+int testpktgen_non_quic_udp_negated_domain_bump_matches_userspace(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_payload8(skb, IPV4(192,168,20,5), IPV4(10,1,0,5),
+				     42005, 443, 0x40);
+}
+
+SEC("tc/setup/non_quic_udp_negated_domain_bump_matches_userspace")
+int testsetup_non_quic_udp_negated_domain_bump_matches_userspace(struct __sk_buff *skb)
+{
+	struct match_set ms = {
+		.type = MatchType_DomainSet,
+		.not = true,
+		.outbound = OUTBOUND_DIRECT,
+		.must = true,
+	};
+
+	bpf_map_update_elem(&routing_map, &zero_key, &ms, BPF_ANY);
+	set_outbound_connectivity(OUTBOUND_DIRECT);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &one_key);
+	set_domain_bitmap_bit0(&domain_bump_map, IPV4(10,1,0,5));
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/non_quic_udp_negated_domain_bump_matches_userspace")
+int testcheck_non_quic_udp_negated_domain_bump_matches_userspace(struct __sk_buff *skb)
+{
+	return check_udp_outbound(skb, TC_ACT_PIPE,
+				  IPV4(192,168,20,5), IPV4(10,1,0,5),
+				  42005, 443, OUTBOUND_DIRECT);
+}

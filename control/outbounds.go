@@ -1041,6 +1041,13 @@ func (c *ControlPlane) reclaimRetiredOutbounds() {
 	if c.core == nil || c.core.bpf == nil || c.core.bpf.RoutingTuplesMap == nil {
 		return
 	}
+	// Wait for an RCU grace period so no in-flight BPF program that already
+	// read an older RoutingMap can still write a retired outbound id into
+	// RoutingTuplesMap after this scan begins.
+	if err := c.core.bpf.WaitGracePeriod(); err != nil {
+		log.Warnf("reclaim retired outbounds: wait BPF grace period: %v", err)
+		return
+	}
 	referenced := make(map[uint8]struct{}, len(table.retired))
 	var key bpfTuplesKey
 	var val bpfRoutingResult

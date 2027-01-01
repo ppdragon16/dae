@@ -7,6 +7,7 @@ package control
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -68,6 +69,88 @@ func TestRoutingMatcherBuilderForEachStaleLpmSlot(t *testing.T) {
 		}
 		if want := []uint32{2, 3}; !slices.Equal(iterations, want) {
 			t.Fatalf("iterations = %v, want %v", iterations, want)
+		}
+	})
+}
+
+func TestRoutingMatcherBuilderClearStaleLpmSlotsWaitsGracePeriod(t *testing.T) {
+	t.Run("shrink waits grace period before clearing stale tail", func(t *testing.T) {
+		var events []string
+		builder := &RoutingMatcherBuilder{
+			bpf: &bpfState{
+				activeLpmTrieCount: 4,
+				waitGracePeriodFn: func() error {
+					events = append(events, "grace")
+					return nil
+				},
+			},
+			simulatedLpmTries: make([][]netip.Prefix, 2),
+		}
+		if err := builder.clearStaleLpmSlots(func(i uint32) error {
+			events = append(events, fmt.Sprintf("slot:%d", i))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"grace", "slot:2", "slot:3"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name          string
+		previousCount uint32
+		currentCount  int
+	}{
+		{name: "initial", previousCount: 0, currentCount: 2},
+		{name: "equal", previousCount: 2, currentCount: 2},
+		{name: "growth", previousCount: 1, currentCount: 3},
+	} {
+		t.Run(tc.name+" skips grace period", func(t *testing.T) {
+			graceCalls := 0
+			slotCalls := 0
+			builder := &RoutingMatcherBuilder{
+				bpf: &bpfState{
+					activeLpmTrieCount: tc.previousCount,
+					waitGracePeriodFn: func() error {
+						graceCalls++
+						return nil
+					},
+				},
+				simulatedLpmTries: make([][]netip.Prefix, tc.currentCount),
+			}
+			if err := builder.clearStaleLpmSlots(func(uint32) error {
+				slotCalls++
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if graceCalls != 0 || slotCalls != 0 {
+				t.Fatalf("graceCalls=%d slotCalls=%d, want 0/0", graceCalls, slotCalls)
+			}
+		})
+	}
+
+	t.Run("grace barrier error prevents clearing stale slots", func(t *testing.T) {
+		graceErr := errors.New("grace failed")
+		slotCalled := false
+		builder := &RoutingMatcherBuilder{
+			bpf: &bpfState{
+				activeLpmTrieCount: 5,
+				waitGracePeriodFn:  func() error { return graceErr },
+			},
+			simulatedLpmTries: make([][]netip.Prefix, 2),
+		}
+		err := builder.clearStaleLpmSlots(func(uint32) error {
+			slotCalled = true
+			return nil
+		})
+		if !errors.Is(err, graceErr) {
+			t.Fatalf("err = %v, want wrapped %v", err, graceErr)
+		}
+		if slotCalled {
+			t.Fatal("stale slot callback ran after grace barrier failure")
 		}
 	})
 }

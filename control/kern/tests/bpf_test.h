@@ -499,3 +499,68 @@ set_ipv6_udp_frag(struct __sk_buff *skb,
 	}
 	return TC_ACT_OK;
 }
+
+// set_ipv4_udp_payload8 builds an IPv4 UDP packet carrying an 8-byte payload
+// whose first byte is first_byte (remaining 7 bytes zeroed).
+static __always_inline int
+set_ipv4_udp_payload8(struct __sk_buff *skb,
+		      __u32 saddr, __u32 daddr,
+		      __u16 sport, __u16 dport,
+		      __u8 first_byte)
+{
+	__u32 udp_off = ETH_HLEN + IP4_HLEN;
+	__u32 payload_off = udp_off + sizeof(struct udphdr);
+	__u32 total_len = payload_off + 8;
+
+	bpf_skb_change_tail(skb, total_len, 0);
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return TC_ACT_SHOT;
+	eth->h_dest[0] = 0x0;
+	eth->h_dest[1] = 0x1;
+	eth->h_dest[2] = 0x2;
+	eth->h_dest[3] = 0x3;
+	eth->h_dest[4] = 0x4;
+	eth->h_dest[5] = 0x5;
+	eth->h_source[0] = 0x6;
+	eth->h_source[1] = 0x7;
+	eth->h_source[2] = 0x8;
+	eth->h_source[3] = 0x9;
+	eth->h_source[4] = 0xa;
+	eth->h_source[5] = 0xb;
+	eth->h_proto = bpf_htons(ETH_P_IP);
+
+	struct iphdr *ip = data + ETH_HLEN;
+	if ((void *)(ip + 1) > data_end)
+		return TC_ACT_SHOT;
+	ip->ihl = 5;
+	ip->version = 4;
+	ip->tos = 4 << 2;
+	ip->tot_len = bpf_htons(total_len - ETH_HLEN);
+	ip->id = 0;
+	ip->frag_off = 0;
+	ip->check = 0;
+	ip->protocol = IPPROTO_UDP;
+	ip->saddr = bpf_htonl(saddr);
+	ip->daddr = bpf_htonl(daddr);
+
+	struct udphdr *udp = data + udp_off;
+	if ((void *)(udp + 1) > data_end)
+		return TC_ACT_SHOT;
+	udp->source = bpf_htons(sport);
+	udp->dest = bpf_htons(dport);
+	udp->len = bpf_htons(sizeof(*udp) + 8);
+	udp->check = 0;
+
+	__u8 *payload = data + payload_off;
+	if ((void *)(payload + 8) > data_end)
+		return TC_ACT_SHOT;
+	__builtin_memset(payload, 0, 8);
+	payload[0] = first_byte;
+
+	return TC_ACT_OK;
+}

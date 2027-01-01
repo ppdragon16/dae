@@ -360,6 +360,24 @@ struct {
 	__array(values, struct map_lpm_type);
 } lpm_array_map SEC(".maps");
 
+// Private 1-slot map-in-map used by userspace as a synchronous RCU grace
+// barrier: updating slot 0 (even with the same inner map FD) invokes the
+// kernel's maybe_wait_bpf_programs() / synchronize_rcu(), draining all
+// in-flight BPF program invocations that observed pre-update map state.
+struct map_grace_inner {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} retire_grace_inner SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(key_size, sizeof(__u32));
+	__uint(max_entries, 1);
+	__array(values, struct map_grace_inner);
+} retire_grace_root SEC(".maps");
+
 enum __attribute__((packed)) MatchType {
 	/// WARNING: MUST SYNC WITH common/consts/ebpf.go.
 	MatchType_DomainSet,
@@ -598,6 +616,11 @@ enum route_state_flags {
 	ROUTE_STATE_DOMAIN_ROUTING_ABSENT = BIT(6), // negative lookup cache: dst IP absent from domain_routing_map
 	ROUTE_STATE_DOMAIN_BUMP_ABSENT    = BIT(7), // negative lookup cache: dst IP absent from domain_bump_map
 };
+
+// Bit flags passed in route_flag[8] (route() options).
+// Keep ROUTE_FLAG_IS_WAN == 1 for compatibility with callers passing 0/1.
+#define ROUTE_FLAG_IS_WAN           BIT(0)
+#define ROUTE_FLAG_SKIP_DOMAIN_BUMP BIT(1)
 
 struct route_ctx {
 	__u32 flag[8];
@@ -1205,6 +1228,25 @@ is_utp(const struct __sk_buff *skb, __u8 l4proto, __u32 offset)
 	return false;
 }
 
+// QUIC Long Header packets set the Header Form bit (0x80) in the first UDP
+// payload byte (RFC 9000 §17.2) and carry at least 6 bytes for
+// [flags(1), version(4), dcid_len(1)] (matching
+// component/sniffing/quic.go:sniffQuicBlock). Userspace SniffUdp only extracts
+// SNI from QUIC Initial long headers, so non-fragmented UDP packets failing
+// this check cannot produce a sniffed domain and skip domain_bump_map lookups
+// (unambiguous domain_routing_map matches still apply).
+static __always_inline bool
+udp_has_quic_long_header(const struct __sk_buff *skb, __u32 offset)
+{
+	__u8 first = 0;
+
+	if (offset == 0 || offset > skb->len || skb->len - offset < 6)
+		return false;
+	if (bpf_skb_load_bytes(skb, offset, &first, sizeof(first)) != 0)
+		return false;
+	return (first & 0x80) != 0;
+}
+
 
 static __always_inline int
 route_match_lpm(struct route_ctx *ctx, const struct match_set *match_set,
@@ -1562,7 +1604,7 @@ static __noinline __s64 route(const __u32 *flag, const struct tuples_key *five,
 #define _pname (&flag[2])
 #define _dscp flag[6]
 #define _ifindex flag[7]
-#define _is_wan flag[8]
+#define _route_opts flag[8]
 
 	struct route_ctx *ctx =
 		bpf_map_lookup_elem(&route_ctx_scratch_map, &zero_key);
@@ -1571,7 +1613,7 @@ static __noinline __s64 route(const __u32 *flag, const struct tuples_key *five,
 		return -EFAULT;
 
 	__builtin_memcpy(ctx->flag, flag, sizeof(ctx->flag));
-	ctx->is_wan = _is_wan;
+	ctx->is_wan = (_route_opts & ROUTE_FLAG_IS_WAN) ? 1 : 0;
 	ctx->result = -ENOEXEC;
 	ctx->domain_routing_cached = false;
 	ctx->domain_bump_cached = false;
@@ -1588,6 +1630,10 @@ static __noinline __s64 route(const __u32 *flag, const struct tuples_key *five,
 		 (_l4proto_type & (L4ProtoType_UDP | L4ProtoType_TCP)))
 		? ROUTE_STATE_DNS_QUERY
 		: 0;
+	if (_route_opts & ROUTE_FLAG_SKIP_DOMAIN_BUMP) {
+		ctx->domain_bump_cached = true;
+		ctx->route_state |= ROUTE_STATE_DOMAIN_BUMP_ABSENT;
+	}
 
 	ctx->lpm_key_saddr.trie_key.prefixlen = IPV6_BYTE_LENGTH * 8;
 	ctx->lpm_key_daddr.trie_key.prefixlen = IPV6_BYTE_LENGTH * 8;
@@ -1626,7 +1672,7 @@ static __noinline __s64 route(const __u32 *flag, const struct tuples_key *five,
 #undef _pname
 #undef _dscp
 #undef _ifindex
-#undef _is_wan
+#undef _route_opts
 }
 
 /* get_dae0_ifindex returns the current dae0 ifindex, preferring the
@@ -2135,7 +2181,10 @@ do_tproxy_route_and_act(struct __sk_buff *skb, bool is_wan, u32 link_h_len,
 	}
 	route_flag[6] = pkt->tuples.dscp;
 	route_flag[7] = ifindex;
-	route_flag[8] = is_wan ? 1 : 0;
+	route_flag[8] = is_wan ? ROUTE_FLAG_IS_WAN : 0;
+	if (l4proto == IPPROTO_UDP && !isdns && !pkt->is_fragmented &&
+	    !udp_has_quic_long_header(skb, l4_payload_offset))
+		route_flag[8] |= ROUTE_FLAG_SKIP_DOMAIN_BUMP;
 
 	// Route.
 	__s64 s64_ret = route(route_flag, &pkt->tuples.five, mac_be);

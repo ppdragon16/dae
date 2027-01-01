@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package control
+
+import (
+	"errors"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
+	"github.com/cilium/ebpf/rlimit"
+)
+
+func TestRetireGraceMapSpec(t *testing.T) {
+	spec, err := loadBpf()
+	if err != nil {
+		t.Fatalf("loadBpf: %v", err)
+	}
+	inner, ok := spec.Maps["retire_grace_inner"]
+	if !ok {
+		t.Fatal("retire_grace_inner missing from compiled BPF spec")
+	}
+	if inner.Type != ebpf.Array || inner.KeySize != 4 || inner.ValueSize != 4 || inner.MaxEntries != 1 {
+		t.Fatalf("retire_grace_inner spec = %+v, want Array 4/4/1", inner)
+	}
+	root, ok := spec.Maps["retire_grace_root"]
+	if !ok {
+		t.Fatal("retire_grace_root missing from compiled BPF spec")
+	}
+	if root.Type != ebpf.ArrayOfMaps || root.KeySize != 4 || root.ValueSize != 4 || root.MaxEntries != 1 {
+		t.Fatalf("retire_grace_root spec = %+v, want ArrayOfMaps 4/4/1", root)
+	}
+	if root.InnerMap == nil {
+		t.Fatal("retire_grace_root.InnerMap is nil")
+	}
+	if root.InnerMap.Type != ebpf.Array || root.InnerMap.KeySize != 4 || root.InnerMap.ValueSize != 4 || root.InnerMap.MaxEntries != 1 {
+		t.Fatalf("retire_grace_root.InnerMap = %+v, want Array 4/4/1", root.InnerMap)
+	}
+}
+
+func TestBpfStateWaitGracePeriodNoopAndHook(t *testing.T) {
+	var nilState *bpfState
+	if err := nilState.WaitGracePeriod(); err != nil {
+		t.Fatalf("nil bpfState.WaitGracePeriod = %v, want nil", err)
+	}
+	if err := (&bpfState{}).WaitGracePeriod(); err != nil {
+		t.Fatalf("zero bpfState.WaitGracePeriod = %v, want nil", err)
+	}
+	called := 0
+	st := &bpfState{
+		waitGracePeriodFn: func() error {
+			called++
+			return nil
+		},
+	}
+	if err := st.WaitGracePeriod(); err != nil {
+		t.Fatalf("hooked WaitGracePeriod = %v, want nil", err)
+	}
+	if called != 1 {
+		t.Fatalf("called = %d, want 1", called)
+	}
+	wantErr := errors.New("boom")
+	st.waitGracePeriodFn = func() error { return wantErr }
+	if err := st.WaitGracePeriod(); !errors.Is(err, wantErr) {
+		t.Fatalf("hooked WaitGracePeriod err = %v, want %v", err, wantErr)
+	}
+}
+
+func TestLiveRetireGraceBarrier(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root privileges to create eBPF maps")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		if isEpermErr(err) {
+			t.Skipf("cannot raise memlock rlimit: %v", err)
+		}
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+	spec, err := loadBpf()
+	if err != nil {
+		t.Fatalf("loadBpf: %v", err)
+	}
+	inner, err := ebpf.NewMap(spec.Maps["retire_grace_inner"])
+	if err != nil {
+		if isEpermErr(err) {
+			t.Skipf("cannot create retire_grace_inner: %v", err)
+		}
+		t.Fatalf("NewMap(retire_grace_inner): %v", err)
+	}
+	defer inner.Close()
+	root, err := ebpf.NewMap(spec.Maps["retire_grace_root"])
+	if err != nil {
+		if isEpermErr(err) {
+			t.Skipf("cannot create retire_grace_root: %v", err)
+		}
+		t.Fatalf("NewMap(retire_grace_root): %v", err)
+	}
+	defer root.Close()
+
+	st := &bpfState{
+		bpfObjects: &bpfObjects{
+			bpfMaps: bpfMaps{
+				RetireGraceInner: inner,
+				RetireGraceRoot:  root,
+			},
+		},
+	}
+	if err := st.WaitGracePeriod(); err != nil {
+		t.Fatalf("initial WaitGracePeriod: %v", err)
+	}
+	if err := st.WaitGracePeriod(); err != nil {
+		t.Fatalf("second WaitGracePeriod: %v", err)
+	}
+}
+
+func unwrapBTFType(t btf.Type) btf.Type {
+	for {
+		switch v := t.(type) {
+		case *btf.Typedef:
+			t = v.Type
+		case *btf.Const:
+			t = v.Type
+		case *btf.Volatile:
+			t = v.Type
+		case *btf.Restrict:
+			t = v.Type
+		default:
+			return t
+		}
+	}
+}
+
+// TestBpfLinux612To74VerifierInvariants guards against two kernel verifier
+// regressions called out in Honk's Linux 6.12-7.4 notes:
+//  1. Linux >= 7.0 rejects BPF entry points whose Arg#0 BTF type is a struct
+//     rather than a pointer.
+//  2. Linux >= 7.4 rejects compiler-emitted memmove/memcpy calls in BPF code.
+func TestBpfLinux612To74VerifierInvariants(t *testing.T) {
+	spec, err := loadBpf()
+	if err != nil {
+		t.Fatalf("loadBpf: %v", err)
+	}
+	if len(spec.Programs) == 0 {
+		t.Fatal("compiled BPF spec contains no programs")
+	}
+	for name, prog := range spec.Programs {
+		if len(prog.Instructions) == 0 {
+			t.Fatalf("program %s has no instructions", name)
+		}
+		fn := btf.FuncMetadata(&prog.Instructions[0])
+		if fn == nil {
+			t.Fatalf("program %s missing BTF FuncMetadata at instruction 0", name)
+		}
+		proto, ok := fn.Type.(*btf.FuncProto)
+		if !ok {
+			t.Fatalf("program %s FuncMetadata.Type = %T, want *btf.FuncProto", name, fn.Type)
+		}
+		if len(proto.Params) > 0 {
+			arg0 := unwrapBTFType(proto.Params[0].Type)
+			if _, isPtr := arg0.(*btf.Pointer); !isPtr {
+				t.Fatalf("program %s Arg#0 BTF type = %T (%s), want *btf.Pointer (Linux >= 7.0 requirement)",
+					name, arg0, arg0.TypeName())
+			}
+		}
+		for i, ins := range prog.Instructions {
+			ref := ins.Reference()
+			if ref == "" {
+				continue
+			}
+			lower := strings.ToLower(ref)
+			if strings.Contains(lower, "memmove") || strings.Contains(lower, "memcpy") {
+				t.Fatalf("program %s instruction %d references forbidden symbol %q (Linux >= 7.4 requirement)",
+					name, i, ref)
+			}
+		}
+	}
+}
