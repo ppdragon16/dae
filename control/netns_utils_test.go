@@ -306,3 +306,12 @@ func TestAddLinkPairFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestDaensTcpSysctlKeys(t *testing.T) {
+	if got := string(SysctlKeyf("net.ipv4.%s", "tcp_migrate_req")); got != "/proc/sys/net/ipv4/tcp_migrate_req" {
+		t.Fatalf("tcp_migrate_req key = %q, want /proc/sys/net/ipv4/tcp_migrate_req", got)
+	}
+	if got := string(SysctlKeyf("net.ipv4.%s", "tcp_syncookies")); got != "/proc/sys/net/ipv4/tcp_syncookies" {
+		t.Fatalf("tcp_syncookies key = %q, want /proc/sys/net/ipv4/tcp_syncookies", got)
+	}
+}

@@ -618,9 +618,9 @@ func (ns *DaeNetns) setupSysctl() (err error) {
 		log.Warnf("net.ipv4.tcp_fastopen in daens is %q (err=%v); sock_ops TCP binding disabled", strings.TrimSpace(tfoVal), getErr)
 		return nil
 	}
-	for _, optKey := range []string{"net.ipv4.tcp_migrate_req", "net.ipv4.tcp_syncookies"} {
-		if optErr := SysctlKeyf("%s", optKey).Set("0", false); optErr != nil && !os.IsNotExist(optErr) {
-			log.Warnf("failed to disable %s in daens: %v", optKey, optErr)
+	for _, optKey := range []string{"tcp_migrate_req", "tcp_syncookies"} {
+		if optErr := SysctlKeyf("net.ipv4.%s", optKey).Set("0", false); optErr != nil && !os.IsNotExist(optErr) {
+			log.Warnf("failed to disable net.ipv4.%s in daens: %v", optKey, optErr)
 		}
 	}
 	if cookie, cookieErr := queryCurrentNetnsCookie(); cookieErr != nil {

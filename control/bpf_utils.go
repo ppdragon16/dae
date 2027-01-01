@@ -409,6 +409,13 @@ retryLoadBpf:
 		return err
 	}
 
+	postInitOk := false
+	defer func() {
+		if !postInitOk {
+			_ = bpf.Close()
+		}
+	}()
+
 	// Initialize the runtime-updatable dae0 ifindex map.
 	// PARAM.dae0_ifindex (rodata) is frozen at load time; this ARRAY map
 	// allows userspace to hot-update the ifindex if the kernel recreates dae0.
@@ -424,5 +431,6 @@ retryLoadBpf:
 		}
 	}
 
+	postInitOk = true
 	return nil
 }
