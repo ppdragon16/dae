@@ -61,7 +61,7 @@ func protocolTransportMask(protocol string) transportOptionMask {
 				transportBandwidthRTT | transportECHDNS | transportCAPath
 		case "masque":
 			partMask = transportAllowInsecure | transportECHDNS | transportCAPath
-		case "shadowtls", "shadow-tls":
+		case "shadowtls", "shadow-tls", "snell":
 			partMask = transportAllowInsecure | transportUtlsImitate | transportTLSFragment | transportCAPath
 		case "anytls", "vmess", "vless", "trojan", "trojan-go", "shadowsocks", "ss", "ws", "wss", "https":
 			partMask = transportAllowInsecure | transportTLSImplementation |

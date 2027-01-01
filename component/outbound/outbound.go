@@ -15,6 +15,7 @@ import (
 	_ "github.com/daeuniverse/outbound/dialer/shadowsocks"
 
 	_ "github.com/daeuniverse/outbound/dialer/shadowsocksr"
+	_ "github.com/daeuniverse/outbound/dialer/snell"
 	_ "github.com/daeuniverse/outbound/dialer/socks"
 	_ "github.com/daeuniverse/outbound/dialer/trojan"
 
@@ -28,6 +29,7 @@ import (
 	_ "github.com/daeuniverse/outbound/protocol/masque"
 	_ "github.com/daeuniverse/outbound/protocol/shadowsocks"
 	_ "github.com/daeuniverse/outbound/protocol/shadowsocks_2022"
+	_ "github.com/daeuniverse/outbound/protocol/snell"
 	_ "github.com/daeuniverse/outbound/protocol/trojanc"
 
 	_ "github.com/daeuniverse/outbound/protocol/tuic"
