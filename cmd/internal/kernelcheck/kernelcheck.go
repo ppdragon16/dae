@@ -336,36 +336,38 @@ func checkProgramHelper() Result {
 // inside a temporary network namespace, so nothing appears in the host's
 // namespace even if cleanup fails.
 func addProbesOverNetns(ctx context.Context, bpfUsable bool, add func(Result)) {
-	tc, tp, err := withTempNetns(ctx, func() (Result, Result) {
-		return checkTC(bpfUsable), checkTracepoint(bpfUsable)
+	tc, tp, tcx, err := withTempNetns(ctx, func() (Result, Result, Result) {
+		return checkTC(bpfUsable), checkTracepoint(bpfUsable), checkTCX(bpfUsable)
 	})
 	if err != nil {
 		hint := "dae needs CAP_NET_ADMIN and CAP_SYS_ADMIN to create its netns and attach TC filters"
 		add(fail("network namespace", err.Error(), hint))
 		add(skipped("TC clsact attach", "blocked: no network namespace"))
+		add(skipped("TCX link attach", "blocked: no network namespace"))
 		add(skipped("sched_process_exit tracepoint", "blocked: no network namespace"))
 		return
 	}
 	add(pass("network namespace", true, "created a temporary namespace, restored the host one"))
 	add(tc)
+	add(tcx)
 	add(tp)
 }
 
 // withTempNetns runs fn inside a fresh network namespace and always returns the
 // calling thread to the host namespace. Unlike netns.NewNamed it creates no
 // /run/netns entry, so a crash cannot leave a named namespace behind.
-func withTempNetns(ctx context.Context, fn func() (Result, Result)) (tc, tp Result, err error) {
+func withTempNetns(ctx context.Context, fn func() (Result, Result, Result)) (tc, tp, tcx Result, err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	hostNs, err := netns.Get()
 	if err != nil {
-		return Result{}, Result{}, fmt.Errorf("read current netns: %w", err)
+		return Result{}, Result{}, Result{}, fmt.Errorf("read current netns: %w", err)
 	}
 	defer hostNs.Close()
 
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		return Result{}, Result{}, fmt.Errorf("unshare(CLONE_NEWNET): %w", err)
+		return Result{}, Result{}, Result{}, fmt.Errorf("unshare(CLONE_NEWNET): %w", err)
 	}
 	// Restoring must not be skipped: a silently failed setns leaves this
 	// thread - and every later goroutine scheduled on it - in the temporary
@@ -377,23 +379,54 @@ func withTempNetns(ctx context.Context, fn func() (Result, Result)) (tc, tp Resu
 	}()
 
 	if ctx.Err() != nil {
-		return Result{}, Result{}, ctx.Err()
+		return Result{}, Result{}, Result{}, ctx.Err()
 	}
-	tc, tp = fn()
-	return tc, tp, nil
+	tc, tp, tcx = fn()
+	return tc, tp, tcx, nil
 }
 
 // tinySchedCLS is the smallest program that can be attached to a clsact
-// filter: it returns TC_ACT_PIPE and touches nothing.
+// filter or TCX link: it returns TC_ACT_UNSPEC (TCX_NEXT) and touches nothing.
 func tinySchedCLS() (*ebpf.Program, error) {
 	return ebpf.NewProgram(&ebpf.ProgramSpec{
 		Type: ebpf.SchedCLS,
 		Instructions: asm.Instructions{
-			asm.Mov.Imm(asm.R0, 2), // TC_ACT_PIPE
+			asm.Mov.Imm(asm.R0, -1), // TC_ACT_UNSPEC / TCX_NEXT
 			asm.Return(),
 		},
 		License: "Dual BSD/GPL",
 	})
+}
+
+func checkTCX(bpfUsable bool) Result {
+	if !bpfUsable {
+		return skipped("TCX link attach", "blocked: bpf() is not usable")
+	}
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		return warn("TCX link attach", fmt.Sprintf("look up lo: %v", err),
+			"falls back to clsact qdisc")
+	}
+	prog, err := tinySchedCLS()
+	if err != nil {
+		return warn("TCX link attach", fmt.Sprintf("load SchedCLS program: %v", err),
+			"falls back to clsact qdisc")
+	}
+	defer prog.Close()
+	l, err := link.AttachTCX(link.TCXOptions{
+		Interface: lo.Attrs().Index,
+		Program:   prog,
+		Attach:    ebpf.AttachTCXIngress,
+	})
+	if err != nil {
+		if errors.Is(err, link.ErrNotSupported) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+			return warn("TCX link attach", fmt.Sprintf("unavailable (%v)", err),
+				"TCX requires Linux >= 6.6; dae falls back to clsact qdisc")
+		}
+		return warn("TCX link attach", err.Error(), "falls back to clsact qdisc")
+	}
+	_ = l.Close()
+	return pass("TCX link attach", false, "TCX ingress link attached and detached on lo")
 }
 
 // checkTC adds a clsact qdisc to the loopback interface, attaches a filter and

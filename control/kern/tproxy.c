@@ -2101,7 +2101,7 @@ do_tproxy_route_and_act(struct __sk_buff *skb, bool is_wan, u32 link_h_len,
 	// leak these modes exist to prevent. Leaving the packet untouched keeps
 	// whatever mark it already carries, so it follows its normal route.
 	if (crashed && isdns)
-		return TC_ACT_PIPE;
+		return TC_ACT_UNSPEC;
 	if (crashed && crash_behavior == CRASH_BEHAVIOR_BLOCK)
 		return TC_ACT_SHOT;
 
@@ -2128,7 +2128,7 @@ do_tproxy_route_and_act(struct __sk_buff *skb, bool is_wan, u32 link_h_len,
 		// come from the WAN side (firewall forwarding / router-local service).
 		// Keep the historical pass-through even after a crash. A flow with a
 		// recorded proxy verdict was handled above and is still blocked.
-		return TC_ACT_PIPE;
+		return TC_ACT_UNSPEC;
 	}
 
 	bool use_lan_dns_key = isdns && !is_wan;
@@ -2350,7 +2350,7 @@ control_plane:
 
 direct:
 	skb->mark = routing_result->mark;
-	return TC_ACT_PIPE;
+	return TC_ACT_UNSPEC;
 
 block:
 	return TC_ACT_SHOT;
@@ -2363,7 +2363,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	// exited_map, sk_pid_map, pkt_scratch_map, or bpf_skb_pull_data.
 	if (skb->protocol != bpf_htons(ETH_P_IP) &&
 	    skb->protocol != bpf_htons(ETH_P_IPV6))
-		return TC_ACT_PIPE;
+		return TC_ACT_UNSPEC;
 
 	// The control plane's exit is recorded by a tracepoint (handle_exit). What
 	// the data path does next is a policy decision:
@@ -2384,7 +2384,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 			crashed = true;
 			crash_behavior = crash_mode();
 			if (crash_behavior == CRASH_BEHAVIOR_BYPASS)
-				return TC_ACT_PIPE;
+				return TC_ACT_UNSPEC;
 		}
 	}
 
@@ -2392,7 +2392,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 
 	if (is_wan && pid_is_control_plane(skb, &pid_pname)) {
 		// From control plane. Direct.
-		return TC_ACT_PIPE;
+		return TC_ACT_UNSPEC;
 	}
 
 	// Parse packet using scratch map + fast path.
@@ -2416,11 +2416,11 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 		if (parse_ret == PARSE_FRAGMENT) {
 			if (crashed || frag_verdict_is_condemned(pkt))
 				return TC_ACT_SHOT;
-			return TC_ACT_PIPE;
+			return TC_ACT_UNSPEC;
 		}
 		if (unlikely(pkt->is_fragmented))
-			frag_verdict_record(pkt, TC_ACT_PIPE);
-		return TC_ACT_PIPE;
+			frag_verdict_record(pkt, TC_ACT_UNSPEC);
+		return TC_ACT_UNSPEC;
 	}
 
 	int verdict = do_tproxy_route_and_act(skb, is_wan, link_h_len,
@@ -2438,7 +2438,7 @@ static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 	// any packet bytes.
 	if (likely(skb->ingress_ifindex != NOWHERE_IFINDEX ||
 		   skb->protocol != bpf_htons(ETH_P_IPV6)))
-		return TC_ACT_PIPE;
+		return TC_ACT_UNSPEC;
 
 	// Lightweight IPv6 + extension-header + ICMPv6 type check without
 	// pkt_scratch_map or full parse_transport (never drops unrelated packets
@@ -2448,7 +2448,7 @@ static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 
 	if (bpf_skb_load_bytes(skb, offset + offsetof(struct ipv6hdr, nexthdr),
 			       &nexthdr, sizeof(nexthdr)) < 0)
-		return TC_ACT_PIPE;
+		return TC_ACT_UNSPEC;
 	offset += sizeof(struct ipv6hdr);
 
 	for (int i = 0; i < IPV6_MAX_EXTENSIONS; i++) {
@@ -2459,16 +2459,16 @@ static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 		__u8 ext_hdr[2] = {};
 
 		if (bpf_skb_load_bytes(skb, offset, ext_hdr, sizeof(ext_hdr)) < 0)
-			return TC_ACT_PIPE;
+			return TC_ACT_UNSPEC;
 		nexthdr = ext_hdr[0];
 		if (cur_hdr == IPPROTO_FRAGMENT) {
 			__be16 frag_off = 0;
 
 			if (bpf_skb_load_bytes(skb, offset + 2, &frag_off,
 					       sizeof(frag_off)) < 0)
-				return TC_ACT_PIPE;
+				return TC_ACT_UNSPEC;
 			if ((bpf_ntohs(frag_off) & 0xFFF8) != 0)
-				return TC_ACT_PIPE;
+				return TC_ACT_UNSPEC;
 			offset += sizeof(struct frag_hdr);
 			continue;
 		}
@@ -2484,7 +2484,7 @@ static __always_inline int do_lan_egress(struct __sk_buff *skb, u32 link_h_len)
 			return TC_ACT_SHOT;
 	}
 
-	return TC_ACT_PIPE;
+	return TC_ACT_UNSPEC;
 }
 
 SEC("tc/lan_egress_l2")
@@ -2517,7 +2517,7 @@ static __always_inline int do_tproxy_wan_egress(struct __sk_buff *skb, u32 link_
 {
 	// Skip packets not from localhost.
 	if (skb->ingress_ifindex != NOWHERE_IFINDEX)
-		return TC_ACT_PIPE;
+		return TC_ACT_UNSPEC;
 
 	return do_tproxy(skb, true, link_h_len);
 }

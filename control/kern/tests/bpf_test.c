@@ -85,7 +85,7 @@ SEC("tc/check/dport_mismatch")
 int testcheck_dport_mismatch(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 79);
 }
@@ -126,7 +126,7 @@ SEC("tc/check/ipset_match")
 int testcheck_ipset_match(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(224,1,0,2),
 				      19233, 80);
 }
@@ -208,7 +208,7 @@ SEC("tc/check/source_ipset_match")
 int testcheck_source_ipset_match(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,50,1), IPV4(224,1,0,2),
 				      19233, 80);
 }
@@ -317,7 +317,7 @@ SEC("tc/check/sport_mismatch")
 int testcheck_sport_mismatch(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 79);
 }
@@ -385,7 +385,7 @@ SEC("tc/check/l4proto_mismatch")
 int testcheck_l4proto_mismatch(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 79);
 }
@@ -453,7 +453,7 @@ SEC("tc/check/ipversion_mismatch")
 int testcheck_ipversion_mismatch(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 79);
 }
@@ -557,7 +557,7 @@ SEC("tc/check/mac_mismatch")
 int testcheck_mac_mismatch(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 79);
 }
@@ -626,7 +626,7 @@ SEC("tc/check/dscp_mismatch")
 int testcheck_dscp_mismatch(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 79);
 }
@@ -812,7 +812,7 @@ SEC("tc/check/and_mismatch")
 int testcheck_and_mismatch(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 2333);
 }
@@ -846,7 +846,7 @@ SEC("tc/check/not_match")
 int testcheck_not_match(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      19233, 80);
 }
@@ -931,7 +931,7 @@ int testcheck_crash_established_respect(struct __sk_buff *skb)
 {
 	// Unknown established TCP keeps the historical pass-through.
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      40000, 443);
 }
@@ -986,7 +986,7 @@ int testcheck_crash_established_bypass(struct __sk_buff *skb)
 {
 	// Legacy fail-open: every flow keeps flowing.
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      40000, 443);
 }
@@ -1004,7 +1004,7 @@ SEC("tc/check/online_established_pipe")
 int testcheck_online_established_pipe(struct __sk_buff *skb)
 {
 	return check_routing_ipv4_tcp(skb,
-				      TC_ACT_PIPE,
+				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      40000, 443);
 }
@@ -1043,7 +1043,7 @@ int testsetup_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
 SEC("tc/check/direct_syn_drops_stale_tuple")
 int testcheck_direct_syn_drops_stale_tuple(struct __sk_buff *skb)
 {
-	if (check_routing_ipv4_tcp(skb, TC_ACT_PIPE,
+	if (check_routing_ipv4_tcp(skb, (__u32)TC_ACT_UNSPEC,
 				   IPV4(192,168,0,1), IPV4(1,1,1,1),
 				   40002, 443))
 		return TC_ACT_SHOT;
@@ -1095,7 +1095,7 @@ int testsetup_direct_syn_keeps_active_same_isn(struct __sk_buff *skb)
 SEC("tc/check/direct_syn_keeps_active_same_isn")
 int testcheck_direct_syn_keeps_active_same_isn(struct __sk_buff *skb)
 {
-	if (check_routing_ipv4_tcp(skb, TC_ACT_PIPE,
+	if (check_routing_ipv4_tcp(skb, (__u32)TC_ACT_UNSPEC,
 				   IPV4(192,168,0,1), IPV4(1,1,1,1),
 				   40003, 443))
 		return TC_ACT_SHOT;
@@ -1149,7 +1149,7 @@ int testsetup_direct_syn_keeps_active_new_isn(struct __sk_buff *skb)
 SEC("tc/check/direct_syn_keeps_active_new_isn")
 int testcheck_direct_syn_keeps_active_new_isn(struct __sk_buff *skb)
 {
-	if (check_routing_ipv4_tcp(skb, TC_ACT_PIPE,
+	if (check_routing_ipv4_tcp(skb, (__u32)TC_ACT_UNSPEC,
 				   IPV4(192,168,0,1), IPV4(1,1,1,1),
 				   40004, 443))
 		return TC_ACT_SHOT;
@@ -1297,7 +1297,7 @@ int testsetup_synack_skips_new_connection_routing(struct __sk_buff *skb)
 SEC("tc/check/synack_skips_new_connection_routing")
 int testcheck_synack_skips_new_connection_routing(struct __sk_buff *skb)
 {
-	if (check_routing_ipv4_tcp(skb, TC_ACT_PIPE,
+	if (check_routing_ipv4_tcp(skb, (__u32)TC_ACT_UNSPEC,
 				   IPV4(192,168,0,1), IPV4(1,1,1,1),
 				   40007, 443))
 		return TC_ACT_SHOT;
@@ -1659,7 +1659,7 @@ int testsetup_frag_v4_first_direct_clears_stale(struct __sk_buff *skb)
 SEC("tc/check/frag_v4_first_direct_clears_stale")
 int testcheck_frag_v4_first_direct_clears_stale(struct __sk_buff *skb)
 {
-	if (check_status_only(skb, TC_ACT_PIPE) != TC_ACT_OK)
+	if (check_status_only(skb, (__u32)TC_ACT_UNSPEC) != TC_ACT_OK)
 		return TC_ACT_SHOT;
 	struct frag_key key;
 
@@ -1729,7 +1729,7 @@ int testsetup_frag_v4_trailing_uncondemned_passes(struct __sk_buff *skb)
 SEC("tc/check/frag_v4_trailing_uncondemned_passes")
 int testcheck_frag_v4_trailing_uncondemned_passes(struct __sk_buff *skb)
 {
-	return check_status_only(skb, TC_ACT_PIPE);
+	return check_status_only(skb, (__u32)TC_ACT_UNSPEC);
 }
 
 SEC("tc/pktgen/frag_v4_trailing_expired_passes")
@@ -1760,7 +1760,7 @@ int testsetup_frag_v4_trailing_expired_passes(struct __sk_buff *skb)
 SEC("tc/check/frag_v4_trailing_expired_passes")
 int testcheck_frag_v4_trailing_expired_passes(struct __sk_buff *skb)
 {
-	return check_status_only(skb, TC_ACT_PIPE);
+	return check_status_only(skb, (__u32)TC_ACT_UNSPEC);
 }
 
 SEC("tc/pktgen/frag_v6_first_redirect_records")
@@ -1936,7 +1936,7 @@ int testsetup_non_quic_udp_skips_domain_bump_direct(struct __sk_buff *skb)
 SEC("tc/check/non_quic_udp_skips_domain_bump_direct")
 int testcheck_non_quic_udp_skips_domain_bump_direct(struct __sk_buff *skb)
 {
-	return check_udp_outbound(skb, TC_ACT_PIPE,
+	return check_udp_outbound(skb, (__u32)TC_ACT_UNSPEC,
 				  IPV4(192,168,20,2), IPV4(10,1,0,2),
 				  42002, 443, OUTBOUND_DIRECT);
 }
@@ -1969,7 +1969,7 @@ int testsetup_non_quic_udp_short_payload_skips_domain_bump(struct __sk_buff *skb
 SEC("tc/check/non_quic_udp_short_payload_skips_domain_bump")
 int testcheck_non_quic_udp_short_payload_skips_domain_bump(struct __sk_buff *skb)
 {
-	return check_udp_outbound(skb, TC_ACT_PIPE,
+	return check_udp_outbound(skb, (__u32)TC_ACT_UNSPEC,
 				  IPV4(192,168,20,3), IPV4(10,1,0,3),
 				  42003, 443, OUTBOUND_DIRECT);
 }
@@ -2037,7 +2037,7 @@ int testsetup_non_quic_udp_negated_domain_bump_matches_userspace(struct __sk_buf
 SEC("tc/check/non_quic_udp_negated_domain_bump_matches_userspace")
 int testcheck_non_quic_udp_negated_domain_bump_matches_userspace(struct __sk_buff *skb)
 {
-	return check_udp_outbound(skb, TC_ACT_PIPE,
+	return check_udp_outbound(skb, (__u32)TC_ACT_UNSPEC,
 				  IPV4(192,168,20,5), IPV4(10,1,0,5),
 				  42005, 443, OUTBOUND_DIRECT);
 }

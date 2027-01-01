@@ -90,6 +90,13 @@ type controlPlaneCore struct {
 	tcpBindingAttached atomic.Bool
 	// tcpBindingLookupFn is an optional test seam replacing TcpSocketBindingMap.Lookup.
 	tcpBindingLookupFn func(fd int32, out *bpfTcpSocketBinding) error
+
+	// TCX link state (Linux 6.6+, falls back to legacy clsact qdisc when false).
+	useTCX       bool
+	pinTcxLinks  bool
+	tcxPinDir    string
+	tcxLinks     map[tcxSlotKey]*tcxBinding
+	staleTcxPins map[tcxSlotKey][]staleTcxPin
 }
 
 func newControlPlaneCore(
@@ -207,9 +214,12 @@ func (c *controlPlaneCore) Close() (err error) {
 	if !c.bpfEjected {
 		stopDatapathEventConsumer()
 	}
-	// Invoke filter cleanup hooks before deferFuncs (ifmgr.Close / bpf.Close),
+	// Invoke TCX/filter cleanup hooks before deferFuncs (ifmgr.Close / bpf.Close),
 	// then run deferFuncs in reverse order. Copy-drop-run so closures don't
 	// stay rooted through a retired core.
+	if tcxErr := c.closeTcxLinksLocked(); tcxErr != nil {
+		err = tcxErr
+	}
 	pendingFilters := c.filterDefers
 	c.filterDefers = nil
 	pending := c.deferFuncs
@@ -337,15 +347,20 @@ func (c *controlPlaneCore) bindLan(ifname string, autoConfigKernelParameter bool
 			return
 		}
 		log.Warnf("New link creation of '%v' is detected. Bind LAN program to it.", link.Attrs().Name)
-		if err := addQdiscLink(link); err != nil {
-			log.Errorf("addQdisc: %v", err)
-			return
+		if !c.useTCX {
+			if err := addQdiscLink(link); err != nil {
+				log.Errorf("addQdisc: %v", err)
+				return
+			}
 		}
 		initlinkCallback(link)
 	}
 	dellinkCallback := func(link netlink.Link) {
 		if link.Attrs().Name == HostVethName {
 			return
+		}
+		if c.useTCX {
+			c.detachTcxForIfindex(link.Attrs().Index)
 		}
 		log.Warnf("Link deletion of '%v' is detected. Bind LAN program to it once it is re-created.", link.Attrs().Name)
 	}
@@ -372,8 +387,39 @@ func (c *controlPlaneCore) _bindLan(ifname string) error {
 	if err = CheckSendRedirects(ifname); err != nil {
 		return err
 	}
-	_ = addQdiscLink(link)
 	linkHdrLen := linkHdrLenFromLink(link)
+	if c.useTCX {
+		inProg := c.bpf.bpfPrograms.LanIngressL3
+		egProg := c.bpf.bpfPrograms.LanEgressL3
+		if linkHdrLen > 0 {
+			inProg = c.bpf.bpfPrograms.LanIngressL2
+			egProg = c.bpf.bpfPrograms.LanEgressL2
+		}
+		ifindex := link.Attrs().Index
+		if err := c.attachTcxLocked(ifname, ifindex, tcxRoleLanIngress, ebpf.AttachTCXIngress, inProg, ciliumLink.Tail(), nil); err != nil {
+			return err
+		}
+		// Keep lan_egress before wan_egress on shared LAN+WAN interfaces,
+		// checking live links first and unconsumed stale pins on cold start.
+		var egAnchor ciliumLink.Anchor = ciliumLink.Tail()
+		wanSlot := tcxSlotKey{ifindex: ifindex, role: tcxRoleWanEgress}
+		if wan, ok := c.tcxLinks[wanSlot]; ok && wan.link != nil {
+			egAnchor = ciliumLink.BeforeLink(wan.link)
+		} else if !c.isReload {
+			if stale, ok := c.peekStaleTcxPinLocked(wanSlot, ebpf.AttachTCXEgress); ok && stale.link != nil {
+				egAnchor = ciliumLink.BeforeLink(stale.link)
+			}
+		}
+		if err := c.attachTcxLocked(ifname, ifindex, tcxRoleLanEgress, ebpf.AttachTCXEgress, egProg, egAnchor, nil); err != nil {
+			return err
+		}
+		if !c.isReload {
+			deleteLegacyClsactHandles(ifindex, netlink.HANDLE_MIN_INGRESS, 0x2023, 2, []uint16{0b100, 0b101}, nil)
+			deleteLegacyClsactHandles(ifindex, netlink.HANDLE_MIN_EGRESS, 0x2023, 1, []uint16{0b010, 0b011}, nil)
+		}
+		return nil
+	}
+	_ = addQdiscLink(link)
 
 	// Insert filters.
 	filterIngress := &netlink.BpfFilter{
@@ -517,15 +563,20 @@ func (c *controlPlaneCore) bindWan(ifname string) {
 			return
 		}
 		log.Warnf("New link creation of '%v' is detected. Bind WAN program to it.", link.Attrs().Name)
-		if err := addQdiscLink(link); err != nil {
-			log.Errorf("addQdisc: %v", err)
-			return
+		if !c.useTCX {
+			if err := addQdiscLink(link); err != nil {
+				log.Errorf("addQdisc: %v", err)
+				return
+			}
 		}
 		initlinkCallback(link)
 	}
 	dellinkCallback := func(link netlink.Link) {
 		if link.Attrs().Name == HostVethName {
 			return
+		}
+		if c.useTCX {
+			c.detachTcxForIfindex(link.Attrs().Index)
 		}
 		log.Warnf("Link deletion of '%v' is detected. Bind WAN program to it once it is re-created.", link.Attrs().Name)
 	}
@@ -548,8 +599,23 @@ func (c *controlPlaneCore) _bindWan(ifname string) error {
 	if link.Attrs().Index == consts.LoopbackIfIndex {
 		return common.Errf("cannot bind to loopback interface")
 	}
-	_ = addQdiscLink(link)
 	linkHdrLen := linkHdrLenFromLink(link)
+	if c.useTCX {
+		egProg := c.bpf.bpfPrograms.TproxyWanEgressL3
+		if linkHdrLen > 0 {
+			egProg = c.bpf.bpfPrograms.TproxyWanEgressL2
+		}
+		ifindex := link.Attrs().Index
+		if err := c.attachTcxLocked(ifname, ifindex, tcxRoleWanEgress, ebpf.AttachTCXEgress, egProg, ciliumLink.Tail(), nil); err != nil {
+			return err
+		}
+		if !c.isReload {
+			deleteLegacyClsactHandles(ifindex, netlink.HANDLE_MIN_EGRESS, 0x2023, 2, []uint16{0b100, 0b101}, nil)
+			deleteLegacyClsactHandles(ifindex, netlink.HANDLE_MIN_INGRESS, 0x2023, 1, []uint16{0b010, 0b011}, nil)
+		}
+		return nil
+	}
+	_ = addQdiscLink(link)
 
 	/// Set-up WAN ingress/egress TC programs.
 	// Insert TC filters
@@ -609,11 +675,27 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 		if peer.Type() != "netkit" {
 			err = netlink.LinkSetTxQLen(peer, 1000)
 		}
-		if err == nil {
+		if err == nil && !c.useTCX {
 			err = addQdiscLink(peer)
 		}
 		return err
 	})
+	dae0 := daens.Dae0()
+	if c.useTCX {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err = c.attachTcxLocked(peer.Attrs().Name, peer.Attrs().Index, tcxRoleDae0PeerIngress, ebpf.AttachTCXIngress, c.bpf.bpfPrograms.TproxyDae0peerIngress, ciliumLink.Tail(), daens.With); err != nil {
+			return err
+		}
+		if err = c.attachTcxLocked(dae0.Attrs().Name, dae0.Attrs().Index, tcxRoleDae0Ingress, ebpf.AttachTCXIngress, c.bpf.bpfPrograms.TproxyDae0Ingress, ciliumLink.Tail(), nil); err != nil {
+			return err
+		}
+		if !c.isReload {
+			deleteLegacyClsactHandles(peer.Attrs().Index, netlink.HANDLE_MIN_INGRESS, 0x2022, 0, []uint16{0b010, 0b011}, daens.With)
+			deleteLegacyClsactHandles(dae0.Attrs().Index, netlink.HANDLE_MIN_INGRESS, 0x2022, 0, []uint16{0b010, 0b011}, nil)
+		}
+		return nil
+	}
 	filterDae0peerIngress := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{
 			LinkIndex: peer.Attrs().Index,
@@ -631,7 +713,6 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 	}
 
 	// tproxy_dae0_ingress@dae0 at host netns
-	dae0 := daens.Dae0()
 	_ = addQdiscLink(dae0)
 	filterDae0Ingress := &netlink.BpfFilter{
 		FilterAttrs: netlink.FilterAttrs{

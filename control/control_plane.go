@@ -1004,6 +1004,7 @@ func NewControlPlane(
 	}
 
 	/// Bind to links. Binding should be advance of dialerGroups to avoid un-routable old connection.
+	core.configureTCX(crashBehavior != consts.CrashBehavior_Bypass, pinPath)
 	if err = core.setupExitHandler(); err != nil {
 		return nil, common.Errf("failed to setup exit handler: %w", err)
 	}
@@ -1052,6 +1053,9 @@ func NewControlPlane(
 	// Bind to dae0 and dae0peer
 	if err = core.bindDaens(); err != nil {
 		return nil, common.Errf("bindDaens: %w", err)
+	}
+	if !core.isReload {
+		core.sweepStaleTcxPins()
 	}
 
 	// Automatic subscription updates: the loop stays alive with a disabled timer
@@ -3554,8 +3558,26 @@ func (c *ControlPlane) commitGlobalUpdate(plan *globalUpdatePlan, transport *tra
 		if c.core == nil || c.core.bpf == nil {
 			return fmt.Errorf("eBPF objects are not available")
 		}
+		// Always transition through the safer fail-closed state: pin links
+		// before switching to block/respect_routing; update crash_behavior_map
+		// before unpinning when switching to bypass.
+		wantPin := plan.crashBehavior != consts.CrashBehavior_Bypass
+		prevPin := c.core.PinTcxLinksEnabled()
+		if wantPin {
+			if err := c.core.SetPinTcxLinks(true); err != nil {
+				return fmt.Errorf("updating TCX link pinning: %w", err)
+			}
+		}
 		if err := c.core.bpf.CrashBehaviorMap.Update(uint32(0), uint8(plan.crashBehavior), ebpf.UpdateAny); err != nil {
+			if wantPin {
+				_ = c.core.SetPinTcxLinks(prevPin)
+			}
 			return fmt.Errorf("updating crash_behavior_map: %w", err)
+		}
+		if !wantPin {
+			if err := c.core.SetPinTcxLinks(false); err != nil {
+				log.WithError(err).Warn("[update-global] failed to unpin TCX links after switching to bypass")
+			}
 		}
 	}
 	c.runtimeStore.store(plan.runtimeSnapshot)
@@ -3670,13 +3692,29 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 	// before swapping subscriptions).
 	var prevCrash uint8
 	var havePrevCrash bool
+	var prevPin bool
 	if plan.crashBehaviorChanged {
 		if c.core == nil || c.core.bpf == nil {
 			return nil, fmt.Errorf("eBPF objects are not available")
 		}
 		havePrevCrash = c.core.bpf.CrashBehaviorMap.Lookup(uint32(0), &prevCrash) == nil
+		prevPin = c.core.PinTcxLinksEnabled()
+		wantPin := plan.crashBehavior != consts.CrashBehavior_Bypass
+		if wantPin {
+			if err := c.core.SetPinTcxLinks(true); err != nil {
+				return nil, fmt.Errorf("updating TCX link pinning: %w", err)
+			}
+		}
 		if err := c.core.bpf.CrashBehaviorMap.Update(uint32(0), uint8(plan.crashBehavior), ebpf.UpdateAny); err != nil {
+			if wantPin {
+				_ = c.core.SetPinTcxLinks(prevPin)
+			}
 			return nil, fmt.Errorf("updating crash_behavior_map: %w", err)
+		}
+		if !wantPin {
+			if err := c.core.SetPinTcxLinks(false); err != nil {
+				log.WithError(err).Warn("[update-global] failed to unpin TCX links after switching to bypass")
+			}
 		}
 	}
 	prevRuntime := c.runtimeStore.load()
@@ -3689,8 +3727,11 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 		if !swapped {
 			// Roll back global runtime/BPF state only if the outbound table was not swapped.
 			c.runtimeStore.store(prevRuntime)
-			if plan.crashBehaviorChanged && havePrevCrash && c.core != nil && c.core.bpf != nil {
-				_ = c.core.bpf.CrashBehaviorMap.Update(uint32(0), prevCrash, ebpf.UpdateAny)
+			if plan.crashBehaviorChanged && c.core != nil && c.core.bpf != nil {
+				if havePrevCrash {
+					_ = c.core.bpf.CrashBehaviorMap.Update(uint32(0), prevCrash, ebpf.UpdateAny)
+				}
+				_ = c.core.SetPinTcxLinks(prevPin)
 			}
 		} else {
 			// Phase 3 already swapped dialers built with plan.trimmed and
