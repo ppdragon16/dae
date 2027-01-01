@@ -6,6 +6,7 @@
 package control
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/daeuniverse/dae/common/consts"
 	log "github.com/daeuniverse/dae/pkg/logger"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
@@ -197,7 +199,7 @@ func (ns *DaeNetns) setup() (err error) {
 	// Any failure falls back to the legacy two-step sequence, which keeps the
 	// transient window but preserves today's behavior.
 	if err = ns.setupVethInNetns(); err != nil {
-		log.WithError(err).Warn("failed to create the veth pair with the peer directly in the daens namespace; " +
+		log.WithError(err).Warn("failed to create the link pair with the peer directly in the daens namespace; " +
 			"falling back to the legacy create-then-move sequence (transient dae0peer window returns)")
 		if err = ns.setupVeth(); err != nil {
 			return
@@ -318,28 +320,108 @@ func (ns *DaeNetns) setupRoutingPolicy() (err error) {
 	}
 	return nil
 }
-func (ns *DaeNetns) setupVeth() (err error) {
-	// ip l a dae0 type veth peer name dae0peer
-	DeleteLink(HostVethName)
-	if err = netlink.LinkAdd(&netlink.Veth{
+
+var (
+	addNetkitPairFn = addNetkitPair
+	addVethPairFn   = addVethPair
+)
+
+// buildNetkitNewLinkRequest constructs a minimal Linux 6.7+ RTM_NEWLINK request
+// for a netkit L2 pair. It intentionally omits IFLA_NETKIT_POLICY,
+// IFLA_NETKIT_PEER_POLICY, IFLA_NETKIT_SCRUB, IFLA_NETKIT_PEER_SCRUB, and
+// IFLA_TXQLEN (unlike vishvananda/netlink@v1.3.1's addNetkitAttrs, which
+// unconditionally emits 6.13+ scrub attrs defaulted to NETKIT_SCRUB_NONE), so
+// the kernel applies its defaults across all Linux 6.7+ kernels.
+func buildNetkitNewLinkRequest(name, peerName string, peerNsFd int) *nl.NetlinkRequest {
+	req := nl.NewNetlinkRequest(unix.RTM_NEWLINK, unix.NLM_F_CREATE|unix.NLM_F_EXCL|unix.NLM_F_ACK)
+	req.AddData(nl.NewIfInfomsg(unix.AF_UNSPEC))
+	req.AddData(nl.NewRtAttr(unix.IFLA_IFNAME, nl.ZeroTerminated(name)))
+
+	linkInfo := nl.NewRtAttr(unix.IFLA_LINKINFO, nil)
+	linkInfo.AddRtAttr(nl.IFLA_INFO_KIND, nl.NonZeroTerminated("netkit"))
+
+	data := linkInfo.AddRtAttr(nl.IFLA_INFO_DATA, nil)
+	data.AddRtAttr(nl.IFLA_NETKIT_MODE, nl.Uint32Attr(uint32(netlink.NETKIT_MODE_L2)))
+
+	peer := data.AddRtAttr(nl.IFLA_NETKIT_PEER_INFO, nil)
+	nl.NewIfInfomsgChild(peer, unix.AF_UNSPEC)
+	peer.AddRtAttr(unix.IFLA_IFNAME, nl.ZeroTerminated(peerName))
+	if peerNsFd >= 0 {
+		peer.AddRtAttr(unix.IFLA_NET_NS_FD, nl.Uint32Attr(uint32(peerNsFd)))
+	}
+
+	req.AddData(linkInfo)
+	return req
+}
+
+func addNetkitPair(name, peerName string, peerNsFd int) error {
+	_, err := buildNetkitNewLinkRequest(name, peerName, peerNsFd).Execute(unix.NETLINK_ROUTE, 0)
+	return err
+}
+
+func addVethPair(name, peerName string, peerNsFd int) error {
+	veth := &netlink.Veth{
 		LinkAttrs: netlink.LinkAttrs{
-			Name:   HostVethName,
+			Name:   name,
 			TxQLen: 1000,
 		},
-		PeerName: NsVethName,
-	}); err != nil {
-		return fmt.Errorf("failed to add veth pair: %v", err)
+		PeerName:   peerName,
+		PeerTxQLen: 1000,
+	}
+	if peerNsFd >= 0 {
+		veth.PeerNamespace = netlink.NsFd(peerNsFd)
+	}
+	return netlink.LinkAdd(veth)
+}
+
+func isNetkitUnavailable(err error) bool {
+	return errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOENT)
+}
+
+func shouldFallbackFromNetkit(err error) bool {
+	return isNetkitUnavailable(err) || errors.Is(err, unix.EINVAL)
+}
+
+func addLinkPair(name, peerName string, peerNsFd int) (string, error) {
+	netkitErr := addNetkitPairFn(name, peerName, peerNsFd)
+	if netkitErr == nil {
+		return "netkit", nil
+	}
+	if !shouldFallbackFromNetkit(netkitErr) {
+		return "", fmt.Errorf("create netkit L2 pair %s/%s: %w", name, peerName, netkitErr)
+	}
+	if isNetkitUnavailable(netkitErr) {
+		log.Debugf("netkit unavailable (%v); falling back to veth for %s/%s", netkitErr, name, peerName)
+	} else {
+		log.WithError(netkitErr).Warnf("failed to create netkit L2 pair %s/%s; falling back to veth", name, peerName)
+	}
+	if err := addVethPairFn(name, peerName, peerNsFd); err != nil {
+		return "", fmt.Errorf("netkit: %w; veth fallback: %w", netkitErr, err)
+	}
+	return "veth", nil
+}
+
+func (ns *DaeNetns) setupVeth() (err error) {
+	// ip l a dae0 type netkit mode l2 peer name dae0peer (fallback: veth)
+	DeleteLink(HostVethName)
+	kind, err := addLinkPair(HostVethName, NsVethName, -1)
+	if err != nil {
+		return fmt.Errorf("failed to add link pair: %v", err)
 	}
 	if ns.dae0, err = netlink.LinkByName(HostVethName); err != nil {
+		_ = DeleteLink(HostVethName)
 		return fmt.Errorf("failed to get link dae0: %v", err)
 	}
 	if ns.dae0peer, err = netlink.LinkByName(NsVethName); err != nil {
+		_ = DeleteLink(HostVethName)
 		return fmt.Errorf("failed to get link dae0peer: %v", err)
 	}
 	// ip l s dae0 up
 	if err = netlink.LinkSetUp(ns.dae0); err != nil {
+		_ = DeleteLink(HostVethName)
 		return fmt.Errorf("failed to set link dae0 up: %v", err)
 	}
+	log.Infof("Created %s/%s link pair (%s)", HostVethName, NsVethName, kind)
 	return
 }
 
@@ -388,33 +470,31 @@ func (ns *DaeNetns) releaseNetnsHandle() {
 	ns.daeNs = netns.None()
 }
 
-// setupVethInNetns creates the veth pair with the peer born directly inside
-// the daens namespace (Veth.PeerNamespace -> IFLA_NET_NS_FD nested in the peer
-// attributes), so the host namespace never sees a link named dae0peer and
-// there is no RTM_NEWLINK broadcast for it at all. It only brings up the host
-// end; the peer end is brought up later by setupPeerInNetns. On failure the
-// caller falls back to the legacy create-then-move sequence.
+// setupVethInNetns creates the link pair (netkit L2 on Linux 6.7+, fallback to
+// veth) with the peer born directly inside the daens namespace via
+// IFLA_NET_NS_FD nested in the peer attributes, so the host namespace never
+// sees a link named dae0peer and there is no RTM_NEWLINK broadcast for it at
+// all. It only brings up the host end; the peer end is brought up later by
+// setupPeerInNetns. On failure the caller falls back to the legacy
+// create-then-move sequence.
 func (ns *DaeNetns) setupVethInNetns() (err error) {
-	// ip l a dae0 type veth peer name dae0peer netns daens
+	// Prefer a netkit L2 pair (Linux 6.7+) with the peer born directly inside
+	// daens, falling back to veth when unavailable or rejected.
 	_ = DeleteLink(HostVethName)
-	if err = netlink.LinkAdd(&netlink.Veth{
-		LinkAttrs: netlink.LinkAttrs{
-			Name:   HostVethName,
-			TxQLen: 1000,
-		},
-		PeerName:      NsVethName,
-		PeerTxQLen:    1000,
-		PeerNamespace: netlink.NsFd(ns.daeNs),
-	}); err != nil {
-		return fmt.Errorf("failed to add veth pair with peer in netns: %v", err)
+	kind, err := addLinkPair(HostVethName, NsVethName, int(ns.daeNs))
+	if err != nil {
+		return fmt.Errorf("failed to add link pair with peer in netns: %v", err)
 	}
 	if ns.dae0, err = netlink.LinkByName(HostVethName); err != nil {
+		_ = DeleteLink(HostVethName)
 		return fmt.Errorf("failed to get link dae0: %v", err)
 	}
 	// ip l s dae0 up
 	if err = netlink.LinkSetUp(ns.dae0); err != nil {
+		_ = DeleteLink(HostVethName)
 		return fmt.Errorf("failed to set link dae0 up: %v", err)
 	}
+	log.Infof("Created %s/%s link pair (%s)", HostVethName, NsVethName, kind)
 	return
 }
 

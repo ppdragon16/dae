@@ -573,7 +573,10 @@ func (c *controlPlaneCore) bindDaens() (err error) {
 
 	// tproxy_dae0peer_ingress@eth0 at dae netns
 	daens.With(func() error {
-		err := netlink.LinkSetTxQLen(peer, 1000)
+		var err error
+		if peer.Type() != "netkit" {
+			err = netlink.LinkSetTxQLen(peer, 1000)
+		}
 		if err == nil {
 			err = addQdiscLink(peer)
 		}
