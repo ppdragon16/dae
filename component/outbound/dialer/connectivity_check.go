@@ -437,7 +437,12 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 				for i := range retryCount {
 					if i > 0 {
 						var ok bool
-						if retryTimer, ok = common.SleepOrDone(done, retryInterval, retryTimer); !ok {
+						if d.discoveryWakeCh != nil {
+							retryTimer, ok = sleepOrWake(done, d.discoveryWakeCh, retryInterval, retryTimer)
+						} else {
+							retryTimer, ok = common.SleepOrDone(done, retryInterval, retryTimer)
+						}
+						if !ok {
 							log.WithFields(log.Fields{"node": d.Name}).Infoln("Steady-state check loop stopped during retry backoff")
 							return
 						}
@@ -461,6 +466,12 @@ func (d *Dialer) runCheckLoopWith(ctx context.Context, checkOpts []*CheckOption,
 					}
 					if ok {
 						d.Update(ok, latency, checkOpt.networkType, err)
+						if d.discoveryWakeCh != nil {
+							select {
+							case <-d.discoveryWakeCh:
+							default:
+							}
+						}
 						checkPassed = true
 						break
 					}

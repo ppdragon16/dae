@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -310,5 +311,89 @@ func TestGroupDialerZeroAllocHelpers(t *testing.T) {
 	})
 	if aliveAllocs != 0 {
 		t.Fatalf("GroupDialer.Alive allocs = %v, want 0", aliveAllocs)
+	}
+
+	// Fixed-policy Alive must reflect FixedIndex specifically, not other members.
+	d0 := newTestProxyDialer("d0", &stubNetProxy{name: "d0"})
+	d1 := newTestProxyDialer("d1", &stubNetProxy{name: "d1"})
+	defer d0.Close()
+	defer d1.Close()
+	d0.Update(false, 0, nil, errors.New("down"))
+	d1.Update(true, 10*time.Millisecond, common.NETWORK_TCP4, nil)
+	fg := NewDialerGroup(opt, "fixed", []*dialer.Dialer{d0, d1}, []*dialer.Annotation{{}, {}},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0}, nil)
+	defer fg.Close()
+	fgd := NewGroupDialer("fixed", func(string) *DialerGroup { return fg })
+	if fgd.Alive() {
+		t.Fatal("Fixed GroupDialer.Alive must be false when FixedIndex member is dead")
+	}
+}
+
+type stubCWConn struct{ net.Conn }
+
+func (stubCWConn) CloseWrite() error { return nil }
+
+type stubAddrPortPacketConn struct{ net.PacketConn }
+
+func (stubAddrPortPacketConn) ReadFromAddrPort([]byte) (int, netip.AddrPort, error) {
+	return 0, netip.AddrPort{}, nil
+}
+func (stubAddrPortPacketConn) WriteToAddrPort([]byte, netip.AddrPort) (int, error) {
+	return 0, nil
+}
+
+type stubRichNetProxy struct{ stubNetProxy }
+
+func (s *stubRichNetProxy) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	go func() { _ = c2.Close() }()
+	return stubCWConn{Conn: c1}, nil
+}
+
+func (s *stubRichNetProxy) ListenPacket(ctx context.Context, address string) (net.PacketConn, error) {
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	return stubAddrPortPacketConn{PacketConn: pc}, nil
+}
+
+func TestGroupDialerTrackedConnAndPacketConnUnregister(t *testing.T) {
+	opt := dialer.NewGlobalOption(&config.GlobalTrimmed{})
+	d := newTestProxyDialer("rich", &stubRichNetProxy{})
+	defer d.Close()
+	g := NewDialerGroup(opt, "rich", []*dialer.Dialer{d}, []*dialer.Annotation{{}},
+		dialer.DialerSelectionPolicy{Policy: consts.DialerSelectionPolicy_Fixed, FixedIndex: 0}, nil)
+	defer g.Close()
+	gd := NewGroupDialer("rich", func(string) *DialerGroup { return g })
+
+	conn, err := gd.DialContext(context.Background(), "tcp", "1.1.1.1:443")
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	if _, ok := conn.(interface{ CloseWrite() error }); !ok {
+		t.Fatal("expected wrapped conn to preserve CloseWrite()")
+	}
+	if got := d.ActiveConnCount(); got != 1 {
+		t.Fatalf("ActiveConnCount after DialContext = %d, want 1", got)
+	}
+	_ = conn.Close()
+	if got := d.ActiveConnCount(); got != 0 {
+		t.Fatalf("ActiveConnCount after conn.Close() = %d, want 0", got)
+	}
+
+	pc, err := gd.ListenPacket(context.Background(), "1.1.1.1:53")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	if _, ok := pc.(addrPortPacketConn); !ok {
+		t.Fatal("expected wrapped PacketConn to preserve ReadFromAddrPort/WriteToAddrPort")
+	}
+	if got := d.ActiveConnCount(); got != 1 {
+		t.Fatalf("ActiveConnCount after ListenPacket = %d, want 1", got)
+	}
+	_ = pc.Close()
+	if got := d.ActiveConnCount(); got != 0 {
+		t.Fatalf("ActiveConnCount after pc.Close() = %d, want 0", got)
 	}
 }

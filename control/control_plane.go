@@ -2321,11 +2321,13 @@ func hashGroupDefinition(h *maphash.Hash, g config.Group) {
 			h.WriteString(f.MarshalString(true, true, true))
 			h.WriteByte(0)
 		}
+		h.WriteByte(1)
 	}
 	for _, subrules := range g.FilterAnnotation {
 		for _, p := range subrules {
 			hashParam(h, p)
 		}
+		h.WriteByte(1)
 	}
 	h.WriteByte(0)
 }
@@ -2566,18 +2568,48 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	if err != nil {
 		return false, err
 	}
+	// Pre-build redirects before publishing the new outbound table so
+	// concurrent lookups never observe stale redirects paired with new groups.
+	newRedirects, redirPrepErr := buildOutboundRedirectsFromIDs(dyn.groups, layout.ids)
 	// Publish the new table and finish the old-dialer handoff while the metrics
 	// janitor cannot observe an intermediate state. A janitor sweeping between
 	// the table store and closeReplacedDialerSet would see neither the old live
 	// dialers nor the retired wrapper, and could prune their series.
 	c.outboundMetricsMu.Lock()
+	var oldRedirects map[consts.OutboundIndex]consts.OutboundIndex
+	if redirPrepErr == nil {
+		c.muOutboundRedirects.Lock()
+		oldRedirects = c.outboundRedirects
+		c.outboundRedirects = newRedirects
+		c.publishOutboundRedirectsLocked()
+		c.muOutboundRedirects.Unlock()
+	}
 	_, newInuse := c.applyPreparedOutbounds(layout, plans)
 	swapped = true
 
-	// Phase 4: redirects, retirement of removed outbounds and cleanup.
-	// Always retire removed outbounds and close replaced dialers even if
-	// rebuildOutboundRedirects fails, because newInuse is already published.
-	redirErr := c.rebuildOutboundRedirects(dyn.groups)
+	redirErr := redirPrepErr
+	if redirErr == nil {
+		c.muOutboundRedirects.Lock()
+		if c.core != nil {
+			c.core.connectivityMu.Lock()
+		}
+		redirErr = c.syncAllRedirectsToEbpfLocked()
+		if c.core != nil {
+			c.core.connectivityMu.Unlock()
+		}
+		c.muOutboundRedirects.Unlock()
+		if redirErr == nil {
+			for fromIdx := range oldRedirects {
+				if _, stillRedirected := newRedirects[fromIdx]; stillRedirected {
+					continue
+				}
+				if err := c.syncOutboundConnectivityFromGroup(fromIdx); err != nil {
+					redirErr = err
+					break
+				}
+			}
+		}
+	}
 	if len(layout.removed) > 0 {
 		log.WithField("ids", outboundIDs(layout.removed)).Infoln(
 			"[update-sub] outbounds retired; cached routing results and draining connections keep their verdict until they end")
@@ -2754,6 +2786,34 @@ func resolveRedirectTarget(redirects map[consts.OutboundIndex]consts.OutboundInd
 	return 0, false
 }
 
+func buildOutboundRedirectsFromIDs(groups []config.Group, ids map[string]consts.OutboundIndex) (map[consts.OutboundIndex]consts.OutboundIndex, error) {
+	redirects := make(map[consts.OutboundIndex]consts.OutboundIndex)
+	nameByID := make(map[consts.OutboundIndex]string, len(ids))
+	for name, id := range ids {
+		nameByID[id] = name
+	}
+	for _, g := range groups {
+		if g.Redirect == "" || g.Name == g.Redirect {
+			continue
+		}
+		fromIdx, ok := ids[g.Name]
+		if !ok {
+			return nil, fmt.Errorf("redirect source %q: outbound not found", g.Name)
+		}
+		toIdx, ok := ids[g.Redirect]
+		if !ok {
+			return nil, fmt.Errorf("redirect target %q: outbound not found", g.Redirect)
+		}
+		redirects[fromIdx] = toIdx
+	}
+	for fromIdx := range redirects {
+		if _, ok := resolveRedirectTarget(redirects, fromIdx); !ok {
+			return nil, fmt.Errorf("outbound redirect cycle detected for %q", nameByID[fromIdx])
+		}
+	}
+	return redirects, nil
+}
+
 // buildOutboundRedirects builds the redirect map from config groups and rejects
 // unknown names or redirect cycles.
 func buildOutboundRedirects(groups []config.Group, outbounds []*outbound.DialerGroup) (map[consts.OutboundIndex]consts.OutboundIndex, error) {
@@ -2861,7 +2921,7 @@ func (c *ControlPlane) notifyViaDependents(targetID consts.OutboundIndex) {
 			continue
 		}
 		for _, d := range dg.DialersSnapshot() {
-			if d == nil || !d.NeedAliveState() || d.Closed() || d.IsLocallyAlive() {
+			if d == nil || !d.NeedAliveState() || d.Closed() {
 				continue
 			}
 			// In groups with mixed per-filter via annotations, only
@@ -2872,6 +2932,9 @@ func (c *ControlPlane) notifyViaDependents(targetID consts.OutboundIndex) {
 						continue
 					}
 				}
+			}
+			if d.IsLocallyAlive() {
+				d.NotifyCheck()
 			}
 			d.WakeDiscovery()
 		}

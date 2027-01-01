@@ -12,8 +12,10 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 
 	"github.com/daeuniverse/dae/common"
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
 )
@@ -70,7 +72,12 @@ func (g *GroupDialer) Alive() bool {
 	if dg == nil || dg.IsClosed() {
 		return false
 	}
-	for _, d := range dg.dialersSnapshot() {
+	dialers := dg.dialersSnapshot()
+	if dg.selectionPolicy != nil && dg.selectionPolicy.Policy == consts.DialerSelectionPolicy_Fixed {
+		idx := dg.selectionPolicy.FixedIndex
+		return idx >= 0 && idx < len(dialers) && dialers[idx].IsLocallyAlive()
+	}
+	for _, d := range dialers {
 		if d.IsLocallyAlive() {
 			return true
 		}
@@ -131,6 +138,61 @@ func (g *GroupDialer) selectDialer(network, address string) (*dialer.Dialer, err
 	return d, nil
 }
 
+type trackedConn struct {
+	net.Conn
+	d    *dialer.Dialer
+	once sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		c.d.UnregisterConn(c)
+	})
+	return err
+}
+
+type trackedCloseWriteConn struct {
+	*trackedConn
+	cw interface{ CloseWrite() error }
+}
+
+func (c *trackedCloseWriteConn) CloseWrite() error {
+	return c.cw.CloseWrite()
+}
+
+type addrPortPacketConn interface {
+	ReadFromAddrPort(b []byte) (int, netip.AddrPort, error)
+	WriteToAddrPort(b []byte, addr netip.AddrPort) (int, error)
+}
+
+type trackedPacketConn struct {
+	net.PacketConn
+	d    *dialer.Dialer
+	once sync.Once
+}
+
+func (c *trackedPacketConn) Close() error {
+	err := c.PacketConn.Close()
+	c.once.Do(func() {
+		c.d.UnregisterUdpEndpoint(c)
+	})
+	return err
+}
+
+type trackedAddrPortPacketConn struct {
+	*trackedPacketConn
+	ap addrPortPacketConn
+}
+
+func (c *trackedAddrPortPacketConn) ReadFromAddrPort(b []byte) (int, netip.AddrPort, error) {
+	return c.ap.ReadFromAddrPort(b)
+}
+
+func (c *trackedAddrPortPacketConn) WriteToAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	return c.ap.WriteToAddrPort(b, addr)
+}
+
 func (g *GroupDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	nextCtx, err := enterGroupDialDepth(ctx)
 	if err != nil {
@@ -141,10 +203,24 @@ func (g *GroupDialer) DialContext(ctx context.Context, network, address string) 
 		return nil, err
 	}
 	conn, err := d.DialContext(nextCtx, network, address)
-	if err != nil && nextCtx.Err() == nil && !errors.Is(err, ErrViaDepthExceeded) && d.NeedAliveState() {
-		d.NotifyCheck()
+	if err != nil {
+		if nextCtx.Err() == nil && !errors.Is(err, ErrViaDepthExceeded) && d.NeedAliveState() {
+			d.NotifyCheck()
+		}
+		return nil, err
 	}
-	return conn, err
+	if d.NeedAliveState() {
+		tc := &trackedConn{Conn: conn, d: d}
+		var reg net.Conn = tc
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			reg = &trackedCloseWriteConn{trackedConn: tc, cw: cw}
+		}
+		if !d.RegisterConnDirect(nil, tc) {
+			return nil, net.ErrClosed
+		}
+		return reg, nil
+	}
+	return conn, nil
 }
 
 func (g *GroupDialer) ListenPacket(ctx context.Context, address string) (net.PacketConn, error) {
@@ -157,8 +233,22 @@ func (g *GroupDialer) ListenPacket(ctx context.Context, address string) (net.Pac
 		return nil, err
 	}
 	pc, err := d.ListenPacket(nextCtx, address)
-	if err != nil && nextCtx.Err() == nil && !errors.Is(err, ErrViaDepthExceeded) && d.NeedAliveState() {
-		d.NotifyCheck()
+	if err != nil {
+		if nextCtx.Err() == nil && !errors.Is(err, ErrViaDepthExceeded) && d.NeedAliveState() {
+			d.NotifyCheck()
+		}
+		return nil, err
 	}
-	return pc, err
+	if d.NeedAliveState() {
+		tp := &trackedPacketConn{PacketConn: pc, d: d}
+		var reg net.PacketConn = tp
+		if ap, ok := pc.(addrPortPacketConn); ok {
+			reg = &trackedAddrPortPacketConn{trackedPacketConn: tp, ap: ap}
+		}
+		if !d.RegisterUdpEndpointDirect(tp) {
+			return nil, net.ErrClosed
+		}
+		return reg, nil
+	}
+	return pc, nil
 }

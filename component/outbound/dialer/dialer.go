@@ -539,6 +539,13 @@ func (d *Dialer) Close() error {
 // (and which would otherwise leave dae_active_connections pinned for the
 // duration of DefaultTCPIdleTimeout, or until the client happens to close).
 func (d *Dialer) RegisterConn(lConn, rConn net.Conn) {
+	_ = d.RegisterConnDirect(lConn, rConn)
+}
+
+// RegisterConnDirect registers a connection pair and reports whether it was
+// accepted. If the dialer is already closed, both non-nil conns are closed and
+// false is returned.
+func (d *Dialer) RegisterConnDirect(lConn, rConn net.Conn) bool {
 	d.activeConnsMu.Lock()
 	if d.closed.Load() {
 		d.activeConnsMu.Unlock()
@@ -548,10 +555,11 @@ func (d *Dialer) RegisterConn(lConn, rConn net.Conn) {
 		if rConn != nil {
 			_ = rConn.Close()
 		}
-		return
+		return false
 	}
 	d.activeConns[rConn] = lConn
 	d.activeConnsMu.Unlock()
+	return true
 }
 
 // UnregisterConn unregisters a connection from this dialer.
