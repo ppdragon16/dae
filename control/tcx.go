@@ -551,8 +551,11 @@ func (c *controlPlaneCore) SetPinTcxLinks(wantPin bool) error {
 			}
 			if err := c.pinBindingLocked(slot, b); err != nil {
 				for _, nb := range newlyPinned {
-					_ = nb.link.Unpin()
-					nb.pinPath = ""
+					if uerr := nb.link.Unpin(); uerr != nil && !os.IsNotExist(uerr) {
+						log.WithError(uerr).Warnf("Failed to unpin newly pinned TCX link %s during rollback", nb.pinPath)
+					} else {
+						nb.pinPath = ""
+					}
 				}
 				return fmt.Errorf("pin TCX link %s:%d: %w", slot.role, slot.ifindex, err)
 			}

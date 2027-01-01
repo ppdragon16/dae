@@ -295,6 +295,42 @@ func TestSetPinTcxLinksPartialFailureRepinAndRollback(t *testing.T) {
 	if f4.unpinned > 1 {
 		t.Fatalf("f4 unpinned %d times, want <= 1", f4.unpinned)
 	}
+
+	// If Unpin fails during rollback, keep nb.pinPath so the pin stays tracked.
+	pinCount := 0
+	var pinnedFirst *tcxBinding
+	makePinFn := func(b *tcxBinding) func(string) error {
+		return func(string) error {
+			pinCount++
+			if pinCount == 1 {
+				pinnedFirst = b
+				return nil
+			}
+			return pinFail
+		}
+	}
+	f5 := &fakeTcxLink{unpinErr: unpinBusy}
+	f6 := &fakeTcxLink{unpinErr: unpinBusy}
+	b5 := &tcxBinding{link: f5, linkID: 3}
+	b6 := &tcxBinding{link: f6, linkID: 4}
+	f5.pinFn = makePinFn(b5)
+	f6.pinFn = makePinFn(b6)
+	rbFailCore := &controlPlaneCore{
+		useTCX:         true,
+		pinTcxLinks:    false,
+		tcxPinDir:      filepath.Join(t.TempDir(), "tcx3"),
+		bpffsMountedFn: func(string) bool { return true },
+		tcxLinks: map[tcxSlotKey]*tcxBinding{
+			slot3: b5,
+			slot4: b6,
+		},
+	}
+	if err := rbFailCore.SetPinTcxLinks(true); !errors.Is(err, pinFail) {
+		t.Fatalf("rollback-unpin-fail SetPinTcxLinks(true) err = %v, want %v", err, pinFail)
+	}
+	if pinnedFirst == nil || pinnedFirst.pinPath == "" {
+		t.Fatal("failed rollback Unpin must preserve nb.pinPath")
+	}
 }
 
 func TestSortStaleTcxPinsNumericID(t *testing.T) {
