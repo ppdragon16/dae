@@ -60,3 +60,21 @@ func TestValidateConfigRejectsInvalidDnsAndApi(t *testing.T) {
 		t.Fatal("validateConfig accepted api.listen without api.token")
 	}
 }
+
+func TestValidateConfigRejectsBadGroupDAGAndTransportGlobals(t *testing.T) {
+	badDAG := &config.Config{
+		Group: []config.Group{
+			{Name: "a", Via: "b"},
+			{Name: "b", Via: "a"},
+		},
+	}
+	if err := validateConfig(badDAG); err == nil {
+		t.Fatal("expected validateConfig to reject cyclic via group DAG")
+	}
+	badFrag := &config.Config{
+		Global: config.Global{TlsFragment: false, TlsFragmentLength: "invalid"},
+	}
+	if err := validateConfig(badFrag); err == nil {
+		t.Fatal("expected validateConfig to reject invalid tls_fragment_length even when tls_fragment=false")
+	}
+}

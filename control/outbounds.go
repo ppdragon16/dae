@@ -82,9 +82,9 @@ func groupViaTargets(g config.Group) ([]string, error) {
 	return targets, nil
 }
 
-// validateOutboundGroupDAG validates redirect and via references
+// ValidateOutboundGroupDAG validates redirect and via references
 // across groups and rejects any cycle with the full cycle path.
-func validateOutboundGroupDAG(groups []config.Group) error {
+func ValidateOutboundGroupDAG(groups []config.Group) error {
 	userGroups := make(map[string]struct{}, len(groups))
 	for _, g := range groups {
 		if g.Name == "" {
@@ -396,7 +396,7 @@ func planOutboundLayout(
 
 	// Validate redirect and via targets and cycles against the
 	// prospective table before anything is built or mutated.
-	if err := validateOutboundGroupDAG(groups); err != nil {
+	if err := ValidateOutboundGroupDAG(groups); err != nil {
 		return nil, err
 	}
 	layout.viaDeps = buildViaDeps(groups, layout.name2ID)

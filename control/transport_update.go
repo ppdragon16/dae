@@ -7,10 +7,13 @@ package control
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
+	outboundcommon "github.com/daeuniverse/outbound/common"
+	D "github.com/daeuniverse/outbound/dialer"
 )
 
 // transportRebuild holds a prepared selective dialer swap for a hot update of
@@ -52,6 +55,35 @@ func (c *ControlPlane) prepareTransportRebuild(trimmed *config.GlobalTrimmed) (*
 		if oldKeys[d] != newKeys[d] {
 			transportChanged = true
 			break
+		}
+	}
+	if !transportChanged && len(c.resolvedLinks) > 0 {
+		// If a previous startup/update failed to build a node (e.g. bad ca_path),
+		// it will not appear in oldInuse; check resolvedLinks so fixing the global
+		// option still triggers a rebuild.
+		oldOpt := dialer.NewGlobalOption(c.globalConfig.Trim())
+		for _, links := range c.resolvedLinks {
+			for _, link := range links {
+				_, linklike := outboundcommon.GetTagFromLinkLikePlaintext(link)
+				var protos []string
+				for _, hop := range strings.Split(linklike, "->") {
+					hop = strings.TrimSpace(hop)
+					if scheme, _, ok := strings.Cut(hop, "://"); ok && scheme != "" {
+						protos = append(protos, strings.ToLower(scheme))
+					}
+				}
+				if len(protos) == 0 {
+					continue
+				}
+				prop := &dialer.Property{Property: D.Property{Protocol: strings.Join(protos, "->"), Link: link}}
+				if transportOptionKey(prop, oldOpt) != transportOptionKey(prop, option) {
+					transportChanged = true
+					break
+				}
+			}
+			if transportChanged {
+				break
+			}
 		}
 	}
 	if !transportChanged {

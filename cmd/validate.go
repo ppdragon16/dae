@@ -48,6 +48,12 @@ func validateConfig(conf *config.Config) error {
 	if err := validateDnsCachePolicy(conf); err != nil {
 		return err
 	}
+	if err := control.ValidateOutboundGroupDAG(conf.Group); err != nil {
+		return err
+	}
+	if err := control.ValidateTransportGlobals(&conf.Global); err != nil {
+		return err
+	}
 	return validateApiConfig(conf)
 }
 

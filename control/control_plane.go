@@ -44,6 +44,7 @@ import (
 	"github.com/daeuniverse/dae/pkg/config_parser"
 	internal "github.com/daeuniverse/dae/pkg/ebpf_internal"
 	D "github.com/daeuniverse/outbound/dialer"
+	"github.com/daeuniverse/outbound/common/tlscert"
 	"github.com/daeuniverse/outbound/pool"
 	"github.com/daeuniverse/outbound/protocol/direct"
 	"golang.org/x/sys/unix"
@@ -638,8 +639,13 @@ func NewControlPlane(
 
 	// Validate group redirect and via targets and cycles before
 	// constructing any dialers or groups.
-	if err := validateOutboundGroupDAG(groups); err != nil {
+	if err := ValidateOutboundGroupDAG(groups); err != nil {
 		return nil, err
+	}
+	if global.CaPath != "" {
+		if err := tlscert.ValidateCAFile(global.CaPath); err != nil {
+			return nil, fmt.Errorf("invalid ca_path %q: %w", global.CaPath, err)
+		}
 	}
 
 	// Construct the ControlPlane early so GroupDialers created while building
@@ -3516,7 +3522,7 @@ func (c *ControlPlane) prepareGlobalUpdate(newGlobal *config.Global) (*globalUpd
 			return nil, fmt.Errorf("invalid udp_sniff_ports value %q: %w", p, err)
 		}
 	}
-	if err := validateTransportGlobals(newGlobal); err != nil {
+	if err := ValidateTransportGlobals(newGlobal); err != nil {
 		return nil, err
 	}
 	runtimeSnapshot, err := newGlobalRuntime(newGlobal)

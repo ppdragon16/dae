@@ -48,11 +48,11 @@ func writeTempCAPEM(t *testing.T) string {
 
 func TestCaPathTransportMaskValidationAndChangeDetection(t *testing.T) {
 	caPath := writeTempCAPEM(t)
-	if err := validateTransportGlobals(&config.Global{CaPath: caPath}); err != nil {
-		t.Fatalf("validateTransportGlobals valid ca_path: %v", err)
+	if err := ValidateTransportGlobals(&config.Global{CaPath: caPath}); err != nil {
+		t.Fatalf("ValidateTransportGlobals valid ca_path: %v", err)
 	}
-	if err := validateTransportGlobals(&config.Global{CaPath: filepath.Join(t.TempDir(), "missing.pem")}); err == nil {
-		t.Fatal("expected validateTransportGlobals to reject missing ca_path")
+	if err := ValidateTransportGlobals(&config.Global{CaPath: filepath.Join(t.TempDir(), "missing.pem")}); err == nil {
+		t.Fatal("expected ValidateTransportGlobals to reject missing ca_path")
 	}
 
 	oldG := &config.Global{CaPath: ""}
@@ -75,6 +75,22 @@ func TestCaPathTransportMaskValidationAndChangeDetection(t *testing.T) {
 			t.Fatalf("ca_path change unexpectedly affected transportOptionKey for %s", proto)
 		}
 	}
+
+	// Non-empty tls_fragment_length/interval validated even when tls_fragment=false.
+	if err := ValidateTransportGlobals(&config.Global{TlsFragment: false, TlsFragmentLength: "bad"}); err == nil {
+		t.Fatal("expected invalid tls_fragment_length rejected even when tls_fragment=false")
+	}
+	if err := ValidateTransportGlobals(&config.Global{TlsFragment: false, TlsFragmentInterval: "bad"}); err == nil {
+		t.Fatal("expected invalid tls_fragment_interval rejected even when tls_fragment=false")
+	}
+
+	// Per-node tls_fragment=true in link must track global length/interval changes.
+	fragOld := dialer.NewGlobalOption((&config.Global{TlsFragment: false, TlsFragmentLength: "10-20", TlsFragmentInterval: "5-10"}).Trim())
+	fragNew := dialer.NewGlobalOption((&config.Global{TlsFragment: false, TlsFragmentLength: "30-40", TlsFragmentInterval: "5-10"}).Trim())
+	fragProp := &dialer.Property{Property: D.Property{Protocol: "trojan", Link: "trojan://pass@example.com:443?tls_fragment=true"}}
+	if transportOptionKey(fragProp, fragOld) == transportOptionKey(fragProp, fragNew) {
+		t.Fatal("expected per-node tls_fragment=true link to reflect global tls_fragment_length change")
+	}
 }
 
 func TestDialerSetSeparatesPerNodeOverrides(t *testing.T) {
@@ -96,4 +112,37 @@ func TestDialerSetSeparatesPerNodeOverrides(t *testing.T) {
 	if dialers[0].Property.Link == dialers[1].Property.Link {
 		t.Fatalf("expected distinct Property.Link for different per-node overrides: %s", dialers[0].Property.Link)
 	}
+}
+
+func TestPrepareTransportRebuildRecoversMissingFailedNode(t *testing.T) {
+	caPath := writeTempCAPEM(t)
+	links := map[string][]string{"sub": {"trojan://pass@127.0.0.1:443?sni=example.com#t1"}}
+	text := `group {
+  mix {
+    filter: subtag(sub)
+    policy: min_moving_avg
+  }
+}`
+	f := newTopoFixture(t, text, links)
+	f.c.config.Group = f.oldCfg
+	f.c.globalConfig = config.Global{CaPath: "/nonexistent/ca.pem"}
+	f.c.config.Global = f.c.globalConfig.Trim()
+	// Replace group with an empty one to simulate a node that failed to build earlier.
+	tbl := f.c.outboundTable()
+	emptyGroups := append([]*outbound.DialerGroup(nil), tbl.groups...)
+	emptyGroups[2] = outbound.NewDialerGroup(dialer.NewGlobalOption(f.c.config.Global), "mix", nil, nil, dialer.DialerSelectionPolicy{}, nil)
+	f.c.outbounds.Store(&outboundTable{
+		groups:  emptyGroups,
+		order:   tbl.order,
+		name2ID: tbl.name2ID,
+	})
+
+	rebuild, err := f.c.prepareTransportRebuild((&config.Global{CaPath: caPath}).Trim())
+	if err != nil {
+		t.Fatalf("prepareTransportRebuild: %v", err)
+	}
+	if rebuild == nil {
+		t.Fatal("expected prepareTransportRebuild to trigger rebuild from resolvedLinks when oldInuse lacks the failed node")
+	}
+	rebuild.close()
 }

@@ -97,7 +97,7 @@ func transportOptionKey(property *dialer.Property, option *dialer.GlobalOption) 
 	}
 	if mask&transportTLSFragment != 0 {
 		fmt.Fprintf(&b, "tls_fragment=%t;", option.TlsFragment)
-		if option.TlsFragment {
+		if option.TlsFragment || strings.Contains(property.Link, "tls_fragment=true") {
 			fmt.Fprintf(&b, "tls_fragment_length=%q;tls_fragment_interval=%q;",
 				option.TlsFragmentLength, option.TlsFragmentInterval)
 		}
@@ -165,14 +165,15 @@ func changedTransportOptions(old, new *config.Global) transportOptionMask {
 	return mask
 }
 
-// validateTransportGlobals rejects transport defaults that cannot construct a
-// client. It is called on the hot-update path before any old dialer or group is
-// replaced; startup keeps its historical tolerant behavior.
-func validateTransportGlobals(g *config.Global) error {
-	if g.TlsFragment {
+// ValidateTransportGlobals rejects transport defaults that cannot construct a
+// client. It is shared between `dae validate` and the hot-update path.
+func ValidateTransportGlobals(g *config.Global) error {
+	if g.TlsFragment || g.TlsFragmentLength != "" {
 		if err := validateFragmentRange(g.TlsFragmentLength); err != nil {
 			return fmt.Errorf("invalid tls_fragment_length %q: %w", g.TlsFragmentLength, err)
 		}
+	}
+	if g.TlsFragment || g.TlsFragmentInterval != "" {
 		if err := validateFragmentRange(g.TlsFragmentInterval); err != nil {
 			return fmt.Errorf("invalid tls_fragment_interval %q: %w", g.TlsFragmentInterval, err)
 		}

@@ -105,7 +105,7 @@ func TestValidateOutboundGroupDAG(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateOutboundGroupDAG(tc.groups)
+			err := ValidateOutboundGroupDAG(tc.groups)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

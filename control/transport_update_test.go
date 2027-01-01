@@ -79,13 +79,13 @@ func TestTransportOptionKeyUsesProtocolCapabilities(t *testing.T) {
 
 func TestValidateTransportGlobalsChecksUtlsImitateUnderTLS(t *testing.T) {
 	for _, impl := range []string{"", "tls"} {
-		if err := validateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: ""}); err != nil {
+		if err := ValidateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: ""}); err != nil {
 			t.Fatalf("empty utls_imitate with impl=%q failed: %v", impl, err)
 		}
-		if err := validateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: "chrome_133"}); err != nil {
+		if err := ValidateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: "chrome_133"}); err != nil {
 			t.Fatalf("valid utls_imitate with impl=%q failed: %v", impl, err)
 		}
-		if err := validateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: "no_such_fp"}); err == nil {
+		if err := ValidateTransportGlobals(&config.Global{TlsImplementation: impl, UtlsImitate: "no_such_fp"}); err == nil {
 			t.Fatalf("expected invalid utls_imitate with impl=%q to fail", impl)
 		}
 	}
