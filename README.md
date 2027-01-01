@@ -1105,7 +1105,7 @@ dns {
 | Hysteria2 | `hysteria2`, `hy2` | |
 | AnyTLS | `anytls` | |
 | MASQUE | `masque` | HTTP/3 CONNECT & RFC 9298 CONNECT-UDP over QUIC datagrams |
-| Snell | `snell` | v4 (v5 TCP compatible) & v6 (`default` / `unshaped` / `unsafe-raw`), TCP reuse pool (with idle warm-up), UDP-over-TCP, simple-obfs (v4), ShadowTLS (v2/v3), multi-user `userkey` |
+| Snell | `snell` | v4 (v5 TCP compatible) & v6 (`default` / `unshaped` / `unsafe-raw`), TCP reuse pool (with idle warm-up), UDP-over-TCP, simple-obfs (v4/v5), ShadowTLS (v2/v3), multi-user `userkey` |
 | Proxy chain | `->` | Static chaining with `->` / `next_hop` (single node), plus dynamic group chaining via group/filter `via` |
 
 See [docs/en/proxy-protocols.md](./docs/en/proxy-protocols.md) for URI schemas and details.
@@ -1156,7 +1156,7 @@ Snell supports v4 (compatible with v5 TCP) and v6 over TCP and UDP-over-TCP, wit
 | `userkey` / `client_id` | string | — | Optional multi-user client key (up to 255 bytes) |
 | `reuse` | bool | `false` | Enable TCP session reuse pool with background drain and single-flight idle warm-up |
 | `max_idle` | int | `10` | Max idle sessions in the reuse pool (`0` uses default `10`; max `1024`; warm-hit replenishment requires `max_idle >= 2`) |
-| `obfs` | string | — | v4 only: simple-obfs `http` or `tls` (optional `obfs_host`, `obfs_uri`; mutually exclusive with ShadowTLS) |
+| `obfs` | string | — | v4/v5 only: simple-obfs `http` or `tls` (optional `obfs_host`, `obfs_uri`; mutually exclusive with ShadowTLS) |
 | `stls` | string | — | Optional ShadowTLS transport (`2` or `3`) with `stlspass`, `stlsni`, `stlsstrict`, `fp`, `alpn`, `allowInsecure` |
 
 Examples:

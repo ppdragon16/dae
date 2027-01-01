@@ -540,10 +540,19 @@
 
       const FILE_KEY = 'dae.confFile';
 
-      function readSavedFile() {
-        if (typeof localStorage === 'undefined' || !localStorage || !localStorage.getItem) return '';
+      function confStorage() {
         try {
-          const v = localStorage.getItem(FILE_KEY);
+          if (typeof window !== 'undefined' && window && window.localStorage) return window.localStorage;
+          if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
+        } catch (_) {}
+        return null;
+      }
+
+      function readSavedFile() {
+        try {
+          const ls = confStorage();
+          if (!ls || !ls.getItem) return '';
+          const v = ls.getItem(FILE_KEY);
           return typeof v === 'string' ? v.trim() : '';
         } catch (_) {
           return '';
@@ -551,14 +560,15 @@
       }
 
       function saveSelectedFile(name) {
-        if (typeof localStorage === 'undefined' || !localStorage) return;
         try {
+          const ls = confStorage();
+          if (!ls) return;
           if (name) {
-            if (localStorage.setItem) localStorage.setItem(FILE_KEY, name);
-          } else if (localStorage.removeItem) {
-            localStorage.removeItem(FILE_KEY);
-          } else if (localStorage.setItem) {
-            localStorage.setItem(FILE_KEY, '');
+            if (ls.setItem) ls.setItem(FILE_KEY, name);
+          } else if (ls.removeItem) {
+            ls.removeItem(FILE_KEY);
+          } else if (ls.setItem) {
+            ls.setItem(FILE_KEY, '');
           }
         } catch (_) {}
       }

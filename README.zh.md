@@ -999,7 +999,7 @@ dns {
 | Hysteria2 | `hysteria2`、`hy2` | |
 | AnyTLS | `anytls` | |
 | MASQUE | `masque` | HTTP/3 CONNECT 及基于 QUIC 数据报的 RFC 9298 CONNECT-UDP |
-| Snell | `snell` | v4（兼容 v5 TCP）与 v6（`default` / `unshaped` / `unsafe-raw`），TCP 连接复用池（含空闲预热）、UDP-over-TCP、simple-obfs（v4）、ShadowTLS（v2/v3）、多用户 `userkey` |
+| Snell | `snell` | v4（兼容 v5 TCP）与 v6（`default` / `unshaped` / `unsafe-raw`），TCP 连接复用池（含空闲预热）、UDP-over-TCP、simple-obfs（v4/v5）、ShadowTLS（v2/v3）、多用户 `userkey` |
 | Proxy chain | `->` | 静态链式支持 `->` / `next_hop`（单节点），动态组链式支持组级/filter 级 `via` |
 
 详见 [docs/en/proxy-protocols.md](./docs/en/proxy-protocols.md)。
@@ -1050,7 +1050,7 @@ Snell 支持 v4（兼容 v5 TCP）与 v6 的 TCP 及 UDP-over-TCP 转发，并�
 | `userkey` / `client_id` | string | — | 可选多用户身份标识（最多 255 字节） |
 | `reuse` | bool | `false` | 启用 TCP 会话复用池（含后台 drain 与池空时单飞异步预热） |
 | `max_idle` | int | `10` | 复用池最大空闲连接数（`0` 使用默认值 `10`，上限 `1024`；热命中补建需 `max_idle >= 2`） |
-| `obfs` | string | — | 仅 v4：simple-obfs `http` 或 `tls`（可选 `obfs_host`、`obfs_uri`，与 ShadowTLS 互斥） |
+| `obfs` | string | — | 仅 v4/v5：simple-obfs `http` 或 `tls`（可选 `obfs_host`、`obfs_uri`，与 ShadowTLS 互斥） |
 | `stls` | string | — | 可选 ShadowTLS 封装（`2` 或 `3`），配合 `stlspass`、`stlsni`、`stlsstrict`、`fp`、`alpn`、`allowInsecure` |
 
 示例：

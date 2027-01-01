@@ -374,6 +374,57 @@ const opts = () => gid['fileSelect'].children;
     eq('记住的文件已删除时回退入口并更新记录', r2, { editing: 'config.dae', saved: 'config.dae' });
   }
 
+  // ---- localStorage 访问抛出 SecurityError 时仍可正常初始化并编辑入口文件 ----
+  {
+    const sGid = {};
+    const sDoc = {
+      hidden: false, head: el('head'), body: el('body'), activeElement: null,
+      documentElement: {
+        style: { _vars: {}, setProperty(k, v) { this._vars[k] = v; this[k] = v; }, getPropertyValue(k) { return this._vars[k] || ''; } },
+        setAttribute() {}, classList: { add() {}, remove() {} },
+      },
+      getElementById: id => (sGid[id] = sGid[id] || el('div')),
+      createElement: el, createElementNS: (_, t) => el(t), createTextNode: t => ({ textContent: t }),
+      createDocumentFragment: () => el('#fragment'),
+      addEventListener(ev, fn) { sDoc._handlers = sDoc._handlers || {}; sDoc._handlers[ev] = fn; },
+      querySelector: (sel) => (sel === '.editor-head' ? (sGid['editorHead'] = sGid['editorHead'] || el('div')) : null),
+      querySelectorAll: () => [],
+    };
+    for (const id of ['saveBtn', 'contentArea', 'statusBar', 'confStatusText', 'fileList',
+      'fileSelect', 'filesHint', 'editingName', 'errLine', 'gutter', 'curLine', 'editorBody', 'mirror']) {
+      sGid[id] = el('div');
+      sGid[id].id = id;
+    }
+    sGid['contentArea'].tagName = 'textarea';
+    const sWin = {
+      document: sDoc,
+      location: { pathname: '/ui/dae_conf.html', search: '', href: '', reload() {} },
+      navigator: { languages: ['zh-CN'] }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+      history: { replaceState() {} }, URLSearchParams, URL, innerWidth: 1000, innerHeight: 800,
+      addEventListener() {}, removeEventListener() {},
+    };
+    Object.defineProperty(sWin, 'localStorage', {
+      get() { throw new Error('SecurityError'); },
+      enumerable: true,
+    });
+    sWin.window = sWin;
+    for (const f of ['theme.js', 'i18n.js', 'chart.js']) {
+      new Function('window','document','navigator','localStorage','location','history','URL','URLSearchParams','matchMedia',
+        fs.readFileSync(UI + '/' + f, 'utf8'))(
+        sWin, sDoc, sWin.navigator, undefined, sWin.location, sWin.history, URL, URLSearchParams, sWin.matchMedia);
+    }
+    const sApiJSON = async (url) => (String(url).includes('/api/config/files') ? FILES : CONTENT);
+    new Function('document','window','t','I18N','CHART','api','apiJSON','setTimeout','clearTimeout',
+      'setInterval','clearInterval','console','localStorage', inline)(
+      sDoc, sWin, (k, v) => sWin.I18N.t(k, v), sWin.I18N, sWin.CHART, api, sApiJSON,
+      setTimeout, clearTimeout, () => 0, () => {}, console, undefined);
+    if (sDoc._handlers && sDoc._handlers.DOMContentLoaded) sDoc._handlers.DOMContentLoaded();
+    await new Promise(r => setTimeout(r, 30));
+    eq('localStorage SecurityError 不阻塞初始化',
+      [sGid['editingName'].textContent, sGid['contentArea'].readOnly, sGid['saveBtn'].disabled],
+      ['config.dae', false, false]);
+  }
+
   // ---- 保存期间锁定目标文件与编辑区, 取消在途切文件且后续切文件被忽略 ----
   {
     let resolveStaleLoad;
