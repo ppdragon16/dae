@@ -20,6 +20,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
@@ -86,10 +87,12 @@ func Run(ctx context.Context) *Report {
 	// the reason instead.
 	if bpfUsable {
 		add(checkBpfLoop())
+		add(checkSkStorageHelper())
 		add(checkMapTypes())
 		add(checkProgramHelper())
 	} else {
 		add(skipped("bpf_loop helper", "blocked: bpf() is not usable"))
+		add(skipped("bpf_sk_storage_get helper", "blocked: bpf() is not usable"))
 		add(skipped("map types", "blocked: bpf() is not usable"))
 		add(skipped("bpf_get_current_task helper", "blocked: bpf() is not usable"))
 	}
@@ -179,6 +182,14 @@ func checkBpfLoop() Result {
 	return pass("bpf_loop helper", true, "available for SchedCLS")
 }
 
+func checkSkStorageHelper() Result {
+	if err := features.HaveProgramHelper(ebpf.SchedCLS, asm.FnSkStorageGet); err != nil {
+		return fail("bpf_sk_storage_get helper", err.Error(),
+			"dae's process attribution needs bpf_sk_storage_get on SchedCLS; expect kernel >= 5.11")
+	}
+	return pass("bpf_sk_storage_get helper", true, "available for SchedCLS")
+}
+
 func checkBTF() Result {
 	const path = "/sys/kernel/btf/vmlinux"
 	if _, err := os.Stat(path); err != nil {
@@ -254,6 +265,15 @@ func checkMapTypes() Result {
 		{"PERCPU_ARRAY", &ebpf.MapSpec{Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 4, MaxEntries: 1}},
 		{"RINGBUF", &ebpf.MapSpec{Type: ebpf.RingBuf, MaxEntries: 4096}},
 		{"SOCKMAP", &ebpf.MapSpec{Type: ebpf.SockMap, KeySize: 4, ValueSize: 4, MaxEntries: 1}},
+		{"SK_STORAGE", &ebpf.MapSpec{
+			Type:       ebpf.SkStorage,
+			KeySize:    4,
+			ValueSize:  4,
+			MaxEntries: 0,
+			Flags:      unix.BPF_F_NO_PREALLOC,
+			Key:        &btf.Int{Name: "int", Size: 4, Encoding: btf.Signed},
+			Value:      &btf.Int{Name: "u32", Size: 4, Encoding: btf.Unsigned},
+		}},
 		{"ARRAY_OF_MAPS", &ebpf.MapSpec{
 			Type:       ebpf.ArrayOfMaps,
 			KeySize:    4,

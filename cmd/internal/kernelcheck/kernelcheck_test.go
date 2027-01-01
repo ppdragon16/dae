@@ -6,8 +6,10 @@
 package kernelcheck
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
@@ -116,5 +118,42 @@ func TestClsactProbeMissingInterface(t *testing.T) {
 	}
 	if res.Hint == "" {
 		t.Fatal("a missing interface should come with a hint")
+	}
+}
+
+func TestLiveSkStorageProbes(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root privileges")
+	}
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		t.Skipf("requires kernel BTF: %v", err)
+	}
+	report := Run(context.Background())
+	var sawMapTypes, sawSkStorageHelper bool
+	for _, res := range report.Results {
+		switch res.Name {
+		case "map types":
+			sawMapTypes = true
+			if res.Status == StatusSkip {
+				t.Skipf("bpf() unusable in this environment: %+v", res)
+			}
+			if res.Status != StatusPass {
+				t.Fatalf("map types = %+v, want pass", res)
+			}
+			if !strings.Contains(res.Detail, "SK_STORAGE") {
+				t.Fatalf("map types detail %q missing SK_STORAGE", res.Detail)
+			}
+		case "bpf_sk_storage_get helper":
+			sawSkStorageHelper = true
+			if res.Status == StatusSkip {
+				t.Skipf("bpf() unusable in this environment: %+v", res)
+			}
+			if res.Status != StatusPass {
+				t.Fatalf("bpf_sk_storage_get helper = %+v, want pass", res)
+			}
+		}
+	}
+	if !sawMapTypes || !sawSkStorageHelper {
+		t.Fatalf("missing expected results: map_types=%v sk_storage_helper=%v", sawMapTypes, sawSkStorageHelper)
 	}
 }

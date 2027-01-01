@@ -432,7 +432,6 @@ func (c *controlPlaneCore) setupSkPidMonitor() error {
 	}
 	cgProgs := []cgProg{
 		{Name: "sock_create", Prog: c.bpf.TproxyWanCgSockCreate, Attach: ebpf.AttachCGroupInetSockCreate},
-		{Name: "sock_release", Prog: c.bpf.TproxyWanCgSockRelease, Attach: ebpf.AttachCgroupInetSockRelease},
 		{Name: "connect4", Prog: c.bpf.TproxyWanCgConnect4, Attach: ebpf.AttachCGroupInet4Connect},
 		{Name: "connect6", Prog: c.bpf.TproxyWanCgConnect6, Attach: ebpf.AttachCGroupInet6Connect},
 		{Name: "sendmsg4", Prog: c.bpf.TproxyWanCgSendmsg4, Attach: ebpf.AttachCGroupUDP4Sendmsg},

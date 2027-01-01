@@ -53,7 +53,6 @@
 #ifndef MAX_DST_MAPPING_NUM
 #define MAX_DST_MAPPING_NUM 65536
 #endif
-#define MAX_COOKIE_PID_PNAME_MAPPING_NUM 65536
 #define MAX_DOMAIN_ROUTING_NUM 65536
 #define MAX_ARG_LEN 128
 
@@ -151,7 +150,7 @@ struct {
 // charges the bucket array at load time: max_entries * 16 B, i.e. 1 MiB
 // at the 65536 slots below, whatever the live entry count is (measured on
 // kernel 6.17). The same floor applies to routing_tuples_map,
-// domain_routing_map, domain_bump_map and cookie_pid_map, so size each one
+// domain_routing_map and domain_bump_map, so size each one
 // to its measured live count with wide headroom and treat the janitor's
 // capacity warning as the signal to raise it again.
 
@@ -236,7 +235,7 @@ struct {
 // charges the bucket array at load time: max_entries * 16 B, i.e. 1 MiB
 // at the 65536 slots below, whatever the live entry count is (measured on
 // kernel 6.17). The same floor applies to routing_tuples_map,
-// domain_routing_map, domain_bump_map and cookie_pid_map, so size each one
+// domain_routing_map and domain_bump_map, so size each one
 // to its measured live count with wide headroom and treat the janitor's
 // capacity warning as the signal to raise it again.
 
@@ -262,7 +261,7 @@ enum dae_event_type {
 	DAE_EVENT_UNSPECIFIED = 0,
 	DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED = 1,
 	DAE_EVENT_REDIRECT_TRACK_WRITE_FAILED = 2,
-	DAE_EVENT_COOKIE_PID_WRITE_FAILED = 3,
+	DAE_EVENT_SK_PID_WRITE_FAILED = 3,
 };
 
 #define EVENT_SLOT_TYPES 8
@@ -461,7 +460,7 @@ struct {
 // charges the bucket array at load time: max_entries * 16 B, i.e. 1 MiB
 // at the 65536 slots below, whatever the live entry count is (measured on
 // kernel 6.17). The same floor applies to routing_tuples_map,
-// domain_routing_map, domain_bump_map and cookie_pid_map, so size each one
+// domain_routing_map and domain_bump_map, so size each one
 // to its measured live count with wide headroom and treat the janitor's
 // capacity warning as the signal to raise it again.
 
@@ -478,33 +477,35 @@ struct {
 // charges the bucket array at load time: max_entries * 16 B, i.e. 1 MiB
 // at the 65536 slots below, whatever the live entry count is (measured on
 // kernel 6.17). The same floor applies to routing_tuples_map,
-// domain_routing_map, domain_bump_map and cookie_pid_map, so size each one
+// domain_routing_map and domain_bump_map, so size each one
 // to its measured live count with wide headroom and treat the janitor's
 // capacity warning as the signal to raise it again.
 
 
 struct pid_pname {
-	__u64 last_seen_ns;
 	__u32 pid;
 	char pname[TASK_COMM_LEN];
 };
 
+// Non-cloned per-socket process identity. Reclaimed automatically by the
+// kernel when the socket is destroyed (no capacity ceiling, no sock_release
+// hook, no userspace janitor sweep).
 struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__type(key, __u64);
+	__type(key, int);
 	__type(value, struct pid_pname);
-	__uint(max_entries, MAX_COOKIE_PID_PNAME_MAPPING_NUM);
-	/// NOTICE: No persistence.
-	__uint(pinning, LIBBPF_PIN_NONE);
-} cookie_pid_map SEC(".maps");
-// BPF_F_NO_PREALLOC allocates entries on demand, but the kernel still
-// charges the bucket array at load time: max_entries * 16 B, i.e. 1 MiB
-// at the 65536 slots below, whatever the live entry count is (measured on
-// kernel 6.17). The same floor applies to routing_tuples_map,
-// domain_routing_map, domain_bump_map and cookie_pid_map, so size each one
-// to its measured live count with wide headroom and treat the janitor's
-// capacity warning as the signal to raise it again.
+} sk_pid_map SEC(".maps");
+
+#ifdef __DAE_BPF_TEST
+// Test-only fallback for unsocketed BPF_PROG_TEST_RUN TC skbs (skb->sk == NULL).
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct pid_pname);
+} test_pid_pname_map SEC(".maps");
+#endif
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -1752,40 +1753,51 @@ static __noinline int prep_redirect_to_control_plane(
 						 from_wan, now_ns);
 }
 
+static __always_inline struct pid_pname *
+lookup_sk_pid_pname(struct __sk_buff *skb)
+{
+	struct bpf_sock *sk = skb->sk;
+
+	if (sk) {
+		sk = bpf_sk_fullsock(sk);
+		if (sk)
+			return bpf_sk_storage_get(&sk_pid_map, sk, NULL, 0);
+	}
+#ifdef __DAE_BPF_TEST
+	{
+		struct pid_pname *test_pp =
+			bpf_map_lookup_elem(&test_pid_pname_map, &zero_key);
+		if (test_pp && test_pp->pid)
+			return test_pp;
+	}
+#endif
+	return NULL;
+}
+
 static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
-						 struct pid_pname **p,
-						 __u64 *now_ns)
+						 struct pid_pname **p)
 {
 	if (p)
 		*p = NULL;
-	// Fast O(1) exact opt-in mark bypass before socket-cookie lookup and
-	// ktime read: dae's own outbound proxy sockets carry dae_socket_mark.
+	// Fast O(1) exact opt-in mark bypass before sk_storage lookup:
+	// dae's own outbound proxy sockets carry dae_socket_mark.
 	if (PARAM.dae_socket_mark && skb->mark == PARAM.dae_socket_mark)
 		return true;
 
-	struct pid_pname *pid_pname;
-	__u64 cookie = bpf_get_socket_cookie(skb);
-	if (cookie) {
-		pid_pname = bpf_map_lookup_elem(&cookie_pid_map, &cookie);
-		if (pid_pname) {
-			touch_last_seen_at(&pid_pname->last_seen_ns,
-					   get_now_ns(now_ns));
-			if (p) {
-				// Assign.
-				*p = pid_pname;
-			}
-			// Get tproxy pid and compare if they are equal.
-			__u32 pid_tproxy;
+	struct pid_pname *pid_pname = lookup_sk_pid_pname(skb);
 
-			pid_tproxy = PARAM.control_plane_pid;
-			if (!pid_tproxy) {
-				bpf_printk("control_plane_pid is not set.");
-				return false;
-			}
-			return pid_pname->pid == pid_tproxy;
+	if (pid_pname) {
+		if (p)
+			*p = pid_pname;
+		__u32 pid_tproxy = PARAM.control_plane_pid;
+
+		if (!pid_tproxy) {
+			bpf_printk("control_plane_pid is not set.");
+			return false;
 		}
+		return pid_pname->pid == pid_tproxy;
 	}
-	// Miss-only fallback when cookie_pid_map has no entry: avoids bypassing
+	// Miss-only fallback when sk_pid_map has no entry: avoids bypassing
 	// routing for tracked non-dae local sockets that also carry bit 0x100.
 	if ((skb->mark & 0x100) == 0x100)
 		return true;
@@ -1881,7 +1893,7 @@ static __always_inline __u8 crash_mode(void)
 static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 link_h_len)
 {
 	// Fast-exit non-IP frames (ARP, LLDP, 802.1Q, EAPOL, etc.) before touching
-	// exited_map, cookie_pid_map, pkt_scratch_map, or bpf_skb_pull_data.
+	// exited_map, sk_pid_map, pkt_scratch_map, or bpf_skb_pull_data.
 	if (skb->protocol != bpf_htons(ETH_P_IP) &&
 	    skb->protocol != bpf_htons(ETH_P_IPV6))
 		return TC_ACT_PIPE;
@@ -1912,7 +1924,7 @@ static __always_inline int do_tproxy(struct __sk_buff *skb, bool is_wan, u32 lin
 	__u64 now_ns = 0;
 	struct pid_pname *pid_pname = NULL;
 
-	if (is_wan && pid_is_control_plane(skb, &pid_pname, &now_ns)) {
+	if (is_wan && pid_is_control_plane(skb, &pid_pname)) {
 		// From control plane. Direct.
 		return TC_ACT_PIPE;
 	}
@@ -2553,7 +2565,8 @@ static __always_inline int get_pid_pname(struct pid_pname *pid_pname)
 	if (!PARAM.has_bpf_get_current_task) {
 		if (bpf_get_current_comm(&pid_pname->pname,
 					 sizeof(pid_pname->pname)))
-			pid_pname->pname[0] = '\0';
+			__builtin_memset(pid_pname->pname, 0,
+					 sizeof(pid_pname->pname));
 		pid_pname->pid = bpf_get_current_pid_tgid() >> 32;
 		return 0;
 	}
@@ -2611,138 +2624,86 @@ static __always_inline int get_pid_pname(struct pid_pname *pid_pname)
 	return 0;
 }
 
-// Caller (update_map_elem_by_cookie) has already verified cookie != 0 and
-// confirmed cookie_pid_map does not yet contain cookie.
-static __always_inline int _update_map_elem_by_cookie(const __u64 cookie,
-						      struct pid_pname *val)
+static __always_inline void capture_sk_pid_pname(struct bpf_sock *sk)
 {
-	int ret;
+	if (unlikely(!sk))
+		return;
+	if (likely(!!bpf_sk_storage_get(&sk_pid_map, sk, NULL, 0)))
+		return;
 
-	ret = get_pid_pname(val);
-	if (ret)
-		return ret;
-
-	val->last_seen_ns = bpf_ktime_get_ns();
-
-	// Update map.
-	ret = bpf_map_update_elem(&cookie_pid_map, &cookie, val, BPF_ANY);
-	if (unlikely(ret)) {
-		// A full cookie_pid_map silently degrades pname-based routing; make
-		// the failure visible instead of only returning it.
-		note_dae_event(DAE_EVENT_COOKIE_PID_WRITE_FAILED, 1, (__s32)ret, 0);
-		return ret;
-	}
-
-#ifdef __PRINT_SETUP_PROCESS_CONNNECTION
-	bpf_printk("setup_mapping: %llu -> %s (%d)", cookie, val->pname,
-		   val->pid);
-#endif
-	return 0;
-}
-
-static __always_inline int update_map_elem_by_cookie(const __u64 cookie,
-						     bool refresh_last_seen)
-{
-	if (unlikely(!cookie)) {
-		bpf_printk("zero cookie");
-		return -EINVAL;
-	}
-	struct pid_pname *existing =
-		bpf_map_lookup_elem(&cookie_pid_map, &cookie);
-	if (likely(existing != NULL)) {
-		if (refresh_last_seen)
-			touch_last_seen(&existing->last_seen_ns);
-		return 0;
-	}
-
-	int ret;
 	struct pid_pname val = {};
+	__u32 site = 1;
 
-	ret = _update_map_elem_by_cookie(cookie, &val);
-	if (ret) {
-		// If cookie_pid_map is full or out of memory, the fallback update
-		// cannot succeed either and would double-count write failures.
-		if (ret == -E2BIG || ret == -ENOMEM)
-			return ret;
-		// Fallback to only write pid to avoid loop due to packets sent by dae.
-		val.last_seen_ns = bpf_ktime_get_ns();
+	if (get_pid_pname(&val)) {
+		// Clear pname completely because equal16() compares all 16 bytes,
+		// and fall back to pid-only so dae's own sockets never loop.
+		__builtin_memset(val.pname, 0, sizeof(val.pname));
 		val.pid = bpf_get_current_pid_tgid() >> 32;
-		long update_ret = bpf_map_update_elem(&cookie_pid_map, &cookie, &val, BPF_ANY);
-		if (update_ret) {
-			note_dae_event(DAE_EVENT_COOKIE_PID_WRITE_FAILED, 2,
-				       (__s32)update_ret, 0);
-		}
-		return ret;
+		site = 2;
 	}
-	return 0;
+
+	// Publish the complete value atomically via value arg; never mutate
+	// through the returned pointer so concurrent TC readers never see a
+	// partially initialized entry.
+	if (bpf_sk_storage_get(&sk_pid_map, sk, &val,
+			       BPF_SK_STORAGE_GET_F_CREATE)) {
+#ifdef __PRINT_SETUP_PROCESS_CONNNECTION
+		bpf_printk("setup_mapping: %s (%d)", val.pname, val.pid);
+#endif
+		return;
+	}
+	// A concurrent creator may have won publication while CREATE returned NULL.
+	if (bpf_sk_storage_get(&sk_pid_map, sk, NULL, 0))
+		return;
+
+	// bpf_sk_storage_get only returns NULL on failure (e.g. -ENOMEM, -EBUSY
+	// during socket teardown, or -EINVAL); report -ENOMEM as a sentinel.
+	note_dae_event(DAE_EVENT_SK_PID_WRITE_FAILED, site, -ENOMEM, 0);
 }
 
-static __always_inline bool is_dae_marked_sock(struct bpf_sock_addr *ctx)
+static __always_inline int
+capture_sock_addr_pid_pname(struct bpf_sock_addr *ctx)
 {
-	if (!PARAM.dae_socket_mark)
-		return false;
 	struct bpf_sock *sk = ctx->sk;
-	return sk && sk->mark == PARAM.dae_socket_mark;
-}
 
-// Create cookie to pid, pname mapping.
-SEC("cgroup/sock_create")
-int tproxy_wan_cg_sock_create(struct bpf_sock *sk)
-{
-	update_map_elem_by_cookie(bpf_get_socket_cookie(sk), true);
+	if (unlikely(!sk))
+		return 1;
+	if (PARAM.dae_socket_mark && sk->mark == PARAM.dae_socket_mark)
+		return 1;
+	capture_sk_pid_pname(sk);
 	return 1;
 }
 
-// Remove cookie to pid, pname mapping.
-SEC("cgroup/sock_release")
-int tproxy_wan_cg_sock_release(struct bpf_sock *sk)
+// Create per-socket pid, pname storage.
+SEC("cgroup/sock_create")
+int tproxy_wan_cg_sock_create(struct bpf_sock *sk)
 {
-	__u64 cookie = bpf_get_socket_cookie(sk);
-
-	if (unlikely(!cookie)) {
-		bpf_printk("zero cookie");
-		return 1;
-	}
-	bpf_map_delete_elem(&cookie_pid_map, &cookie);
+	capture_sk_pid_pname(sk);
 	return 1;
 }
 
 SEC("cgroup/connect4")
 int tproxy_wan_cg_connect4(struct bpf_sock_addr *ctx)
 {
-	if (is_dae_marked_sock(ctx))
-		return 1;
-	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx), true);
-	return 1;
+	return capture_sock_addr_pid_pname(ctx);
 }
 
 SEC("cgroup/connect6")
 int tproxy_wan_cg_connect6(struct bpf_sock_addr *ctx)
 {
-	if (is_dae_marked_sock(ctx))
-		return 1;
-	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx), true);
-	return 1;
+	return capture_sock_addr_pid_pname(ctx);
 }
 
 SEC("cgroup/sendmsg4")
 int tproxy_wan_cg_sendmsg4(struct bpf_sock_addr *ctx)
 {
-	if (is_dae_marked_sock(ctx))
-		return 1;
-	// Hit fast path avoids per-datagram bpf_ktime_get_ns(); TC egress refreshes
-	// last_seen_ns for WAN traffic and a janitor eviction transparently re-inserts.
-	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx), false);
-	return 1;
+	return capture_sock_addr_pid_pname(ctx);
 }
 
 SEC("cgroup/sendmsg6")
 int tproxy_wan_cg_sendmsg6(struct bpf_sock_addr *ctx)
 {
-	if (is_dae_marked_sock(ctx))
-		return 1;
-	update_map_elem_by_cookie(bpf_get_socket_cookie(ctx), false);
-	return 1;
+	return capture_sock_addr_pid_pname(ctx);
 }
 
 SEC("tp/sched/sched_process_exit")

@@ -56,7 +56,7 @@ func TestDatapathSlotKey(t *testing.T) {
 		{datapathEventRoutingTuplesWriteFailed, routingTuplesSiteUdpNewFlow, 8 + 1},
 		{datapathEventRoutingTuplesWriteFailed, routingTuplesSiteTcpDirect, 8 + 2},
 		{datapathEventRedirectTrackWriteFailed, 0, 16},
-		{datapathEventCookiePidWriteFailed, 2, 24 + 2},
+		{datapathEventSkPidWriteFailed, 2, 24 + 2},
 		// Out-of-range values must wrap exactly like EVENT_SLOT_KEY does, so a
 		// future event type cannot silently alias another slot.
 		{datapathEventSlotTypes, 0, 0},
@@ -106,9 +106,9 @@ func TestDatapathEventSinkWakesJanitorOnPressure(t *testing.T) {
 		t.Fatal("the request must be pending exactly once")
 	}
 
-	sink.HandleDatapathEvent(datapathEvent{Type: datapathEventCookiePidWriteFailed})
+	sink.HandleDatapathEvent(datapathEvent{Type: datapathEventSkPidWriteFailed})
 	if janitor.pressure.Load() != 0 {
-		t.Fatal("a cookie_pid failure must not request a sweep")
+		t.Fatal("an sk_pid failure must not request a sweep")
 	}
 
 	sink.HandleDatapathEvent(datapathEvent{Type: datapathEventRedirectTrackWriteFailed})

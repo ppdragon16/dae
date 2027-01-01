@@ -30,10 +30,6 @@ const (
 	// Max interval when the janitor is calm (no entries to clean up).
 	janitorMaxInterval = 5 * time.Minute
 
-	// cookiePidMap scan and timeout constants.
-	cookiePidJanitorInterval = 30 * time.Second
-	cookiePidMapTimeout      = 5 * time.Minute
-
 	// redirectTrack scan and timeout constants.
 	// Match active TCP routing_tuples_map lifetime (2h) so idle long-lived
 	// redirected flows do not lose their reverse-path tracking entry.
@@ -61,7 +57,7 @@ const (
 	janitorPressureLogInterval = 5 * time.Second
 	// janitorPressureSweepInterval is the minimum spacing between urgent
 	// sweeps. Under a sustained flood the events arrive once per second per
-	// slot, so without this every event would buy a full three-map scan; the
+	// slot, so without this every event would buy a full two-map scan; the
 	// request is not dropped, it just waits for the window.
 	janitorPressureSweepInterval = time.Second
 )
@@ -70,10 +66,8 @@ const (
 // forces the map that actually rejected a write: sweeping an unaffected map
 // would be wasted work, and each one is a 64k-entry scan.
 //
-// There is deliberately no cookie_pid bit: a full cookie_pid_map degrades
-// process-name attribution while routing keeps working, so it is not worth an
-// out-of-band sweep (see the sink's cookie_pid case). Its periodic cadence
-// still applies.
+// There is deliberately no sk_pid bit: sk_pid_map is kernel-reclaimed
+// SK_STORAGE, so no userspace sweep is needed or possible.
 const (
 	janitorPressureRedirect uint32 = 1 << iota
 	janitorPressureRoutingTuples
@@ -118,7 +112,6 @@ type bpfMapJanitor struct {
 	started              bool
 	stopped              bool
 	stopOnce             sync.Once
-	cookiePidScratch     janitorScratch[uint64, bpfPidPname]
 	redirectScratch      janitorScratch[bpfRedirectTuple, bpfRedirectEntry]
 	routingTuplesScratch janitorScratch[bpfTuplesKey, bpfRoutingResult]
 }
@@ -129,9 +122,6 @@ func newBpfMapJanitor(bpf func() *bpfObjects) bpfMapJanitor {
 		wake:   make(chan struct{}, 1),
 		stopCh: make(chan struct{}),
 		done:   make(chan struct{}),
-		cookiePidScratch: janitorScratch[uint64, bpfPidPname]{
-			delete: make([]uint64, 0, janitorDeleteInitCap),
-		},
 		redirectScratch: janitorScratch[bpfRedirectTuple, bpfRedirectEntry]{
 			delete: make([]bpfRedirectTuple, 0, janitorDeleteInitCap),
 		},
@@ -209,7 +199,7 @@ func (j *bpfMapJanitor) Start(ctx context.Context) {
 		defer ticker.Stop()
 		defer close(j.done)
 
-		var lastCookiePidCleanup, lastRedirectCleanup, lastRoutingTuplesCleanup time.Time
+		var lastRedirectCleanup, lastRoutingTuplesCleanup time.Time
 
 		for {
 			select {
@@ -237,14 +227,8 @@ func (j *bpfMapJanitor) Start(ctx context.Context) {
 			// request that arrives too soon stays pending.
 			pressure := j.reservePressureSweep(now.UnixNano())
 			force := pressure != 0
-			var freedCookiePid, freedRedirect, freedRoutingTuples int
+			var freedRedirect, freedRoutingTuples int
 
-			if lastCookiePidCleanup.IsZero() || now.Sub(lastCookiePidCleanup) >= cookiePidJanitorInterval {
-				n := j.cleanupCookiePidMap()
-				freedCookiePid = n
-				cleaned += n
-				lastCookiePidCleanup = now
-			}
 			if pressure&janitorPressureRedirect != 0 || lastRedirectCleanup.IsZero() || now.Sub(lastRedirectCleanup) >= redirectTrackJanitorInterval {
 				n := j.cleanupRedirectTrackMap()
 				freedRedirect = n
@@ -271,7 +255,6 @@ func (j *bpfMapJanitor) Start(ctx context.Context) {
 						// any whose periodic interval happened to elapse.
 						"routing_tuples": freedRoutingTuples,
 						"redirect_track": freedRedirect,
-						"cookie_pid":     freedCookiePid,
 						"total":          cleaned,
 					}).Infoln("datapath pressure: swept the maps immediately")
 				}
@@ -282,7 +265,6 @@ func (j *bpfMapJanitor) Start(ctx context.Context) {
 				log.WithFields(log.Fields{
 					"routing_tuples": freedRoutingTuples,
 					"redirect_track": freedRedirect,
-					"cookie_pid":     freedCookiePid,
 				}).Debugln("janitor swept the maps")
 			}
 
@@ -433,21 +415,6 @@ func sweepBpfMap[K, V any](
 		log.WithError(err).Debugf("%s: batch delete error", name)
 	}
 	return len(toDelete), total
-}
-
-// ---- cookie_pid cleanup ----
-
-func (j *bpfMapJanitor) cleanupCookiePidMap() int {
-	bpf := j.bpf()
-	if bpf == nil {
-		return 0
-	}
-	timeoutNano := cookiePidMapTimeout.Nanoseconds()
-	deleted, _ := sweepBpfMap("cleanupCookiePidMap", bpf.CookiePidMap, &j.cookiePidScratch, false,
-		func(_ uint64, val bpfPidPname, nowNano int64) bool {
-			return nowNano-int64(val.LastSeenNs) > timeoutNano
-		})
-	return deleted
 }
 
 // ---- redirect_track cleanup ----

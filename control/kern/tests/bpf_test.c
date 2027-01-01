@@ -7,6 +7,7 @@
 #define __DEBUG_ROUTING
 #define __PRINT_ROUTING_RESULT
 
+#define __DAE_BPF_TEST
 #include "../tproxy.c"
 #include "./bpf_test.h"
 
@@ -1178,13 +1179,12 @@ int testpktgen_process_metadata_is_stored(struct __sk_buff *skb)
 SEC("tc/setup/process_metadata_is_stored")
 int testsetup_process_metadata_is_stored(struct __sk_buff *skb)
 {
-	// An unsocketed test-run skb reports cookie 0; seed that mapping so the
-	// WAN-egress path sees a local process and stores its identity.
-	__u64 cookie = 0;
+	// An unsocketed test-run skb has skb->sk == NULL; seed the test-only
+	// array so the WAN-egress path sees a local process and stores its identity.
 	struct pid_pname pp = {};
 	__builtin_memcpy(pp.pname, "curl", 5);
 	pp.pid = 12345;
-	bpf_map_update_elem(&cookie_pid_map, &cookie, &pp, BPF_ANY);
+	bpf_map_update_elem(&test_pid_pname_map, &zero_key, &pp, BPF_ANY);
 	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
 	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &one_key);
 	bpf_tail_call(skb, &entry_call_map, 0);
@@ -1214,8 +1214,8 @@ int testcheck_process_metadata_is_stored(struct __sk_buff *skb)
 		bpf_printk("process metadata missing from routing_result\n");
 		return TC_ACT_SHOT;
 	}
-	__u64 cookie = 0;
-	bpf_map_delete_elem(&cookie_pid_map, &cookie);
+	struct pid_pname empty_pp = {};
+	bpf_map_update_elem(&test_pid_pname_map, &zero_key, &empty_pp, BPF_ANY);
 	return TC_ACT_OK;
 }
 
@@ -1327,11 +1327,10 @@ int testsetup_wan_pname_matches_when_ifindex_zero(struct __sk_buff *skb)
 {
 	// On a WAN-egress skb with ifindex == 0 (or any multiple of 256),
 	// is_wan must still be true so pname() rules match.
-	__u64 cookie = 0;
 	struct pid_pname pp = {};
 	__builtin_memcpy(pp.pname, "curl", 5);
 	pp.pid = 12345;
-	bpf_map_update_elem(&cookie_pid_map, &cookie, &pp, BPF_ANY);
+	bpf_map_update_elem(&test_pid_pname_map, &zero_key, &pp, BPF_ANY);
 
 	struct match_set ms = {
 		.type = MatchType_ProcessName,
@@ -1350,8 +1349,8 @@ int testsetup_wan_pname_matches_when_ifindex_zero(struct __sk_buff *skb)
 SEC("tc/check/wan_pname_matches_when_ifindex_zero")
 int testcheck_wan_pname_matches_when_ifindex_zero(struct __sk_buff *skb)
 {
-	__u64 cookie = 0;
-	bpf_map_delete_elem(&cookie_pid_map, &cookie);
+	struct pid_pname empty_pp = {};
+	bpf_map_update_elem(&test_pid_pname_map, &zero_key, &empty_pp, BPF_ANY);
 	return check_routing_ipv4_tcp(skb, TC_ACT_REDIRECT,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      40008, 443);

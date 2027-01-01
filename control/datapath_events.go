@@ -27,7 +27,7 @@ const (
 	datapathEventUnspecified              uint32 = 0
 	datapathEventRoutingTuplesWriteFailed uint32 = 1
 	datapathEventRedirectTrackWriteFailed uint32 = 2
-	datapathEventCookiePidWriteFailed     uint32 = 3
+	datapathEventSkPidWriteFailed         uint32 = 3
 )
 
 // Site ids used by DAE_EVENT_ROUTING_TUPLES_WRITE_FAILED.
@@ -120,8 +120,8 @@ func datapathEventTypeName(eventType uint32) string {
 		return "routing_tuples_write_failed"
 	case datapathEventRedirectTrackWriteFailed:
 		return "redirect_track_write_failed"
-	case datapathEventCookiePidWriteFailed:
-		return "cookie_pid_write_failed"
+	case datapathEventSkPidWriteFailed:
+		return "sk_pid_write_failed"
 	default:
 		return fmt.Sprintf("unknown_event_%d", eventType)
 	}
@@ -155,9 +155,11 @@ func (s *datapathEventSink) HandleDatapathEvent(ev datapathEvent) {
 			"errno":   ev.Errno,
 			"l4proto": ev.L4Proto,
 		}).Warnln("datapath rejected a map write; the affected flows fall back to userspace handling")
-	case datapathEventCookiePidWriteFailed:
-		// cookie_pid_map full: process-name attribution degrades, routing is
-		// unaffected, so do not wake the janitor (it cannot help quickly).
+	case datapathEventSkPidWriteFailed:
+		// sk_pid_map create failed: bpf_sk_storage_get only returns NULL
+		// (reported with -ENOMEM as a sentinel; may also be teardown -EBUSY).
+		// Process-name attribution degrades, routing is unaffected, and
+		// SK_STORAGE is kernel-reclaimed so the janitor cannot help.
 		log.WithFields(log.Fields{
 			"event": datapathEventTypeName(ev.Type),
 			"site":  ev.Site,
