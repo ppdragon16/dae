@@ -30,7 +30,7 @@ require (
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.2 // indirect
-	github.com/onsi/ginkgo/v2 v2.41.1 // indirect
+	github.com/onsi/ginkgo/v2 v2.41.2 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
 	go.uber.org/mock v0.6.0 // indirect
@@ -47,11 +47,11 @@ require (
 
 //replace github.com/daeuniverse/outbound => ../outbound_ppdn
 
-replace github.com/daeuniverse/outbound => github.com/ppdragon16/outbound v1.1.1
+replace github.com/daeuniverse/outbound => github.com/ppdragon16/outbound v1.1.2
 
 //replace github.com/daeuniverse/quic-go => ../quic-go
 
-replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.4
+replace github.com/daeuniverse/quic-go => github.com/ppdragon16/quic-go v1.0.5
 
 //replace github.com/refraction-networking/utls => ../utls_ppdn
 
