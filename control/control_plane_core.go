@@ -57,7 +57,7 @@ type controlPlaneCore struct {
 	// domainStates is guarded by domainStateMu; reuse key/value scratch storage
 	// for zero-alloc cilium/ebpf unsafe.Pointer map operations.
 	domainStates     map[netip.Addr]*domainState
-	domainStateMu    sync.Mutex
+	domainStateMu    sync.RWMutex
 	domainKeyScratch [4]uint32
 	domainValScratch bpfDomainRouting
 
@@ -1239,6 +1239,19 @@ func (c *controlPlaneCore) BatchRemoveDomain(ip netip.Addr, domainBitmap *[32]ui
 		return c.deleteDomainState(ip, s)
 	}
 	return c.flushDomainState(ip, s)
+}
+
+// HasDomainForIP reports whether ip currently has at least one DNS-resolved
+// domain registered in the kernel domain routing state.
+func (c *controlPlaneCore) HasDomainForIP(ip netip.Addr) bool {
+	if c == nil {
+		return false
+	}
+	ip = ip.Unmap()
+	c.domainStateMu.RLock()
+	_, ok := c.domainStates[ip]
+	c.domainStateMu.RUnlock()
+	return ok
 }
 
 func (c *controlPlaneCore) registerFilterDeferLocked(attrs netlink.FilterAttrs, fn func() error) {

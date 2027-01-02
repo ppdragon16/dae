@@ -282,15 +282,22 @@ func (c *ControlPlane) handleConn(lConn net.Conn) error {
 
 		// A blocking sniff is only warranted when the domain changes the
 		// outcome: the kernel punted this connection because the domain is
-		// ambiguous (control-plane routing), the operator forced rerouting, or
-		// the sniffed domain overrides the dial target. Everything else starts
-		// relaying immediately: the sniff rides the relay's read path and only
-		// feeds the log.
+		// ambiguous (control-plane routing), the operator forced rerouting,
+		// while_needed sees a cold IP with no DNS-resolved domain registered in
+		// the kernel yet, or the sniffed domain overrides the dial target.
+		// Everything else starts relaying immediately: the sniff rides the
+		// relay's read path and only feeds the log.
 		outboundIdx := consts.OutboundIndex(routingResult.Outbound)
 		if c.outboundTable().isRetired(outboundIdx) {
 			outboundIdx = consts.OutboundControlPlaneRouting
 		}
-		if needsBlockingSniff(outboundIdx, globalCfg.rerouteMode, globalCfg.dialTargetOverride) {
+		ipKnownInKernel := false
+		if globalCfg.rerouteMode == consts.RerouteMode_WhileNeed &&
+			outboundIdx != consts.OutboundControlPlaneRouting &&
+			!globalCfg.dialTargetOverride {
+			ipKnownInKernel = c.dnsController.Load() == nil || c.core.HasDomainForIP(dst.Addr())
+		}
+		if needsBlockingSniff(outboundIdx, globalCfg.rerouteMode, globalCfg.dialTargetOverride, ipKnownInKernel) {
 			// ConnSniffer should be used later, so we cannot close it now.
 			sniffer := sniffing.NewConnSniffer(lConn)
 			defer sniffer.Close()
