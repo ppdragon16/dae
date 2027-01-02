@@ -2,6 +2,7 @@ package control
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -240,7 +241,7 @@ func outboundIDs(ids []consts.OutboundIndex) []uint8 {
 // does not touch any outbound id.
 func planOutboundLayout(
 	oldOutbounds []*outbound.DialerGroup,
-	oldRetired map[consts.OutboundIndex]struct{},
+	oldRetired map[consts.OutboundIndex]retiredOutbound,
 	oldDefHashes map[string]uint64,
 	groups []config.Group,
 ) (*outboundLayout, error) {
@@ -884,12 +885,14 @@ func (c *ControlPlane) applyPreparedOutbounds(layout *outboundLayout, plans []*p
 		}
 	}
 
-	retiredIDs := make(map[consts.OutboundIndex]struct{}, len(oldTable.retired)+len(layout.removed))
-	for id := range oldTable.retired {
-		retiredIDs[id] = struct{}{}
-	}
+	retiredIDs := make(map[consts.OutboundIndex]retiredOutbound, len(oldTable.retired)+len(layout.removed))
+	maps.Copy(retiredIDs, oldTable.retired)
+	retiredAt := c.now()
 	for _, id := range layout.removed {
-		retiredIDs[id] = struct{}{}
+		retiredIDs[id] = retiredOutbound{
+			retiredAt:      retiredAt,
+			routingPending: true,
+		}
 	}
 	c.outbounds.Store(&outboundTable{
 		groups:  newGroups,
@@ -997,7 +1000,7 @@ func (c *ControlPlane) closeReplacedDialerSet(
 // short-circuited to direct/block now that the outbound is gone.
 func (c *ControlPlane) retireOutboundConnectivity(removed []consts.OutboundIndex) {
 	if len(removed) == 0 || c.core == nil ||
-		(c.core.connectivityWriter == nil && (c.core.bpf == nil || c.core.bpf.OutboundConnectivityMap == nil)) {
+		(c.core.connectivityWriter == nil && (c.core.bpf == nil || c.core.bpf.bpfObjects == nil || c.core.bpf.OutboundConnectivityMap == nil)) {
 		return
 	}
 	for _, id := range removed {
@@ -1011,7 +1014,7 @@ func (c *ControlPlane) retireOutboundConnectivity(removed []consts.OutboundIndex
 // given outbound ids back to unset (0 -> direct fallback). Called once a
 // retired outbound is reclaimed.
 func (c *ControlPlane) deleteOutboundConnectivity(ids []consts.OutboundIndex) {
-	if len(ids) == 0 || c.core == nil || c.core.bpf == nil || c.core.bpf.OutboundConnectivityMap == nil {
+	if len(ids) == 0 || c.core == nil || c.core.bpf == nil || c.core.bpf.bpfObjects == nil || c.core.bpf.OutboundConnectivityMap == nil {
 		return
 	}
 	c.core.connectivityMu.Lock()
@@ -1027,54 +1030,122 @@ func (c *ControlPlane) deleteOutboundConnectivity(ids []consts.OutboundIndex) {
 	}
 }
 
-// reclaimRetiredOutbounds releases retired outbound ids that no cached routing
-// result references any more. Old dialers do not hold an id back: an
-// established flow keeps its own wrapper and never resolves the outbound id
-// again, so reusing the id for a new group is safe once the kernel cache no
-// longer names it. The retired outbound's connectivity entries are deleted at
-// the same point.
-func (c *ControlPlane) reclaimRetiredOutbounds() {
+// markRetiredOutboundsRoutingCommitted clears routingPending and starts the
+// cooldown clock for retired outbound ids that are no longer emitted by the
+// committed kernel rule table.
+func (c *ControlPlane) markRetiredOutboundsRoutingCommitted(rules []bpfMatchSet) {
+	c.outboundMetricsMu.Lock()
+	defer c.outboundMetricsMu.Unlock()
 	table := c.outboundTable()
 	if len(table.retired) == 0 {
 		return
 	}
-	if c.core == nil || c.core.bpf == nil || c.core.bpf.RoutingTuplesMap == nil {
+	hasPending := false
+	for _, entry := range table.retired {
+		if entry.routingPending {
+			hasPending = true
+			break
+		}
+	}
+	if !hasPending {
+		return
+	}
+	var inRules [256]bool
+	for _, r := range rules {
+		inRules[r.Outbound] = true
+	}
+	now := c.now()
+	var updated map[consts.OutboundIndex]retiredOutbound
+	for id, entry := range table.retired {
+		if !entry.routingPending || inRules[id] {
+			continue
+		}
+		if updated == nil {
+			updated = make(map[consts.OutboundIndex]retiredOutbound, len(table.retired))
+			maps.Copy(updated, table.retired)
+		}
+		entry.routingPending = false
+		entry.retiredAt = now
+		updated[id] = entry
+	}
+	if updated == nil {
+		return
+	}
+	c.outbounds.Store(&outboundTable{
+		groups:  table.groups,
+		order:   table.order,
+		name2ID: table.name2ID,
+		viaDeps: table.viaDeps,
+		retired: updated,
+	})
+}
+
+// reclaimRetiredOutbounds releases retired outbound ids that no cached routing
+// result references any more, once RoutingMap has stopped emitting them and
+// retiredOutboundCooldown has elapsed (covering queued tcp_socket_binding_map
+// SK_STORAGE entries that cannot be enumerated via RoutingTuplesMap).
+func (c *ControlPlane) reclaimRetiredOutbounds() {
+	if c.core == nil || c.core.bpf == nil || c.core.bpf.bpfObjects == nil || c.core.bpf.RoutingTuplesMap == nil {
+		return
+	}
+	c.reclaimRetiredOutboundsWith(func(visit func(outbound uint8)) error {
+		var key bpfTuplesKey
+		var val bpfRoutingResult
+		iter := c.core.bpf.RoutingTuplesMap.Iterate()
+		for iter.Next(&key, &val) {
+			visit(val.Outbound)
+		}
+		return iter.Err()
+	})
+}
+
+func (c *ControlPlane) reclaimRetiredOutboundsWith(scanTuples func(visit func(outbound uint8)) error) {
+	table := c.outboundTable()
+	if len(table.retired) == 0 {
+		return
+	}
+	now := c.now()
+	var retiredMask [256]bool
+	anyEligible := false
+	for id, entry := range table.retired {
+		retiredMask[id] = true
+		if !entry.routingPending && now.Sub(entry.retiredAt) >= retiredOutboundCooldown {
+			anyEligible = true
+		}
+	}
+	if !anyEligible {
 		return
 	}
 	// Wait for an RCU grace period so no in-flight BPF program that already
 	// read an older RoutingMap can still write a retired outbound id into
 	// RoutingTuplesMap after this scan begins.
-	if err := c.core.bpf.WaitGracePeriod(); err != nil {
-		log.Warnf("reclaim retired outbounds: wait BPF grace period: %v", err)
-		return
-	}
-	referenced := make(map[uint8]struct{}, len(table.retired))
-	var key bpfTuplesKey
-	var val bpfRoutingResult
-	iter := c.core.bpf.RoutingTuplesMap.Iterate()
-	for iter.Next(&key, &val) {
-		if _, retired := table.retired[consts.OutboundIndex(val.Outbound)]; retired {
-			referenced[val.Outbound] = struct{}{}
+	if c.core != nil && c.core.bpf != nil {
+		if err := c.core.bpf.WaitGracePeriod(); err != nil {
+			log.Warnf("reclaim retired outbounds: wait BPF grace period: %v", err)
+			return
 		}
 	}
-	if err := iter.Err(); err != nil {
+	var referenced [256]bool
+	if err := scanTuples(func(outbound uint8) {
+		if retiredMask[outbound] {
+			referenced[outbound] = true
+		}
+	}); err != nil {
 		log.Warnf("reclaim retired outbounds: iterate routing tuples: %v", err)
 		return
 	}
-	kept := make(map[consts.OutboundIndex]struct{}, len(table.retired))
+	var keptIDs []consts.OutboundIndex
 	var reclaimed []consts.OutboundIndex
-	for id := range table.retired {
-		if _, ok := referenced[uint8(id)]; ok {
-			kept[id] = struct{}{}
+	var reclaimedMask [256]bool
+	for id, entry := range table.retired {
+		if entry.routingPending || now.Sub(entry.retiredAt) < retiredOutboundCooldown || referenced[id] {
+			keptIDs = append(keptIDs, id)
 			continue
 		}
 		reclaimed = append(reclaimed, id)
+		reclaimedMask[id] = true
 	}
-	if log.IsLevelEnabled(log.DebugLevel) && len(kept) > 0 {
-		keptIDs := make([]consts.OutboundIndex, 0, len(kept))
-		for id := range kept {
-			keptIDs = append(keptIDs, id)
-		}
+	if log.IsLevelEnabled(log.DebugLevel) && len(keptIDs) > 0 {
 		log.WithField("ids", outboundIDs(keptIDs)).Debugln("Retired outbound ids still reserved")
 	}
 	if len(reclaimed) == 0 {
@@ -1085,12 +1156,20 @@ func (c *ControlPlane) reclaimRetiredOutbounds() {
 	// state must already be gone by then.
 	c.deleteOutboundConnectivity(reclaimed)
 	c.outboundMetricsMu.Lock()
+	cur := c.outboundTable()
+	nextRetired := make(map[consts.OutboundIndex]retiredOutbound, len(cur.retired))
+	for id, entry := range cur.retired {
+		if reclaimedMask[id] && !entry.routingPending {
+			continue
+		}
+		nextRetired[id] = entry
+	}
 	c.outbounds.Store(&outboundTable{
-		groups:  table.groups,
-		order:   table.order,
-		name2ID: table.name2ID,
-		viaDeps: table.viaDeps,
-		retired: kept,
+		groups:  cur.groups,
+		order:   cur.order,
+		name2ID: cur.name2ID,
+		viaDeps: cur.viaDeps,
+		retired: nextRetired,
 	})
 	c.outboundMetricsMu.Unlock()
 	log.WithField("ids", outboundIDs(reclaimed)).Infoln("Reclaimed retired outbound ids")

@@ -2080,3 +2080,139 @@ int testcheck_listener_idx_marker_ipv6_word2(struct __sk_buff *skb)
 {
 	return check_status_only(skb, TC_ACT_OK);
 }
+
+static __always_inline void set_routing_epoch_meta(__u32 slot, __u32 len)
+{
+	bpf_map_update_elem(&routing_meta_map, &slot, &len, BPF_ANY);
+}
+
+static __always_inline void set_active_routing_epoch(__u32 slot)
+{
+	bpf_map_update_elem(&active_routing_epoch_map, &zero_key, &slot,
+			    BPF_ANY);
+}
+
+SEC("tc/pktgen/routing_epoch_slot1_rules_and_lpm")
+int testpktgen_routing_epoch_slot1_rules_and_lpm(struct __sk_buff *skb)
+{
+	return set_ipv4_udp(skb, IPV4(192,168,31,1), IPV4(10,3,0,1),
+			    44001, 443);
+}
+
+SEC("tc/setup/routing_epoch_slot1_rules_and_lpm")
+int testsetup_routing_epoch_slot1_rules_and_lpm(struct __sk_buff *skb)
+{
+	/* Slot 0 blocks and leaves LPM index 1 unset; slot 1 populates index 1.
+	 * Omitting the slot-1 LPM offset fails the lookup with -EFAULT.
+	 */
+	set_routing_fallback(OUTBOUND_BLOCK, true, &zero_key);
+	set_routing_epoch_meta(0, 1);
+
+	struct match_set ms = {
+		.type = MatchType_IpSet,
+		.index = 1,
+		.not = true,
+		.outbound = OUTBOUND_DIRECT,
+		.must = true,
+	};
+	__u32 slot1_k0 = MAX_MATCH_SET_LEN;
+	__u32 slot1_k1 = MAX_MATCH_SET_LEN + 1;
+
+	bpf_map_update_elem(&routing_map, &slot1_k0, &ms, BPF_ANY);
+	set_routing_fallback(OUTBOUND_BLOCK, true, &slot1_k1);
+	set_routing_epoch_meta(1, 2);
+	set_active_routing_epoch(1);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/routing_epoch_slot1_rules_and_lpm")
+int testcheck_routing_epoch_slot1_rules_and_lpm(struct __sk_buff *skb)
+{
+	set_active_routing_epoch(0);
+	set_routing_epoch_meta(0, MAX_MATCH_SET_LEN);
+	set_routing_epoch_meta(1, MAX_MATCH_SET_LEN);
+	return check_udp_outbound(skb, (__u32)TC_ACT_UNSPEC,
+				  IPV4(192,168,31,1), IPV4(10,3,0,1),
+				  44001, 443, OUTBOUND_DIRECT);
+}
+
+SEC("tc/pktgen/routing_epoch_slot1_domain_bitmap")
+int testpktgen_routing_epoch_slot1_domain_bitmap(struct __sk_buff *skb)
+{
+	return set_ipv4_udp(skb, IPV4(192,168,31,2), IPV4(10,3,0,2),
+			    44002, 443);
+}
+
+SEC("tc/setup/routing_epoch_slot1_domain_bitmap")
+int testsetup_routing_epoch_slot1_domain_bitmap(struct __sk_buff *skb)
+{
+	/* Slot 0 blocks; slot 1 uses slot-local domain bitmap bit 0 -> direct. */
+	set_routing_fallback(OUTBOUND_BLOCK, true, &zero_key);
+	set_routing_epoch_meta(0, 1);
+
+	struct match_set ms = {
+		.type = MatchType_DomainSet,
+		.outbound = OUTBOUND_DIRECT,
+		.must = true,
+	};
+	__u32 slot1_k0 = MAX_MATCH_SET_LEN;
+	__u32 slot1_k1 = MAX_MATCH_SET_LEN + 1;
+
+	bpf_map_update_elem(&routing_map, &slot1_k0, &ms, BPF_ANY);
+	set_routing_fallback(OUTBOUND_BLOCK, true, &slot1_k1);
+	set_routing_epoch_meta(1, 2);
+	set_domain_bitmap_bit0(&domain_routing_map, IPV4(10,3,0,2));
+	set_active_routing_epoch(1);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/routing_epoch_slot1_domain_bitmap")
+int testcheck_routing_epoch_slot1_domain_bitmap(struct __sk_buff *skb)
+{
+	set_active_routing_epoch(0);
+	set_routing_epoch_meta(0, MAX_MATCH_SET_LEN);
+	set_routing_epoch_meta(1, MAX_MATCH_SET_LEN);
+	return check_udp_outbound(skb, (__u32)TC_ACT_UNSPEC,
+				  IPV4(192,168,31,2), IPV4(10,3,0,2),
+				  44002, 443, OUTBOUND_DIRECT);
+}
+
+SEC("tc/pktgen/routing_epoch_lpm_index_oob_drops")
+int testpktgen_routing_epoch_lpm_index_oob_drops(struct __sk_buff *skb)
+{
+	return set_ipv4_udp(skb, IPV4(192,168,31,3), IPV4(10,3,0,3),
+			    44003, 443);
+}
+
+SEC("tc/setup/routing_epoch_lpm_index_oob_drops")
+int testsetup_routing_epoch_lpm_index_oob_drops(struct __sk_buff *skb)
+{
+	struct match_set ms = {
+		.type = MatchType_IpSet,
+		.index = MAX_LPM_SLOT_LEN,
+		.outbound = OUTBOUND_DIRECT,
+		.must = true,
+	};
+
+	bpf_map_update_elem(&routing_map, &zero_key, &ms, BPF_ANY);
+	set_routing_epoch_meta(0, 1);
+	set_active_routing_epoch(0);
+
+	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	bpf_tail_call(skb, &entry_call_map, 0);
+	return TC_ACT_OK;
+}
+
+SEC("tc/check/routing_epoch_lpm_index_oob_drops")
+int testcheck_routing_epoch_lpm_index_oob_drops(struct __sk_buff *skb)
+{
+	set_active_routing_epoch(0);
+	set_routing_epoch_meta(0, MAX_MATCH_SET_LEN);
+	return check_status_only(skb, TC_ACT_SHOT);
+}

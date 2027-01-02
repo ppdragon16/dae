@@ -17,7 +17,6 @@ import (
 	"github.com/daeuniverse/dae/pkg/trie"
 
 	"github.com/cilium/ebpf"
-	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/component/routing/domain_matcher"
@@ -318,15 +317,24 @@ func (b *RoutingMatcherBuilder) validateRules() error {
 
 func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	// Validate everything that can reject the rule set before mutating any live
-	// BPF map (LpmArrayMap, RoutingMap) or advancing routingGen.
+	// BPF map (LpmArrayMap, RoutingMap, ActiveRoutingEpochMap) or advancing routingGen.
 	if err = b.validateRules(); err != nil {
 		return err
 	}
-	if b.bpf == nil || b.bpf.LpmArrayMap == nil || b.bpf.RoutingMap == nil || b.bpf.RoutingMetaMap == nil {
+	if b.bpf == nil || b.bpf.bpfObjects == nil || b.bpf.LpmArrayMap == nil || b.bpf.UnusedLpmType == nil || b.bpf.RoutingMap == nil || b.bpf.RoutingMetaMap == nil || b.bpf.ActiveRoutingEpochMap == nil {
 		return fmt.Errorf("BPF routing maps are not initialized")
 	}
-	if maxLpm := b.bpf.LpmArrayMap.MaxEntries(); uint32(len(b.simulatedLpmTries)) > maxLpm {
-		return fmt.Errorf("LPM trie count %d exceeds LpmArrayMap max entries %d", len(b.simulatedLpmTries), maxLpm)
+	if len(b.simulatedLpmTries) > consts.MaxMatchSetLen {
+		return fmt.Errorf("LPM trie count %d exceeds per-slot limit %d", len(b.simulatedLpmTries), consts.MaxMatchSetLen)
+	}
+	if maxLpm := b.bpf.LpmArrayMap.MaxEntries(); maxLpm < consts.RoutingEpochSlots*consts.MaxMatchSetLen {
+		return fmt.Errorf("LpmArrayMap max entries %d is smaller than required %d", maxLpm, consts.RoutingEpochSlots*consts.MaxMatchSetLen)
+	}
+	if maxRouting := b.bpf.RoutingMap.MaxEntries(); maxRouting < consts.RoutingEpochSlots*consts.MaxMatchSetLen {
+		return fmt.Errorf("RoutingMap max entries %d is smaller than required %d", maxRouting, consts.RoutingEpochSlots*consts.MaxMatchSetLen)
+	}
+	if maxMeta := b.bpf.RoutingMetaMap.MaxEntries(); maxMeta < consts.RoutingEpochSlots {
+		return fmt.Errorf("RoutingMetaMap max entries %d is smaller than required %d", maxMeta, consts.RoutingEpochSlots)
 	}
 
 	// Pre-build all inner LPM trie maps before mutating any live BPF map so a
@@ -351,77 +359,103 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 		newLpmMaps = append(newLpmMaps, m)
 	}
 
-	// Write LpmArrayMap and RoutingMap back-to-back under routingMapMu so stale
-	// ifname callbacks from the previous routing table cannot race with the
-	// update and overwrite a newly committed slot before routingGen is bumped.
-	routingsLen := uint32(len(b.rules))
-	routingsKeys := common.ARangeU32(routingsLen)
-	b.bpf.routingMapMu.Lock()
+	// Serialize epoch selection, inactive-slot writes, publish, and drain on
+	// bpfState; released before RegisterHandle so routingBuildMu never nests
+	// with ifmgr.mu.
+	b.bpf.routingBuildMu.Lock()
+	buildLocked := true
+	unlockBuild := func() {
+		if buildLocked {
+			buildLocked = false
+			b.bpf.routingBuildMu.Unlock()
+		}
+	}
+	defer unlockBuild()
+
+	nextSlot, prevSlot, hasPrev := b.bpf.nextRoutingEpochSlot()
+	resetLpmSlot := func(mapKey uint32) error {
+		return b.bpf.LpmArrayMap.Update(mapKey, b.bpf.UnusedLpmType, ebpf.UpdateAny)
+	}
+	// If a previous rebuild failed to drain or clean the inactive slot, wait
+	// for an RCU grace period and clear any leftover LPM tries before reusing it.
+	if b.bpf.slotNeedsGrace[nextSlot] || b.bpf.slotLpmTrieCount[nextSlot] > 0 {
+		if err = b.bpf.drainAndClearEpochSlot(nextSlot, resetLpmSlot); err != nil {
+			return fmt.Errorf("clear leftover inactive epoch LPM slots: %w", err)
+		}
+	}
+
+	committed := false
+	writtenLpm := uint32(0)
+	defer func() {
+		if committed || writtenLpm == 0 {
+			return
+		}
+		var failedEnd uint32
+		for i := uint32(0); i < writtenLpm; i++ {
+			mapKey := nextSlot*consts.MaxMatchSetLen + i
+			if rerr := resetLpmSlot(mapKey); rerr != nil {
+				log.Warnf("Failed to roll back inactive epoch %d LPM slot %d: %v", nextSlot, mapKey, rerr)
+				failedEnd = i + 1
+			}
+		}
+		if failedEnd > 0 {
+			b.bpf.slotLpmTrieCount[nextSlot] = failedEnd
+		}
+	}()
+
+	// Populate the inactive epoch slot completely before flipping
+	// ActiveRoutingEpochMap[0] so in-flight BPF readers never observe a
+	// half-written RoutingMap or mismatched LpmArrayMap.
 	for i, m := range newLpmMaps {
+		mapKey := nextSlot*consts.MaxMatchSetLen + uint32(i)
 		// We cannot invoke BpfMapBatchUpdate when value is ebpf.Map.
-		if err = b.bpf.LpmArrayMap.Update(uint32(i), m, ebpf.UpdateAny); err != nil {
-			b.bpf.routingMapMu.Unlock()
+		if err = b.bpf.LpmArrayMap.Update(mapKey, m, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("update LpmArrayMap: %w", err)
 		}
+		writtenLpm++
 	}
-	var oldLen uint32
-	haveOldLen := b.bpf.RoutingMetaMap.Lookup(uint32(0), &oldLen) == nil
-	growing := haveOldLen && oldLen > 0 && routingsLen > oldLen
-	if growing {
-		// When growing the rule table:
-		// 1. Populate the new tail [oldLen..routingsLen-1] (including the new
-		//    fallback terminator) while RoutingMetaMap[0] is still oldLen and
-		//    the old fallback at oldLen-1 stops bpf_loop before the tail.
-		if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys[oldLen:], b.rules[oldLen:], &ebpf.BatchOptions{
-			ElemFlags: uint64(ebpf.UpdateAny),
-		}); err != nil {
-			b.bpf.routingMapMu.Unlock()
-			return fmt.Errorf("BpfMapBatchUpdate tail: %w", err)
-		}
-		// 2. Raise RoutingMetaMap[0] to routingsLen so bpf_loop reaches the
-		//    already-populated new fallback as soon as oldLen-1 is overwritten.
-		if err = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny); err != nil {
-			b.bpf.routingMapMu.Unlock()
-			return fmt.Errorf("update RoutingMetaMap: %w", err)
-		}
-		// 3. Overwrite the head [0..oldLen-1].
-		if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys[:oldLen], b.rules[:oldLen], &ebpf.BatchOptions{
-			ElemFlags: uint64(ebpf.UpdateAny),
-		}); err != nil {
-			_ = b.bpf.RoutingMetaMap.Update(uint32(0), oldLen, ebpf.UpdateAny)
-			b.bpf.routingMapMu.Unlock()
-			return fmt.Errorf("BpfMapBatchUpdate head: %w", err)
-		}
-	} else {
-		if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys, b.rules, &ebpf.BatchOptions{
-			ElemFlags: uint64(ebpf.UpdateAny),
-		}); err != nil {
-			b.bpf.routingMapMu.Unlock()
-			return fmt.Errorf("BpfMapBatchUpdate: %w", err)
-		}
-		// Notify eBPF of active rules count when initializing or shrinking so
-		// bpf_loop only iterates used entries instead of always scanning MAX_MATCH_SET_LEN.
-		_ = b.bpf.RoutingMetaMap.Update(uint32(0), routingsLen, ebpf.UpdateAny)
+	routingsLen := uint32(len(b.rules))
+	routingsKeys := make([]uint32, routingsLen)
+	for i := range routingsKeys {
+		routingsKeys[i] = nextSlot*consts.MaxMatchSetLen + uint32(i)
 	}
-	// Fence stale ifname callbacks from the previous routing table only after
-	// RoutingMap is updated so a failed batch update keeps live callbacks working.
+	if _, err = BpfMapBatchUpdate(b.bpf.RoutingMap, routingsKeys, b.rules, &ebpf.BatchOptions{
+		ElemFlags: uint64(ebpf.UpdateAny),
+	}); err != nil {
+		return fmt.Errorf("BpfMapBatchUpdate: %w", err)
+	}
+	if err = b.bpf.RoutingMetaMap.Update(nextSlot, routingsLen, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("update RoutingMetaMap: %w", err)
+	}
+
+	// Atomically publish the new epoch slot and fence stale ifname callbacks
+	// under routingMapMu.
+	b.bpf.routingMapMu.Lock()
+	if err = b.bpf.ActiveRoutingEpochMap.Update(uint32(0), nextSlot, ebpf.UpdateAny); err != nil {
+		b.bpf.routingMapMu.Unlock()
+		return fmt.Errorf("update ActiveRoutingEpochMap: %w", err)
+	}
+	committed = true
+	b.bpf.activeRoutingSlot = nextSlot
+	b.bpf.routingSlotInitialized = true
+	if hasPrev {
+		b.bpf.slotNeedsGrace[prevSlot] = true
+	}
+	b.bpf.slotLpmTrieCount[nextSlot] = uint32(len(newLpmMaps))
 	gen := b.bpf.routingGen.Add(1)
 	b.bpf.routingMapMu.Unlock()
 
-	// Reset trailing LPM slots left over from a larger previous rule set only
-	// after RoutingMap/RoutingMetaMap stop referencing them and an RCU grace
-	// period drains in-flight BPF readers. RoutingMap is already live and
-	// routingGen has been bumped, so a cleanup failure is logged and leaves
-	// activeLpmTrieCount unchanged for the next rebuild to retry rather than
-	// aborting ifname callback registration and userspace matcher commit.
-	if err = b.clearStaleLpmSlots(func(i uint32) error {
-		return b.bpf.LpmArrayMap.Update(i, b.bpf.UnusedLpmType, ebpf.UpdateAny)
-	}); err != nil {
-		log.Warnf("Failed to clear stale trailing LPM slots (will retry on next rebuild): %v", err)
-	} else {
-		b.bpf.activeLpmTrieCount = uint32(len(b.simulatedLpmTries))
+	// Drain in-flight BPF readers of the superseded slot (even when it had 0
+	// LPM tries) and reset its LPM slots only after ActiveRoutingEpochMap[0]
+	// flips. The new epoch is already live, so cleanup failures warn and retain
+	// slotNeedsGrace/slotLpmTrieCount for the next rebuild to retry.
+	if hasPrev {
+		if err = b.bpf.drainAndClearEpochSlot(prevSlot, resetLpmSlot); err != nil {
+			log.Warnf("Failed to drain/clear superseded epoch %d slot (will retry on next rebuild): %v", prevSlot, err)
+		}
 	}
-	log.Infof("Routing match set len: %v/%v", len(b.rules), consts.MaxMatchSetLen)
+	unlockBuild()
+	log.Infof("Routing match set len: %v/%v (epoch slot %d)", len(b.rules), consts.MaxMatchSetLen, nextSlot)
 
 	// Register live ifname link-change callbacks only after the new rules are
 	// committed to BPF, storing unregister handles so hot routing reloads clean
@@ -429,7 +463,7 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 	if b.ifmgr != nil && len(b.ifnameBindings) > 0 {
 		b.ifnameUnregisters = make([]func(), 0, len(b.ifnameBindings))
 		for _, binding := range b.ifnameBindings {
-			index := binding.index
+			mapKey := nextSlot*consts.MaxMatchSetLen + binding.index
 			set := binding.set
 			atom := binding.atom
 			bpfState := b.bpf
@@ -445,7 +479,7 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 				}
 				s := set
 				binary.NativeEndian.PutUint32(s.Value[:], ifidx)
-				if uerr := bpfState.RoutingMap.Update(index, s, ebpf.UpdateAny); uerr != nil {
+				if uerr := bpfState.RoutingMap.Update(mapKey, s, ebpf.UpdateAny); uerr != nil {
 					log.Errorf("Update failed: %v", uerr)
 				}
 			}
@@ -468,7 +502,7 @@ func (b *RoutingMatcherBuilder) BuildKernspace() (err error) {
 				}
 				s := set
 				binary.NativeEndian.PutUint32(s.Value[:], uint32(0))
-				if uerr := bpfState.RoutingMap.Update(index, s, ebpf.UpdateAny); uerr != nil {
+				if uerr := bpfState.RoutingMap.Update(mapKey, s, ebpf.UpdateAny); uerr != nil {
 					log.Errorf("Update failed: %v", uerr)
 				}
 			}
@@ -494,25 +528,6 @@ func (b *RoutingMatcherBuilder) TakeIfnameCleanup() func() {
 			fn()
 		}
 	}
-}
-
-func (b *RoutingMatcherBuilder) clearStaleLpmSlots(fn func(uint32) error) error {
-	if uint32(len(b.simulatedLpmTries)) >= b.bpf.activeLpmTrieCount {
-		return nil
-	}
-	if err := b.bpf.WaitGracePeriod(); err != nil {
-		return fmt.Errorf("wait BPF grace period: %w", err)
-	}
-	return b.forEachStaleLpmSlot(fn)
-}
-
-func (b *RoutingMatcherBuilder) forEachStaleLpmSlot(fn func(uint32) error) error {
-	for i := uint32(len(b.simulatedLpmTries)); i < b.bpf.activeLpmTrieCount; i++ {
-		if err := fn(i); err != nil {
-			return fmt.Errorf("process stale LPM slot at index %d: %w", i, err)
-		}
-	}
-	return nil
 }
 
 // DomainBitLength returns the number of rule-index slots needed to cover the

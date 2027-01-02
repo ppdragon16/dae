@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -701,7 +702,7 @@ func TestPreparePureRenameKeepsIDAndDialer(t *testing.T) {
 
 func TestPlanOutboundLayoutReservesRetiredIDs(t *testing.T) {
 	old := layoutGroups("a", "b") // a=2, b=3
-	retired := map[consts.OutboundIndex]struct{}{
+	retired := map[consts.OutboundIndex]retiredOutbound{
 		4: {},
 	}
 	layout, err := planOutboundLayout(old, retired, nil, cfgGroups("a", "b", "d"))
@@ -739,7 +740,7 @@ func TestRouteDialOptionReroutesRetiredOutbound(t *testing.T) {
 `))
 	// Retire proxy (id 2).
 	tbl := *f.c.outboundTable()
-	tbl.retired = map[consts.OutboundIndex]struct{}{2: {}}
+	tbl.retired = map[consts.OutboundIndex]retiredOutbound{2: {}}
 	f.c.outbounds.Store(&tbl)
 
 	networkType := common.GetNetworkType(consts.L4ProtoStr_TCP, netip.MustParseAddr("1.2.3.4"))
@@ -780,7 +781,7 @@ func TestRouteDialOptionRejectsRetiredFallback(t *testing.T) {
 }
 `))
 	tbl := *f.c.outboundTable()
-	tbl.retired = map[consts.OutboundIndex]struct{}{2: {}}
+	tbl.retired = map[consts.OutboundIndex]retiredOutbound{2: {}}
 	f.c.outbounds.Store(&tbl)
 
 	networkType := common.GetNetworkType(consts.L4ProtoStr_TCP, netip.MustParseAddr("5.6.7.8"))
@@ -794,4 +795,138 @@ func TestRouteDialOptionRejectsRetiredFallback(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "retired") {
 		t.Fatalf("err = %v, want a retired-outbound error", err)
 	}
+}
+
+func TestReclaimRetiredOutboundsWaitsRoutingCommitAndCooldown(t *testing.T) {
+	now := time.Unix(1000, 0)
+	graceCalls := 0
+	var graceErr error
+	c := &ControlPlane{
+		nowFn: func() time.Time { return now },
+		core: &controlPlaneCore{
+			bpf: &bpfState{
+				waitGracePeriodFn: func() error {
+					graceCalls++
+					return graceErr
+				},
+			},
+		},
+	}
+	c.outbounds.Store(&outboundTable{
+		groups: layoutGroups("a"),
+		retired: map[consts.OutboundIndex]retiredOutbound{
+			3: {retiredAt: now, routingPending: true},
+		},
+	})
+
+	scanCalls := 0
+	var tuples []uint8
+	scan := func(visit func(outbound uint8)) error {
+		scanCalls++
+		for _, id := range tuples {
+			visit(id)
+		}
+		return nil
+	}
+
+	// 1. Even after cooldown, routingPending blocks grace wait, scan, and reclaim.
+	now = now.Add(retiredOutboundCooldown + 10*time.Second)
+	c.reclaimRetiredOutboundsWith(scan)
+	if graceCalls != 0 || scanCalls != 0 || !c.outboundTable().isRetired(3) {
+		t.Fatalf("routingPending: grace=%d scan=%d retired=%v, want 0/0/true", graceCalls, scanCalls, c.outboundTable().isRetired(3))
+	}
+
+	// 2. A committed rule set that still emits id 3 keeps routingPending true.
+	c.markRetiredOutboundsRoutingCommitted([]bpfMatchSet{{Outbound: 3}, {Outbound: 0}})
+	if !c.outboundTable().retired[3].routingPending {
+		t.Fatal("routingPending cleared even though rule set still references id 3")
+	}
+
+	// 3. A committed rule set without id 3 clears routingPending and starts cooldown at now.
+	c.markRetiredOutboundsRoutingCommitted([]bpfMatchSet{{Outbound: 2}, {Outbound: 0}})
+	entry := c.outboundTable().retired[3]
+	if entry.routingPending || !entry.retiredAt.Equal(now) {
+		t.Fatalf("entry after commit = %+v, want routingPending=false retiredAt=%v", entry, now)
+	}
+
+	// 4. Before cooldown expires, grace wait and scan are skipped.
+	now = now.Add(retiredOutboundCooldown - time.Second)
+	c.reclaimRetiredOutboundsWith(scan)
+	if graceCalls != 0 || scanCalls != 0 || !c.outboundTable().isRetired(3) {
+		t.Fatalf("before cooldown: grace=%d scan=%d retired=%v, want 0/0/true", graceCalls, scanCalls, c.outboundTable().isRetired(3))
+	}
+
+	// 5. At cooldown with a live tuple referencing id 3, keep reserved.
+	now = now.Add(time.Second)
+	tuples = []uint8{3}
+	c.reclaimRetiredOutboundsWith(scan)
+	if graceCalls != 1 || scanCalls != 1 || !c.outboundTable().isRetired(3) {
+		t.Fatalf("referenced: grace=%d scan=%d retired=%v, want 1/1/true", graceCalls, scanCalls, c.outboundTable().isRetired(3))
+	}
+
+	// 6. Grace barrier failure skips scan and keeps id 3 reserved.
+	tuples = nil
+	graceErr = errors.New("rcu failed")
+	c.reclaimRetiredOutboundsWith(scan)
+	if graceCalls != 2 || scanCalls != 1 || !c.outboundTable().isRetired(3) {
+		t.Fatalf("grace error: grace=%d scan=%d retired=%v, want 2/1/true", graceCalls, scanCalls, c.outboundTable().isRetired(3))
+	}
+
+	// 7. At cooldown with grace succeeding and no references, reclaim id 3.
+	graceErr = nil
+	c.reclaimRetiredOutboundsWith(scan)
+	if graceCalls != 3 || scanCalls != 2 || c.outboundTable().isRetired(3) {
+		t.Fatalf("reclaim: grace=%d scan=%d retired=%v, want 3/2/false", graceCalls, scanCalls, c.outboundTable().isRetired(3))
+	}
+}
+
+func TestReclaimRetiredOutboundsEdgeCases(t *testing.T) {
+	t.Run("nil bpfObjects does not panic", func(t *testing.T) {
+		c := &ControlPlane{core: &controlPlaneCore{bpf: &bpfState{}}}
+		c.reclaimRetiredOutbounds()
+	})
+
+	t.Run("mixed states, scan error, and concurrent commit merge", func(t *testing.T) {
+		now := time.Unix(2000, 0)
+		c := &ControlPlane{
+			nowFn: func() time.Time { return now },
+			core: &controlPlaneCore{
+				bpf: &bpfState{waitGracePeriodFn: func() error { return nil }},
+			},
+		}
+		c.outbounds.Store(&outboundTable{
+			groups: layoutGroups("a"),
+			retired: map[consts.OutboundIndex]retiredOutbound{
+				3: {retiredAt: now.Add(-retiredOutboundCooldown), routingPending: true}, // pending
+				4: {retiredAt: now.Add(-retiredOutboundCooldown + time.Second)},         // in cooldown
+				5: {retiredAt: now.Add(-retiredOutboundCooldown)},                       // referenced
+				6: {retiredAt: now.Add(-retiredOutboundCooldown)},                       // eligible
+			},
+		})
+
+		// Scan error keeps eligible id 6 reserved.
+		c.reclaimRetiredOutboundsWith(func(func(uint8)) error {
+			return errors.New("iter failed")
+		})
+		if !c.outboundTable().isRetired(6) {
+			t.Fatal("id 6 reclaimed despite scan error")
+		}
+
+		// Reclaim id 6 while concurrently marking id 3 routing-committed inside scanTuples.
+		c.reclaimRetiredOutboundsWith(func(visit func(uint8)) error {
+			visit(5)
+			c.markRetiredOutboundsRoutingCommitted([]bpfMatchSet{{Outbound: 2}})
+			return nil
+		})
+		tbl := c.outboundTable()
+		if tbl.isRetired(6) {
+			t.Fatal("eligible id 6 was not reclaimed")
+		}
+		if !tbl.isRetired(4) || !tbl.isRetired(5) || !tbl.isRetired(3) {
+			t.Fatalf("unexpected retired map after mixed reclaim: %+v", tbl.retired)
+		}
+		if tbl.retired[3].routingPending {
+			t.Fatal("concurrent markRetiredOutboundsRoutingCommitted update was clobbered")
+		}
+	})
 }

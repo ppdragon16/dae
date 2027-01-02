@@ -42,15 +42,26 @@ type _bpfPortRange struct {
 type bpfState struct {
 	*bpfObjects
 
-	// activeLpmTrieCount is the LPM trie count from the last BuildKernspace
-	// that committed successfully. BuildKernspace advances it only after its
-	// writes complete; any activation failure is terminal because kernel state
-	// may be partially written.
-	activeLpmTrieCount uint32
+	// routingBuildMu serializes BuildKernspace epoch selection, inactive-slot
+	// population, publish, and superseded-slot drain. Released before
+	// RegisterHandle so it never nests with ifmgr.mu.
+	// Lock order: muUpdateRouting -> routingBuildMu -> routingMapMu.
+	routingBuildMu sync.Mutex
 
-	// routingMapMu serializes BuildKernspace RoutingMap batch writes +
-	// routingGen bumps against live ifname netlink callbacks so a superseded
-	// callback can never overwrite a newly written RoutingMap slot mid-reload.
+	// Double-buffered routing epoch state (guarded by routingBuildMu; active
+	// slot transitions also hold routingMapMu). BuildKernspace populates the
+	// inactive slot (active ^ 1) in lpm_array_map, routing_map, and
+	// routing_meta_map before atomically flipping active_routing_epoch_map[0],
+	// marks the superseded slot in slotNeedsGrace even when it has 0 LPM tries,
+	// and drains/resets it after an RCU grace period.
+	routingSlotInitialized bool
+	activeRoutingSlot      uint32
+	slotNeedsGrace         [consts.RoutingEpochSlots]bool
+	slotLpmTrieCount       [consts.RoutingEpochSlots]uint32
+
+	// routingMapMu serializes ActiveRoutingEpochMap flips and routingGen bumps
+	// against live ifname netlink callbacks so a superseded callback can never
+	// overwrite a newly published slot mid-reload.
 	// Lock order: ifmgr.mu -> routingMapMu.
 	routingMapMu sync.Mutex
 
@@ -82,6 +93,37 @@ func (s *bpfState) WaitGracePeriod() error {
 		return nil
 	}
 	return s.RetireGraceRoot.Update(uint32(0), s.RetireGraceInner, ebpf.UpdateAny)
+}
+
+func (s *bpfState) nextRoutingEpochSlot() (nextSlot, prevSlot uint32, hasPrev bool) {
+	if !s.routingSlotInitialized {
+		return 0, 0, false
+	}
+	prev := s.activeRoutingSlot & 1
+	return prev ^ 1, prev, true
+}
+
+func (s *bpfState) drainAndClearEpochSlot(slot uint32, resetSlot func(mapKey uint32) error) error {
+	slot &= 1
+	needsGrace := s.slotNeedsGrace[slot]
+	count := s.slotLpmTrieCount[slot]
+	if !needsGrace && count == 0 {
+		return nil
+	}
+	if needsGrace {
+		if err := s.WaitGracePeriod(); err != nil {
+			return fmt.Errorf("wait BPF grace period: %w", err)
+		}
+		s.slotNeedsGrace[slot] = false
+	}
+	for i := uint32(0); i < count; i++ {
+		mapKey := slot*consts.MaxMatchSetLen + i
+		if err := resetSlot(mapKey); err != nil {
+			return fmt.Errorf("reset stale LPM slot %d (epoch %d index %d): %w", mapKey, slot, i, err)
+		}
+	}
+	s.slotLpmTrieCount[slot] = 0
+	return nil
 }
 
 func (r _bpfPortRange) Encode() (b [16]byte) {

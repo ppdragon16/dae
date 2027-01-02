@@ -46,8 +46,10 @@
 #define MAX_MATCH_SET_LEN \
 	(32 * 32) // Should be sync with common/consts/ebpf.go.
 #endif
+#define ROUTING_EPOCH_SLOTS 2U
 #define MAX_LPM_SIZE 2048000
-#define MAX_LPM_NUM (MAX_MATCH_SET_LEN + 8)
+#define MAX_LPM_SLOT_LEN MAX_MATCH_SET_LEN
+#define MAX_LPM_NUM (ROUTING_EPOCH_SLOTS * MAX_LPM_SLOT_LEN + 8)
 // Overridable so a test build can shrink the map and exercise the
 // write-failure/event/janitor path without patching the source.
 #ifndef MAX_DST_MAPPING_NUM
@@ -447,18 +449,29 @@ struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__type(key, __u32);
 	__type(value, struct match_set);
-	__uint(max_entries, MAX_MATCH_SET_LEN);
+	__uint(max_entries, ROUTING_EPOCH_SLOTS * MAX_MATCH_SET_LEN);
 	// __uint(pinning, LIBBPF_PIN_BY_NAME);
 } routing_map SEC(".maps");
 
-// key=0: active routing rules length in routing_map.
-// Populated by Go at load time, read by route() to optimize bpf_loop.
+// key=epoch slot (0 or 1): active routing rules length for that slot.
+// Populated by Go before flipping active_routing_epoch_map[0], read by
+// route() to bound bpf_loop.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, __u32);
+	__type(value, __u32);
+	__uint(max_entries, ROUTING_EPOCH_SLOTS);
+} routing_meta_map SEC(".maps");
+
+// key=0: active routing epoch slot (0 or 1).
+// Userspace populates the inactive slot (active ^ 1) in lpm_array_map,
+// routing_map, and routing_meta_map before flipping this entry atomically.
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__type(key, __u32);
 	__type(value, __u32);
 	__uint(max_entries, 1);
-} routing_meta_map SEC(".maps");
+} active_routing_epoch_map SEC(".maps");
 
 struct domain_routing {
 	__u32 bitmap[MAX_MATCH_SET_LEN / 32];
@@ -650,6 +663,7 @@ enum route_state_flags {
 
 struct route_ctx {
 	__u32 flag[8];
+	__u32 routing_slot;
 	__u8 is_wan;
 	__u8 route_state;
 	__u16 h_dport;
@@ -1279,8 +1293,15 @@ route_match_lpm(struct route_ctx *ctx, const struct match_set *match_set,
 		struct lpm_key *lpm_key)
 {
 	struct map_lpm_type *lpm;
+	__u32 lpm_idx = match_set->index;
 
-	lpm = bpf_map_lookup_elem(&lpm_array_map, &match_set->index);
+	if (unlikely(lpm_idx >= MAX_LPM_SLOT_LEN)) {
+		ctx->result = -EFAULT;
+		return 1;
+	}
+	lpm_idx += (ctx->routing_slot & 1U) * MAX_LPM_SLOT_LEN;
+
+	lpm = bpf_map_lookup_elem(&lpm_array_map, &lpm_idx);
 	if (unlikely(!lpm)) {
 		ctx->result = -EFAULT;
 		return 1;
@@ -1312,6 +1333,11 @@ static __always_inline int route_match_domain_set(struct route_ctx *ctx,
 		ctx->result = -EFAULT;
 		return 1;
 	}
+	// Keep the mask opaque after the guard so clang cannot drop it and leave
+	// the verifier indexing bitmap[] with an unbounded copy of route_loop_cb's
+	// index register (clang 23 + Linux 6.12).
+	barrier_var(bitmap_word_idx);
+	bitmap_word_idx &= (MAX_MATCH_SET_LEN / 32) - 1;
 
 	if (!ctx->domain_routing_cached) {
 		struct domain_routing *domain_routing = bpf_map_lookup_elem(
@@ -1596,7 +1622,7 @@ static __noinline int route_loop_cb(__u32 index, void *data)
 		return 1;
 	}
 
-	__u32 k = index; // Clone to pass code checker.
+	__u32 k = (ctx->routing_slot & 1U) * MAX_MATCH_SET_LEN + index;
 
 	match_set = bpf_map_lookup_elem(&routing_map, &k);
 	if (unlikely(!match_set)) {
@@ -1606,7 +1632,7 @@ static __noinline int route_loop_cb(__u32 index, void *data)
 
 	if (!(ctx->route_state &
 	      (ROUTE_STATE_BAD_RULE | ROUTE_STATE_GOOD_SUBRULE))) {
-		if (route_eval_match(ctx, match_set, k, l4proto_type,
+		if (route_eval_match(ctx, match_set, index, l4proto_type,
 				     ipversion_type, pname, is_wan, dscp,
 				     ifindex_val))
 			return 1;
@@ -1675,13 +1701,24 @@ static __noinline __s64 route(const __u32 *flag, const struct tuples_key *five,
 	struct route_loop_ctx loop_ctx = {
 		.work = ctx,
 	};
+	__u32 slot = 0;
+	__u32 *active_slot_ptr =
+		bpf_map_lookup_elem(&active_routing_epoch_map, &zero_key);
+
+	if (active_slot_ptr)
+		slot = *(const volatile __u32 *)active_slot_ptr & 1U;
+	ctx->routing_slot = slot;
+
 	__u32 active_rules_len = MAX_MATCH_SET_LEN;
 	__u32 *rules_len_ptr =
-		bpf_map_lookup_elem(&routing_meta_map, &zero_key);
+		bpf_map_lookup_elem(&routing_meta_map, &slot);
 
-	if (rules_len_ptr && *rules_len_ptr > 0 &&
-	    *rules_len_ptr <= MAX_MATCH_SET_LEN)
-		active_rules_len = *rules_len_ptr;
+	if (rules_len_ptr) {
+		__u32 rules_len = *(const volatile __u32 *)rules_len_ptr;
+
+		if (rules_len > 0 && rules_len <= MAX_MATCH_SET_LEN)
+			active_rules_len = rules_len;
+	}
 
 	ret = bpf_loop(active_rules_len, route_loop_cb, &loop_ctx, 0);
 	if (unlikely(ret < 0))

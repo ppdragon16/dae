@@ -87,7 +87,8 @@ func (i OutboundIndex) IsReserved() bool {
 }
 
 const (
-	MaxMatchSetLen = 32 * 32
+	MaxMatchSetLen    = 32 * 32
+	RoutingEpochSlots = 2
 )
 
 type L4ProtoType uint8

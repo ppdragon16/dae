@@ -9,9 +9,49 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/rlimit"
+	"github.com/daeuniverse/dae/common/consts"
 )
+
+func TestRoutingEpochDoubleBufferMapSpecs(t *testing.T) {
+	spec, err := loadBpf()
+	if err != nil {
+		t.Fatalf("loadBpf: %v", err)
+	}
+	wantRoutingMax := uint32(consts.RoutingEpochSlots * consts.MaxMatchSetLen)
+	rm, ok := spec.Maps["routing_map"]
+	if !ok {
+		t.Fatal("routing_map missing from compiled BPF spec")
+	}
+	if rm.Type != ebpf.Array || rm.MaxEntries != wantRoutingMax {
+		t.Fatalf("routing_map spec = type:%v max:%d, want Array max:%d", rm.Type, rm.MaxEntries, wantRoutingMax)
+	}
+	lpm, ok := spec.Maps["lpm_array_map"]
+	if !ok {
+		t.Fatal("lpm_array_map missing from compiled BPF spec")
+	}
+	wantLpmMax := wantRoutingMax + 8
+	if lpm.Type != ebpf.ArrayOfMaps || lpm.MaxEntries != wantLpmMax {
+		t.Fatalf("lpm_array_map spec = type:%v max:%d, want ArrayOfMaps max:%d", lpm.Type, lpm.MaxEntries, wantLpmMax)
+	}
+	meta, ok := spec.Maps["routing_meta_map"]
+	if !ok {
+		t.Fatal("routing_meta_map missing from compiled BPF spec")
+	}
+	if meta.Type != ebpf.Array || meta.KeySize != 4 || meta.ValueSize != 4 || meta.MaxEntries != consts.RoutingEpochSlots {
+		t.Fatalf("routing_meta_map spec = %+v, want Array 4/4/%d", meta, consts.RoutingEpochSlots)
+	}
+	epoch, ok := spec.Maps["active_routing_epoch_map"]
+	if !ok {
+		t.Fatal("active_routing_epoch_map missing from compiled BPF spec")
+	}
+	if epoch.Type != ebpf.Array || epoch.KeySize != 4 || epoch.ValueSize != 4 || epoch.MaxEntries != 1 {
+		t.Fatalf("active_routing_epoch_map spec = %+v, want Array 4/4/1", epoch)
+	}
+}
 
 func TestRetireGraceMapSpec(t *testing.T) {
 	spec, err := loadBpf()
@@ -113,6 +153,40 @@ func TestLiveRetireGraceBarrier(t *testing.T) {
 	if err := st.WaitGracePeriod(); err != nil {
 		t.Fatalf("second WaitGracePeriod: %v", err)
 	}
+}
+
+func TestLiveLoadAllBpfPrograms(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root privileges to load eBPF programs")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		if isEpermErr(err) {
+			t.Skipf("cannot raise memlock rlimit: %v", err)
+		}
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+	hasBpfGetCurrentTask := uint8(0)
+	if err := features.HaveProgramHelper(ebpf.CGroupSockAddr, asm.FnGetCurrentTask); err == nil {
+		hasBpfGetCurrentTask = 1
+	}
+	constants := bpfConstants(bpfDaeParamEnv{
+		ControlPlanePid:      uint32(os.Getpid()),
+		Dae0Ifindex:          1,
+		UseRedirectPeer:      1,
+		HasBpfGetCurrentTask: hasBpfGetCurrentTask,
+	}, 0)
+	var obj bpfObjects
+	if err := loadBpfObjectsWithConstants(&obj, nil, constants); err != nil {
+		if isEpermErr(err) {
+			t.Skipf("cannot load eBPF programs: %v", err)
+		}
+		var ve *ebpf.VerifierError
+		if errors.As(err, &ve) {
+			t.Fatalf("BPF verifier rejected program:\n%+v", ve)
+		}
+		t.Fatalf("loadBpfObjectsWithConstants: %v", err)
+	}
+	defer obj.Close()
 }
 
 func unwrapBTFType(t btf.Type) btf.Type {

@@ -70,6 +70,17 @@ type dnsRoutingResultCacheKey struct {
 	dst netip.Addr
 }
 
+// retiredOutboundCooldown keeps a removed outbound id reserved after
+// RoutingMap stops referencing it, covering passive TCP sockets already
+// queued in daens whose tcp_socket_binding_map SK_STORAGE cannot be
+// scanned via RoutingTuplesMap.
+const retiredOutboundCooldown = 60 * time.Second
+
+type retiredOutbound struct {
+	retiredAt      time.Time
+	routingPending bool
+}
+
 // outboundTable is an immutable snapshot of the live outbound layout. Topology
 // updates publish a new table; readers load it once and never observe a
 // half-applied slice.
@@ -79,10 +90,12 @@ type outboundTable struct {
 	name2ID map[string]uint8
 	viaDeps map[consts.OutboundIndex][]consts.OutboundIndex
 	// retired holds the ids of removed user outbounds whose cached routing
-	// results may still name them. The set alone reserves those ids (no group
-	// object or name is retained); reclaimRetiredOutbounds releases an id once
-	// no routing tuple references it.
-	retired map[consts.OutboundIndex]struct{}
+	// results or queued tcp_socket_binding_map entries may still name them.
+	// The map reserves those ids (no group object or name is retained);
+	// reclaimRetiredOutbounds releases an id only after RoutingMap no longer
+	// emits it, retiredOutboundCooldown has elapsed, an RCU grace period ran,
+	// and no RoutingTuplesMap entry references it.
+	retired map[consts.OutboundIndex]retiredOutbound
 }
 
 // isRetired reports whether id was removed and is still reserved for cached
@@ -342,6 +355,16 @@ type ControlPlane struct {
 	// to accepted sockets via inet_csk_clone_lock), avoiding a per-accept
 	// setsockopt syscall in handleConn.
 	tcpUserTimeoutInherited atomic.Bool
+
+	// nowFn is an optional test clock hook for outbound retirement cooldowns.
+	nowFn func() time.Time
+}
+
+func (c *ControlPlane) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
 }
 
 // globalRuntime is the hot-updatable portion of global read on the data path.
@@ -3882,13 +3905,15 @@ func (c *ControlPlane) clearRoutingCaches() {
 }
 
 func (c *ControlPlane) applyRoutingCandidate(cand *routingUpdateCandidate) error {
-	// Build kernel space — overwrites RoutingMap + LpmArrayMap + RoutingMetaMap
-	// in-place inside the shared BPF object. Existing routing_tuples_map entries
-	// are untouched so established flows continue with their cached decisions.
+	// Build kernel space — populates the inactive epoch slot in LpmArrayMap,
+	// RoutingMap, and RoutingMetaMap, then atomically flips
+	// ActiveRoutingEpochMap[0]. Existing routing_tuples_map entries are
+	// untouched so established flows continue with their cached decisions.
 	if err := cand.builder.BuildKernspace(); err != nil {
 		cand.release()
 		return fmt.Errorf("BuildKernspace: %w", err)
 	}
+	c.markRetiredOutboundsRoutingCommitted(cand.builder.rules)
 
 	// Update domainBitLength under domainStateMu only after BuildKernspace
 	// succeeds so a failed build never corrupts the active rule set's sizing.

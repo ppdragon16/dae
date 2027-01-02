@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/daeuniverse/dae/common/consts"
 	"github.com/vishvananda/netlink/nl"
 )
 
@@ -71,6 +72,11 @@ func collectPrograms(t *testing.T) (progset []programSet, err error) {
 
 	if err = obj.LpmArrayMap.Update(uint32(0), obj.UnusedLpmType, ebpf.UpdateAny); err != nil {
 		t.Fatalf("Failed to update LpmArrayMap: %s", err)
+		return
+	}
+	slotLen := obj.RoutingMap.MaxEntries() / consts.RoutingEpochSlots
+	if err = obj.LpmArrayMap.Update(slotLen+1, obj.UnusedLpmType, ebpf.UpdateAny); err != nil {
+		t.Fatalf("Failed to update LpmArrayMap slot 1 index 1: %s", err)
 		return
 	}
 
