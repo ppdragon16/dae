@@ -56,7 +56,7 @@ endif
 
 BUILD_ARGS := $(TRIM_PATH_FLAG) -pgo=auto -ldflags "$(GO_LDFLAGS)" $(BUILD_ARGS)
 
-.PHONY: clean-ebpf ebpf dae submodule submodules check-ui
+.PHONY: clean-ebpf ebpf ebpf-verify ebpf-test dae submodule submodules check-ui
 
 ## Begin Dae Build
 dae: export GOOS=linux
@@ -106,6 +106,9 @@ fmt:
 check-ui:
 	@sh ui/tests/run.sh
 
+BPF_VERIFY_TEST_REGEX := ^(TestIsEpermErrRejectsVerifierError|TestBpfLinux612To74VerifierInvariants|TestRoutingEpochDoubleBufferMapSpecs|TestRetireGraceMapSpec|TestTcpSocketBindingSpec|TestFragVerdictMapSpec|TestLiveLoadAllBpfPrograms|TestLiveRetireGraceBarrier|TestLiveFragVerdictMap|TestSkPidMapVerifierAndSocketRoundTrip|TestLiveTcpSocketBindingMap|TestLiveTCXAttachAndQuery)$$
+BPF_TEST_RUNNER ?=
+
 # $BPF_CLANG is used in go:generate invocations.
 ebpf: export BPF_CLANG := $(CLANG)
 ebpf: export BPF_STRIP_FLAG := $(STRIP_FLAG)
@@ -118,10 +121,16 @@ ebpf: submodule clean-ebpf
     unset GOARM && \
     echo $(STRIP_FLAG) && \
     go generate ./control/control.go && \
-    go generate ./trace/trace.go && echo trace > $(BUILD_TAGS_FILE) || echo > $(BUILD_TAGS_FILE)
+    { go generate ./trace/trace.go && echo trace > $(BUILD_TAGS_FILE) || echo > $(BUILD_TAGS_FILE); }
 
 ebpf-lint:
 	./scripts/checkpatch.pl --no-tree --strict --no-summary --show-types --color=always control/kern/tproxy.c --ignore COMMIT_COMMENT_SYMBOL,NOT_UNIFIED_DIFF,COMMIT_LOG_LONG_LINE,LONG_LINE_COMMENT,VOLATILE,ASSIGN_IN_IF,PREFER_DEFINED_ATTRIBUTE_MACRO,CAMELCASE,LEADING_SPACE,OPEN_ENDED_LINE,SPACING,BLOCK_COMMENT_STYLE
+
+ebpf-verify:
+	@set -e; \
+	go test -c -o ./control.test ./control; \
+	trap 'rm -f ./control.test' EXIT; \
+	$(BPF_TEST_RUNNER) ./control.test -test.v -test.run '$(BPF_VERIFY_TEST_REGEX)'
 
 ebpf-test: export BPF_CLANG := $(CLANG)
 ebpf-test: export BPF_STRIP_FLAG := $(STRIP_FLAG)
@@ -129,13 +138,13 @@ ebpf-test: export BPF_CFLAGS := $(CFLAGS)
 ebpf-test: export BPF_TARGET := $(TARGET)
 ebpf-test: export BPF_TRACE_TARGET := $(GOARCH)
 ebpf-test: submodule clean-ebpf
-	@unset GOOS && \
-    unset GOARCH && \
-    unset GOARM && \
-    echo $(STRIP_FLAG) && \
-    go generate ./control/kern/tests/bpf_test.go && \
-    go clean -testcache && \
-    go test -v ./control/kern/tests/...
+	@set -e; \
+	unset GOOS GOARCH GOARM; \
+	echo $(STRIP_FLAG); \
+	go generate ./control/kern/tests/bpf_test.go; \
+	go test -c -o ./bpftest.test ./control/kern/tests; \
+	trap 'rm -f ./bpftest.test' EXIT; \
+	$(BPF_TEST_RUNNER) ./bpftest.test -test.v
 
 ## End Ebpf
 

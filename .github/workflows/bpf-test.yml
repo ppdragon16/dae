@@ -9,11 +9,17 @@ on:
     paths:
       - "**/*.c"
       - "**/*.h"
+      - "common/consts/ebpf.go"
+      - "control/control.go"
+      - "control/kern/tests/**"
       - "control/verifier_hardening_test.go"
       - "control/sk_storage_test.go"
       - "control/tcp_binding_test.go"
       - "control/frag_verdict_test.go"
+      - "control/tcx_test.go"
       - "control/bpf_utils.go"
+      - "pkg/ebpf_internal/**"
+      - "trace/trace.go"
       - "Makefile"
       - "go.mod"
       - "go.sum"
@@ -22,11 +28,17 @@ on:
     paths:
       - "**/*.c"
       - "**/*.h"
+      - "common/consts/ebpf.go"
+      - "control/control.go"
+      - "control/kern/tests/**"
       - "control/verifier_hardening_test.go"
       - "control/sk_storage_test.go"
       - "control/tcp_binding_test.go"
       - "control/frag_verdict_test.go"
+      - "control/tcx_test.go"
       - "control/bpf_utils.go"
+      - "pkg/ebpf_internal/**"
+      - "trace/trace.go"
       - "Makefile"
       - "go.mod"
       - "go.sum"
@@ -76,12 +88,9 @@ jobs:
         run: |
           git submodule update --init --recursive
           CLANG=clang-${{ matrix.version }} STRIP=llvm-strip-${{ matrix.version }} make ebpf
-          go test -c -o ./control.test ./control
-          trap 'rm -f ./control.test' EXIT
-          sudo env DAE_REQUIRE_LIVE_BPF_TEST=1 ./control.test -test.v -test.run \
-            '^(TestIsEpermErrRejectsVerifierError|TestBpfLinux612To74VerifierInvariants|TestRoutingEpochDoubleBufferMapSpecs|TestRetireGraceMapSpec|TestLiveLoadAllBpfPrograms|TestLiveRetireGraceBarrier|TestLiveFragVerdictMap|TestSkPidMapVerifierAndSocketRoundTrip|TestLiveTcpSocketBindingMap)$'
+          BPF_TEST_RUNNER="sudo env DAE_REQUIRE_LIVE_BPF_TEST=1" make ebpf-verify
 
       - name: Run BPF unit tests
         run: |
-          sudo env "PATH=$PATH" CLANG=clang-${{ matrix.version }} STRIP=llvm-strip-${{ matrix.version }} make ebpf-test || (echo "Run 'make ebpf-test' locally to investigate failures"; exit 1)
+          CLANG=clang-${{ matrix.version }} STRIP=llvm-strip-${{ matrix.version }} BPF_TEST_RUNNER="sudo" make ebpf-test || (echo "Run 'make ebpf-test' locally to investigate failures"; exit 1)
 

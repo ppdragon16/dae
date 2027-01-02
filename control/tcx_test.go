@@ -163,11 +163,11 @@ func TestTcxDetachAndCloseCleanup(t *testing.T) {
 
 func TestLiveTCXAttachAndQuery(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("requires root privileges")
+		skipOrRequireLiveBpf(t, "requires root privileges")
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot raise memlock rlimit: %v", err)
+			skipOrRequireLiveBpf(t, "cannot raise memlock rlimit: %v", err)
 		}
 		t.Fatalf("RemoveMemlock: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestLiveTCXAttachAndQuery(t *testing.T) {
 	})
 	if err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot load BPF program: %v", err)
+			skipOrRequireLiveBpf(t, "cannot load BPF program: %v", err)
 		}
 		t.Fatalf("NewProgram: %v", err)
 	}

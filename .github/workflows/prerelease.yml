@@ -130,10 +130,7 @@ jobs:
           # verifier checks under sudo so PATH/GOMODCACHE stay intact and no
           # root-owned cache files are created.
           GOMODCACHE="${PWD}/go-mod" GOFLAGS="-modcacherw" \
-            go test -c -o ./control.test ./control
-          trap 'rm -f ./control.test' EXIT
-          sudo env DAE_REQUIRE_LIVE_BPF_TEST=1 ./control.test -test.v -test.run \
-            '^(TestIsEpermErrRejectsVerifierError|TestBpfLinux612To74VerifierInvariants|TestRoutingEpochDoubleBufferMapSpecs|TestRetireGraceMapSpec|TestLiveLoadAllBpfPrograms|TestLiveRetireGraceBarrier|TestLiveFragVerdictMap|TestSkPidMapVerifierAndSocketRoundTrip|TestLiveTcpSocketBindingMap)$'
+            BPF_TEST_RUNNER="sudo env DAE_REQUIRE_LIVE_BPF_TEST=1" make ebpf-verify
 
       - name: Create binary archive
         run: |

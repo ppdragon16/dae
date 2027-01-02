@@ -207,6 +207,9 @@ func TestLiveLoadAllBpfPrograms(t *testing.T) {
 	if os.Geteuid() != 0 {
 		skipOrRequireLiveBpf(t, "requires root privileges to load eBPF programs")
 	}
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		skipOrRequireLiveBpf(t, "requires kernel BTF: %v", err)
+	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		if isEpermErr(err) {
 			skipOrRequireLiveBpf(t, "cannot raise memlock rlimit: %v", err)

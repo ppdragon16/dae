@@ -893,12 +893,18 @@ int testcheck_not_mismtach(struct __sk_buff *skb)
 // flow with a recorded proxy verdict is still dropped when the control plane is
 // gone. DNS keeps passing in every mode.
 
-SEC("tc/pktgen/crash_established_tcp")
-int testpktgen_crash_established_tcp(struct __sk_buff *skb)
+static __always_inline int
+set_crash_established_tcp(struct __sk_buff *skb)
 {
 	return set_ipv4_tcp_established(skb,
 					IPV4(192,168,0,1), IPV4(1,1,1,1),
 					40000, 443);
+}
+
+SEC("tc/pktgen/crash_established_block")
+int testpktgen_crash_established_block(struct __sk_buff *skb)
+{
+	return set_crash_established_tcp(skb);
 }
 
 SEC("tc/setup/crash_established_block")
@@ -912,10 +918,17 @@ int testsetup_crash_established_block(struct __sk_buff *skb)
 SEC("tc/check/crash_established_block")
 int testcheck_crash_established_block(struct __sk_buff *skb)
 {
+	set_crash_state(false, CRASH_BEHAVIOR_BYPASS);
 	return check_routing_ipv4_tcp(skb,
 				      TC_ACT_SHOT,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      40000, 443);
+}
+
+SEC("tc/pktgen/crash_established_respect")
+int testpktgen_crash_established_respect(struct __sk_buff *skb)
+{
+	return set_crash_established_tcp(skb);
 }
 
 SEC("tc/setup/crash_established_respect")
@@ -929,6 +942,7 @@ int testsetup_crash_established_respect(struct __sk_buff *skb)
 SEC("tc/check/crash_established_respect")
 int testcheck_crash_established_respect(struct __sk_buff *skb)
 {
+	set_crash_state(false, CRASH_BEHAVIOR_BYPASS);
 	// Unknown established TCP keeps the historical pass-through.
 	return check_routing_ipv4_tcp(skb,
 				      (__u32)TC_ACT_UNSPEC,
@@ -967,10 +981,17 @@ int testsetup_crash_established_proxy_respect(struct __sk_buff *skb)
 SEC("tc/check/crash_established_proxy_respect")
 int testcheck_crash_established_proxy_respect(struct __sk_buff *skb)
 {
+	set_crash_state(false, CRASH_BEHAVIOR_BYPASS);
 	return check_routing_ipv4_tcp(skb,
 				      TC_ACT_SHOT,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      40001, 443);
+}
+
+SEC("tc/pktgen/crash_established_bypass")
+int testpktgen_crash_established_bypass(struct __sk_buff *skb)
+{
+	return set_crash_established_tcp(skb);
 }
 
 SEC("tc/setup/crash_established_bypass")
@@ -984,11 +1005,18 @@ int testsetup_crash_established_bypass(struct __sk_buff *skb)
 SEC("tc/check/crash_established_bypass")
 int testcheck_crash_established_bypass(struct __sk_buff *skb)
 {
+	set_crash_state(false, CRASH_BEHAVIOR_BYPASS);
 	// Legacy fail-open: every flow keeps flowing.
 	return check_routing_ipv4_tcp(skb,
 				      (__u32)TC_ACT_UNSPEC,
 				      IPV4(192,168,0,1), IPV4(1,1,1,1),
 				      40000, 443);
+}
+
+SEC("tc/pktgen/online_established_pipe")
+int testpktgen_online_established_pipe(struct __sk_buff *skb)
+{
+	return set_crash_established_tcp(skb);
 }
 
 SEC("tc/setup/online_established_pipe")
@@ -1609,6 +1637,7 @@ SEC("tc/setup/frag_v4_first_redirect_records")
 int testsetup_frag_v4_first_redirect_records(struct __sk_buff *skb)
 {
 	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
 	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &zero_key);
 	bpf_tail_call(skb, &entry_call_map, 0);
 	return TC_ACT_OK;
@@ -1777,6 +1806,7 @@ SEC("tc/setup/frag_v6_first_redirect_records")
 int testsetup_frag_v6_first_redirect_records(struct __sk_buff *skb)
 {
 	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
 	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &zero_key);
 	bpf_tail_call(skb, &entry_call_map, 0);
 	return TC_ACT_OK;
