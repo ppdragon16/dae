@@ -14,6 +14,13 @@ import (
 )
 
 func isEpermErr(err error) bool {
+	// Never mistake a kernel BPF verifier rejection (which returns EACCES /
+	// "permission denied" wrapped in *ebpf.VerifierError) for a missing-privilege
+	// environment error.
+	var ve *ebpf.VerifierError
+	if errors.As(err, &ve) {
+		return len(ve.Log) == 0 && errors.Is(ve.Cause, unix.EPERM)
+	}
 	if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
 		return true
 	}
@@ -21,17 +28,28 @@ func isEpermErr(err error) bool {
 	return strings.Contains(msg, "operation not permitted") || strings.Contains(msg, "permission denied")
 }
 
+// skipOrRequireLiveBpf skips a live-kernel BPF test in unprivileged local
+// environments, but fails hard when DAE_REQUIRE_LIVE_BPF_TEST=1 is set (as in
+// CI) so a broken runner or missing privileges can never silently pass green.
+func skipOrRequireLiveBpf(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("DAE_REQUIRE_LIVE_BPF_TEST") == "1" {
+		t.Fatalf("live BPF test required (DAE_REQUIRE_LIVE_BPF_TEST=1): "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 func TestSkPidMapVerifierAndSocketRoundTrip(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("requires root privileges to load eBPF objects")
+		skipOrRequireLiveBpf(t, "requires root privileges to load eBPF objects")
 	}
 	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
-		t.Skipf("requires kernel BTF: %v", err)
+		skipOrRequireLiveBpf(t, "requires kernel BTF: %v", err)
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		// cilium/ebpf formats detectMemcgAccounting() errors with %s (unwrapped).
 		if isEpermErr(err) {
-			t.Skipf("cannot raise memlock rlimit: %v", err)
+			skipOrRequireLiveBpf(t, "cannot raise memlock rlimit: %v", err)
 		}
 		t.Fatalf("RemoveMemlock: %v", err)
 	}
@@ -47,11 +65,11 @@ func TestSkPidMapVerifierAndSocketRoundTrip(t *testing.T) {
 	}, 1234)
 	if err := loadBpfObjectsWithConstants(&objs, nil, constants); err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot load BPF objects: %v", err)
+			skipOrRequireLiveBpf(t, "cannot load BPF objects: %v", err)
 		}
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) {
-			t.Fatalf("verifier rejected BPF objects: %+v", ve)
+			t.Fatalf("verifier rejected BPF objects:\n%+v", ve)
 		}
 		t.Fatalf("loadBpfObjectsWithConstants: %v", err)
 	}

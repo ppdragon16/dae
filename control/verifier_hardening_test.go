@@ -4,6 +4,7 @@ package control
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -14,7 +15,54 @@ import (
 	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/rlimit"
 	"github.com/daeuniverse/dae/common/consts"
+	"golang.org/x/sys/unix"
 )
+
+func TestIsEpermErrRejectsVerifierError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "verifier_eacces_with_log",
+			err:  &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"invalid access"}},
+			want: false,
+		},
+		{
+			name: "verifier_eacces_empty_log",
+			err:  &ebpf.VerifierError{Cause: unix.EACCES},
+			want: false,
+		},
+		{
+			name: "verifier_eperm_with_log",
+			err:  &ebpf.VerifierError{Cause: unix.EPERM, Log: []string{"helper not allowed"}},
+			want: false,
+		},
+		{
+			name: "wrapped_verifier_eacces",
+			err:  fmt.Errorf("load program: %w", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"R6 offset"}}),
+			want: false,
+		},
+		{
+			name: "verifier_eperm_empty_log",
+			err:  &ebpf.VerifierError{Cause: unix.EPERM},
+			want: true,
+		},
+		{
+			name: "plain_eperm",
+			err:  unix.EPERM,
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isEpermErr(tc.err); got != tc.want {
+				t.Fatalf("isEpermErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
 
 func TestRoutingEpochDoubleBufferMapSpecs(t *testing.T) {
 	spec, err := loadBpf()
@@ -110,11 +158,11 @@ func TestBpfStateWaitGracePeriodNoopAndHook(t *testing.T) {
 
 func TestLiveRetireGraceBarrier(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("requires root privileges to create eBPF maps")
+		skipOrRequireLiveBpf(t, "requires root privileges to create eBPF maps")
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot raise memlock rlimit: %v", err)
+			skipOrRequireLiveBpf(t, "cannot raise memlock rlimit: %v", err)
 		}
 		t.Fatalf("RemoveMemlock: %v", err)
 	}
@@ -125,7 +173,7 @@ func TestLiveRetireGraceBarrier(t *testing.T) {
 	inner, err := ebpf.NewMap(spec.Maps["retire_grace_inner"])
 	if err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot create retire_grace_inner: %v", err)
+			skipOrRequireLiveBpf(t, "cannot create retire_grace_inner: %v", err)
 		}
 		t.Fatalf("NewMap(retire_grace_inner): %v", err)
 	}
@@ -133,7 +181,7 @@ func TestLiveRetireGraceBarrier(t *testing.T) {
 	root, err := ebpf.NewMap(spec.Maps["retire_grace_root"])
 	if err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot create retire_grace_root: %v", err)
+			skipOrRequireLiveBpf(t, "cannot create retire_grace_root: %v", err)
 		}
 		t.Fatalf("NewMap(retire_grace_root): %v", err)
 	}
@@ -157,11 +205,11 @@ func TestLiveRetireGraceBarrier(t *testing.T) {
 
 func TestLiveLoadAllBpfPrograms(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("requires root privileges to load eBPF programs")
+		skipOrRequireLiveBpf(t, "requires root privileges to load eBPF programs")
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot raise memlock rlimit: %v", err)
+			skipOrRequireLiveBpf(t, "cannot raise memlock rlimit: %v", err)
 		}
 		t.Fatalf("RemoveMemlock: %v", err)
 	}
@@ -169,24 +217,60 @@ func TestLiveLoadAllBpfPrograms(t *testing.T) {
 	if err := features.HaveProgramHelper(ebpf.CGroupSockAddr, asm.FnGetCurrentTask); err == nil {
 		hasBpfGetCurrentTask = 1
 	}
-	constants := bpfConstants(bpfDaeParamEnv{
-		ControlPlanePid:      uint32(os.Getpid()),
-		Dae0Ifindex:          1,
-		UseRedirectPeer:      1,
-		HasBpfGetCurrentTask: hasBpfGetCurrentTask,
-	}, 0)
-	var obj bpfObjects
-	if err := loadBpfObjectsWithConstants(&obj, nil, constants); err != nil {
-		if isEpermErr(err) {
-			t.Skipf("cannot load eBPF programs: %v", err)
-		}
-		var ve *ebpf.VerifierError
-		if errors.As(err, &ve) {
-			t.Fatalf("BPF verifier rejected program:\n%+v", ve)
-		}
-		t.Fatalf("loadBpfObjectsWithConstants: %v", err)
+	hasRedirectPeer := uint8(0)
+	if err := features.HaveProgramHelper(ebpf.SchedCLS, asm.FnRedirectPeer); err == nil {
+		hasRedirectPeer = 1
 	}
-	defer obj.Close()
+	peerMac := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	profiles := []struct {
+		name string
+		env  bpfDaeParamEnv
+		mark uint32
+	}{
+		{
+			name: "full_features",
+			env: bpfDaeParamEnv{
+				ControlPlanePid:      uint32(os.Getpid()),
+				Dae0Ifindex:          1,
+				Dae0PeerMac:          peerMac,
+				UseRedirectPeer:      hasRedirectPeer,
+				HasBpfGetCurrentTask: hasBpfGetCurrentTask,
+				TproxyReuseport:      2,
+				DaensNetnsCookie:     1,
+			},
+			mark: 0x80000000,
+		},
+		{
+			name: "legacy_fallback",
+			env: bpfDaeParamEnv{
+				ControlPlanePid:      uint32(os.Getpid()),
+				Dae0Ifindex:          1,
+				Dae0PeerMac:          peerMac,
+				UseRedirectPeer:      0,
+				HasBpfGetCurrentTask: 0,
+				TproxyReuseport:      1,
+				DaensNetnsCookie:     0,
+			},
+			mark: 0,
+		},
+	}
+	for _, p := range profiles {
+		t.Run(p.name, func(t *testing.T) {
+			var obj bpfObjects
+			constants := bpfConstants(p.env, p.mark)
+			if err := loadBpfObjectsWithConstants(&obj, nil, constants); err != nil {
+				if isEpermErr(err) {
+					skipOrRequireLiveBpf(t, "cannot load eBPF programs: %v", err)
+				}
+				var ve *ebpf.VerifierError
+				if errors.As(err, &ve) {
+					t.Fatalf("BPF verifier rejected program:\n%+v", ve)
+				}
+				t.Fatalf("loadBpfObjectsWithConstants: %v", err)
+			}
+			defer obj.Close()
+		})
+	}
 }
 
 func unwrapBTFType(t btf.Type) btf.Type {

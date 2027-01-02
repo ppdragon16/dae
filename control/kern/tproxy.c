@@ -46,6 +46,11 @@
 #define MAX_MATCH_SET_LEN \
 	(32 * 32) // Should be sync with common/consts/ebpf.go.
 #endif
+_Static_assert((MAX_MATCH_SET_LEN) >= 32 &&
+	       ((MAX_MATCH_SET_LEN) % 32) == 0 &&
+	       ((((MAX_MATCH_SET_LEN) / 32) &
+		 (((MAX_MATCH_SET_LEN) / 32) - 1)) == 0),
+	       "MAX_MATCH_SET_LEN/32 must be a non-zero power of two for bitmap mask");
 #define ROUTING_EPOCH_SLOTS 2U
 #define MAX_LPM_SIZE 2048000
 #define MAX_LPM_SLOT_LEN MAX_MATCH_SET_LEN

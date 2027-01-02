@@ -147,6 +147,20 @@ jobs:
         if: matrix.goarch == 'amd64' && matrix.goamd64 == 'v1'
         run: ./build/dae-$ASSET_NAME --version
 
+      - name: BPF verifier smoke test
+        if: matrix.goarch == 'amd64' && matrix.goamd64 == 'v1'
+        run: |
+          # Compile the control test binary as the build user (using setup-go's
+          # Go 1.27 and the pre-populated ./go-mod cache) against the exact
+          # clang-15 eBPF objects just built by `make`, then run the live
+          # verifier checks under sudo so PATH/GOMODCACHE stay intact and no
+          # root-owned cache files are created.
+          GOMODCACHE="${PWD}/go-mod" GOFLAGS="-modcacherw" \
+            go test -c -o ./control.test ./control
+          trap 'rm -f ./control.test' EXIT
+          sudo env DAE_REQUIRE_LIVE_BPF_TEST=1 ./control.test -test.v -test.run \
+            '^(TestIsEpermErrRejectsVerifierError|TestBpfLinux612To74VerifierInvariants|TestRoutingEpochDoubleBufferMapSpecs|TestRetireGraceMapSpec|TestLiveLoadAllBpfPrograms|TestLiveRetireGraceBarrier|TestLiveFragVerdictMap|TestSkPidMapVerifierAndSocketRoundTrip|TestLiveTcpSocketBindingMap)$'
+
       - name: Upload files to Artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:

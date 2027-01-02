@@ -4,6 +4,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -146,14 +147,14 @@ func TestRetrieveTCPRoutingResultForConnRetryAndHit(t *testing.T) {
 
 func TestLiveTcpSocketBindingMap(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("requires root privileges to load eBPF objects")
+		skipOrRequireLiveBpf(t, "requires root privileges to load eBPF objects")
 	}
 	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
-		t.Skipf("requires kernel BTF: %v", err)
+		skipOrRequireLiveBpf(t, "requires kernel BTF: %v", err)
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot raise memlock rlimit: %v", err)
+			skipOrRequireLiveBpf(t, "cannot raise memlock rlimit: %v", err)
 		}
 		t.Fatalf("RemoveMemlock: %v", err)
 	}
@@ -169,7 +170,11 @@ func TestLiveTcpSocketBindingMap(t *testing.T) {
 	}, 1234)
 	if err := loadBpfObjectsWithConstants(&objs, nil, constants); err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot load BPF objects: %v", err)
+			skipOrRequireLiveBpf(t, "cannot load BPF objects: %v", err)
+		}
+		var ve *ebpf.VerifierError
+		if errors.As(err, &ve) {
+			t.Fatalf("verifier rejected BPF objects:\n%+v", ve)
 		}
 		t.Fatalf("loadBpfObjectsWithConstants: %v", err)
 	}

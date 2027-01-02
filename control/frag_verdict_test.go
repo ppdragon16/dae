@@ -40,11 +40,11 @@ func TestFragVerdictMapSpec(t *testing.T) {
 
 func TestLiveFragVerdictMap(t *testing.T) {
 	if os.Geteuid() != 0 {
-		t.Skip("requires root privileges to create eBPF maps")
+		skipOrRequireLiveBpf(t, "requires root privileges to create eBPF maps")
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot raise memlock rlimit: %v", err)
+			skipOrRequireLiveBpf(t, "cannot raise memlock rlimit: %v", err)
 		}
 		t.Fatalf("RemoveMemlock: %v", err)
 	}
@@ -56,7 +56,7 @@ func TestLiveFragVerdictMap(t *testing.T) {
 	m, err := ebpf.NewMap(spec.Maps["frag_verdict_map"])
 	if err != nil {
 		if isEpermErr(err) {
-			t.Skipf("cannot create frag_verdict_map: %v", err)
+			skipOrRequireLiveBpf(t, "cannot create frag_verdict_map: %v", err)
 		}
 		t.Fatalf("NewMap(frag_verdict_map): %v", err)
 	}
