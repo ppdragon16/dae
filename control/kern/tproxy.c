@@ -1082,10 +1082,17 @@ parse_transport_fast(struct __sk_buff *skb, __u32 link_h_len,
 }
 
 // Slow-path fallback using bpf_skb_load_bytes.
-static __always_inline int
-parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len,
-		     struct parsed_packet *pkt)
+// Keep as a global __noinline subprogram so the verifier checks its IPv6
+// extension-header loop once instead of multiplying it across caller states.
+__noinline int
+parse_transport_slow(struct __sk_buff *skb, __u32 link_h_len)
 {
+	struct parsed_packet *pkt =
+		bpf_map_lookup_elem(&pkt_scratch_map, &zero_key);
+
+	if (!pkt)
+		return -EFAULT;
+
 	struct ethhdr *ethh = &pkt->ethh;
 	struct tuples *tuples = &pkt->tuples;
 	struct iphdr *iph = &pkt->iph;
@@ -1219,7 +1226,7 @@ parse_transport(struct __sk_buff *skb, __u32 link_h_len,
 	int ret = parse_transport_fast(skb, link_h_len, pkt);
 
 	if (ret == -1)
-		return parse_transport_slow(skb, link_h_len, pkt);
+		return parse_transport_slow(skb, link_h_len);
 	return ret;
 }
 
@@ -1964,8 +1971,13 @@ lookup_sk_pid_pname(struct __sk_buff *skb)
 
 	if (sk) {
 		sk = bpf_sk_fullsock(sk);
-		if (sk)
-			return bpf_sk_storage_get(&sk_pid_map, sk, NULL, 0);
+		if (sk) {
+			struct pid_pname *pp =
+				bpf_sk_storage_get(&sk_pid_map, sk, NULL, 0);
+
+			if (pp)
+				return pp;
+		}
 	}
 #ifdef __DAE_BPF_TEST
 	{
@@ -2600,7 +2612,9 @@ network_header_at_eth_hlen(struct __sk_buff *skb, __u32 total_len)
 	return (net_head == l2_pay && net_head != l3_head) ? ETH_HLEN : 0;
 }
 
-static __always_inline __u32 l3_link_h_len(struct __sk_buff *skb)
+// Keep as a global __noinline subprogram so L3-vs-L2 probe states stay
+// isolated from do_*_l2 / do_*_l3 verifier traversal.
+__noinline __u32 l3_link_h_len(struct __sk_buff *skb)
 {
 	if (skb->protocol != bpf_htons(ETH_P_IP) &&
 	    skb->protocol != bpf_htons(ETH_P_IPV6))

@@ -1214,7 +1214,8 @@ int testsetup_process_metadata_is_stored(struct __sk_buff *skb)
 	pp.pid = 12345;
 	bpf_map_update_elem(&test_pid_pname_map, &zero_key, &pp, BPF_ANY);
 	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
-	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &one_key);
+	set_outbound_connectivity(OUTBOUND_USER_DEFINED_MIN);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &zero_key);
 	bpf_tail_call(skb, &entry_call_map, 0);
 	return TC_ACT_OK;
 }
@@ -1222,6 +1223,9 @@ int testsetup_process_metadata_is_stored(struct __sk_buff *skb)
 SEC("tc/check/process_metadata_is_stored")
 int testcheck_process_metadata_is_stored(struct __sk_buff *skb)
 {
+	struct pid_pname empty_pp = {};
+
+	bpf_map_update_elem(&test_pid_pname_map, &zero_key, &empty_pp, BPF_ANY);
 	if (check_routing_ipv4_tcp(skb, TC_ACT_REDIRECT,
 				   IPV4(192,168,0,1), IPV4(1,1,1,1),
 				   40005, 443))
@@ -1242,8 +1246,6 @@ int testcheck_process_metadata_is_stored(struct __sk_buff *skb)
 		bpf_printk("process metadata missing from routing_result\n");
 		return TC_ACT_SHOT;
 	}
-	struct pid_pname empty_pp = {};
-	bpf_map_update_elem(&test_pid_pname_map, &zero_key, &empty_pp, BPF_ANY);
 	return TC_ACT_OK;
 }
 
@@ -1260,7 +1262,7 @@ int testsetup_wan_dns_key_keeps_source_port(struct __sk_buff *skb)
 	// No process identity needed: all WAN-egress DNS keeps the real source
 	// port, so a local process cannot poison another via a shared key.
 	set_crash_state(false, CRASH_BEHAVIOR_BLOCK);
-	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &one_key);
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false, &zero_key);
 	bpf_tail_call(skb, &entry_call_map, 0);
 	return TC_ACT_OK;
 }
