@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -929,4 +931,29 @@ func TestReclaimRetiredOutboundsEdgeCases(t *testing.T) {
 			t.Fatal("concurrent markRetiredOutboundsRoutingCommitted update was clobbered")
 		}
 	})
+}
+
+func TestReparseDynamicSectionsAllowsOmittedOrEmptyGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "omitted group", body: "global {}\nrouting {}\n"},
+		{name: "empty group", body: "global {}\ngroup {}\nrouting {}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.dae")
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			c := &ControlPlane{cfgFile: path}
+			groups, _, _, _, err := c.reparseDynamicSections()
+			if err != nil {
+				t.Fatalf("reparseDynamicSections(%s): %v", tc.name, err)
+			}
+			if len(groups) != 0 {
+				t.Fatalf("groups = %+v, want empty", groups)
+			}
+		})
+	}
 }

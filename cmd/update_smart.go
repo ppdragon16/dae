@@ -9,13 +9,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/daeuniverse/dae/common/assets"
+	"github.com/daeuniverse/dae/component/dns"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
+	"github.com/daeuniverse/dae/pkg/config_parser"
 	log "github.com/daeuniverse/dae/pkg/logger"
 )
 
@@ -93,18 +99,128 @@ func syncAppliedSubscriptionState(c *control.ControlPlane, conf *config.Config, 
 	syncAppliedRouting(c, conf, confMu)
 }
 
-func dnsAlreadyApplied(c *control.ControlPlane, dnsCfg config.Dns) bool {
-	applied := c.AppliedDnsConfig()
-	return applied != nil && reflect.DeepEqual(*applied, dnsCfg)
+type geoFileStamp struct {
+	path      string
+	size      int64
+	modTime   int64
+	dev       uint64
+	ino       uint64
+	ctimeSec  int64
+	ctimeNsec int64
 }
 
-func routingAlreadyApplied(c *control.ControlPlane, routingCfg config.Routing) bool {
-	applied := c.AppliedRoutingConfig()
-	return applied != nil && reflect.DeepEqual(*applied, routingCfg)
+type geoAssetSnapshot struct {
+	dns     map[string]geoFileStamp
+	routing map[string]geoFileStamp
 }
 
-// applyCommandGlobalUpdate mirrors the cmd-side effects of the update-global
-// signal: logger, API log level, pprof listener, and the applied-conf snapshot.
+func collectParamGeoFiles(files map[string]struct{}, params []*config_parser.Param) {
+	for _, p := range params {
+		if p == nil {
+			continue
+		}
+		switch p.Key {
+		case "geosite":
+			files["geosite.dat"] = struct{}{}
+		case "geoip":
+			files["geoip.dat"] = struct{}{}
+		case "mmdb":
+			files["geoip.mmdb"] = struct{}{}
+		case "ext":
+			file, _, ok := strings.Cut(p.Val, ":")
+			if ok && file != "" {
+				if !strings.HasSuffix(file, ".dat") {
+					file += ".dat"
+				}
+				files[file] = struct{}{}
+			}
+		}
+	}
+}
+
+func collectRuleGeoFiles(files map[string]struct{}, rules []*config_parser.RoutingRule) {
+	for _, r := range rules {
+		if r == nil {
+			continue
+		}
+		for _, f := range r.AndFunctions {
+			if f == nil {
+				continue
+			}
+			collectParamGeoFiles(files, f.Params)
+		}
+	}
+}
+
+func snapshotGeoFiles(files map[string]struct{}, externDirs []string) map[string]geoFileStamp {
+	if len(files) == 0 {
+		return nil
+	}
+	finder := assets.NewLocationFinder(externDirs)
+	out := make(map[string]geoFileStamp, len(files))
+	for name := range files {
+		path, err := finder.GetLocationAsset(name)
+		if err != nil {
+			out[name] = geoFileStamp{}
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			out[name] = geoFileStamp{}
+			continue
+		}
+		stamp := geoFileStamp{
+			path:    path,
+			size:    info.Size(),
+			modTime: info.ModTime().UnixNano(),
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+			stamp.dev = uint64(st.Dev)
+			stamp.ino = uint64(st.Ino)
+			stamp.ctimeSec = int64(st.Ctim.Sec)
+			stamp.ctimeNsec = int64(st.Ctim.Nsec)
+		}
+		out[name] = stamp
+	}
+	return out
+}
+
+func snapshotDnsGeoAssets(dnsCfg *config.Dns, externDirs []string) map[string]geoFileStamp {
+	if dnsCfg == nil {
+		return nil
+	}
+	files := make(map[string]struct{})
+	collectRuleGeoFiles(files, dnsCfg.Routing.Request.Rules)
+	collectRuleGeoFiles(files, dnsCfg.Routing.Response.Rules)
+	if len(dnsCfg.NoOptimisticCache) > 0 {
+		if params, err := dns.ParseNoOptimisticCache(dnsCfg.NoOptimisticCache); err == nil {
+			collectParamGeoFiles(files, params)
+		}
+	}
+	return snapshotGeoFiles(files, externDirs)
+}
+
+func snapshotRoutingGeoAssets(routingCfg *config.Routing, externDirs []string) map[string]geoFileStamp {
+	if routingCfg == nil {
+		return nil
+	}
+	files := make(map[string]struct{})
+	collectRuleGeoFiles(files, routingCfg.Rules)
+	return snapshotGeoFiles(files, externDirs)
+}
+
+func snapshotGeoAssets(conf *config.Config, externDirs []string) geoAssetSnapshot {
+	if conf == nil {
+		return geoAssetSnapshot{}
+	}
+	return geoAssetSnapshot{
+		dns:     snapshotDnsGeoAssets(&conf.Dns, externDirs),
+		routing: snapshotRoutingGeoAssets(&conf.Routing, externDirs),
+	}
+}
+
+// applyCommandGlobalUpdate mirrors the cmd-side effects of a global hot update:
+// logger, API log level, pprof listener, and the applied-conf snapshot.
 func applyCommandGlobalUpdate(conf *config.Config, confMu *sync.RWMutex, newGlobal *config.Global) {
 	log.SetLogger(newGlobal.LogLevel, disableTimestamp, nil)
 	setControlAPILogLevel(newGlobal.LogLevel)
@@ -117,122 +233,223 @@ func applyCommandGlobalUpdate(conf *config.Config, confMu *sync.RWMutex, newGlob
 	}
 }
 
-// smartUpdate compares the config file with the applied snapshot and dispatches
-// only the changed hot-updatable sections. Unsupported global changes fall back
-// to the existing reload path; a partial hot-update failure is returned to the
-// caller and must be repaired with a full reload.
-func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile string) error {
-	return smartUpdateWithPostAction(context.Background(), c, conf, confMu, cfgFile, nil)
+func commitDnsGeoSnapshot(appliedGeo *geoAssetSnapshot, confMu *sync.RWMutex, snap map[string]geoFileStamp) {
+	if appliedGeo == nil {
+		return
+	}
+	confMu.Lock()
+	appliedGeo.dns = snap
+	confMu.Unlock()
 }
 
-func smartUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile string, afterDone *func()) error {
-	if c == nil || conf == nil {
-		return errors.New("smart update is not initialized")
+func commitRoutingGeoSnapshot(appliedGeo *geoAssetSnapshot, confMu *sync.RWMutex, snap map[string]geoFileStamp) {
+	if appliedGeo == nil {
+		return
 	}
-	if c.UpdatingSub.Load() || c.UpdatingDns.Load() || c.UpdatingRouting.Load() ||
-		c.UpdatingGlobal.Load() || c.UpdatingApi.Load() {
+	confMu.Lock()
+	appliedGeo.routing = snap
+	confMu.Unlock()
+}
+
+// updateGeo forces a DNS + routing reload so updated geo data assets
+// (geoip.dat/geosite.dat/geoip.mmdb/ext:*.dat) take effect without touching
+// subscriptions or unrelated sections.
+func updateGeo(c *control.ControlPlane, conf *config.Config, appliedGeo *geoAssetSnapshot, confMu *sync.RWMutex, cfgFile string, externGeoDataDirs []string) error {
+	if c == nil || conf == nil {
+		return errors.New("geo update is not initialized")
+	}
+	if c.UpdatingApi.Load() {
 		return errors.New("another update is in progress")
 	}
-	log.Warnln("[update-smart] Starting smart update; comparing config with applied state")
+	log.Warnln("[update-geo] Starting geo update (DNS + routing)")
+	newConf, _, err := readConfig(cfgFile)
+	if err != nil {
+		return fmt.Errorf("re-reading config failed: %w", err)
+	}
+	newGeo := snapshotGeoAssets(newConf, externGeoDataDirs)
+	if err := c.UpdateDns(); err != nil {
+		return err
+	}
+	syncAppliedDns(c, conf, confMu)
+	commitDnsGeoSnapshot(appliedGeo, confMu, newGeo.dns)
+	if err := c.UpdateRouting(); err != nil {
+		return err
+	}
+	syncAppliedRouting(c, conf, confMu)
+	commitRoutingGeoSnapshot(appliedGeo, confMu, newGeo.routing)
+	log.Warnln("[update-geo] Geo update completed successfully")
+	return nil
+}
+
+// smartUpdate compares the config file and referenced geo assets with the
+// applied snapshot and dispatches only the changed hot-updatable sections.
+// Unsupported global changes fall back to the existing reload path; a partial
+// hot-update failure is returned to the caller and must be repaired with a full
+// reload.
+func smartUpdate(c *control.ControlPlane, conf *config.Config, confMu *sync.RWMutex, cfgFile string) error {
+	return runConfigUpdate(context.Background(), c, conf, nil, confMu, cfgFile, nil, false, nil)
+}
+
+func smartUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, conf *config.Config, appliedGeo *geoAssetSnapshot, confMu *sync.RWMutex, cfgFile string, externGeoDataDirs []string, afterDone *func()) error {
+	return runConfigUpdate(ctx, c, conf, appliedGeo, confMu, cfgFile, externGeoDataDirs, false, afterDone)
+}
+
+func allUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, conf *config.Config, appliedGeo *geoAssetSnapshot, confMu *sync.RWMutex, cfgFile string, externGeoDataDirs []string, afterDone *func()) error {
+	return runConfigUpdate(ctx, c, conf, appliedGeo, confMu, cfgFile, externGeoDataDirs, true, afterDone)
+}
+
+func runConfigUpdate(
+	ctx context.Context,
+	c *control.ControlPlane,
+	conf *config.Config,
+	appliedGeo *geoAssetSnapshot,
+	confMu *sync.RWMutex,
+	cfgFile string,
+	externGeoDataDirs []string,
+	forceAll bool,
+	afterDone *func(),
+) error {
+	tag := "[update-smart]"
+	if forceAll {
+		tag = "[update-all]"
+	}
+	if c == nil || conf == nil {
+		return fmt.Errorf("%s is not initialized", strings.Trim(tag, "[]"))
+	}
+	if c.UpdatingApi.Load() {
+		return errors.New("another update is in progress")
+	}
+	if forceAll {
+		log.Warnf("%s Starting full hot update (sub + geo + config diff)", tag)
+	} else {
+		log.Warnf("%s Starting smart update; comparing config and geo assets with applied state", tag)
+	}
 	newConf, _, err := readConfig(cfgFile)
 	if err != nil {
 		return fmt.Errorf("re-reading config failed: %w", err)
 	}
 	confMu.RLock()
 	oldConf := *conf
+	var oldGeo geoAssetSnapshot
+	if appliedGeo != nil {
+		oldGeo = *appliedGeo
+	}
 	confMu.RUnlock()
 
 	if unsupported := control.UnsupportedGlobalChanges(&oldConf.Global, &newConf.Global); len(unsupported) > 0 {
-		log.Warnf("[update-smart] Config changes require a full reload: %v", unsupported)
+		log.Warnf("%s Config changes require a full reload: %v", tag, unsupported)
 		return errSmartFallback
 	}
 	diff := diffConfig(&oldConf, newConf)
-	if !diff.any() {
-		log.Warnln("[update-smart] No configuration changes; nothing to update")
+	newGeo := snapshotGeoAssets(newConf, externGeoDataDirs)
+	geoDnsChanged := !maps.Equal(oldGeo.dns, newGeo.dns)
+	geoRoutingChanged := !maps.Equal(oldGeo.routing, newGeo.routing)
+
+	runGlobal := diff.Global
+	runDynamic := forceAll || diff.Dynamic
+	runDns := forceAll || diff.Dns || geoDnsChanged
+	runRouting := forceAll || diff.Routing || geoRoutingChanged
+	runApi := diff.Api
+
+	if !runGlobal && !runDynamic && !runDns && !runRouting && !runApi {
+		log.Warnf("%s No configuration or geo asset changes; nothing to update", tag)
 		return nil
 	}
-	var changed []string
-	if diff.Global {
-		changed = append(changed, "global")
+	var actions []string
+	if runGlobal {
+		actions = append(actions, "global")
 	}
-	if diff.Api {
-		changed = append(changed, "api")
+	if runApi {
+		actions = append(actions, "api")
 	}
-	if diff.Dynamic {
-		changed = append(changed, "group/node/subscription")
+	if runDynamic {
+		actions = append(actions, "group/node/subscription")
 	}
-	if diff.Dns {
-		changed = append(changed, "dns")
+	if runDns {
+		if geoDnsChanged && !diff.Dns && !forceAll {
+			actions = append(actions, "dns(geo)")
+		} else {
+			actions = append(actions, "dns")
+		}
 	}
-	if diff.Routing {
-		changed = append(changed, "routing")
+	if runRouting {
+		if geoRoutingChanged && !diff.Routing && !forceAll {
+			actions = append(actions, "routing(geo)")
+		} else {
+			actions = append(actions, "routing")
+		}
 	}
-	log.Warnf("[update-smart] Applying configuration changes: %s", strings.Join(changed, ", "))
-	if diff.Api {
+	log.Warnf("%s Applying configuration changes: %s", tag, strings.Join(actions, ", "))
+	if runApi {
 		if err := validateApiConfig(newConf); err != nil {
 			return err
 		}
 	}
 
+	var subRes control.SubscriptionUpdateResult
+
 	// When both global and dynamic sections change, rebuild the final topology
 	// once with the new global option. Applying global transport changes to the
 	// old topology first would recreate wrappers that the dynamic update is
 	// about to retire or replace.
-	if diff.Global && diff.Dynamic {
-		newGlobal, err := c.UpdateGlobalWithSubscriptions(&newConf.Global)
+	if runGlobal && runDynamic {
+		newGlobal, res, err := c.UpdateGlobalWithSubscriptionsWithResult(&newConf.Global)
 		if err != nil {
 			return err
 		}
+		subRes = res
 		applyCommandGlobalUpdate(conf, confMu, newGlobal)
 		syncAppliedSubscriptionState(c, conf, confMu)
 	} else {
-		if diff.Global {
+		if runGlobal {
 			newGlobal, err := c.UpdateGlobal()
 			if err != nil {
 				return err
 			}
 			applyCommandGlobalUpdate(conf, confMu, newGlobal)
 		}
-		if diff.Dynamic {
-			if err := c.UpdateSubscriptions(); err != nil {
+		if runDynamic {
+			res, err := c.UpdateSubscriptionsWithResult()
+			if err != nil {
 				return err
 			}
+			subRes = res
 			syncAppliedSubscriptionState(c, conf, confMu)
 		}
 	}
-	if diff.Dns {
-		if dnsAlreadyApplied(c, newConf.Dns) {
-			syncAppliedDns(c, conf, confMu)
-		} else {
-			if err := c.UpdateDns(); err != nil {
-				return err
-			}
-			syncAppliedDns(c, conf, confMu)
-		}
+	if subRes.DNSRebuilt {
+		commitDnsGeoSnapshot(appliedGeo, confMu, newGeo.dns)
 	}
-	if diff.Routing {
-		if routingAlreadyApplied(c, newConf.Routing) {
-			syncAppliedRouting(c, conf, confMu)
-		} else {
-			if err := c.UpdateRouting(); err != nil {
-				return err
-			}
-			syncAppliedRouting(c, conf, confMu)
-		}
+	if subRes.RoutingRebuilt {
+		commitRoutingGeoSnapshot(appliedGeo, confMu, newGeo.routing)
 	}
-	if diff.Api {
+	if runDns && !subRes.DNSRebuilt {
+		if err := c.UpdateDns(); err != nil {
+			return err
+		}
+		syncAppliedDns(c, conf, confMu)
+		commitDnsGeoSnapshot(appliedGeo, confMu, newGeo.dns)
+	}
+	if runRouting && !subRes.RoutingRebuilt {
+		if err := c.UpdateRouting(); err != nil {
+			return err
+		}
+		syncAppliedRouting(c, conf, confMu)
+		commitRoutingGeoSnapshot(appliedGeo, confMu, newGeo.routing)
+	}
+	if runApi {
 		if afterDone != nil && hasRunningControlAPIServer() {
 			// Restarting an already-running Control API synchronously before
-			// UpdateSmartDone is written deadlocks against an HTTP caller of
-			// POST /api/config/update waiting for UpdateSmartDone. Defer the
-			// restart until after UpdateSmartDone is published.
+			// UpdateSmartDone/UpdateAllDone is written deadlocks against an HTTP
+			// caller of POST /api/config/update waiting for the terminal code.
+			// Defer the restart until after the terminal code is published.
 			newApi := newConf.Api
 			*afterDone = func() {
 				asyncUpdateWg.Add(1)
 				go func() {
 					defer asyncUpdateWg.Done()
 					runDeferredAPIRestart(
-						ctx, 250*time.Millisecond, "[update-smart]",
+						ctx, 250*time.Millisecond, tag,
 						cfgFile, c, conf, confMu,
 						newApi, logFile, updateControlAPIServer,
 					)
@@ -251,6 +468,10 @@ func smartUpdateWithPostAction(ctx context.Context, c *control.ControlPlane, con
 			confMu.Unlock()
 		}
 	}
-	log.Warnln("[update-smart] Smart update completed successfully")
+	if forceAll {
+		log.Warnf("%s Full hot update completed successfully", tag)
+	} else {
+		log.Warnf("%s Smart update completed successfully", tag)
+	}
 	return nil
 }

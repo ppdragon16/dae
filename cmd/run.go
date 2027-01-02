@@ -136,6 +136,7 @@ func Run(conf *config.Config, includes []string, externGeoDataDirs []string) {
 	startPprofServer(conf.Global.PprofPort)
 
 	// New ControlPlane.
+	appliedGeo := snapshotGeoAssets(conf, externGeoDataDirs)
 	c, err := newControlPlane(nil, conf, externGeoDataDirs, false)
 	if err != nil {
 		std.Fatalln(err)
@@ -309,9 +310,9 @@ loop:
 				log.SetLogger(newConf.Global.LogLevel, disableTimestamp, nil)
 
 				// Wait for any in-flight async hot-update goroutine (update-sub,
-				// update-dns, update-routing, deferred smart API restart) and
-				// stop the periodic subscription auto-updater before ejecting
-				// BPF and swapping the control plane.
+				// update-geo, deferred smart/all API restart) and stop the
+				// periodic subscription auto-updater before ejecting BPF and
+				// swapping the control plane.
 				cancelPlaneCtx()
 				asyncUpdateWg.Wait()
 				pendingReloadAPIRestart = nil
@@ -326,12 +327,14 @@ loop:
 				// New control plane.
 				obj := c.EjectBpf()
 				std.Warnln("[Reload] Load new control plane")
+				reloadGeo := snapshotGeoAssets(newConf, externGeoDataDirs)
 				newC, err := newControlPlane(obj, newConf, externGeoDataDirs, suspending)
 				if err != nil {
 					reloadingErr = err
 					std.Errorf("%+v", common.Wrap(err, "[Reload] Failed to reload; try to roll back configuration"))
 					// Load last config back; skip persist.d cleanup so rolling
 					// back into suspend (emptyConfig) never wipes cached .sub files.
+					reloadGeo = snapshotGeoAssets(&oldConf, externGeoDataDirs)
 					newC, err = newControlPlane(obj, &oldConf, externGeoDataDirs, true)
 					if err != nil {
 						// Both the reload and the rollback failed: keep the
@@ -391,6 +394,7 @@ loop:
 				}
 				confMu.Lock()
 				conf = newConf
+				appliedGeo = reloadGeo
 				confMu.Unlock()
 
 				// Ready to close.
@@ -437,65 +441,51 @@ loop:
 					targetC, targetConf := c, conf
 					runUpdateSignal("update-dns", "DNS",
 						consts.UpdateDnsProcessing, consts.UpdateDnsDone, consts.UpdateDnsError,
-						&targetC.UpdatingDns, true, func() error {
+						&targetC.UpdatingHot, true, func() error {
+							if targetC.UpdatingApi.Load() {
+								return errors.New("another update is in progress")
+							}
+							var preGeo map[string]geoFileStamp
+							havePreGeo := false
+							if newConf, _, err := readConfig(cfgFile); err == nil {
+								preGeo = snapshotDnsGeoAssets(&newConf.Dns, externGeoDataDirs)
+								havePreGeo = true
+							}
 							if err := targetC.UpdateDns(); err != nil {
 								return err
 							}
 							syncAppliedDns(targetC, targetConf, &confMu)
+							if havePreGeo {
+								commitDnsGeoSnapshot(&appliedGeo, &confMu, preGeo)
+							}
 							return nil
 						})
-				case consts.UpdateGlobalSend:
-					runUpdateSignal("update-global", "global",
-						consts.UpdateGlobalProcessing, consts.UpdateGlobalDone, consts.UpdateGlobalError,
-						&c.UpdatingGlobal, false, func() error {
-							newGlobal, err := c.UpdateGlobal()
-							if err != nil {
-								return err
-							}
-							// Runtime-only settings are owned by the cmd layer.
-							applyCommandGlobalUpdate(conf, &confMu, newGlobal)
-							return nil
-						})
-				case consts.UpdateApiSend:
-					runUpdateSignal("update-api", "API",
-						consts.UpdateApiProcessing, consts.UpdateApiDone, consts.UpdateApiError,
-						&c.UpdatingApi, false, func() error {
-							newApi, err := readApiConfig(cfgFile)
-							if err != nil {
-								return err
-							}
-							confMu.RLock()
-							oldApi := conf.Api
-							logLevel := conf.Global.LogLevel
-							confMu.RUnlock()
-							if err := updateControlAPIServer(cfgFile, c, oldApi, newApi, logLevel, logFile); err != nil {
-								return err
-							}
-							confMu.Lock()
-							conf.Api = newApi
-							confMu.Unlock()
-							return nil
-						})
-				case consts.UpdateRoutingSend:
+				case consts.UpdateGeoSend:
 					targetC, targetConf := c, conf
-					runUpdateSignal("update-routing", "Routing",
-						consts.UpdateRoutingProcessing, consts.UpdateRoutingDone, consts.UpdateRoutingError,
-						&targetC.UpdatingRouting, true, func() error {
-							if err := targetC.UpdateRouting(); err != nil {
-								return err
-							}
-							syncAppliedRouting(targetC, targetConf, &confMu)
-							return nil
+					runUpdateSignal("update-geo", "geo",
+						consts.UpdateGeoProcessing, consts.UpdateGeoDone, consts.UpdateGeoError,
+						&targetC.UpdatingHot, true, func() error {
+							return updateGeo(targetC, targetConf, &appliedGeo, &confMu, cfgFile, externGeoDataDirs)
 						})
 				case consts.UpdateSmartSend:
 					var afterSmart func()
 					runUpdateSignal("update-smart", "smart",
 						consts.UpdateSmartProcessing, consts.UpdateSmartDone, consts.UpdateSmartError,
-						&c.UpdatingSmart, false, func() error {
-							return smartUpdateWithPostAction(planeCtx, c, conf, &confMu, cfgFile, &afterSmart)
+						&c.UpdatingHot, false, func() error {
+							return smartUpdateWithPostAction(planeCtx, c, conf, &appliedGeo, &confMu, cfgFile, externGeoDataDirs, &afterSmart)
 						})
 					if afterSmart != nil {
 						afterSmart()
+					}
+				case consts.UpdateAllSend:
+					var afterAll func()
+					runUpdateSignal("update-all", "all",
+						consts.UpdateAllProcessing, consts.UpdateAllDone, consts.UpdateAllError,
+						&c.UpdatingHot, false, func() error {
+							return allUpdateWithPostAction(planeCtx, c, conf, &appliedGeo, &confMu, cfgFile, externGeoDataDirs, &afterAll)
+						})
+					if afterAll != nil {
+						afterAll()
 					}
 				case consts.DieSend:
 					dieDaemon(c, conf, &confMu, cancelPlaneCtx, &asyncUpdateWg)
@@ -505,11 +495,27 @@ loop:
 					targetC, targetConf := c, conf
 					runUpdateSignal("update-sub", "subscriptions",
 						consts.UpdateSubProcessing, consts.UpdateSubDone, consts.UpdateSubError,
-						&targetC.UpdatingSub, true, func() error {
-							if err := targetC.UpdateSubscriptions(); err != nil {
+						&targetC.UpdatingHot, true, func() error {
+							if targetC.UpdatingApi.Load() {
+								return errors.New("another update is in progress")
+							}
+							var preGeo geoAssetSnapshot
+							havePreGeo := false
+							if newConf, _, err := readConfig(cfgFile); err == nil {
+								preGeo = snapshotGeoAssets(newConf, externGeoDataDirs)
+								havePreGeo = true
+							}
+							res, err := targetC.UpdateSubscriptionsWithResult()
+							if err != nil {
 								return err
 							}
 							syncAppliedSubscriptionState(targetC, targetConf, &confMu)
+							if havePreGeo && res.DNSRebuilt {
+								commitDnsGeoSnapshot(&appliedGeo, &confMu, preGeo.dns)
+							}
+							if havePreGeo && res.RoutingRebuilt {
+								commitRoutingGeoSnapshot(&appliedGeo, &confMu, preGeo.routing)
+							}
 							return nil
 						})
 				}

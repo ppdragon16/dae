@@ -190,18 +190,18 @@ type Ops interface {
 	// Reload triggers a config reload; it returns after the operation finished
 	// (success or failure) with the error text ("" on success).
 	Reload(ctx context.Context) error
-	// UpdateSubs / UpdateDns / UpdateRouting / UpdateGlobal / UpdateApi mirror
-	// `dae update sub|dns|routing|global|api`. The first four send the daemon a
-	// progress-file discriminator and wait for that operation's terminal code.
-	// UpdateApi returns after the signal is sent because applying it restarts
-	// the control API server itself.
+	// UpdateSubs / UpdateGeo / UpdateAll mirror `dae update sub|geo|all`.
+	// Each sends the daemon a progress-file discriminator and waits for that
+	// operation's terminal code (UpdateAll also accepts a full-reload fallback).
 	UpdateSubs(ctx context.Context) error
+	// UpdateDns reloads only the dns section; internal for PUT /api/static/{name}
+	// (persist=true) and not exposed as /api/config/update/dns.
 	UpdateDns(ctx context.Context) error
-	UpdateRouting(ctx context.Context) error
-	UpdateGlobal(ctx context.Context) error
-	UpdateApi(ctx context.Context) error
-	// UpdateSmart compares the config file with the live config and applies
-	// changed hot-updatable sections, falling back to a full reload if needed.
+	UpdateGeo(ctx context.Context) error
+	UpdateAll(ctx context.Context) error
+	// UpdateSmart compares the config file and geo assets with the live state
+	// and applies changed hot-updatable sections, falling back to a full reload
+	// if needed.
 	UpdateSmart(ctx context.Context) error
 	// Restart asks the system to restart the dae service. It must return
 	// immediately (the process is about to die); the HTTP layer answers 202.

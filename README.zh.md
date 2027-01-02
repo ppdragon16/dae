@@ -178,30 +178,28 @@ routing {
 `dae update` 支持无需完整重载地热更新配置的特定部分——重新读取配置文件并仅应用变更的部分。只要 outbound ID 仍在使用，现有连接就会被保留；移除 outbound ID（例如删除 group）会中断使用该 ID 的连接。
 
 ```bash
-dae update          # 智能更新：对比配置文件，仅应用发生变化的热更新 section
-dae update sub      # 重新拉取订阅，刷新节点与 group 拓扑
-dae update dns      # 应用 DNS 配置变更（上游、路由规则）
-dae update routing  # 应用路由规则变更
-dae update global   # 应用可热更新的 global 设置
-dae update api      # 重启控制 API server 以应用 api 设置
+dae update      # 智能更新：对比配置文件与 geo 资源文件，仅应用发生变化的热更新 section
+dae update sub  # 重新拉取订阅，刷新节点与 group 拓扑
+dae update geo  # 强制重载 geo 资源文件并重建 DNS + routing matcher
+dae update all  # 强制更新 sub + geo 以及发生变化的其余配置 section
 ```
 
 ### `dae update`（智能更新）
 
-不带子命令时，`dae update` 会重新读取合并后的配置，与最后一次已应用的配置
-比较，然后按以下顺序只分派发生变化且支持热更新的 section：
+不带子命令时，`dae update` 会重新读取合并后的配置，将其和规则引用的 geo
+资源文件（`geosite.dat`、`geoip.dat`、`geoip.mmdb`、`ext:*.dat`）与最后一次
+已应用的状态比较，然后按以下顺序只分派发生变化且支持热更新的 section：
 
 1. `global`（支持的字段）
 2. `group` / `node` / `subscription`
-3. `dns`
-4. `routing`
+3. `dns`（`dns` 配置或 DNS 引用的 geo 文件变更时）
+4. `routing`（`routing` 配置或 routing 引用的 geo 文件变更时）
 5. `api`
 
-如果配置修改了不支持热更新的 `global` 字段（与 `dae update global` 拒绝的
-字段相同），daemon 会自动回退到现有的完整 reload 路径。`dae reload` 本身
-行为不变，仍然始终执行完整重载。它仍是受支持的操作：重置用户态控制面，
-同时保留大部分内核数据面和 eBPF map 状态，也是非热更新 global 字段和干净
-完整应用配置的恢复路径。
+如果配置修改了不支持热更新的 `global` 字段，daemon 会自动回退到现有的完整
+reload 路径。`dae reload` 本身行为不变，仍然始终执行完整重载。它仍是受支持的
+操作：重置用户态控制面，同时保留大部分内核数据面和 eBPF map 状态，也是非热
+更新 global 字段和干净完整应用配置的恢复路径。
 
 `global` 和动态 section 同时变化时，daemon 会用新的 global option 一次性
 重建最终拓扑，而不是先对旧拓扑应用 transport 变更再重建，因此不会为即将被
@@ -214,44 +212,7 @@ dae update api      # 重启控制 API server 以应用 api 设置
 
 同样的操作也提供 `POST /api/config/update`，面板命令菜单中对应 `dae update`。
 
-### `dae update sub`
-
-订阅更新会重新解析所有订阅并热替换节点，同时支持无需完整重载的 group 拓扑变更。当 group 名字集合发生变化时，会按新的 name→id 映射校验并重建 routing/DNS 引用；如果规则仍引用已删除或已改名的 group，更新会被拒绝，运行中的配置保持不变。
-
-| 支持 | 说明 |
-|---|---|
-| 通过订阅增删节点；增删 subscription 块 | 从订阅刷新节点和 dialer |
-| 新增或删除 `group` 块 | 新增 group 获得空闲 outbound ID。删除 group 后旧 ID 进入 retired，不会立即复用：旧的缓存 routing 结果和已建立连接继续通过旧 wrapper 工作直到流结束，之后的 `dae update sub` 在确认没有缓存 routing 结果引用它后才释放该 ID |
-| 调整 `group` 块顺序 | outbound ID 不变，仅配置/展示顺序变化 |
-| 修改 `filter` 规则/标注、`policy`、check 选项、redirect target、`next_hop`、`via` | 在相同 outbound ID 上重建 group；尽可能按节点 Property（含 `via`）复用 dialer 实例 |
-| 重命名 group | 仅改名字时保留 outbound ID 和现有连接；需在同一次配置中更新所有对该名字的引用（routing、DNS、redirect target、next-hop、`via`） |
-
-> **改名且不断连接：** 请在**一次** `dae update sub` 中只修改 group 的**名字**（以及所有引用该名字的配置，如 routing、DNS、redirect target、next-hop、`via`）。如果还想修改该 group 的其他属性，请分两次执行 `dae update sub`：先只改名，再修改属性。改名同时修改其他属性无法被识别为改名，会被当作删除+新增处理：group 会获得新的 outbound ID；旧 ID 会进入 retired，现有连接继续走旧 wrapper 直到结束，待缓存 routing 结果不再引用旧 ID 后由后续 `dae update sub` 回收。
-
-> **注意：** `dae update sub` 只覆盖订阅和 group/outbound 配置；其他 section 分别使用 `dae update global`、`dae update dns`、`dae update routing`、`dae update api`，剩余不支持热更新的 `global` 字段仍需完整重载（`SIGUSR1`）。
-
-> **注意：** 同一时间只能执行一个 `dae update` 命令——并发更新会被静默跳过。
-
-#### 订阅自动更新
-
-在 `global` 段设置 `subscription_auto_update_interval`，即可周期性地执行
-与 `dae update sub` 等价的操作，无需任何外部脚本：
-
-```shell
-global {
-  subscription_auto_update_interval: 24h # 0（默认值）表示关闭自动更新
-}
-```
-
-每轮仍需一次抓取和一次解析，但解析出的状态会被哈希（排序后的 tag+节点链接
-组合，外加 group 配置）并与上次应用的哈希比较：内容未变时完全跳过 dialer
-热换——不重建 DialerSet、不扰动连通性检查。哈希同时覆盖 group 配置，因此
-从配置文件中读取到的 `filter`/标注修改即使节点链接完全相同也会生效。失败的
-更新会在下一轮重试。手动命令与定时器共享同一把更新锁，不会并发运行。
-
-### `dae update global`
-
-热更新不需要重建监听器或内核数据面的 `global` 字段：
+#### 可热更新的 `global` 字段（由 `dae update` / `dae update all` 应用）
 
 - `log_level`、`pprof_port`
 - `enable_traffic_log`
@@ -278,31 +239,63 @@ global {
   新连接使用新的 transport 默认值。
 
 其他 `global` 变更（例如 `tproxy_port`、`lan_interface`、`wan_interface`、
-`mptcp`、`fallback_resolver`、`so_mark_from_dae`）会被拒绝并列出变更字段，
-需要通过完整重载（`SIGUSR1`）应用。`dae reload` 不是待废弃功能：它会重置
-用户态控制面，同时保留大部分内核数据面和 eBPF map 状态。
+`mptcp`、`fallback_resolver`、`so_mark_from_dae`）会自动回退到完整重载
+（`SIGUSR1`）。
 
-### `dae update api`
+#### `api` 变更（由 `dae update` / `dae update all` 应用）
 
-重新读取并校验 `api` 段，然后只重启控制 API server 来应用配置。代理数据面、
-outbound group、routing 和 DNS 都不受影响。由于控制 API server 本身会被替换：
+当 `api` 段发生变化时，daemon 会先校验新的 `api` 配置，然后在报告完成后仅
+重启控制 API server。当前面板/API 连接会断开，使用新的 `listen`/`token` 重新
+连接即可。校验失败会保持旧 API server 不变；若新监听地址无法绑定，会尝试恢复
+之前的 `api` 配置；`api.ui_dir` 无效时会像 reload 一样给出警告并禁用 `/ui/`。
 
-- 当前面板/API 连接会断开；需要用新的 `listen`/`token` 重新连接
-- 校验失败（例如 `api.listen` 没有 `api.token`，或 metrics history 目录的
-  step 非正数）会保持旧 API server 不变
-- 如果新的 listen 地址无法绑定，会尝试恢复之前的 `api` 配置
-- `api.ui_dir` 无效时会像 reload 一样给出警告并禁用 `/ui/`
+### `dae update sub`
 
-面板命令菜单提供相同的 `dae update api` 操作；如果重启期间请求断开，面板会
-提示更新已发出，重新连接即可。
+订阅更新会重新解析所有订阅并热替换节点，同时支持无需完整重载的 group 拓扑变更。当 group 名字集合发生变化时，会按新的 name→id 映射校验并重建 routing/DNS 引用；如果规则仍引用已删除或已改名的 group，更新会被拒绝，运行中的配置保持不变。
 
-### `dae update dns`
+| 支持 | 说明 |
+|---|---|
+| 通过订阅增删节点；增删 subscription 块 | 从订阅刷新节点和 dialer |
+| 新增或删除 `group` 块 | 新增 group 获得空闲 outbound ID。删除 group 后旧 ID 进入 retired，不会立即复用：旧的缓存 routing 结果和已建立连接继续通过旧 wrapper 工作直到流结束，之后的 `dae update sub` 在确认没有缓存 routing 结果引用它后才释放该 ID |
+| 调整 `group` 块顺序 | outbound ID 不变，仅配置/展示顺序变化 |
+| 修改 `filter` 规则/标注、`policy`、check 选项、redirect target、`next_hop`、`via` | 在相同 outbound ID 上重建 group；尽可能按节点 Property（含 `via`）复用 dialer 实例 |
+| 重命名 group | 仅改名字时保留 outbound ID 和现有连接；需在同一次配置中更新所有对该名字的引用（routing、DNS、redirect target、next-hop、`via`） |
 
-热替换整个 DNS 子系统（上游、路由规则、缓存设置）。如果 `via` 引用了不存在的 group，命令会失败。
+> **改名且不断连接：** 请在**一次** `dae update sub` 中只修改 group 的**名字**（以及所有引用该名字的配置，如 routing、DNS、redirect target、next-hop、`via`）。如果还想修改该 group 的其他属性，请分两次执行 `dae update sub`：先只改名，再修改属性。改名同时修改其他属性无法被识别为改名，会被当作删除+新增处理：group 会获得新的 outbound ID；旧 ID 会进入 retired，现有连接继续走旧 wrapper 直到结束，待缓存 routing 结果不再引用旧 ID 后由后续 `dae update sub` 回收。
 
-### `dae update routing`
+> **注意：** `dae update sub` 只覆盖订阅和 group/outbound 配置；配置变更请使用 `dae update`，强制重载 geo 资源文件请使用 `dae update geo`，剩余不支持热更新的 `global` 字段仍需完整重载（`SIGUSR1`）。
 
-热替换路由规则表。如果路由规则引用了不存在的 group（outbound），命令会失败。
+> **注意：** 同一时间只能执行一个 `dae update` 命令——并发更新会被静默跳过。
+
+#### 订阅自动更新
+
+在 `global` 段设置 `subscription_auto_update_interval`，即可周期性地执行
+与 `dae update sub` 等价的操作，无需任何外部脚本：
+
+```shell
+global {
+  subscription_auto_update_interval: 24h # 0（默认值）表示关闭自动更新
+}
+```
+
+每轮仍需一次抓取和一次解析，但解析出的状态会被哈希（排序后的 tag+节点链接
+组合，外加 group 配置）并与上次应用的哈希比较：内容未变时完全跳过 dialer
+热换——不重建 DialerSet、不扰动连通性检查。哈希同时覆盖 group 配置，因此
+从配置文件中读取到的 `filter`/标注修改即使节点链接完全相同也会生效。失败的
+更新会在下一轮重试。手动命令与定时器共享同一把更新锁，不会并发运行。
+
+### `dae update geo`
+
+强制重载 geo 资源文件（`geosite.dat`、`geoip.dat`、`geoip.mmdb`、`ext:*.dat`）：
+按先 DNS 后 routing 的顺序热替换（确保 `ReplayDomainBitmaps` 重放到最新的
+DNS 控制器），适合在定时更新 `.dat`/`.mmdb` 的脚本中直接调用。
+
+### `dae update all`
+
+强制更新订阅与 geo 资源文件（`sub + geo`），并同时应用发生变化的其余配置段
+（`global`、`api`、`dns`、`routing`）。若 `global` 包含不支持热更新的字段，
+会自动回退到完整 reload；若 `sub` 因 group 拓扑变动已在内部重建过 DNS/routing，
+则会跳过重复的 `geo` 重建。
 
 ## 控制 API
 
@@ -636,10 +629,8 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/reload
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/sub
-curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/dns
-curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/routing
-curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/global
-curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/api
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/geo
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/all
 
 # 重启服务
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/system/restart
@@ -858,7 +849,7 @@ group {
 - **支持 DNS 转发竞速**：缓存未命中时，非静态 DNS 上游（`udp://`、`tcp://`、`tls://`、`https://`、`h3://`、`quic://`、`tcp+udp://`）同样会在同组同 `race_tag` 下最多 **3** 个存活且兼容的节点间竞速或错峰对冲（`AAAA` 查询自动跳过不支持 IPv6 的备选节点）。每个候选节点仍应用自身的 `ecs` 策略，并将响应严格写入该节点自身 `dns_cache_tag`（及 `ecs`）对应的缓存域，避免不同区域的缓存互相污染；缓存命中不触发竞速，`static(...)` 上游跳过竞速。对于 DNS `race(...)` 上游组，各个上游的主节点会在 `0ms` 立即并发发起，各自展开的 `race_tag` 备选节点按各自 `race_delay` 相对 `t=0` 独立调度起跑（所属主节点提前失败则立即 `0ms` 触发）。
 - **作用于备选节点的 `race_delay`（默认 `200ms`）**：当次选中的主节点（`#1`）始终在 `0ms` 立即发起（忽略其自身 `race_delay`）。同组最优的最多 2 个存活备选节点（`#2`、`#3`，按优先级与有效延迟排序）各自按自身 `race_delay` 相对 `t=0` 独立定时起跑（非累加，且与备选顺序无关）。`race_delay > 0` 到点后**不会取消主节点**，若主节点先回结果仍由主节点胜出；若主节点提前报错或返回空 EOF，则其所有未发起的备选节点 `0ms` 立即起跑；单个备选节点提前失败不会提前拉起其他未到点的备选节点。该语义同时兼容同质节点对冲（所有规则配相同延迟）与异构协议让步（例如 VLESS 设 `0ms` 使同协议节点之间直接竞速，TUIC 设 `150ms` 使其作为备选参战时先让步）。`race_delay` 需与 `race_tag` 写在同一条 `filter` 中。
 - **安全无损回退**：非 TLS 明文 TCP、超过 16 KiB 的分片 TCP 握手、携带应用数据的 TLS 1.3 0-RTT `early_data`、非 QUIC UDP 流量、超过 3600 字节的多包 QUIC `Initial` 握手以及合并了 `0-RTT` 或其他非 `Initial` 包的 QUIC 数据报绝不重放，自动无损回退至主节点单路转发。注意：对于服务端先发协议（如 SSH/SMTP），首包读取最多等待 `sniffing_timeout`（默认 `200ms`）。
-- **支持热更新**：修改 `race_tag` / `race_delay` 后可直接通过 `dae update sub` 或 `dae update smart` 热生效，不中断已有连接。
+- **支持热更新**：修改 `race_tag` / `race_delay` 后可直接通过 `dae update sub` 或 `dae update` 热生效，不中断已有连接。
 
 ### `dns/static`
 

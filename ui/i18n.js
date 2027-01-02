@@ -55,7 +55,6 @@
     'action.restarting': 'restarting…',
     'action.restartSent': 'restart 已发出, 等待重连…',
     'action.restartConfirm': '重启 dae 服务？（现有连接会断开）',
-    'action.apiRestartSent': 'API 更新已发出, 等待重连…',
     'action.smartUpdateSent': '更新已发出, 等待重连…',
     'cmd.menu': '命令',
     'cmd.running': '执行中…',
@@ -396,7 +395,7 @@
     'static.confirmClear': '清空 {name} 的所有记录？（条目本身保留，只是不再返回记录）',
     'static.empty': '还没有静态 DNS 条目',
     'static.loadFailed': '无法加载静态条目: {msg}',
-    'static.hint': '这里只能修改配置 dns.static 中已声明的条目；新增条目请编辑配置后执行 dae update dns。多个值用逗号或空格分隔，TTL 为 0 表示沿用原值。',
+    'static.hint': '这里只能修改配置 dns.static 中已声明的条目；新增条目请编辑配置后执行 dae update。多个值用逗号或空格分隔，TTL 为 0 表示沿用原值。',
     'static.entries': '{n} 条',
     'redir.groups': '{n} 组'
   };
@@ -437,7 +436,6 @@
     'action.restarting': 'restarting…',
     'action.restartSent': 'restart requested, waiting to reconnect…',
     'action.restartConfirm': 'Restart the dae service? Existing connections will drop.',
-    'action.apiRestartSent': 'API update requested, waiting to reconnect…',
     'action.smartUpdateSent': 'Update requested, waiting to reconnect…',
     'cmd.menu': 'Commands',
     'cmd.running': 'running…',
@@ -770,7 +768,7 @@
     'static.confirmClear': 'Clear every record of {name}? The entry itself stays, it just stops returning records.',
     'static.empty': 'No static DNS entries yet',
     'static.loadFailed': 'Cannot load static entries: {msg}',
-    'static.hint': 'Only entries declared under dns.static in the config can be edited here; add new ones in the config and run dae update dns. Separate multiple values with commas or spaces; a TTL of 0 keeps the current one.',
+    'static.hint': 'Only entries declared under dns.static in the config can be edited here; add new ones in the config and run dae update. Separate multiple values with commas or spaces; a TTL of 0 keeps the current one.',
     'redir.groups': '{n} groups'
   };
 

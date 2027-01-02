@@ -19,9 +19,18 @@ import (
 	"github.com/daeuniverse/dae/control"
 )
 
-func TestSignalUpdateApiRejectsInvalidConfig(t *testing.T) {
+func TestSmartAndAllUpdateRejectInvalidApiConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfgFile := filepath.Join(dir, "config.dae")
+	if err := os.WriteFile(cfgFile, []byte(`global {}
+routing {}
+`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	oldConf, _, err := readConfig(cfgFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(cfgFile, []byte(`global {}
 routing {}
 api {
@@ -30,16 +39,21 @@ api {
 `), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	origProgress := SignalProgressFilePath
-	SignalProgressFilePath = filepath.Join(dir, "progress")
-	defer func() { SignalProgressFilePath = origProgress }()
-
-	err := signalUpdateApi(cfgFile)(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "requires api.token") {
-		t.Fatalf("err = %v, want api.token validation error", err)
-	}
-	if _, statErr := os.Stat(SignalProgressFilePath); !os.IsNotExist(statErr) {
-		t.Fatalf("invalid api update wrote the progress marker: %v", statErr)
+	var confMu sync.RWMutex
+	for _, tc := range []struct {
+		name     string
+		forceAll bool
+	}{
+		{"smart", false},
+		{"all", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			confCopy := *oldConf
+			err := runConfigUpdate(context.Background(), &control.ControlPlane{}, &confCopy, nil, &confMu, cfgFile, nil, tc.forceAll, nil)
+			if err == nil || !strings.Contains(err.Error(), "requires api.token") {
+				t.Fatalf("err = %v, want api.token validation error", err)
+			}
+		})
 	}
 }
 
@@ -122,7 +136,7 @@ func TestRunDeferredReloadAPIRestartSyncsConfAndLogLevel(t *testing.T) {
 				return nil
 			})
 		}()
-		// Simulate SIGHUP update-global changing log_level during the deferred window.
+		// Simulate a concurrent global update changing log_level during the deferred window.
 		confMu.Lock()
 		conf.Global.LogLevel = "debug"
 		confMu.Unlock()

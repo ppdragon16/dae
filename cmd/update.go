@@ -13,7 +13,7 @@ import (
 var updateCmd = &cobra.Command{
 	Use:   "update [pid]",
 	Short: "Hot-update dae configuration without full reload.",
-	Long:  "Hot-update dae configuration without full reload. With a subcommand it updates that section; without a subcommand it compares the config file with the running config and applies only the changed hot-updatable sections, falling back to a full reload when required.",
+	Long:  "Hot-update dae configuration without full reload. Without a subcommand it compares the config file and referenced geo assets (geoip.dat/geosite.dat/geoip.mmdb/ext:*.dat) with the running state and applies only the changed hot-updatable sections, falling back to a full reload when required. Subcommands: sub, geo, all.",
 	Run: func(cmd *cobra.Command, args []string) {
 		runUpdateCommand(cmd, args,
 			consts.UpdateSmartSend, consts.UpdateSmartDone, consts.UpdateSmartError,
@@ -21,13 +21,13 @@ var updateCmd = &cobra.Command{
 	},
 }
 
-func newUpdateSubCmd(use, alias, short string, send, done, failed byte) *cobra.Command {
+func newUpdateSubCmd(use, alias, short string, send, done, failed byte, also ...byte) *cobra.Command {
 	return &cobra.Command{
 		Use:     use,
 		Aliases: []string{alias},
 		Short:   short,
 		Run: func(cmd *cobra.Command, args []string) {
-			runUpdateCommand(cmd, args, send, done, failed)
+			runUpdateCommand(cmd, args, send, done, failed, also...)
 		},
 	}
 }
@@ -38,29 +38,20 @@ var (
 		"Re-fetch subscriptions and update dialers without full reload.",
 		consts.UpdateSubSend, consts.UpdateSubDone, consts.UpdateSubError,
 	)
-	updateDnsCmd = newUpdateSubCmd(
-		"dns [pid]", "update-dns",
-		"Apply DNS configuration changes without full reload.",
-		consts.UpdateDnsSend, consts.UpdateDnsDone, consts.UpdateDnsError,
+	updateGeoCmd = newUpdateSubCmd(
+		"geo [pid]", "update-geo",
+		"Reload geo data assets and apply DNS and routing updates without full reload.",
+		consts.UpdateGeoSend, consts.UpdateGeoDone, consts.UpdateGeoError,
 	)
-	updateRoutingCmd = newUpdateSubCmd(
-		"routing [pid]", "update-routing",
-		"Apply routing rule changes without full reload.",
-		consts.UpdateRoutingSend, consts.UpdateRoutingDone, consts.UpdateRoutingError,
-	)
-	updateGlobalCmd = newUpdateSubCmd(
-		"global [pid]", "update-global",
-		"Apply hot-updatable global configuration changes without full reload.",
-		consts.UpdateGlobalSend, consts.UpdateGlobalDone, consts.UpdateGlobalError,
-	)
-	updateApiCmd = newUpdateSubCmd(
-		"api [pid]", "update-api",
-		"Apply api configuration changes by restarting the control API server.",
-		consts.UpdateApiSend, consts.UpdateApiDone, consts.UpdateApiError,
+	updateAllCmd = newUpdateSubCmd(
+		"all [pid]", "update-all",
+		"Force-update subscriptions and geo assets along with changed config sections, falling back to a full reload when required.",
+		consts.UpdateAllSend, consts.UpdateAllDone, consts.UpdateAllError,
+		consts.ReloadDone, consts.ReloadError,
 	)
 )
 
 func init() {
 	rootCmd.AddCommand(updateCmd)
-	updateCmd.AddCommand(updateSubCmd, updateDnsCmd, updateRoutingCmd, updateGlobalCmd, updateApiCmd)
+	updateCmd.AddCommand(updateSubCmd, updateGeoCmd, updateAllCmd)
 }

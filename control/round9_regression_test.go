@@ -91,7 +91,7 @@ func TestControlPlaneCloseCancelsContextBeforeStoppingAutoSub(t *testing.T) {
 	go func() {
 		defer close(autoDone)
 		close(autoQueued)
-		_ = cp.updateSubscriptionsContext(subCtx)
+		_, _ = cp.updateSubscriptionsContext(subCtx)
 	}()
 	<-autoQueued
 	time.Sleep(15 * time.Millisecond)

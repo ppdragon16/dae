@@ -328,27 +328,24 @@ type ControlPlane struct {
 	dynFPValid  bool
 	config      *config.ConfigTrimmed
 	muUpdateSub sync.Mutex
-	UpdatingSub atomic.Bool
+
+	// UpdatingHot serializes all SIGHUP-triggered hot updates (sub, internal
+	// static-DNS reload, geo, smart, all) before the progress file is written,
+	// preventing overlapping or raw SIGHUP signals from clobbering progress.
+	UpdatingHot atomic.Bool
 
 	// DNS update support.
-	UpdatingDns atomic.Bool
 	muUpdateDns sync.Mutex
 
 	// Routing update support.
-	UpdatingRouting atomic.Bool
 	muUpdateRouting sync.Mutex
 
 	// Global update support.
-	UpdatingGlobal atomic.Bool
 	muUpdateGlobal sync.Mutex
 
 	// API update support (owned by the cmd layer, guarded here alongside the
 	// other update operations).
 	UpdatingApi atomic.Bool
-
-	// Smart update support: diff the config file against the applied state and
-	// dispatch to the appropriate hot-update path, falling back to reload.
-	UpdatingSmart atomic.Bool
 
 	// tcpUserTimeoutInherited is true when TCP_USER_TIMEOUT was successfully
 	// configured on every listening TCP socket (Linux inherits icsk_user_timeout
@@ -2480,7 +2477,7 @@ func (c *ControlPlane) autoUpdateSubscriptions(ctx context.Context) {
 		case <-c.subscriptionIntervalChanged:
 			reset()
 		case <-timerC:
-			if err := c.updateSubscriptionsContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			if _, err := c.updateSubscriptionsContext(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				log.WithError(err).Errorln("[update-sub] automatic subscription update failed")
 			}
 			reset()
@@ -2488,35 +2485,46 @@ func (c *ControlPlane) autoUpdateSubscriptions(ctx context.Context) {
 	}
 }
 
+// SubscriptionUpdateResult reports which side effects one subscription update
+// call actually performed, avoiding races with background auto-updates.
+type SubscriptionUpdateResult struct {
+	Swapped        bool
+	DNSRebuilt     bool
+	RoutingRebuilt bool
+}
+
 func (c *ControlPlane) UpdateSubscriptions() error {
+	_, err := c.UpdateSubscriptionsWithResult()
+	return err
+}
+
+func (c *ControlPlane) UpdateSubscriptionsWithResult() (SubscriptionUpdateResult, error) {
 	return c.updateSubscriptionsContext(c.ctx)
 }
 
-func (c *ControlPlane) updateSubscriptionsContext(ctx context.Context) error {
+func (c *ControlPlane) updateSubscriptionsContext(ctx context.Context) (SubscriptionUpdateResult, error) {
 	c.muUpdateSub.Lock()
 	defer c.muUpdateSub.Unlock()
-	_, err := c.updateSubscriptionsWithContextLocked(ctx, nil, false)
-	return err
+	return c.updateSubscriptionsWithContextLocked(ctx, nil, false)
 }
 
 // updateSubscriptionsLocked is UpdateSubscriptions with an optional prebuilt
 // global option and an option to force a rebuild when another change (such as
 // a global transport update) requires fresh wrappers even though the resolved
 // subscription state hash is unchanged. The caller must hold muUpdateSub.
-// swapped reports whether Phase 3 already published a new outbound table.
-func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, force bool) (bool, error) {
+func (c *ControlPlane) updateSubscriptionsLocked(option *dialer.GlobalOption, force bool) (SubscriptionUpdateResult, error) {
 	return c.updateSubscriptionsWithContextLocked(c.ctx, option, force)
 }
 
-func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context, option *dialer.GlobalOption, force bool) (swapped bool, err error) {
+func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context, option *dialer.GlobalOption, force bool) (res SubscriptionUpdateResult, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if c.closed.Load() || ctx.Err() != nil {
-		return false, context.Canceled
+		return res, context.Canceled
 	}
 	if c.config == nil {
-		return false, fmt.Errorf("control plane not initialized for subscription updates")
+		return res, fmt.Errorf("control plane not initialized for subscription updates")
 	}
 
 	log.Warnln("[update-sub] Starting subscription update...")
@@ -2526,7 +2534,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	// failed subscription fetch or validation never leaves half-applied state.
 	dyn, err := c.loadDynamicSections()
 	if err != nil {
-		return false, err
+		return res, err
 	}
 
 	// Phase 1: Re-resolve subscriptions.
@@ -2554,10 +2562,10 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	}
 	newTagToNodeList := subscription.ResolveAllSubscriptionsContext(ctx, &client, c.subscriptionDir, nodeStrs, subStrs)
 	if c.closed.Load() || ctx.Err() != nil {
-		return false, context.Canceled
+		return res, context.Canceled
 	}
 	if len(subStrs) > 0 && len(newTagToNodeList) == 0 {
-		return false, fmt.Errorf("no nodes resolved from any subscription")
+		return res, fmt.Errorf("no nodes resolved from any subscription")
 	}
 
 	// Skip the swap when the resolved state (node links per tag plus group
@@ -2569,7 +2577,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	if !force && hash == c.lastSubHash {
 		c.commitDynamicSections(dyn, true)
 		log.Infoln("[update-sub] subscriptions unchanged; skipping dialer swap")
-		return false, nil
+		return res, nil
 	}
 
 	// Phase 2: plan the new outbound topology against the live table.
@@ -2581,7 +2589,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	oldInuse := oldTable.liveDialers()
 	layout, err := planOutboundLayout(oldTable.groups, oldTable.retired, c.groupDefHashes, dyn.groups)
 	if err != nil {
-		return false, fmt.Errorf("plan outbound layout: %w", err)
+		return res, fmt.Errorf("plan outbound layout: %w", err)
 	}
 	var routingCand *routingUpdateCandidate
 	var dnsCand *dnsUpdateCandidate
@@ -2593,7 +2601,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		log.Infoln("[update-sub] group set changed; validating routing/DNS references...")
 		routingCand, dnsCand, err = c.validateTopologyReferences(layout)
 		if err != nil {
-			return false, fmt.Errorf("group topology change rejected: %w", err)
+			return res, fmt.Errorf("group topology change rejected: %w", err)
 		}
 	}
 	if option == nil {
@@ -2608,7 +2616,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	forceRebuild := computeTransportForceRebuild(oldTable, option)
 	plans, created, err := c.prepareOutboundGroupsWith(layout, dyn.groups, newDialerSet, option, forceRebuild, nil)
 	if err != nil {
-		return false, err
+		return res, err
 	}
 	// Pre-build redirects before publishing the new outbound table so
 	// concurrent lookups never observe stale redirects paired with new groups.
@@ -2627,7 +2635,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		c.muOutboundRedirects.Unlock()
 	}
 	_, newInuse := c.applyPreparedOutbounds(layout, plans)
-	swapped = true
+	res.Swapped = true
 
 	redirErr := redirPrepErr
 	if redirErr == nil {
@@ -2670,7 +2678,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	}()
 
 	if redirErr != nil {
-		return swapped, fmt.Errorf("redirect update failed: %w", redirErr)
+		return res, fmt.Errorf("redirect update failed: %w", redirErr)
 	}
 
 	if layout.groupSetChanged {
@@ -2680,11 +2688,13 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 		// the one that was validated.
 		log.Infoln("[update-sub] group set changed; rebuilding routing and DNS for the new outbound ids...")
 		if err := c.applyPreparedRoutingUpdate(routingCand); err != nil {
-			return swapped, fmt.Errorf("update routing after group topology change: %w", err)
+			return res, fmt.Errorf("update routing after group topology change: %w", err)
 		}
+		res.RoutingRebuilt = true
 		if err := c.applyPreparedDnsUpdate(dnsCand); err != nil {
-			return swapped, fmt.Errorf("update dns after group topology change: %w", err)
+			return res, fmt.Errorf("update dns after group topology change: %w", err)
 		}
+		res.DNSRebuilt = true
 	} else if old := c.dnsRoutingResultCache.Swap(common.NewTimeWheelCache[dnsRoutingResultCacheKey, *bpfRoutingResult](1*time.Hour, 5*time.Second, nil)); old != nil {
 		old.Close()
 	}
@@ -2694,7 +2704,7 @@ func (c *ControlPlane) updateSubscriptionsWithContextLocked(ctx context.Context,
 	c.resolvedLinks = newDialerSet.SelectedLinks()
 	c.lastSubHash = hash
 	runtime.GC()
-	return swapped, nil
+	return res, nil
 }
 
 type dynamicSectionsSnapshot struct {
@@ -2797,9 +2807,6 @@ func (c *ControlPlane) reparseDynamicSections() (groups []config.Group, nodes, s
 				return nil, nil, nil, nil, fmt.Errorf("failed to parse subscription section: %w", err)
 			}
 		}
-	}
-	if groups == nil {
-		return nil, nil, nil, nil, fmt.Errorf("group section not found in config")
 	}
 	return groups, nodes, subs, entries, nil
 }
@@ -3216,28 +3223,35 @@ func (c *ControlPlane) reparseDnsSection() (*config.Dns, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to merge config: %w", err)
 	}
+	var dnsSec *config_parser.Section
 	for _, sec := range sections {
 		if sec.Name == "dns" {
-			var dnsCfg config.Dns
-			if err := config.SectionParser(reflect.ValueOf(&dnsCfg), sec); err != nil {
-				return nil, fmt.Errorf("failed to parse dns section: %w", err)
-			}
-			config.ApplyEmptyDnsDefaults(&dnsCfg)
-			// The hot path parses only this section, so it must run the same
-			// value checks a full config load applies through its patches.
-			if _, err := config.FunctionOrStringToFunctionE(dnsCfg.Routing.Request.Fallback); err != nil {
-				return nil, fmt.Errorf("dns.routing.request: %w", err)
-			}
-			if _, err := config.FunctionOrStringToFunctionE(dnsCfg.Routing.Response.Fallback); err != nil {
-				return nil, fmt.Errorf("dns.routing.response: %w", err)
-			}
-			if err := config.CheckDnsCachePolicy(&dnsCfg); err != nil {
-				return nil, err
-			}
-			return &dnsCfg, nil
+			dnsSec = sec
+			break
 		}
 	}
-	return nil, fmt.Errorf("dns section not found in config")
+	if dnsSec == nil {
+		// Mirror config.New(): dns is optional, so synthesize an empty section
+		// to apply documented defaults when the user omits dns {}.
+		dnsSec = &config_parser.Section{Name: "dns"}
+	}
+	var dnsCfg config.Dns
+	if err := config.SectionParser(reflect.ValueOf(&dnsCfg), dnsSec); err != nil {
+		return nil, fmt.Errorf("failed to parse dns section: %w", err)
+	}
+	config.ApplyEmptyDnsDefaults(&dnsCfg)
+	// The hot path parses only this section, so it must run the same
+	// value checks a full config load applies through its patches.
+	if _, err := config.FunctionOrStringToFunctionE(dnsCfg.Routing.Request.Fallback); err != nil {
+		return nil, fmt.Errorf("dns.routing.request: %w", err)
+	}
+	if _, err := config.FunctionOrStringToFunctionE(dnsCfg.Routing.Response.Fallback); err != nil {
+		return nil, fmt.Errorf("dns.routing.response: %w", err)
+	}
+	if err := config.CheckDnsCachePolicy(&dnsCfg); err != nil {
+		return nil, err
+	}
+	return &dnsCfg, nil
 }
 
 // UpdateDns re-reads the dns section from the config file and hot-swaps
@@ -3694,18 +3708,23 @@ func (c *ControlPlane) UpdateGlobal() (*config.Global, error) {
 // update uses it when both global and group/node/subscription changed, so old
 // dialers are not rebuilt by a separate global transport update first.
 func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (*config.Global, error) {
+	g, _, err := c.UpdateGlobalWithSubscriptionsWithResult(newGlobal)
+	return g, err
+}
+
+func (c *ControlPlane) UpdateGlobalWithSubscriptionsWithResult(newGlobal *config.Global) (*config.Global, SubscriptionUpdateResult, error) {
 	c.muUpdateGlobal.Lock()
 	defer c.muUpdateGlobal.Unlock()
 	c.muUpdateSub.Lock()
 	defer c.muUpdateSub.Unlock()
 	if c.closed.Load() {
-		return nil, context.Canceled
+		return nil, SubscriptionUpdateResult{}, context.Canceled
 	}
 
 	log.Warnln("[update-global] Starting combined global/subscription update...")
 	plan, err := c.prepareGlobalUpdate(newGlobal)
 	if err != nil {
-		return nil, err
+		return nil, SubscriptionUpdateResult{}, err
 	}
 	defer plan.close()
 
@@ -3718,21 +3737,21 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 	var prevPin bool
 	if plan.crashBehaviorChanged {
 		if c.core == nil || c.core.bpf == nil {
-			return nil, fmt.Errorf("eBPF objects are not available")
+			return nil, SubscriptionUpdateResult{}, fmt.Errorf("eBPF objects are not available")
 		}
 		havePrevCrash = c.core.bpf.CrashBehaviorMap.Lookup(uint32(0), &prevCrash) == nil
 		prevPin = c.core.PinTcxLinksEnabled()
 		wantPin := plan.crashBehavior != consts.CrashBehavior_Bypass
 		if wantPin {
 			if err := c.core.SetPinTcxLinks(true); err != nil {
-				return nil, fmt.Errorf("updating TCX link pinning: %w", err)
+				return nil, SubscriptionUpdateResult{}, fmt.Errorf("updating TCX link pinning: %w", err)
 			}
 		}
 		if err := c.core.bpf.CrashBehaviorMap.Update(uint32(0), uint8(plan.crashBehavior), ebpf.UpdateAny); err != nil {
 			if wantPin {
 				_ = c.core.SetPinTcxLinks(prevPin)
 			}
-			return nil, fmt.Errorf("updating crash_behavior_map: %w", err)
+			return nil, SubscriptionUpdateResult{}, fmt.Errorf("updating crash_behavior_map: %w", err)
 		}
 		if !wantPin {
 			if err := c.core.SetPinTcxLinks(false); err != nil {
@@ -3745,9 +3764,9 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 
 	option := dialer.NewGlobalOption(plan.trimmed)
 	option.CheckOptionsProvider = &globalCheckOptionsProvider{store: c.runtimeStore}
-	swapped, err := c.updateSubscriptionsLocked(option, plan.transportChanged)
+	subRes, err := c.updateSubscriptionsLocked(option, plan.transportChanged)
 	if err != nil {
-		if !swapped {
+		if !subRes.Swapped {
 			// Roll back global runtime/BPF state only if the outbound table was not swapped.
 			c.runtimeStore.store(prevRuntime)
 			if plan.crashBehaviorChanged && c.core != nil && c.core.bpf != nil {
@@ -3781,13 +3800,13 @@ func (c *ControlPlane) UpdateGlobalWithSubscriptions(newGlobal *config.Global) (
 				log.WithError(commitErr).Warn("[update-global] failed to commit global state after partial subscription swap")
 			}
 		}
-		return nil, err
+		return nil, subRes, err
 	}
 	plan.crashBehaviorChanged = false
 	if err := c.commitGlobalUpdate(plan, nil); err != nil {
-		return nil, err
+		return nil, subRes, err
 	}
-	return newGlobal, nil
+	return newGlobal, subRes, nil
 }
 
 // UpdateRouting re-reads the routing section from the config file and applies

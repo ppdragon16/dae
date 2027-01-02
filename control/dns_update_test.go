@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// TestReparseDnsSectionForUpdate pins what `dae update dns` sees when it
+// TestReparseDnsSectionForUpdate pins what DNS hot updates (`dae update` / `dae update geo`) see when they
 // re-reads the config file: defaults are applied to omitted fields (so a hot
 // update must not silently flip optimistic_cache to false), the new options are
 // carried over, and the same value checks run as on a full load.
@@ -73,6 +73,18 @@ func TestReparseDnsSectionForUpdate(t *testing.T) {
 		}
 		if got := dnsCfg.NoOptimisticCache; len(got) != 2 || got[0] != "suffix:lan" || got[1] != "full:dyn.example.com" {
 			t.Fatalf("no_optimistic_cache = %v", got)
+		}
+	})
+
+	t.Run("omitted dns section synthesizes defaults", func(t *testing.T) {
+		c := write(t, "global {}\nrouting {}\n")
+		dnsCfg, err := c.reparseDnsSection()
+		if err != nil {
+			t.Fatalf("reparseDnsSection(omitted dns): %v", err)
+		}
+		if !dnsCfg.EnableCache || !dnsCfg.OptimisticCache {
+			t.Fatalf("expected defaults applied for omitted dns section, got enable_cache=%v optimistic_cache=%v",
+				dnsCfg.EnableCache, dnsCfg.OptimisticCache)
 		}
 	})
 

@@ -38,10 +38,8 @@ func TestReloadUpdateFallbackResetsProgressMarker(t *testing.T) {
 	}{
 		{"reload", reloadCmd.Run, consts.ReloadSend},
 		{"update-sub", updateSubCmd.Run, consts.UpdateSubSend},
-		{"update-dns", updateDnsCmd.Run, consts.UpdateDnsSend},
-		{"update-routing", updateRoutingCmd.Run, consts.UpdateRoutingSend},
-		{"update-global", updateGlobalCmd.Run, consts.UpdateGlobalSend},
-		{"update-api", updateApiCmd.Run, consts.UpdateApiSend},
+		{"update-geo", updateGeoCmd.Run, consts.UpdateGeoSend},
+		{"update-all", updateAllCmd.Run, consts.UpdateAllSend},
 		{"update-smart", updateCmd.Run, consts.UpdateSmartSend},
 	}
 

@@ -19,32 +19,13 @@ const (
 	UpdateSubError
 )
 
+// Internal DNS-only reload markers used strictly by PUT /api/static/{name}
+// (persist=true). Not exposed as a CLI subcommand or /api/config/update/dns.
 const (
 	UpdateDnsSend = '8' + iota
 	UpdateDnsProcessing
 	UpdateDnsDone
 	UpdateDnsError
-)
-
-const (
-	UpdateRoutingSend = '<' + iota
-	UpdateRoutingProcessing
-	UpdateRoutingDone
-	UpdateRoutingError
-)
-
-const (
-	UpdateGlobalSend = 'D' + iota
-	UpdateGlobalProcessing
-	UpdateGlobalDone
-	UpdateGlobalError
-)
-
-const (
-	UpdateApiSend = 'H' + iota
-	UpdateApiProcessing
-	UpdateApiDone
-	UpdateApiError
 )
 
 const (
@@ -61,6 +42,20 @@ const (
 	DieError
 )
 
+const (
+	UpdateGeoSend = 'T' + iota
+	UpdateGeoProcessing
+	UpdateGeoDone
+	UpdateGeoError
+)
+
+const (
+	UpdateAllSend = 'X' + iota
+	UpdateAllProcessing
+	UpdateAllDone
+	UpdateAllError
+)
+
 // IsTerminalProgressCode reports whether code is a completed or failed
 // progress marker for any update operation.
 func IsTerminalProgressCode(code byte) bool {
@@ -68,9 +63,8 @@ func IsTerminalProgressCode(code byte) bool {
 	case ReloadDone, ReloadError,
 		UpdateSubDone, UpdateSubError,
 		UpdateDnsDone, UpdateDnsError,
-		UpdateRoutingDone, UpdateRoutingError,
-		UpdateGlobalDone, UpdateGlobalError,
-		UpdateApiDone, UpdateApiError,
+		UpdateGeoDone, UpdateGeoError,
+		UpdateAllDone, UpdateAllError,
 		UpdateSmartDone, UpdateSmartError,
 		DieDone, DieError:
 		return true

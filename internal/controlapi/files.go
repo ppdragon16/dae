@@ -626,15 +626,14 @@ type OpsImpl struct {
 	opMu sync.Mutex
 	// ProgressPath is /var/run/dae.progress by default.
 	ProgressPath string
-	// SignalReload / SignalUpdateSubs / SignalUpdateDns / SignalUpdateRouting
-	// are the send functions (one per dae update target).
-	SignalReload        func(ctx context.Context) error
-	SignalUpdateSubs    func(ctx context.Context) error
-	SignalUpdateDns     func(ctx context.Context) error
-	SignalUpdateRouting func(ctx context.Context) error
-	SignalUpdateGlobal  func(ctx context.Context) error
-	SignalUpdateApi     func(ctx context.Context) error
-	SignalUpdateSmart   func(ctx context.Context) error
+	// SignalReload / SignalUpdateSubs / SignalUpdateGeo / SignalUpdateAll /
+	// SignalUpdateSmart are the send functions (one per dae update target).
+	SignalReload      func(ctx context.Context) error
+	SignalUpdateSubs  func(ctx context.Context) error
+	SignalUpdateDns   func(ctx context.Context) error
+	SignalUpdateGeo   func(ctx context.Context) error
+	SignalUpdateAll   func(ctx context.Context) error
+	SignalUpdateSmart func(ctx context.Context) error
 	// RestartFunc runs the service restart, detached.
 	RestartFunc func(ctx context.Context) error
 }
@@ -658,46 +657,36 @@ func (o *OpsImpl) Reload(ctx context.Context) error {
 	return o.runSignalOp(ctx, "reload", o.SignalReload, reloadResult)
 }
 
-// UpdateDns sends the update-dns signal: it rebuilds the DNS controller,
-// clearing its caches, and re-applies the dns config section.
-func (o *OpsImpl) UpdateDns(ctx context.Context) error {
-	return o.runSignalOp(ctx, "update-dns", o.SignalUpdateDns, updateDnsResult)
+// UpdateGeo sends the update-geo signal: it reloads geo data assets and
+// re-applies the dns and routing sections without a full reload.
+func (o *OpsImpl) UpdateGeo(ctx context.Context) error {
+	return o.runSignalOp(ctx, "update-geo", o.SignalUpdateGeo, updateGeoResult)
 }
 
-// UpdateRouting sends the update-routing signal: it re-resolves the routing
-// ruleset (geoip/geosite providers) without a full reload.
-func (o *OpsImpl) UpdateRouting(ctx context.Context) error {
-	return o.runSignalOp(ctx, "update-routing", o.SignalUpdateRouting, updateRoutingResult)
+// UpdateAll sends the update-all signal: it force-updates subscriptions and
+// geo assets along with changed config sections; an unsupported global change
+// makes the daemon fall back to a full reload, whose terminal code is also
+// accepted here.
+func (o *OpsImpl) UpdateAll(ctx context.Context) error {
+	return o.runSignalOp(ctx, "update-all", o.SignalUpdateAll, updateAllResult, reloadResult)
 }
 
-// UpdateGlobal sends the update-global signal: it re-applies the hot-updatable
-// subset of the global config section.
-func (o *OpsImpl) UpdateGlobal(ctx context.Context) error {
-	return o.runSignalOp(ctx, "update-global", o.SignalUpdateGlobal, updateGlobalResult)
-}
-
-// UpdateSmart compares the config file with the live config and applies the
-// changed hot-updatable sections; an unsupported change makes the daemon fall
-// back to a full reload, whose terminal code is also accepted here.
+// UpdateSmart compares the config file and geo assets with the live state and
+// applies the changed hot-updatable sections; an unsupported change makes the
+// daemon fall back to a full reload, whose terminal code is also accepted here.
 func (o *OpsImpl) UpdateSmart(ctx context.Context) error {
 	return o.runSignalOp(ctx, "update-smart", o.SignalUpdateSmart, updateSmartResult, reloadResult)
-}
-
-// UpdateApi sends the update-api signal. Applying api settings restarts the
-// control API server, so this returns after the signal is sent instead of
-// waiting for a terminal code; validation happens in the signal function.
-func (o *OpsImpl) UpdateApi(ctx context.Context) error {
-	o.opMu.Lock()
-	defer o.opMu.Unlock()
-	if o.SignalUpdateApi == nil {
-		return fmt.Errorf("update-api is not wired")
-	}
-	return o.SignalUpdateApi(ctx)
 }
 
 // UpdateSubs waits until the subscription update finishes.
 func (o *OpsImpl) UpdateSubs(ctx context.Context) error {
 	return o.runSignalOp(ctx, "update-sub", o.SignalUpdateSubs, updateSubResult)
+}
+
+// UpdateDns waits until the internal DNS-only reload finishes. Used strictly by
+// PUT /api/static/{name} (persist=true); not exposed as /api/config/update/dns.
+func (o *OpsImpl) UpdateDns(ctx context.Context) error {
+	return o.runSignalOp(ctx, "update-dns", o.SignalUpdateDns, updateDnsResult)
 }
 
 // Restart fires the detached restart.
@@ -714,32 +703,30 @@ func (o *OpsImpl) Restart(ctx context.Context) error {
 type opResult struct{ done, failed byte }
 
 var (
-	reloadResult        = opResult{consts.ReloadDone, consts.ReloadError}
-	updateSubResult     = opResult{consts.UpdateSubDone, consts.UpdateSubError}
-	updateDnsResult     = opResult{consts.UpdateDnsDone, consts.UpdateDnsError}
-	updateRoutingResult = opResult{consts.UpdateRoutingDone, consts.UpdateRoutingError}
-	updateGlobalResult  = opResult{consts.UpdateGlobalDone, consts.UpdateGlobalError}
-	updateSmartResult   = opResult{consts.UpdateSmartDone, consts.UpdateSmartError}
+	reloadResult      = opResult{consts.ReloadDone, consts.ReloadError}
+	updateSubResult   = opResult{consts.UpdateSubDone, consts.UpdateSubError}
+	updateDnsResult   = opResult{consts.UpdateDnsDone, consts.UpdateDnsError}
+	updateGeoResult   = opResult{consts.UpdateGeoDone, consts.UpdateGeoError}
+	updateAllResult   = opResult{consts.UpdateAllDone, consts.UpdateAllError}
+	updateSmartResult = opResult{consts.UpdateSmartDone, consts.UpdateSmartError}
 )
 
 // progressCodeNames maps every terminal code to the operation that writes it.
 var progressCodeNames = map[byte]string{
-	consts.ReloadDone:         "reload",
-	consts.ReloadError:        "reload",
-	consts.UpdateSubDone:      "update-sub",
-	consts.UpdateSubError:     "update-sub",
-	consts.UpdateDnsDone:      "update-dns",
-	consts.UpdateDnsError:     "update-dns",
-	consts.UpdateRoutingDone:  "update-routing",
-	consts.UpdateRoutingError: "update-routing",
-	consts.UpdateGlobalDone:   "update-global",
-	consts.UpdateGlobalError:  "update-global",
-	consts.UpdateApiDone:      "update-api",
-	consts.UpdateApiError:     "update-api",
-	consts.UpdateSmartDone:    "update-smart",
-	consts.UpdateSmartError:   "update-smart",
-	consts.DieDone:            "die",
-	consts.DieError:           "die",
+	consts.ReloadDone:       "reload",
+	consts.ReloadError:      "reload",
+	consts.UpdateSubDone:    "update-sub",
+	consts.UpdateSubError:   "update-sub",
+	consts.UpdateDnsDone:    "update-dns",
+	consts.UpdateDnsError:   "update-dns",
+	consts.UpdateGeoDone:    "update-geo",
+	consts.UpdateGeoError:   "update-geo",
+	consts.UpdateAllDone:    "update-all",
+	consts.UpdateAllError:   "update-all",
+	consts.UpdateSmartDone:  "update-smart",
+	consts.UpdateSmartError: "update-smart",
+	consts.DieDone:          "die",
+	consts.DieError:         "die",
 }
 
 // waitForDone polls the progress file until the signalled operation reports
@@ -751,7 +738,7 @@ func waitForDone(progressPath string, ctx context.Context, wants ...opResult) er
 	if len(wants) == 0 {
 		return errors.New("no expected operation result")
 	}
-	const poll = 200 * time.Millisecond
+	const poll = 50 * time.Millisecond
 	deadline := time.Now().Add(60 * time.Second)
 	for {
 		b, err := os.ReadFile(progressPath)

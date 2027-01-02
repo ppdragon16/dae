@@ -18,8 +18,9 @@ import (
 )
 
 // asyncUpdateWg tracks in-flight asynchronous SIGHUP hot-update goroutines
-// (update-sub, update-dns, update-routing) so a concurrent SIGUSR1 full reload
-// waits for them to finish before ejecting BPF and swapping the control plane.
+// (update-sub, update-geo, deferred smart/all API restart) so a concurrent
+// SIGUSR1 full reload waits for them to finish before ejecting BPF and
+// swapping the control plane.
 var asyncUpdateWg sync.WaitGroup
 
 // runUpdateSignal handles one SIGHUP update request: guards duplicate signals,
@@ -35,7 +36,7 @@ func runUpdateSignal(
 ) {
 	std.Warnf("[%s] Received %s signal", name, name)
 	if !guard.CompareAndSwap(false, true) {
-		std.Warnf("[%s] %s update already in progress; skipping duplicate signal", name, action)
+		std.Warnf("[%s] another update is already in progress; skipping signal", name)
 		return
 	}
 	_ = writeSignalProgressFile([]byte{processing})

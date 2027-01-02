@@ -581,17 +581,13 @@
   // 内容整体往下推. 现在收进右侧一个小按钮里, 点开才是菜单; 动作本身都是全局的,
   // 反馈 (执行中/结果) 写在菜单底部, 菜单收起后也能看到.
   var COMMANDS = [
-    // 无参数 update: 按配置 diff 依次热更新；不支持的热字段会回退到完整 reload,
-    // 可能重启 API server, 所以连接断开也按"已发出"处理.
-    { cmd: 'update',         path: '/api/config/update',         label: 'dae update', disconnect: true, disconnectKey: 'action.smartUpdateSent' },
-    // 与 CLI 一致: `dae update` 的子命令是 sub / dns / routing (空格, 不是连字符)
-    { cmd: 'update-sub',     path: '/api/config/update/sub',     label: 'dae update sub' },
-    { cmd: 'update-dns',     path: '/api/config/update/dns',     label: 'dae update dns' },
-    { cmd: 'update-routing', path: '/api/config/update/routing', label: 'dae update routing' },
-    { cmd: 'update-global',  path: '/api/config/update/global',  label: 'dae update global' },
-    // update-api restarts the control API server; the current request may lose
-    // its connection, which is expected rather than a failure.
-    { cmd: 'update-api',     path: '/api/config/update/api',     label: 'dae update api', disconnect: true },
+    // 无参数 update: 按配置和 geo 文件 diff 依次热更新；变更 api 或不支持的
+    // 热字段时可能重启 API server 或回退完整 reload，连接断开也按"已发出"处理.
+    { cmd: 'update',     path: '/api/config/update',     label: 'dae update', disconnect: true, disconnectKey: 'action.smartUpdateSent' },
+    // 与 CLI 一致: `dae update` 的子命令是 sub / geo / all (空格, 不是连字符)
+    { cmd: 'update-sub', path: '/api/config/update/sub', label: 'dae update sub' },
+    { cmd: 'update-geo', path: '/api/config/update/geo', label: 'dae update geo' },
+    { cmd: 'update-all', path: '/api/config/update/all', label: 'dae update all', disconnect: true, disconnectKey: 'action.smartUpdateSent' },
     // reload 挪到倒数第二 (倒数第一是危险动作 restart)
     { cmd: 'reload',   path: '/api/config/reload',         label: 'dae reload' },
     { cmd: 'restart',  path: '/api/system/restart',        labelKey: 'action.restart', danger: true }
@@ -795,15 +791,15 @@
         close();
       } catch (err) {
         // restart 的请求常常收不到响应 (进程正在退出重启), 这不算失败.
-        // update-api 成功时, 或 smart update 更新 api / 回退完整 reload 时,
+        // update / update-all 更新 api 或回退完整 reload 时,
         // API server 也会重启; 校验失败会收到 HTTP 错误, 所以只把连接层错误
         // 当作 "已发出, 等待重连".
         if (c.danger) {
           setStatus(t('action.restartSent'), 'ok');
           close();
         } else if (c.disconnect && !(err && err.isHttpError)) {
-          // 断线即成功: 命令自身的提示优先, 没写就用 api 重启那条
-          setStatus(c.disconnectKey ? t(c.disconnectKey) : t('action.apiRestartSent'), 'ok');
+          // 断线即成功: 命令自身的提示优先, 没写就用 smart update 那条
+          setStatus(c.disconnectKey ? t(c.disconnectKey) : t('action.smartUpdateSent'), 'ok');
           close();
         } else {
           setStatus(label + ' ✗ ' + t('cmd.failed', { msg: err && err.message ? err.message : err }), 'bad');

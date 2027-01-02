@@ -24,7 +24,7 @@ func TestRunUpdateSignalProgress(t *testing.T) {
 	var guard atomic.Bool
 	called := false
 	runUpdateSignal("update-test", "test",
-		consts.UpdateGlobalProcessing, consts.UpdateGlobalDone, consts.UpdateGlobalError,
+		consts.UpdateGeoProcessing, consts.UpdateGeoDone, consts.UpdateGeoError,
 		&guard, false, func() error {
 			called = true
 			return nil
@@ -33,25 +33,25 @@ func TestRunUpdateSignalProgress(t *testing.T) {
 		t.Fatalf("sync update called=%v guard=%v", called, guard.Load())
 	}
 	code, content, err := readSignalProgressFile()
-	if err != nil || code != consts.UpdateGlobalDone || !strings.Contains(content, "OK") {
+	if err != nil || code != consts.UpdateGeoDone || !strings.Contains(content, "OK") {
 		t.Fatalf("done progress = %q/%q/%v", code, content, err)
 	}
 
 	runUpdateSignal("update-test", "test",
-		consts.UpdateGlobalProcessing, consts.UpdateGlobalDone, consts.UpdateGlobalError,
+		consts.UpdateGeoProcessing, consts.UpdateGeoDone, consts.UpdateGeoError,
 		&guard, false, func() error { return errors.New("boom") })
 	if guard.Load() {
 		t.Fatal("guard remained set after sync failure")
 	}
 	code, content, err = readSignalProgressFile()
-	if err != nil || code != consts.UpdateGlobalError || !strings.Contains(content, "boom") {
+	if err != nil || code != consts.UpdateGeoError || !strings.Contains(content, "boom") {
 		t.Fatalf("error progress = %q/%q/%v", code, content, err)
 	}
 
 	guard.Store(true)
 	called = false
 	runUpdateSignal("update-test", "test",
-		consts.UpdateGlobalProcessing, consts.UpdateGlobalDone, consts.UpdateGlobalError,
+		consts.UpdateGeoProcessing, consts.UpdateGeoDone, consts.UpdateGeoError,
 		&guard, false, func() error {
 			called = true
 			return nil
@@ -60,7 +60,7 @@ func TestRunUpdateSignalProgress(t *testing.T) {
 		t.Fatal("duplicate signal ran the update")
 	}
 	code, _, _ = readSignalProgressFile()
-	if code != consts.UpdateGlobalError {
+	if code != consts.UpdateGeoError {
 		t.Fatalf("duplicate signal changed progress to %q", code)
 	}
 	guard.Store(false)

@@ -130,15 +130,14 @@ func startControlAPIServer(cfgFile string, c *control.ControlPlane, apiCfg confi
 		})
 	})
 	ops := &controlapi.OpsImpl{
-		ProgressPath:        SignalProgressFilePath,
-		SignalReload:        signalReload,
-		SignalUpdateSubs:    signalUpdate(consts.UpdateSubSend),
-		SignalUpdateDns:     signalUpdate(consts.UpdateDnsSend),
-		SignalUpdateRouting: signalUpdate(consts.UpdateRoutingSend),
-		SignalUpdateGlobal:  signalUpdate(consts.UpdateGlobalSend),
-		SignalUpdateApi:     signalUpdateApi(cfgFile),
-		SignalUpdateSmart:   signalUpdate(consts.UpdateSmartSend),
-		RestartFunc:         restartDaemon,
+		ProgressPath:      SignalProgressFilePath,
+		SignalReload:      signalReload,
+		SignalUpdateSubs:  signalUpdate(consts.UpdateSubSend),
+		SignalUpdateDns:   signalUpdate(consts.UpdateDnsSend),
+		SignalUpdateGeo:   signalUpdate(consts.UpdateGeoSend),
+		SignalUpdateAll:   signalUpdate(consts.UpdateAllSend),
+		SignalUpdateSmart: signalUpdate(consts.UpdateSmartSend),
+		RestartFunc:       restartDaemon,
 	}
 	// /api/metrics renders natively inside the API (common.MetricsHandler), so
 	// the dashboard and Prometheus need no separate metrics listener.
@@ -165,19 +164,6 @@ func startControlAPIServer(cfgFile string, c *control.ControlPlane, apiCfg confi
 	return nil
 }
 
-// readApiConfig reads and validates the api section from the config file for a
-// hot update. Nothing is stopped or changed until this succeeds.
-func readApiConfig(cfgFile string) (config.Api, error) {
-	conf, _, err := readConfig(cfgFile)
-	if err != nil {
-		return config.Api{}, fmt.Errorf("re-reading api config failed: %w", err)
-	}
-	if err := validateApiConfig(conf); err != nil {
-		return config.Api{}, err
-	}
-	return conf.Api, nil
-}
-
 // updateControlAPIServer applies a validated api config. If starting the new
 // server fails, it attempts to restore the previous API config so a bad listen
 // address does not leave the API permanently down. The caller must have
@@ -190,19 +176,6 @@ func updateControlAPIServer(cfgFile string, c *control.ControlPlane, oldApi, new
 		return fmt.Errorf("starting updated Control API: %w", err)
 	}
 	return nil
-}
-
-// signalUpdateApi validates the new api section before writing the update
-// marker. This lets an HTTP-triggered update report validation errors while
-// the old API server is still running; the actual restart happens in the
-// SIGHUP handler, so the triggering request can return without waiting.
-func signalUpdateApi(cfgFile string) func(context.Context) error {
-	return func(ctx context.Context) error {
-		if _, err := readApiConfig(cfgFile); err != nil {
-			return err
-		}
-		return signalUpdate(consts.UpdateApiSend)(ctx)
-	}
 }
 
 // stopControlAPIServer shuts the API server down (called on exit).
@@ -252,8 +225,8 @@ func signalReload(ctx context.Context) error {
 	return signalDaemon(consts.ReloadSend, syscall.SIGUSR1)
 }
 
-// signalUpdate mirrors `dae update sub|dns|routing`: write the progress-file
-// discriminator and signal SIGHUP.
+// signalUpdate mirrors `dae update sub|geo|all` (and smart): write the
+// progress-file discriminator and signal SIGHUP.
 func signalUpdate(marker byte) func(context.Context) error {
 	return func(ctx context.Context) error {
 		return signalDaemon(marker, syscall.SIGHUP)

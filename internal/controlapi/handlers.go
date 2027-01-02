@@ -43,7 +43,7 @@ func (s *Server) apiRoutes() []route {
 		{"PUT", "/api/config/file", s.guardFiles, s.handleConfigFilePut},
 		{"POST", "/api/config/reload", s.guardOps, s.handleReload},
 		// No target: `dae update` (smart diff update). One endpoint per dae target:
-		// `dae update sub|dns|routing|global|api`.
+		// `dae update sub|geo|all`.
 		{"POST", "/api/config/update", s.guardOps, s.handleConfigUpdateSmart},
 		{"POST", "/api/config/update/{target}", s.guardOps, s.handleConfigUpdate},
 		{"POST", "/api/system/restart", s.guardOps, s.handleRestart},
@@ -377,15 +377,11 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 }
 
 // updateTargets maps the URL segment to the dae command it performs. The names
-// follow `dae update sub|dns|routing` rather than clash's `/dns/flush`: dae's
-// update-dns rebuilds the DNS controller and re-applies the dns section, which
-// is more than flushing a resolver cache.
+// follow `dae update sub|geo|all` rather than clash's `/dns/flush`.
 var updateTargets = map[string]func(Ops) func(context.Context) error{
-	"sub":     func(o Ops) func(context.Context) error { return o.UpdateSubs },
-	"dns":     func(o Ops) func(context.Context) error { return o.UpdateDns },
-	"routing": func(o Ops) func(context.Context) error { return o.UpdateRouting },
-	"global":  func(o Ops) func(context.Context) error { return o.UpdateGlobal },
-	"api":     func(o Ops) func(context.Context) error { return o.UpdateApi },
+	"sub": func(o Ops) func(context.Context) error { return o.UpdateSubs },
+	"geo": func(o Ops) func(context.Context) error { return o.UpdateGeo },
+	"all": func(o Ops) func(context.Context) error { return o.UpdateAll },
 }
 
 func (s *Server) handleConfigUpdateSmart(w http.ResponseWriter, r *http.Request) {
@@ -401,18 +397,11 @@ func (s *Server) handleConfigUpdate(w http.ResponseWriter, r *http.Request) {
 	pick, ok := updateTargets[target]
 	if !ok {
 		writeErr(w, http.StatusNotFound, "unknown_target",
-			fmt.Sprintf("unknown update target %q; want sub, dns, routing, global, api, or no target for a smart update", target))
+			fmt.Sprintf("unknown update target %q; want sub, geo, all, or no target for a smart update", target))
 		return
 	}
 	if err := pick(s.ops)(r.Context()); err != nil {
 		writeErr(w, http.StatusInternalServerError, "update_failed", err.Error())
-		return
-	}
-	if target == "api" {
-		// The API server restarts asynchronously; the caller may lose this
-		// connection while it does, so this is an accepted request, not a
-		// completed update.
-		writeJSON(w, http.StatusAccepted, map[string]string{"status": "updating", "target": target})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "updated", "target": target})

@@ -209,12 +209,11 @@ func (o *stubOps) Reload(ctx context.Context) error { return o.reloadErr }
 func (o *stubOps) UpdateSubs(ctx context.Context) error {
 	return o.record("sub")
 }
-func (o *stubOps) UpdateDns(ctx context.Context) error     { return o.record("dns") }
-func (o *stubOps) UpdateRouting(ctx context.Context) error { return o.record("routing") }
-func (o *stubOps) UpdateGlobal(ctx context.Context) error  { return o.record("global") }
-func (o *stubOps) UpdateApi(ctx context.Context) error     { return o.record("api") }
-func (o *stubOps) UpdateSmart(ctx context.Context) error   { return o.record("smart") }
-func (o *stubOps) Restart(ctx context.Context) error       { o.restarted = true; return nil }
+func (o *stubOps) UpdateDns(ctx context.Context) error   { return o.record("dns") }
+func (o *stubOps) UpdateGeo(ctx context.Context) error   { return o.record("geo") }
+func (o *stubOps) UpdateAll(ctx context.Context) error   { return o.record("all") }
+func (o *stubOps) UpdateSmart(ctx context.Context) error { return o.record("smart") }
+func (o *stubOps) Restart(ctx context.Context) error     { o.restarted = true; return nil }
 
 func (o *stubOps) record(target string) error {
 	if o.updated == nil {
@@ -426,11 +425,11 @@ func TestLifecycle(t *testing.T) {
 	}
 }
 
-// TestConfigUpdateTargets covers the `dae update sub|dns|routing|global|api`
+// TestConfigUpdateTargets covers the `dae update sub|geo|all` and smart update
 // endpoints.
 func TestConfigUpdateTargets(t *testing.T) {
 	s, _, ops := newTestServer(t, "k")
-	for _, target := range []string{"sub", "dns", "routing", "global"} {
+	for _, target := range []string{"sub", "geo", "all"} {
 		rec := do(t, s, "POST", "/api/config/update/"+target, "k", "")
 		if rec.Code != 200 {
 			t.Fatalf("%s: %d %s", target, rec.Code, rec.Body.String())
@@ -441,22 +440,11 @@ func TestConfigUpdateTargets(t *testing.T) {
 			t.Fatalf("%s body: %v", target, res)
 		}
 	}
-	// api update is asynchronous: the request is accepted before the control
-	// API server restarts.
-	rec := do(t, s, "POST", "/api/config/update/api", "k", "")
-	if rec.Code != 202 {
-		t.Fatalf("api: %d %s", rec.Code, rec.Body.String())
-	}
-	var apiRes map[string]string
-	_ = json.Unmarshal(rec.Body.Bytes(), &apiRes)
-	if apiRes["target"] != "api" || apiRes["status"] != "updating" {
-		t.Fatalf("api body: %v", apiRes)
-	}
-	if !ops.updated["sub"] || !ops.updated["dns"] || !ops.updated["routing"] || !ops.updated["global"] || !ops.updated["api"] {
+	if !ops.updated["sub"] || !ops.updated["geo"] || !ops.updated["all"] {
 		t.Fatalf("ops not called: %v", ops.updated)
 	}
-	// No target compares the config file with the live config (smart update).
-	rec = do(t, s, "POST", "/api/config/update", "k", "")
+	// No target compares the config file and geo assets with live state (smart update).
+	rec := do(t, s, "POST", "/api/config/update", "k", "")
 	if rec.Code != 200 {
 		t.Fatalf("smart update: %d %s", rec.Code, rec.Body.String())
 	}
@@ -468,12 +456,14 @@ func TestConfigUpdateTargets(t *testing.T) {
 	if !ops.updated["smart"] {
 		t.Fatalf("smart update op not called: %v", ops.updated)
 	}
-	// An unknown target is a 404 with a code, not a silent no-op.
-	rec = do(t, s, "POST", "/api/config/update/nope", "k", "")
-	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "unknown_target") {
-		t.Fatalf("unknown target: %d %s", rec.Code, rec.Body.String())
+	// Removed and unknown targets return 404 with unknown_target.
+	for _, removed := range []string{"dns", "routing", "global", "api", "nope"} {
+		rec = do(t, s, "POST", "/api/config/update/"+removed, "k", "")
+		if rec.Code != 404 || !strings.Contains(rec.Body.String(), "unknown_target") {
+			t.Fatalf("target %q: %d %s", removed, rec.Code, rec.Body.String())
+		}
 	}
-	// The clash-style path is gone: update-dns is not a cache-only flush.
+	// The clash-style path is gone: update-geo is not a cache-only flush.
 	if rec := do(t, s, "POST", "/api/dns/flush", "k", ""); rec.Code != 404 {
 		t.Fatalf("/api/dns/flush = %d, want 404", rec.Code)
 	}
@@ -627,23 +617,6 @@ func TestWaitForDoneRejectsAnotherOperation(t *testing.T) {
 	err = run(string(consts.ReloadDone) + "\nOK")
 	if err == nil || !strings.Contains(err.Error(), "instead of") {
 		t.Fatalf("reload result after update-sub = %v, want an error naming the mismatch", err)
-	}
-}
-
-// UpdateApi must return after sending the signal: applying it restarts the API
-// server, so waiting for a terminal progress code would deadlock the request
-// until the server shutdown timeout.
-func TestUpdateApiDoesNotWaitForProgress(t *testing.T) {
-	called := false
-	ops := &OpsImpl{SignalUpdateApi: func(context.Context) error {
-		called = true
-		return nil
-	}}
-	if err := ops.UpdateApi(context.Background()); err != nil {
-		t.Fatalf("UpdateApi: %v", err)
-	}
-	if !called {
-		t.Fatal("SignalUpdateApi was not called")
 	}
 }
 
@@ -878,11 +851,11 @@ func TestTrafficStream(t *testing.T) {
 	}
 }
 
-func TestUpdateDnsAndConnections(t *testing.T) {
+func TestUpdateGeoAndConnections(t *testing.T) {
 	s, _, ops := newTestServer(t, "k")
-	rec := do(t, s, "POST", "/api/config/update/dns", "k", "")
-	if rec.Code != 200 || !ops.updated["dns"] {
-		t.Fatalf("update dns: %d updated=%v", rec.Code, ops.updated)
+	rec := do(t, s, "POST", "/api/config/update/geo", "k", "")
+	if rec.Code != 200 || !ops.updated["geo"] {
+		t.Fatalf("update geo: %d updated=%v", rec.Code, ops.updated)
 	}
 	rec = do(t, s, "GET", "/api/connections", "k", "")
 	var res map[string]any
@@ -1578,8 +1551,8 @@ func TestStaticEntryPersist(t *testing.T) {
 	if body["created"] != true || body["dns_updated"] != true {
 		t.Fatalf("create response: %v", body)
 	}
-	if !ops.updated["dns"] {
-		t.Fatalf("creating an entry must re-apply the dns section, updated=%v", ops.updated)
+	if !ops.updated["dns"] || ops.updated["smart"] {
+		t.Fatalf("creating an entry must trigger dns-only update (not smart), updated=%v", ops.updated)
 	}
 	got, _ = os.ReadFile(cfg)
 	if !strings.Contains(string(got), "    lab {\n      a: '10.0.0.1'\n      ttl: 60\n    }") {

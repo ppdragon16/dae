@@ -178,32 +178,31 @@ Key rules and behavior:
 `dae update` allows hot-updating specific parts of the running configuration **without a full reload**. It works by re-reading the config file and applying only the changed sections. Existing connections are preserved while their outbound ID remains in use; removing an outbound ID (for example, deleting a group) interrupts connections that use it.
 
 ```bash
-dae update          # Smart update: diff the config file and apply changed hot sections
-dae update sub      # Re-fetch subscriptions, refresh nodes and group topology
-dae update dns      # Apply DNS config changes (upstreams, routing rules)
-dae update routing  # Apply routing rule changes
-dae update global   # Apply hot-updatable global settings
-dae update api      # Apply api settings by restarting the control API server
+dae update      # Smart update: diff config + referenced geo assets and apply changed hot sections
+dae update sub  # Re-fetch subscriptions, refresh nodes and group topology
+dae update geo  # Force reload geo assets and rebuild DNS + routing matchers
+dae update all  # Force update sub + geo along with any changed config sections
 ```
 
 ### `dae update` (smart update)
 
-With no subcommand, `dae update` re-reads the merged config and compares it with
-the last applied config, then dispatches only the changed hot-updatable
+With no subcommand, `dae update` re-reads the merged config, compares it and
+referenced geo data assets (`geosite.dat`, `geoip.dat`, `geoip.mmdb`, `ext:*.dat`)
+against the last applied state, then dispatches only the changed hot-updatable
 sections in this order:
 
 1. `global` (supported fields)
 2. `group` / `node` / `subscription`
-3. `dns`
-4. `routing`
+3. `dns` (when `dns` config or DNS-referenced geo assets changed)
+4. `routing` (when `routing` config or routing-referenced geo assets changed)
 5. `api`
 
-If the config changes a `global` field that cannot be hot-updated (the same
-fields rejected by `dae update global`), the daemon automatically falls back to
-the existing full-reload path. `dae reload` itself is unchanged and still always
-performs a full reload. It remains a supported operation: it resets the userspace
-control plane while retaining most kernel datapath and eBPF map state, so it is
-also the recovery path for non-hot global settings and for a clean full apply.
+If the config changes a `global` field that cannot be hot-updated, the daemon
+automatically falls back to the existing full-reload path. `dae reload` itself
+is unchanged and still always performs a full reload. It remains a supported
+operation: it resets the userspace control plane while retaining most kernel
+datapath and eBPF map state, so it is also the recovery path for non-hot global
+settings and for a clean full apply.
 
 When `global` and the dynamic sections change together, the daemon rebuilds the
 final topology once with the new global option instead of applying transport
@@ -218,48 +217,7 @@ sections remain applied; use `dae reload` to apply the whole config atomically.
 The same operation is available as `POST /api/config/update` and in the panel's
 command menu under `dae update`.
 
-### `dae update sub`
-
-Subscription update re-resolves all subscriptions and hot-swaps dialers. Group topology changes are also applied without a full reload; when the set of group names changes, routing and DNS references are validated against the new name→id mapping and rebuilt. If a rule still references a removed or renamed group, the update is rejected and the running configuration is left unchanged.
-
-| Supported | Notes |
-|---|---|
-| Add/remove nodes via subscription; add/remove subscription blocks | Nodes and dialers are refreshed from the subscriptions |
-| Add or delete a `group` block | A new group gets a free outbound ID. A deleted group's ID is retired, not reused immediately: cached routing results and established connections keep working through the old wrappers until they drain, and a later `dae update sub` releases the ID once no cached routing result names it |
-| Reorder `group` blocks | Outbound IDs stay the same; only the config/display order changes |
-| Modify `filter` rules/annotations, `policy`, check options, redirect target, `next_hop`, `via` | The group is rebuilt at the same outbound ID; dialer instances are reused by node property (including `via`) where possible |
-| Rename a group | A name-only rename keeps the outbound ID and existing connections; update all references to that name (routing, DNS, redirect target, next-hop, `via`) in the same config |
-
-> **Renaming a group without dropping connections:** change only the group's **name** (and every reference to that name) in one `dae update sub`. If you also want to change any other group property, do it in two separate `dae update sub` runs: rename first, then change the properties. Combining a rename with any other group property change cannot be recognized as a rename, so it is handled as delete+add: the group gets a new outbound ID, while the old ID is retired and its established connections continue on the old wrappers until they end; a later `dae update sub` releases the old ID once cached routing results stop naming it.
-
-> **Note:** `dae update sub` only covers subscriptions and group/outbound configuration; use `dae update global`, `dae update dns`, `dae update routing` or `dae update api` for the other sections. Remaining non-hot `global` fields still require a full reload (`SIGUSR1`).
-
-> **Note:** Only one `dae update` command can run at a time — concurrent updates are silently skipped.
-
-#### Automatic subscription updates
-
-Set `subscription_auto_update_interval` in the `global` section to re-run the
-equivalent of `dae update sub` periodically, without any external script:
-
-```shell
-global {
-  subscription_auto_update_interval: 24h # 0 (the default) disables auto-update
-}
-```
-
-Each round still costs one fetch and one parse, but the resolved state is
-hashed (sorted tag+node-link pairs plus the group configs) and compared
-against the last applied one: when nothing changed, the dialer swap is
-skipped entirely — no DialerSet rebuild, no connectivity-check churn. The
-hash also covers the group configs, so `filter`/annotation edits picked up
-from the config file are applied even when the node links are identical.
-A failed update is retried on the next tick. The manual command and the
-timer share the same update lock, so they never run concurrently.
-
-### `dae update global`
-
-Hot-updates the `global` fields that do not require rebinding listeners or
-rebuilding the kernel datapath:
+#### Hot-updatable `global` fields (applied by `dae update` / `dae update all`)
 
 - `log_level`, `pprof_port`
 - `enable_traffic_log`
@@ -289,37 +247,70 @@ rebuilding the kernel datapath:
   ends); there is no forced TTL. New connections use the new transport defaults.
 
 Other `global` changes (for example `tproxy_port`, `lan_interface`,
-`wan_interface`, `mptcp`, `fallback_resolver`, `so_mark_from_dae`) are rejected
-with the changed field names and require a full reload (`SIGUSR1`). `dae reload`
-is not deprecated: it rebuilds the userspace control plane while retaining most
-of the kernel datapath and eBPF map state.
+`wan_interface`, `mptcp`, `fallback_resolver`, `so_mark_from_dae`) trigger an
+automatic fallback to a full reload (`SIGUSR1`).
 
-### `dae update api`
+#### `api` changes (applied by `dae update` / `dae update all`)
 
-Re-reads and validates the `api` section, then restarts only the control API
-server to apply it. The proxy datapath, outbound groups, routing and DNS are
-untouched. Because the control API server itself is replaced:
+When `api` changes, the daemon validates the new `api` section and restarts only
+the control API server after reporting completion. Active dashboard/API
+connections disconnect and should reconnect using the new `listen`/`token`.
+Validation failures leave the running API server unchanged; if the new listen
+address cannot be bound, the daemon attempts to restore the previous `api`
+configuration. An invalid `api.ui_dir` disables `/ui/` with a warning, matching
+reload.
 
-- active dashboard/API connections are closed; reconnect using the new
-  `listen`/`token`
-- validation failures (for example `api.listen` without `api.token`, or a
-  history directory with a non-positive step) leave the running API server
-  unchanged
-- if the new listen address cannot be bound, the daemon attempts to restore the
-  previous `api` configuration
-- an invalid `api.ui_dir` disables `/ui/` with a warning, matching reload
+### `dae update sub`
 
-The panel menu offers the same operation as `dae update api`; if its request
-loses the connection during the restart, it reports that the update was sent
-and the dashboard should reconnect.
+Subscription update re-resolves all subscriptions and hot-swaps dialers. Group topology changes are also applied without a full reload; when the set of group names changes, routing and DNS references are validated against the new name→id mapping and rebuilt. If a rule still references a removed or renamed group, the update is rejected and the running configuration is left unchanged.
 
-### `dae update dns`
+| Supported | Notes |
+|---|---|
+| Add/remove nodes via subscription; add/remove subscription blocks | Nodes and dialers are refreshed from the subscriptions |
+| Add or delete a `group` block | A new group gets a free outbound ID. A deleted group's ID is retired, not reused immediately: cached routing results and established connections keep working through the old wrappers until they drain, and a later `dae update sub` releases the ID once no cached routing result names it |
+| Reorder `group` blocks | Outbound IDs stay the same; only the config/display order changes |
+| Modify `filter` rules/annotations, `policy`, check options, redirect target, `next_hop`, `via` | The group is rebuilt at the same outbound ID; dialer instances are reused by node property (including `via`) where possible |
+| Rename a group | A name-only rename keeps the outbound ID and existing connections; update all references to that name (routing, DNS, redirect target, next-hop, `via`) in the same config |
 
-Hot-swaps the entire DNS subsystem (upstreams, routing, cache settings). The command will fail if a `via` target references a group that does not exist.
+> **Renaming a group without dropping connections:** change only the group's **name** (and every reference to that name) in one `dae update sub`. If you also want to change any other group property, do it in two separate `dae update sub` runs: rename first, then change the properties. Combining a rename with any other group property change cannot be recognized as a rename, so it is handled as delete+add: the group gets a new outbound ID, while the old ID is retired and its established connections continue on the old wrappers until they end; a later `dae update sub` releases the old ID once cached routing results stop naming it.
 
-### `dae update routing`
+> **Note:** `dae update sub` only covers subscriptions and group/outbound configuration; use `dae update` for config diffs and `dae update geo` to force-reload geo data assets. Remaining non-hot `global` fields still require a full reload (`SIGUSR1`).
 
-Hot-swaps the routing rule table. The command will fail if a routing rule references a group (outbound) that does not exist.
+> **Note:** Only one `dae update` command can run at a time — concurrent updates are silently skipped.
+
+#### Automatic subscription updates
+
+Set `subscription_auto_update_interval` in the `global` section to re-run the
+equivalent of `dae update sub` periodically, without any external script:
+
+```shell
+global {
+  subscription_auto_update_interval: 24h # 0 (the default) disables auto-update
+}
+```
+
+Each round still costs one fetch and one parse, but the resolved state is
+hashed (sorted tag+node-link pairs plus the group configs) and compared
+against the last applied one: when nothing changed, the dialer swap is
+skipped entirely — no DialerSet rebuild, no connectivity-check churn. The
+hash also covers the group configs, so `filter`/annotation edits picked up
+from the config file are applied even when the node links are identical.
+A failed update is retried on the next tick. The manual command and the
+timer share the same update lock, so they never run concurrently.
+
+### `dae update geo`
+
+Force-reloads geo data assets (`geosite.dat`, `geoip.dat`, `geoip.mmdb`,
+`ext:*.dat`) by hot-swapping DNS first and then routing (so `ReplayDomainBitmaps`
+replays against the active DNS controller). Useful in cron jobs right after
+updating `.dat`/`.mmdb` files.
+
+### `dae update all`
+
+Force-updates subscriptions and geo assets (`sub + geo`) along with any changed
+config sections (`global`, `api`, `dns`, `routing`). Unsupported `global`
+changes fall back to a full reload, and if `sub` already rebuilt DNS/routing
+due to a group topology change, the duplicate `geo` rebuild is skipped.
 
 ## Control API
 
@@ -693,10 +684,8 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/reload
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/sub
-curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/dns
-curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/routing
-curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/global
-curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/api
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/geo
+curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/config/update/all
 
 # restart the service
 curl -X POST -H "Authorization: Bearer $TOKEN" http://192.168.1.1:1112/api/system/restart
@@ -938,7 +927,7 @@ How it works:
 - **DNS forwarding support**: Non-static DNS upstreams (`udp://`, `tcp://`, `tls://`, `https://`, `h3://`, `quic://`, `tcp+udp://`) also race or hedge across up to **3** alive compatible dialers sharing the same `race_tag` on cache miss (AAAA queries automatically skip `NoIpv6` backups). Each candidate keeps its own `ecs` policy and saves its answer under its own `dns_cache_tag` (+ `ecs`) cache domain, so mixing different `dns_cache_tag` values under one `race_tag` never pollutes another region's cache. Cache hits stay on the fast path, `static(...)` upstreams are skipped, and DNS `race(...)` upstream groups launch all member primaries immediately at `0ms` while scheduling each member's `race_tag` backups independently at each backup's `race_delay` relative to `t=0` (or `0ms` on early primary failure).
 - **Per-backup `race_delay` (default `200ms`)**: The selected primary dialer (`#1`) always launches immediately at `0ms` (its own `race_delay` is ignored for that round). Each of the up to 2 best alive backups (`#2` and `#3`, ranked by priority and effective latency) launches independently at its own `race_delay` relative to `t=0` (non-cumulative, independent of backup rank order). Primary is NOT cancelled when a backup's timer fires and can still win if it answers first. If primary fails or returns empty EOF early, all of its unlaunched backups launch immediately at `0ms`; an early backup failure does not prematurely launch sibling backups. This supports both homogeneous hedging (same `race_delay` on all filters) and heterogeneous protocol handicaps (e.g. VLESS `0ms` so same-protocol peers race immediately, TUIC `150ms` so it waits before joining as a backup). `race_delay` requires `race_tag` on the same filter line.
 - **Safe fallback**: Non-TLS TCP traffic, fragmented TCP handshakes exceeding 16 KiB, TLS 1.3 0-RTT `early_data` (any trailing record after `ClientHello`), non-QUIC UDP traffic, multi-packet QUIC `Initial` handshakes exceeding 3600 bytes, and QUIC datagrams with coalesced `0-RTT` or other non-`Initial` packets are never replayed and fall back losslessly to the primary dialer. Note that reading the initial client bytes waits up to `sniffing_timeout` (default `200ms`) on server-speaks-first TCP protocols (e.g. SSH/SMTP).
-- **Hot-reloadable**: Changes to `race_tag` / `race_delay` apply live via `dae update sub` and `dae update smart` without dropping existing connections.
+- **Hot-reloadable**: Changes to `race_tag` / `race_delay` apply live via `dae update sub` and `dae update` without dropping existing connections.
 
 ### `dns/static`
 

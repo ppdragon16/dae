@@ -196,19 +196,19 @@ func TestWaitForSignalResultRetriesTransientTruncatedFile(t *testing.T) {
 
 	t.Run("processing_phase_recovers_from_truncated_transition", func(t *testing.T) {
 		progress := redirectSignalProgress(t)
-		if err := writeSignalProgressFile([]byte{consts.UpdateDnsProcessing}); err != nil {
-			t.Fatalf("write UpdateDnsProcessing: %v", err)
+		if err := writeSignalProgressFile([]byte{consts.UpdateGeoProcessing}); err != nil {
+			t.Fatalf("write UpdateGeoProcessing: %v", err)
 		}
 		go func() {
 			time.Sleep(20 * time.Millisecond)
 			_ = os.WriteFile(progress, nil, 0644)
 			time.Sleep(40 * time.Millisecond)
-			_ = writeSignalProgressFile(append([]byte{consts.UpdateDnsError}, []byte("\nboom")...))
+			_ = writeSignalProgressFile(append([]byte{consts.UpdateGeoError}, []byte("\nboom")...))
 		}()
 
-		code := waitForSignalResult(consts.UpdateDnsSend, consts.UpdateDnsDone, consts.UpdateDnsError)
-		if code != consts.UpdateDnsError {
-			t.Fatalf("code = %q, want UpdateDnsError (%q)", code, consts.UpdateDnsError)
+		code := waitForSignalResult(consts.UpdateGeoSend, consts.UpdateGeoDone, consts.UpdateGeoError)
+		if code != consts.UpdateGeoError {
+			t.Fatalf("code = %q, want UpdateGeoError (%q)", code, consts.UpdateGeoError)
 		}
 	})
 

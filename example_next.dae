@@ -329,9 +329,10 @@ routing {
 #       -d '{"content":"..."}' 'http://X/api/config/file?name=config.d/dns.dae'
 ## Hot updates + restart
 #  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/reload
+#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update
 #  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update/sub
-#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update/dns
-#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update/routing
+#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update/geo
+#  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/config/update/all
 #  curl -X POST -H "Authorization: Bearer $TOKEN" http://X/api/system/restart
 
 ## Static DNS entries (dynamic, no restart; must exist in config first)
